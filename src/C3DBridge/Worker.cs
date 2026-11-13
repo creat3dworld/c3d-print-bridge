@@ -73,6 +73,12 @@ public sealed class Worker
     private readonly MachineConfigSync _machineConfigSync;
     private readonly SelfTestRunner _selfTest;
     private readonly DateTime _startedUtc = DateTime.UtcNow;
+    // 2026.1112.2143-printer-access-codes — when this bridge
+    // last asked the dashboard for a printer's LAN access
+    // code, per serial. One ask per printer per 15 minutes:
+    // a missing code is a dashboard-field edit away, not a
+    // reason to hammer the endpoint on every 30-second tick.
+    private readonly Dictionary<string, DateTime> _lastAccessCodeRequest = new(StringComparer.OrdinalIgnoreCase);
     private bool _firstHeartbeatDone;
     private bool _heartbeatFailed;
     // BRIDGE PRIORITY (2026.1111.2142): ownership re-check
@@ -265,6 +271,109 @@ public sealed class Worker
         await ApplyConfigChangeAsync(ct);
     }
 
+    // 2026.1112.2143-printer-access-codes — ask the dashboard
+    // for one Bambu printer's LAN access code and adopt it in
+    // memory when the dashboard has one that differs from the
+    // adapter's current code. Returns (adopted, hasCode,
+    // asked): asked is false when the 15-minute throttle
+    // skipped the fetch entirely, so the caller reports
+    // nothing on a throttled tick — a missing code is
+    // reported once per fetch, not once per 30-second tick.
+    // A fetched code is NEVER written to a local config file
+    // and NEVER logged — it lives in the adapter's memory
+    // only, for this run. When force is false, at most one
+    // ask per printer per 15 minutes (the startup sync forces
+    // the first ask). A failed fetch returns (false, false,
+    // true) and logs only the reason, never a code value.
+    private async Task<(bool Adopted, bool HasCode, bool Asked)> FetchAndAdoptAccessCodeAsync(C3DBridge.Printers.BambuAdapter bambu, bool force, CancellationToken ct)
+    {
+        var serial = bambu.SerialKey;
+        if (string.IsNullOrWhiteSpace(serial)) return (false, false, false);
+        if (!force)
+        {
+            if (_lastAccessCodeRequest.TryGetValue(serial, out var last) && DateTime.UtcNow - last < TimeSpan.FromMinutes(15))
+                return (false, false, false);
+        }
+        _lastAccessCodeRequest[serial] = DateTime.UtcNow;
+        var (ok, _, hasCode, code, problem) = await _dashboard.GetPrinterAccessCodeAsync(serial, ct);
+        if (!ok)
+        {
+            Program.Log($"[access-code] Could not fetch the dashboard code for '{bambu.Name}' (serial {serial}): {problem}");
+            return (false, false, true);
+        }
+        if (!hasCode) return (false, false, true);
+        if (string.Equals(code, bambu.CurrentAccessCode, StringComparison.Ordinal)) return (false, true, true);
+        bambu.UpdateAccessCode(code);
+        Program.Log($"[access-code] Adopted the dashboard-stored LAN access code for '{bambu.Name}' (serial {serial}); the bridge will connect with it on the next poll. The code is kept in memory only and is never written to a local config file.");
+        return (true, true, true);
+    }
+
+    // 2026.1112.2143-printer-access-codes — fetch the
+    // dashboard-stored LAN code for each Bambu printer once
+    // at startup, so a fresh bridge with no code in its local
+    // config comes up, fetches the code, and connects, and so
+    // the first self-test runs with the dashboard's code. The
+    // dashboard is the authority — its code wins over a local
+    // one. A printer with no serial is skipped; a failed fetch
+    // is silent here (the per-tick pass retries).
+    private async Task SyncAccessCodesFromDashboardAsync(CancellationToken ct)
+    {
+        foreach (var adapter in _printers.All)
+        {
+            if (adapter is not C3DBridge.Printers.BambuAdapter bambu) continue;
+            if (bambu.Deferred) continue;
+            await FetchAndAdoptAccessCodeAsync(bambu, force: true, ct);
+        }
+    }
+
+    // 2026.1112.2143-printer-access-codes — after every status
+    // push, ask the dashboard for the LAN code of each Bambu
+    // printer that is offline. The dashboard is the ONLY place
+    // codes live: a fresh bridge with no local code fetches one
+    // here and connects on the next tick, and a stale local
+    // code is replaced by the dashboard's current one. The
+    // fetch runs for ANY offline Bambu, not only ones whose
+    // verdict is missing/rejected — a refusal that surfaces
+    // as a dropped connection instead of a clean NotAuthorized
+    // still heals this way. One ask per printer per 15
+    // minutes. Deferred printers are skipped (they do not
+    // connect), and so is a printer with no serial. When the
+    // dashboard has no code and the bridge has none either (or
+    // the tried code was refused), the failure is reported so
+    // the dashboard can name the printer at the top of the
+    // page — the error reporter throttles repeats to one per
+    // 15 minutes.
+    private async Task RequestAccessCodesAsync(Dictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
+        if (!_dashboard.HasKey) return;
+        foreach (var adapter in _printers.All)
+        {
+            if (adapter is not C3DBridge.Printers.BambuAdapter bambu) continue;
+            if (bambu.Deferred) continue;
+            if (!statuses.TryGetValue(bambu.Name, out var st)) continue;
+            if (!string.Equals(st.State, "offline", StringComparison.OrdinalIgnoreCase)) continue;
+            var (adopted, hasCode, asked) = await FetchAndAdoptAccessCodeAsync(bambu, force: false, ct);
+            if (!asked) continue;
+            if (!hasCode)
+            {
+                if (string.Equals(st.AccessCodeStatus, "missing", StringComparison.OrdinalIgnoreCase))
+                    await _errorReporter.ReportAsync("access_code_missing", "error", "printer",
+                        $"Printer '{bambu.Name}' (serial {bambu.SerialKey}) has no LAN access code the bridge can use.",
+                        "Enter the code from the printer's screen in Printers on the Farm tab; the bridge fetches it from the dashboard.", "", "", ct);
+                else if (string.Equals(st.AccessCodeStatus, "rejected", StringComparison.OrdinalIgnoreCase))
+                    await _errorReporter.ReportAsync("access_code_rejected", "error", "printer",
+                        $"Printer '{bambu.Name}' (serial {bambu.SerialKey}) refused the LAN access code the bridge tried.",
+                        "Read the new code off the printer's screen and update it in Printers on the Farm tab; the bridge fetches it from the dashboard.", "", "", ct);
+            }
+            else if (!adopted && string.Equals(st.AccessCodeStatus, "rejected", StringComparison.OrdinalIgnoreCase))
+            {
+                await _errorReporter.ReportAsync("access_code_rejected", "error", "printer",
+                    $"Printer '{bambu.Name}' (serial {bambu.SerialKey}) refused the LAN access code the dashboard has stored.",
+                    "The dashboard code is stale — read the new code off the printer's screen and update it in Printers on the Farm tab.", "", "", ct);
+            }
+        }
+    }
+
     public async Task RunAsync(CancellationToken ct)
     {
         Program.Log($"Bridge '{_cfg.BridgeName}' running: {_printers.All.Count} printer(s) configured, dashboard {_cfg.DashboardBaseUrl}.");
@@ -280,6 +389,16 @@ public sealed class Worker
         // never overwrites a set URL, and never sends config or
         // credentials anywhere — see DiscoverCameraUrlsAsync.
         await DiscoverCameraUrlsAsync(ct);
+        // 2026.1112.2143-printer-access-codes — fetch the
+        // dashboard-stored LAN code for each Bambu printer at
+        // startup, so a fresh bridge with no code in its local
+        // config comes up, fetches the code, and connects, and
+        // so the first self-test runs with the dashboard's code
+        // (the dashboard is the authority — its code wins over
+        // a local one). A failed fetch is silent here; the
+        // per-tick pass retries.
+        if (_dashboard.HasKey)
+            await SyncAccessCodesFromDashboardAsync(ct);
         if (!_dashboard.HasKey)
             Program.Log("WARNING: no bridge API key stored. Dashboard reporting is disabled until setup stores a key (see SETUP.md). Local printer polling continues.");
 
@@ -400,6 +519,12 @@ public sealed class Worker
                     if (_dashboard.HasKey)
                     {
                         await _dashboard.PushStatusAsync(statuses.Values.ToList(), queueLength, ct, SliceStatus());
+                        // 2026.1112.2143-printer-access-codes —
+                        // fetch the dashboard code for any Bambu
+                        // printer that is offline, before a
+                        // config-change self-test runs, so the
+                        // self-test sees the adopted code.
+                        await RequestAccessCodesAsync(statuses, ct);
                         // BRIDGE-CONFIG HEALTH (2026.1109.2139):
                         // status responses carry
                         // machine_config_version too.

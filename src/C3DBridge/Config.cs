@@ -6,7 +6,15 @@
 //   file on the PC (bridge-key.txt), created by setup, encrypted
 //   with Windows DPAPI (current user only) where supported, so the
 //   file on disk is ciphertext, not the plain key.
-// - Printer LAN access codes live ONLY in the local config file.
+// - Printer LAN access codes live in the DASHBOARD with the
+//   printer (2026.1112.2143-printer-access-codes, Marlena Nov 12,
+//   2026: "The bridges should always get the code from the
+//   dashboard"). A code in this file is only a transitional
+//   fallback: the bridge fetches the dashboard code whenever it
+//   cannot connect (missing code, or login denied on a stale
+//   one) and keeps a fetched code in memory only — a fetched
+//   code is never written back to this file, an installer, or
+//   a script. Steady state: this file carries no codes at all.
 // - The example config shipped in the repo contains placeholders
 //   only and must never be copied over a real config.
 

@@ -64,8 +64,16 @@ namespace C3DBridge.Printers;
 
 public sealed class BambuAdapter : IPrinterAdapter
 {
-    private readonly PrinterConfig _cfg;
+    private PrinterConfig _cfg;
     private readonly int _mqttPort;
+    // 2026.1112.2143-printer-access-codes — whether the last
+    // MQTT connect attempt was refused as unauthorized (login
+    // denied on a stale access code). Set only by a definitive
+    // NotAuthorized answer; cleared on any successful report
+    // or when a new code is adopted. Feeds AccessCodeStatus,
+    // the verdict the dashboard alerts on — a timeout or a
+    // dropped connection leaves the previous verdict alone.
+    private bool _lastAuthDenied;
     /// <summary>BRIDGE-CONFIG HEALTH (2026.1109.2139):
     /// when the last Bambu MQTT push report arrived
     /// (DateTime.MinValue = none yet). Set on every
@@ -143,6 +151,38 @@ public sealed class BambuAdapter : IPrinterAdapter
         _cfg = cfg;
         _mqttPort = cfg.Port ?? 8883;
     }
+
+    // 2026.1112.2143-printer-access-codes — the LAN code this
+    // adapter currently has in memory (local config, or a
+    // dashboard code adopted by UpdateAccessCode). Never
+    // logged, never written to disk.
+    public string CurrentAccessCode => _cfg.AccessCode ?? "";
+
+    // 2026.1112.2143-printer-access-codes — adopt a code the
+    // dashboard served (Worker.RequestAccessCodesAsync). The
+    // code is kept in memory only: it is never written to a
+    // local config file, and never logged. Whitespace is
+    // stripped here as well as in the dashboard, so a pasted
+    // code with a space or line break can never reach the
+    // printer (a stray line break in a Bambu access code can
+    // inject FTP commands). The previous denial (if any) was
+    // about the old code, so it clears with the adoption.
+    public void UpdateAccessCode(string code)
+    {
+        var clean = string.Concat((code ?? "").Where(c => !char.IsWhiteSpace(c)));
+        _cfg = _cfg with { AccessCode = clean };
+        _lastAuthDenied = false;
+    }
+
+    // 2026.1112.2143-printer-access-codes — the LAN-code
+    // verdict for this printer (contract §D.2): "" when this
+    // bridge is deferred (it does not connect, so it has no
+    // verdict); "missing" when no code is configured;
+    // "rejected" when the configured code was refused;
+    // "ok" otherwise.
+    public string AccessCodeStatus => Deferred ? ""
+        : string.IsNullOrWhiteSpace(_cfg.AccessCode) ? "missing"
+        : _lastAuthDenied ? "rejected" : "ok";
 
     private (bool Ok, string Reason) CheckIdentity()
     {
@@ -270,6 +310,9 @@ public sealed class BambuAdapter : IPrinterAdapter
                 ProgressPercent = percent,
                 RemainingSeconds = remaining,
                 Detail = detail,
+                // 2026.1112.2143-printer-access-codes — this
+                // adapter's LAN-code verdict (contract §D.2).
+                AccessCodeStatus = AccessCodeStatus,
                 // BED WATCH BUILD (2026.1109): canonical HMS
                 // codes from this same fresh report.
                 HmsCodes = hmsCodes,
@@ -445,7 +488,21 @@ public sealed class BambuAdapter : IPrinterAdapter
             // arrived — record when, for the mqtt_push
             // self-test check and the silence watch.
             LastPushUtc = DateTime.UtcNow;
+            // 2026.1112.2143-printer-access-codes — a report
+            // arrived, so the configured code works: clear any
+            // earlier denial.
+            _lastAuthDenied = false;
             return report;
+        }
+        catch (MQTTnet.Adapter.MqttConnectingFailedException ex) when (ex.ResultCode == MqttClientConnectResultCode.NotAuthorized)
+        {
+            // 2026.1112.2143-printer-access-codes — the
+            // printer refused the login: the configured code
+            // is stale. Remember it, so the status verdict
+            // reports "rejected" and the bridge asks the
+            // dashboard for the current code.
+            _lastAuthDenied = true;
+            return null;
         }
         catch
         {
@@ -1553,6 +1610,9 @@ public sealed class BambuAdapter : IPrinterAdapter
         Serial = SerialKey,
         State = "offline",
         Detail = detail,
+        // 2026.1112.2143-printer-access-codes — this
+        // adapter's LAN-code verdict (contract §D.2).
+        AccessCodeStatus = AccessCodeStatus,
         Ams = new AmsState { Known = false, Detail = "Printer unreachable; AMS unknown." },
         CameraAvailable = false,
     };

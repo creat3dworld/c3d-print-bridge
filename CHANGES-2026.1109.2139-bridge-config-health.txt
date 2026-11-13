@@ -1,0 +1,158 @@
+C3D Print Bridge - version 2026.1109.2139-bridge-config-health
+What is new in this version (vs 2026.1109.2138-plate-name-cache-dirs):
+
+Bridge configuration health, self-test, machine config & error
+reporting (dashboard 0164, CONTRACT.md section Q, Nov 10, 2026).
+Marlena, Nov 10, 2026: the Nov 2-6 slice failures (22 jobs,
+"not configured (no executable path)") sat unnoticed for 8 days
+because nothing surfaced them - no dashboard view of the bridge's
+slicer setup, no self-test, no error notification. This build makes
+that impossible: the dashboard shows each bridge's configuration
+and health, the bridge self-tests on connect, the dashboard holds
+each machine's config, and every bridge error is reported and
+notified. SOURCE ONLY - not pushed, not deployed.
+
+- Slicer config health in the slice_machine heartbeat block
+  (MachineInfo.BuildSliceMachineBlock): a new `slicer_config` key,
+  one entry per known slicer (bambu-studio, snapmaker-orca,
+  orcaslicer), each { slicer, path, exists, version, status }
+  where path is the configured exe path or '', exists is whether
+  the file is actually present, version is the exe file version
+  or '' when unknown, and status is ok / not_configured /
+  missing. Checked live on every heartbeat, like the slicers
+  list. The dashboard flags missing / not_configured on the
+  Slicer tab.
+- Machine config fetch (DashboardClient.GetMachineConfigAsync,
+  MachineConfigSync): GET bridge/machine-config?machine_id=...
+  on startup (after the first successful heartbeat) and whenever
+  a heartbeat/status response carries a machine_config_version
+  higher than the version last applied (both response paths now
+  read machine_config_version, following the AdoptRotatedKey
+  pattern). Applying the fetched config: slicer_paths are written
+  into bridge-config.json ONLY for slicers whose local path is
+  blank or points at a missing exe - a working local path is
+  never clobbered (a rebuilt bridge has blank paths, so it pulls
+  the whole config down). slicer_default_locations are kept for
+  SlicerSetup discovery. The fetched printers list is applied
+  only when the local printer list is empty (fresh/rebuilt
+  bridge); otherwise the local printers stay authoritative.
+  bridge_version_latest is logged when this bridge is behind it.
+  New MachineConfig record in Models.cs with exactly the 7
+  contract fields (machine_id, machine_name,
+  slicer_default_locations, slicer_paths, printers,
+  bridge_version_latest, machine_config_version).
+- Slicer auto-configure (SlicerSetup.EnsureSlicersConfiguredAsync):
+  for each of the 3 slicers, if the configured path exists, done;
+  otherwise search (a) the dashboard default location for that
+  slicer (slicer_default_locations + the known exe name, directly
+  under it and in a slicer subfolder), (b) the C:\Program Files
+  fallback paths (Bambu Studio\bambu-studio.exe,
+  OrcaSlicer\orcaslicer.exe, Snapmaker Orca\snapmaker-orca.exe
+  and the 'Snapmaker Orca.exe' variant). A found exe is written
+  into bridge-config.json (load first, keep every other field)
+  and logged; a slicer found nowhere reports slicer_missing
+  once per startup. Runs at startup (after the machine-config
+  fetch) and on machine-config version change. No D: drive path
+  is hardcoded - a D: location only ever arrives via the
+  dashboard-provided default location.
+- Self-test (SelfTestRunner.RunAsync, reported via
+  DashboardClient.ReportSelfTestAsync to POST bridge/self-test):
+  runs on startup (after the first heartbeat), on reconnect
+  (heartbeat re-established after a failure), and when the
+  machine config version changes. Checks: each slicer exe
+  present and runnable (exists + file version readable + the
+  process starts within 5s, hidden window, killed afterwards -
+  "started and still running at timeout" counts as runnable);
+  each locally-configured printer reachable (TCP connect, 3s
+  timeout; Bambu 8883, Moonraker 7125, or the configured port
+  when set; other brands with no configured port skip honestly);
+  FTP /cache exists on each Bambu printer (FTP LIST the root,
+  look for `cache`; fail when missing - the check NEVER creates
+  it); MQTT push alive (a Bambu push arrived within the last 10
+  minutes; `skip` when there has been no push window since
+  connect). Each failed check also produces a self_test_failed
+  error report. BambuAdapter now records LastPushUtc on every
+  successful pushall answer, and exposes FtpCacheExistsAsync
+  (curl FTPS LIST, same credential handling as the uploader).
+- Error reporting (DashboardClient.ReportErrorAsync to POST
+  bridge/error-report, plus the ErrorReporter funnel): every
+  error is reported with machine_id, machine_name, version,
+  error_code, severity, source, message, detail, occurred_unix,
+  job_id, slice_job_id. ErrorReporter dedupes repeats of the
+  same (error_code, source, job_id/slice_job_id) to one report
+  per 15 minutes (the first report still goes immediately); a
+  report that cannot reach the dashboard is logged, never
+  thrown. Wired call sites (alongside the existing reports;
+  no existing failure behaviour changed): SlicePoller -
+  slicer_not_configured when a slice is attempted with no exe
+  path, slicer_missing when the configured path's exe is gone,
+  slice_failed on ANY slice failure (one funnel,
+  ReportSliceFailedAsync); upload path - upload_failed with
+  job_id on FTPS upload failure (FarmPoller and the Worker
+  legacy-job path); Worker - mqtt_push_silent when no Bambu
+  push has arrived for 10 minutes while Bambu printers are
+  configured (once per silence episode, cleared when pushes
+  resume); farm job-failed path - printer_fault with job_id
+  (printer-reported error, and the HMS 0300-8017 bed-watch
+  failure); SlicerSetup - slicer_missing (above); self-test -
+  self_test_failed per failed check (above).
+- Installer slicer-install step (Install-C3DBridge.ps1 section
+  3b): for each slicer missing at the dashboard default location
+  (bridge-setup.json slicer_default_locations) or the C:\Program
+  Files fallback, it downloads the slicer from the official
+  source and silent-installs it (NSIS /S, /D=<dir> last) to the
+  default location, then writes the path into bridge-config.json.
+  Download URLs are resolved at install time from the official
+  GitHub repo's latest release (api.github.com) by installer
+  asset name pattern - only a github.com URL is ever downloaded.
+  Verified Nov 10, 2026: Bambu Studio bambulab/BambuStudio
+  (latest stable 2.9.1.70, asset Bambu_Studio_win-*.exe);
+  OrcaSlicer OrcaSlicer/OrcaSlicer (latest stable 2.5.0, exact
+  asset OrcaSlicer_Windows_Installer_V2.5.0_x64.exe);
+  Snapmaker Orca Snapmaker/OrcaSlicer (latest stable 2.4.1,
+  asset Snapmaker_Orca_Windows_Installer_*.exe - pattern from
+  the 2.4.0 installer name on the official forum; the exact
+  2.4.1 asset file name was NOT visible on the releases-page
+  crawl, so it resolves by pattern and fails honestly if the
+  pattern matches nothing). If a URL cannot be verified, the
+  script logs an honest per-slicer failure and downloads
+  nothing from an unverified source. winget is NOT used (it
+  does not work as SYSTEM). Bootstrap-Install.ps1 needed no
+  change - it only downloads the repo zip and runs
+  Install-C3DBridge.ps1. FirstRunProvisioning now reads the
+  optional bridge-setup.json slicer_default_locations field
+  and persists it into bridge-config.json.
+- Worker orchestration: after the first successful heartbeat,
+  and on machine-config version change, the bridge fetches +
+  applies the machine config, auto-configures slicers, and
+  self-tests; a reconnect self-tests too. An updated config is
+  swapped in without a restart (dashboard client, fresh
+  SlicePoller, registry rebuild when the fetched config
+  supplied printers to an empty local list); a slice already
+  running keeps its poller until it finishes.
+
+Contract-checker notes (for the parent's check-contract.py run):
+- ReportSelfTestAsync contains ONLY the payload anonymous object
+  and the check-item anonymous objects; ReportErrorAsync contains
+  ONLY the payload anonymous object. No other `new {` in either
+  method.
+- BuildSliceMachineBlock top-level keys are exactly the contract's
+  slice_machine_fields (now including slicer_config).
+- MachineConfig carries exactly the 7 contract fields.
+
+NOT in this build / not verified here:
+- check-contract.py was NOT run (it needs the dashboard 0164
+  side too; the parent runs it after both sides land).
+- Nothing was pushed to GitHub, deployed, or run on any live
+  machine; no bridge was restarted, no print started, nothing
+  bought. The installer step was not executed (no Windows host
+  here) - its PowerShell was balance-checked only, and the
+  download-URL resolution runs at install time on the target PC.
+- The Snapmaker Orca 2.4.1 exact installer asset file name was
+  not verified from the releases page (see above); the installer
+  resolves it by pattern at install time and fails honestly if
+  unmatched.
+- The Bambu Studio exact versioned installer file name was not
+  verified from the GitHub release itself (only the
+  Bambu_Studio_win-*.exe pattern, from the 2.9.1.70 name in the
+  Intune catalog); it likewise resolves by pattern at install time.

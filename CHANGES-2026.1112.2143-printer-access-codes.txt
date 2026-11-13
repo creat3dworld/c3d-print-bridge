@@ -1,0 +1,252 @@
+C3D Print Bridge - version 2026.1112.2143-printer-access-codes
+What is new in this version (vs 2026.1111.2142-bridge-priority-defer):
+
+Printer LAN access codes from the dashboard (Marlena, Nov 12,
+2026: "The bridges should always get the code from the
+dashboard so might as well fix whatever is broken."). Live
+problem: the P2S has no LAN access code in the main PC's
+bridge config and the X2D's stored code is stale (login
+denied), so both Bambus are offline and Juan San Martin's
+collar (ship by Fri Nov 13) plus the Bathtub Splash Guard
+are stuck. Copying a code between PCs cannot work — bridge
+codes are DPAPI-encrypted per PC. The dashboard (0178) is
+now the ONLY place codes live: it stores each printer's
+code against its serial, serves it to an authenticated
+bridge on request, and alerts at the top of the page
+naming the printer when a code is missing or rejected.
+This bridge fetches the code from the dashboard whenever
+it cannot connect, and keeps a fetched code in memory
+only — never written to a local config file, installer,
+or script. A fresh bridge with no code in its local
+config comes up, fetches the code, and connects.
+SOURCE ONLY - not deployed (deploy needs Marlena's
+separate approval). Installable without the GUI: the
+published output plus Install-C3DBridge.ps1 -FromUpdate
+run from an Action1 Run Script (no remote-desktop
+session needed — the 3d1PC remote desktop is
+black-screening). See the deploy notes at the end.
+
+- (1) Code verdict on every status report (Models.cs,
+  BambuAdapter.cs, DashboardClient.cs): PrinterStatus
+  gains AccessCodeStatus ("ok" / "missing" / "rejected" /
+  ""), and the status push sends it (contract §D.2).
+  The adapter derives it from its own state: "" when
+  deferred (it does not connect, so it has no verdict),
+  "missing" when no code is configured, "rejected" when
+  the configured code was refused, "ok" otherwise. Both
+  PrinterStatus constructions in BambuAdapter (the live
+  report path and Offline()) set it.
+- (2) Login-denied detection (BambuAdapter.cs
+  FetchReportWithWaitAsync): the blanket catch that
+  swallowed every MQTT failure now catches
+  MqttConnectingFailedException with a NotAuthorized
+  result first and records _lastAuthDenied, so a stale
+  code is visible as "rejected" instead of a silent
+  offline. A successful report clears the flag. A
+  timeout or a dropped connection leaves the previous
+  verdict alone (only a definitive refusal sets it).
+- (3) Dashboard code request (Models.cs, DashboardClient.cs):
+  new PrinterAccessCode record ({ ok, serial, has_code,
+  access_code }) and GetPrinterAccessCodeAsync(serial) —
+  GET bridge/printer-access-code?serial=… with the same
+  Bearer bridge key as the other bridge routes (contract
+  §R). A fetched code is never logged.
+- (4) Self-request, in memory only (Worker.cs,
+  BambuAdapter.cs): after every status push, the Worker
+  asks the dashboard for the LAN code of each Bambu
+  printer that is offline — one ask per printer per 15
+  minutes, throttled per serial. The fetch runs for ANY
+  offline Bambu, not only ones whose verdict is
+  missing/rejected, so a refusal that surfaces as a
+  dropped connection instead of a clean NotAuthorized
+  still heals. A fetched code that differs from the
+  adapter's current code is adopted via
+  BambuAdapter.UpdateAccessCode (whitespace-stripped,
+  in memory only — _cfg is now mutable so the adapter
+  can hold it; Config.Save is never called for an
+  adopted code and the local config file is never
+  touched). The bridge connects with it on the next
+  poll. At startup the bridge also fetches the
+  dashboard code for each Bambu printer once
+  (SyncAccessCodesFromDashboardAsync, forced, before
+  the first self-test), so a fresh bridge comes up with
+  no local code at all and the dashboard's code wins
+  over a local one. Deferred printers are skipped in
+  both passes (they do not connect). A printer with no
+  serial is skipped.
+- (5) Error reports (Worker.cs): when the dashboard has
+  no code and the bridge has none either, the bridge
+  reports access_code_missing (source "printer"); when
+  the tried code was refused and the dashboard has
+  nothing better — or the dashboard's own stored code
+  is the one that was refused — it reports
+  access_code_rejected (source "printer"). Both go
+  through ErrorReporter, so repeats throttle to one
+  per 15 minutes. No report when a new code was just
+  adopted (self-healing in progress) or when the
+  printer is offline for another reason with a code
+  configured. New error codes in contract §Q.4 / §R.3.
+- (6) Config comment (Config.cs): the file header now
+  says codes live in the dashboard and a code in the
+  local config is only a transitional fallback; steady
+  state carries no codes in the local config at all.
+  The Configure window's access-code field is unchanged
+  (it is the transitional entry path and the fallback
+  editor); the runtime always prefers the dashboard
+  code whenever it needs one.
+- (7) Version (Program.cs): 2026.1112.2143-printer-access-codes.
+  The dashboard's known-latest bridge version moves to
+  the same string (dashboard 0178).
+- (8) Contract (CONTRACT.md): byte-identical copy of the
+  dashboard canonical (verified with cmp) — new §R
+  (printer LAN access codes), access_code_status in
+  §D.2, the two new error codes in §Q.4, "Audited
+  against" dashboard 2026.1112.0178 / bridge
+  2026.1112.2143. Not pushed to GitHub separately; it
+  travels with this bridge build.
+
+What this build does NOT do:
+
+- No bridge is installed, restarted, or run against a
+  live printer by this build; no print is started; no
+  label is bought; no price or listing is changed. The
+  bridge now ASKS for codes, but until dashboard 0178
+  is deployed and the codes are entered in its Farm tab
+  printer fields, the endpoint does not exist and the
+  fetch fails honestly (logged, no crash, no invented
+  code) — the bridge then behaves exactly as 2142 did.
+- No code value is written anywhere by this build —
+  not in the code, not in this file, not in any file,
+  not in any commit message. A fetched code exists
+  only in the running bridge's memory.
+- The device-config blob (bridge push/pull of the whole
+  printer list with credentials) is untouched.
+- The Configure window's access-code field is kept:
+  removing it would break the in-flight entry of the
+  fresh codes on the main PC and the transitional
+  fallback. Steady state leaves it blank.
+
+Deploy notes (scripted install, no GUI):
+
+- The 3d1PC remote desktop is black-screening in
+  Action1 right now, so the bridge update must go in
+  WITHOUT the GUI. The supported path is Action1 Run
+  Script (the proven fallback when remote desktop
+  black-screens). IMPORTANT: Install-C3DBridge.ps1
+  builds the bridge FROM SOURCE itself (it runs dotnet
+  publish from $SourceDir\src\C3DBridge) — so
+  -SourceDir must be the REPO ROOT on the PC, not a
+  publish-output folder. A publish folder passed as
+  -SourceDir fails the project check (the installer
+  restores the previous app and throws — nothing is
+  left broken, but the update does not land).
+- Pre-flight (in the same Run Script, before the
+  installer): confirm the repo and the app are where
+  expected — Test-Path
+  'D:\C3D-Tools\Bridge\src\C3DBridge\C3DBridge.csproj'
+  and Test-Path
+  'D:\C3D-Tools\Bridge\app\C3DBridge.exe'. If either
+  is missing, STOP and find the real paths first
+  (do not guess an install dir). Confirm dotnet
+  resolves: `dotnet --version` should print 8.x. The
+  PC's SDK lives at D:\C3D-Tools\dotnet and is NOT in
+  the installer's search paths (PATH, Program Files,
+  LOCALAPPDATA), so the script must put it on PATH
+  first ($env:PATH =
+  "D:\C3D-Tools\dotnet;$env:PATH") when it is not
+  already there — otherwise the installer falls back
+  to winget (does not work as SYSTEM) and then to a
+  user-local SDK install.
+- Update commands (3d1PC, Action1 Run Script, runs
+  elevated — the installer self-elevates if needed):
+      $env:PATH = "D:\C3D-Tools\dotnet;$env:PATH"
+      cd D:\C3D-Tools\Bridge
+      git pull origin main
+      powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-C3DBridge.ps1 -InstallDir 'D:\C3D-Tools\Bridge' -SourceDir 'D:\C3D-Tools\Bridge' -FromUpdate
+  This assumes the PC's repo clone can pull from
+  origin (it was cloned there and 2142 was deployed
+  from it). If git pull fails on authentication, do
+  NOT paste a token into the script: transfer the
+  source tree another way (Drive sync folder G:\My
+  Drive in the Admin session) and run the installer
+  with -SourceDir pointing at the transferred tree.
+  The installer needs no prompts: it stops the 'C3D
+  Print Bridge' scheduled task and process, preserves
+  bridge-config.json and bridge-key.txt (copies them
+  aside and restores them, verified), clears the old
+  app files (stale files move to "Outdated or Unknown
+  Files"), publishes the new build into the app
+  folder, restores config/key, re-registers the logon
+  task, runs --self-test, and starts the bridge. On a
+  failed publish it restores the previous app files
+  from the TEMP backup instead of leaving the bridge
+  broken. A slicer already present is left alone; no
+  slicer is downloaded on an update when all three
+  are installed. The shop PC (3d2PC) takes the same
+  command with -InstallDir 'C:\C3D_Bridge' and its
+  own repo path as -SourceDir. Deploy order:
+  dashboard 0178 first, then the codes into the
+  dashboard's Farm tab printer fields, then the
+  3d1PC bridge. After the bridge update, clear the
+  local codes from the 3d1PC bridge-config.json and
+  restart the bridge to prove the steady state: with
+  NO code in local config, the fresh bridge must come
+  up, fetch the code from the dashboard, and connect
+  (watch the log line "[access-code] Adopted the
+  dashboard-stored LAN access code for ..." and the
+  printer going online).
+
+Verification (this build):
+
+- dotnet build -c Release: Build succeeded, 0 warnings, 0
+  errors (Microsoft .NET SDK 8.0.428, installed in ~/.dotnet).
+  NOTE: the Ubuntu apt dotnet-sdk-8.0 (8.0.134) CANNOT build
+  this project — it lacks the WindowsDesktop SDK targets
+  (MSB4019). The dotnet-install script's extraction also
+  fails in this VM (tar cannot change ownership to uid 2001
+  — the VM forbids chown to another uid); the working SDK
+  was installed by downloading the 8.0.428 tarball and
+  extracting it with tar --no-same-owner. A 0-byte
+  ~/.dotnet/dotnet from the failed script run was the
+  symptom. The build also caught one wrong assumption:
+  in MQTTnet 4.3.7 the connect-failure exception is
+  MQTTnet.Adapter.MqttConnectingFailedException (not
+  MQTTnet.Client.*) — fixed after a reflection probe of
+  the referenced assembly confirmed the namespace and
+  the ResultCode property.
+- dotnet publish -c Release -r win-x64 --self-contained
+  false: succeeded; publish-2026.1112.2143/ (2.8 MB) with
+  C3DBridge.exe.
+- Contract check (python3 tools/check-contract.py
+  --dashboard-src <staged 0178 tree>): 27 passed, 0
+  failed, PASS (baseline 26; the new check is the
+  printer-access-code endpoint serve).
+- Standalone harness (/tmp/harness-2143, the new
+  access-code decision logic with stubbed types): 22
+  checks, all passed — verdict derivation
+  (missing/rejected/ok/deferred), whitespace stripping
+  on adoption, the full report decision table (missing
+  vs rejected vs adopted-new-code vs offline-for-another
+  -reason vs online vs deferred), the 15-minute fetch
+  throttle, and the startup sync (adopts the dashboard
+  code over a working local code; a failed fetch keeps
+  the local code). The harness caught a REAL bug before
+  ship: a throttled tick returned the same (false,
+  false) as "dashboard has no code", so the Worker
+  would have re-reported the missing/rejected error on
+  every 30-second tick (the dashboard-side reporter
+  would have deduped it, but the call was still made).
+  Fixed by returning an explicit Asked flag from
+  FetchAndAdoptAccessCodeAsync — the caller reports
+  nothing on a throttled tick — and the harness
+  re-verified 22/22.
+- No live end-to-end test is possible without the
+  deployed dashboard 0178 + entered codes + live
+  printers; the acceptance check is the deploy-notes
+  step above (fresh bridge, no local code, fetches
+  and connects), plus: change the X2D code on the
+  printer screen -> login denied -> bridge reports
+  access_code_rejected, the dashboard alert names
+  the X2D, and after the dashboard field is updated
+  the bridge adopts the new code within 15 minutes
+  and reconnects.

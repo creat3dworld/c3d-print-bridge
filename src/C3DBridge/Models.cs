@@ -433,6 +433,19 @@ public sealed record MachineConfigPrinter
     [JsonPropertyName("serial")] public string Serial { get; init; } = "";
 }
 
+/// <summary>One printer's dashboard-stored LAN access code
+/// (2026.1112.2143-printer-access-codes, contract §R): GET
+/// /wp-json/c3d-shipping/v1/bridge/printer-access-code?serial=…
+/// answers this flat object. AccessCode is the stored code, or
+/// "" when the dashboard has none for that printer.</summary>
+public sealed record PrinterAccessCode
+{
+    [JsonPropertyName("ok")] public bool Ok { get; init; }
+    [JsonPropertyName("serial")] public string Serial { get; init; } = "";
+    [JsonPropertyName("has_code")] public bool HasCode { get; init; }
+    [JsonPropertyName("access_code")] public string AccessCode { get; init; } = "";
+}
+
 /// <summary>One Blender mesh job from GET farm/blender-jobs
 /// (2026.1109.0163-blender-mesh-tool). The dashboard records
 /// these when the Check mesh / Fix mesh button is used on a
@@ -554,6 +567,14 @@ public sealed record PrinterStatus
     [JsonPropertyName("progress_percent")] public double? ProgressPercent { get; init; }
     [JsonPropertyName("remaining_seconds")] public long? RemainingSeconds { get; init; }
     [JsonPropertyName("current_job_key")] public string? CurrentJobKey { get; init; }
+    // 2026.1112.2143-printer-access-codes — the bridge's LAN
+    // code verdict for this printer, so the dashboard can name
+    // the printer that needs a code: "ok" (a code is configured
+    // and has not been refused), "missing" (no code configured),
+    // "rejected" (the configured code was refused — login
+    // denied), "" (unknown: a deferred printer, a non-Bambu
+    // printer, or an older bridge that does not report one).
+    [JsonPropertyName("access_code_status")] public string AccessCodeStatus { get; init; } = "";
     [JsonPropertyName("detail")] public string Detail { get; init; } = "";
     /// <summary>BED WATCH BUILD (2026.1109): HMS codes the
     /// printer currently reports, canonical "XXXX-XXXX"

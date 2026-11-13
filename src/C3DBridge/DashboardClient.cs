@@ -293,6 +293,11 @@ public sealed class DashboardClient : IDisposable
                     remaining_seconds = p.RemainingSeconds,
                     current_job_key = p.CurrentJobKey,
                     detail = p.Detail,
+                    // 2026.1112.2143-printer-access-codes — the
+                    // bridge's LAN-code verdict for this printer
+                    // (contract §D.2 / §R.2), so the dashboard can
+                    // name the printer that needs a code.
+                    access_code_status = p.AccessCodeStatus,
                     // AUTO-START BUILD: per-tray slots ride
                     // inside ams (the dashboard already reads
                     // ams.slots); light_state rides top-level
@@ -407,6 +412,41 @@ public sealed class DashboardClient : IDisposable
         catch (Exception ex)
         {
             return (null, $"Dashboard returned a machine config the bridge could not read: {ex.Message}");
+        }
+    }
+
+    /// <summary>PRINTER ACCESS CODES (2026.1112.2143,
+    /// CONTRACT.md §R): fetch one printer's dashboard-stored
+    /// LAN access code — GET bridge/printer-access-code?serial=….
+    /// The dashboard is the ONLY place codes live: the bridge
+    /// asks here whenever it cannot connect to a Bambu printer
+    /// (missing code, or login denied on a stale one). A fetched
+    /// code is kept in memory only — never written to a local
+    /// config file, and never logged (the value must not appear
+    /// in any log). Returns the code, or "" with HasCode false
+    /// when the dashboard has none stored for that printer.</summary>
+    public async Task<(bool Ok, string? Serial, bool HasCode, string AccessCode, string Problem)>
+        GetPrinterAccessCodeAsync(string serial, CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Get,
+            "/wp-json/c3d-shipping/v1/bridge/printer-access-code?serial=" + Uri.EscapeDataString(serial), null, ct);
+        if (!ok)
+        {
+            if (status == HttpStatusCode.NotFound)
+                return (false, null, false, "", "Dashboard printer-access-code endpoint is not installed yet.");
+            if (status == HttpStatusCode.Unauthorized)
+                return (false, null, false, "", "Bridge API key was rejected by the dashboard.");
+            return (false, null, false, "", $"Access-code fetch failed ({(int)status}): {Trim(body)}");
+        }
+        try
+        {
+            var got = JsonSerializer.Deserialize<PrinterAccessCode>(body, JsonOptions);
+            if (got is null) return (false, null, false, "", "The dashboard returned an unreadable access-code response.");
+            return (true, got.Serial, got.HasCode, got.AccessCode ?? "", "");
+        }
+        catch (Exception ex)
+        {
+            return (false, null, false, "", $"Could not parse the dashboard access-code response: {ex.Message}");
         }
     }
 

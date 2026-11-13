@@ -19,6 +19,13 @@
 #   3. Creates bridge-config.json from the example file, if none
 #      exists yet (or open the tray Configure window instead of
 #      editing it by hand).
+#   3b. Installs any missing slicer (Bambu Studio, Snapmaker Orca,
+#      OrcaSlicer) from the official source into the dashboard
+#      default location (bridge-setup.json slicer_default_locations)
+#      or the C:\Program Files fallback, and writes its path into
+#      bridge-config.json — a bridge must never land with slicer
+#      paths unconfigured. A slicer whose download URL cannot be
+#      verified fails honestly for that slicer only (logged).
 #   4. Registers a Scheduled Task that starts the bridge at logon.
 #   5. Runs the bridge self-test and prints the report.
 #
@@ -233,6 +240,173 @@ if (-not (Test-Path $configPath)) {
     Write-Host 'EDIT IT NOW with your printers: names, IPs, Bambu serials + LAN access codes. See SETUP.md.' -ForegroundColor Yellow
 } else {
     Write-Host 'Existing bridge-config.json kept (not overwritten).' -ForegroundColor Green
+}
+
+# --- 3b. Slicers: install any missing slicer -------------------------
+# BRIDGE-CONFIG HEALTH (2026.1109.2139): a bridge must never land
+# with slicer paths unconfigured (Marlena, Nov 10, 2026 — the Nov 2-6
+# slice failures, 22 jobs, "not configured (no executable path)").
+# For each of the three slicers, when no exe is found at the dashboard
+# default location (bridge-setup.json slicer_default_locations, when
+# the prepackaged installer dropped one) or the C:\Program Files
+# fallback, download the slicer from the official source and
+# silent-install it to the default location, then write its path into
+# bridge-config.json. A slicer already present is left alone — its
+# working path is never overwritten.
+#
+# Download URLs are NOT hardcoded: release file names change with
+# every version, and a pinned URL goes stale or 404s. The installer
+# resolves the CURRENT latest release from the official GitHub repo
+# at install time (api.github.com .../releases/latest) and takes the
+# Windows installer asset by name pattern. Only a URL on github.com
+# is ever downloaded; anything else fails honestly for that slicer
+# (logged, install continues — the bridge's own SlicerSetup +
+# self-test surface the missing slicer instead of a silent gap).
+# Verified Nov 10, 2026 against the official release pages:
+#   Bambu Studio  — bambulab/BambuStudio, asset Bambu_Studio_win-*.exe
+#                   (latest stable 2.9.1.70, Nov 3, 2026)
+#   OrcaSlicer    — OrcaSlicer/OrcaSlicer, asset
+#                   OrcaSlicer_Windows_Installer_V*_x64.exe
+#                   (latest stable 2.5.0, Nov 7, 2026; exact asset
+#                   OrcaSlicer_Windows_Installer_V2.5.0_x64.exe)
+#   Snapmaker Orca — Snapmaker/OrcaSlicer, asset
+#                   Snapmaker_Orca_Windows_Installer_*.exe
+#                   (latest stable 2.4.1, Oct 28, 2026; the pattern
+#                   comes from the 2.4.0 installer name on the
+#                   official forum — the exact 2.4.1 asset file name
+#                   was NOT visible on the releases-page crawl, so
+#                   this one resolves by pattern and fails honestly
+#                   if the pattern matches nothing)
+# winget is NOT used: it does not work as SYSTEM, and this installer
+# may run in that context. All three installers are NSIS, so the
+# silent form is /S with /D=<dir> as the last argument.
+try {
+    function Get-GitHubLatestInstallerUrl {
+        param([string]$Repo, [string]$AssetPattern)
+        try {
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'C3DBridge-Installer' } -TimeoutSec 60
+            $asset = @($release.assets) | Where-Object { $_.name -like $AssetPattern } | Select-Object -First 1
+            if (-not $asset) { return $null }
+            $url = [string]$asset.browser_download_url
+            if ($url -notmatch '^https://github\.com/') { return $null }
+            return $url
+        } catch {
+            return $null
+        }
+    }
+
+    function Find-SlicerExe {
+        param([string]$DefaultDir, [string[]]$ExeNames, [string]$Key, [string]$Display)
+        $dirs = @($DefaultDir, (Join-Path $DefaultDir $Key), (Join-Path $DefaultDir $Display))
+        foreach ($dir in $dirs) {
+            foreach ($exe in $ExeNames) {
+                $candidate = Join-Path $dir $exe
+                if (Test-Path $candidate) { return $candidate }
+            }
+        }
+        return $null
+    }
+
+    # Dashboard default locations, when the prepackaged setup file
+    # is present (next to the app, or next to this installer).
+    $setupDefaults = @{}
+    foreach ($setupFile in @((Join-Path $appDir 'bridge-setup.json'), (Join-Path $SourceDir 'bridge-setup.json'))) {
+        if (Test-Path $setupFile) {
+            try {
+                $setupJson = Get-Content $setupFile -Raw | ConvertFrom-Json
+                if ($setupJson.slicer_default_locations) {
+                    foreach ($prop in $setupJson.slicer_default_locations.PSObject.Properties) {
+                        if ($prop.Value) { $setupDefaults[$prop.Name] = [string]$prop.Value }
+                    }
+                }
+            } catch {
+                Write-Host "WARNING: bridge-setup.json could not be read ($($_.Exception.Message)); slicer defaults fall back to C:\Program Files." -ForegroundColor Yellow
+            }
+            break
+        }
+    }
+
+    $slicers = @(
+        @{ Key = 'bambu-studio'; ConfigKey = 'slicer_bambu_studio_path'; ExeNames = @('bambu-studio.exe'); Display = 'Bambu Studio'; Repo = 'bambulab/BambuStudio'; Pattern = 'Bambu_Studio_win-*.exe' },
+        @{ Key = 'snapmaker-orca'; ConfigKey = 'slicer_snapmaker_orca_path'; ExeNames = @('snapmaker-orca.exe', 'Snapmaker Orca.exe'); Display = 'Snapmaker Orca'; Repo = 'Snapmaker/OrcaSlicer'; Pattern = 'Snapmaker_Orca_Windows_Installer_*.exe' },
+        @{ Key = 'orcaslicer'; ConfigKey = 'slicer_orcaslicer_path'; ExeNames = @('orcaslicer.exe'); Display = 'OrcaSlicer'; Repo = 'OrcaSlicer/OrcaSlicer'; Pattern = 'OrcaSlicer_Windows_Installer_V*_x64.exe' }
+    )
+
+    foreach ($slicer in $slicers) {
+        $defaultDir = $setupDefaults[$slicer.Key]
+        if (-not $defaultDir) { $defaultDir = Join-Path $env:ProgramFiles $slicer.Display }
+        $pfDir = Join-Path $env:ProgramFiles $slicer.Display
+        $found = Find-SlicerExe -DefaultDir $defaultDir -ExeNames $slicer.ExeNames -Key $slicer.Key -Display $slicer.Display
+        if (-not $found -and $pfDir -ne $defaultDir) {
+            $found = Find-SlicerExe -DefaultDir $pfDir -ExeNames $slicer.ExeNames -Key $slicer.Key -Display $slicer.Display
+        }
+        if ($found) {
+            Write-Host "Slicer $($slicer.Key): found at $found" -ForegroundColor Green
+        } else {
+            Write-Host "Slicer $($slicer.Key): not found at the default location or C:\Program Files — downloading the latest release from $($slicer.Repo)..." -ForegroundColor Yellow
+            $url = Get-GitHubLatestInstallerUrl -Repo $slicer.Repo -AssetPattern $slicer.Pattern
+            if (-not $url) {
+                # Honest failure for this slicer only: no verified
+                # download URL, so nothing is downloaded from an
+                # unverified source. The bridge's SlicerSetup and
+                # self-test will surface the missing slicer.
+                Write-Host "FAILED for slicer $($slicer.Key): could not verify a download URL from the official $($slicer.Repo) latest release (no asset matching '$($slicer.Pattern)'). Nothing downloaded. Install it by hand from https://github.com/$($slicer.Repo)/releases and re-run this installer." -ForegroundColor Red
+                continue
+            }
+            $fileName = [System.IO.Path]::GetFileName(([uri]$url).AbsolutePath)
+            $installerPath = Join-Path $env:TEMP $fileName
+            try {
+                Invoke-WebRequest -Uri $url -OutFile $installerPath -UseBasicParsing -TimeoutSec 600
+            } catch {
+                Write-Host "FAILED for slicer $($slicer.Key): download from $url failed ($($_.Exception.Message)). Nothing installed." -ForegroundColor Red
+                continue
+            }
+            if (-not (Test-Path $installerPath) -or (Get-Item $installerPath).Length -lt 1MB) {
+                Write-Host "FAILED for slicer $($slicer.Key): the downloaded installer is missing or suspiciously small. Nothing installed." -ForegroundColor Red
+                continue
+            }
+            Write-Host "Installing $($slicer.Key) silently to $defaultDir (NSIS /S)..." -ForegroundColor Cyan
+            try {
+                # /D must be the last argument and is left unquoted
+                # even when the path contains spaces (NSIS rule).
+                $proc = Start-Process -FilePath $installerPath -ArgumentList "/S /D=$defaultDir" -Wait -PassThru -ErrorAction Stop
+                if ($proc.ExitCode -ne 0) {
+                    Write-Host "FAILED for slicer $($slicer.Key): the installer exited with code $($proc.ExitCode). Nothing recorded in bridge-config.json." -ForegroundColor Red
+                    continue
+                }
+            } catch {
+                Write-Host "FAILED for slicer $($slicer.Key): the installer could not run ($($_.Exception.Message))." -ForegroundColor Red
+                continue
+            }
+            $found = Find-SlicerExe -DefaultDir $defaultDir -ExeNames $slicer.ExeNames -Key $slicer.Key -Display $slicer.Display
+            if (-not $found -and $pfDir -ne $defaultDir) {
+                $found = Find-SlicerExe -DefaultDir $pfDir -ExeNames $slicer.ExeNames -Key $slicer.Key -Display $slicer.Display
+            }
+            if ($found) {
+                Write-Host "Slicer $($slicer.Key): installed, exe at $found" -ForegroundColor Green
+            } else {
+                Write-Host "FAILED for slicer $($slicer.Key): the installer ran but no $($slicer.ExeNames -join ' / ') was found afterwards at $defaultDir or $pfDir. Nothing recorded in bridge-config.json." -ForegroundColor Red
+                continue
+            }
+        }
+        # Record the path in bridge-config.json (only when the
+        # configured path is blank or points at a missing exe —
+        # a working local path is never overwritten).
+        try {
+            $cfgJson = Get-Content $configPath -Raw | ConvertFrom-Json
+            $current = $cfgJson.($slicer.ConfigKey)
+            $currentWorks = $current -and (Test-Path $current)
+            if (-not $currentWorks) {
+                $cfgJson | Add-Member -NotePropertyName $slicer.ConfigKey -NotePropertyValue $found -Force
+                $cfgJson | ConvertTo-Json -Depth 10 | Set-Content $configPath -Encoding UTF8
+                Write-Host "Slicer $($slicer.Key): path written to bridge-config.json." -ForegroundColor Green
+            }
+        } catch {
+            Write-Host "WARNING: slicer $($slicer.Key) is at $found but its path could not be written to bridge-config.json ($($_.Exception.Message}). The bridge's SlicerSetup will discover it on first start." -ForegroundColor Yellow
+        }
+    }
+} catch {
+    Write-Host "WARNING: the slicer install step failed ($($_.Exception.Message}). The bridge install continues; the bridge's SlicerSetup and self-test will surface any missing slicer on first start." -ForegroundColor Yellow
 }
 
 # --- 4. Start at logon (Scheduled Task, current user) ------------------

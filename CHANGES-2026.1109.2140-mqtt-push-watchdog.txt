@@ -1,0 +1,119 @@
+C3D Print Bridge - version 2026.1109.2140-mqtt-push-watchdog
+What is new in this version (vs 2026.1109.2139-bridge-config-health):
+
+MQTT push watchdog (dashboard 0164, CONTRACT.md section Q,
+Nov 10, 2026). Marlena, Nov 10, 2026: "Fix this flaw" - the
+X2D's live status keeps flickering offline while it prints,
+and the dashboard loses sight of it. Root cause, proven from
+the bridge logs: the Bambu MQTT push subscription goes SILENT
+after the initial snapshot at connect - one push per printer,
+then nothing, no error, no recovery - and the dashboard shows
+the printer UNKNOWN/offline (Start disabled) even though the
+bridge heartbeat is fresh. A bridge restart restores one
+fresh snapshot. The 2139 build already DETECTS the silence
+(it reports mqtt_push_silent once per episode); this build
+adds the missing half - it ACTIVELY RECOVERS the feed.
+SOURCE ONLY - not pushed, not deployed (a print is running
+on the X2D; the deploy waits until it finishes).
+
+- Watchdog (new MqttPushWatchdog.cs, owned by Worker, run
+  once per loop tick after the status poll). Per Bambu
+  printer it tracks the last push time (BambuAdapter.
+  LastPushUtc) and the printer's last known non-offline
+  state (printing / idle / ...). The 2139 silence watch
+  lives in it now - Worker.CheckMqttPushSilenceAsync and
+  its _mqttSilenceReported flag are gone, replaced by the
+  watchdog's per-printer episode state, so there is one
+  owner of an episode and no duplicate report.
+- Thresholds, from the actual push cadence (status poll
+  every 30 s; a healthy printer answers every poll):
+  printing printers recover from 5 minutes of silence
+  (10 consecutive missed polls - an unambiguous stall -
+  and 5 minutes left to recover before
+  MonitorActiveJobsAsync fails the job at 10 minutes
+  offline); idle printers from 10 minutes (a printer in
+  standby may not answer new connections at all - proven
+  Nov 10, ports timed out - so recovering earlier would
+  only hammer a sleeping printer). No silence is declared
+  until the bridge has been up 10 minutes (same startup
+  grace as the 2139 watch and the self-test skip window).
+- Recovery attempt (BambuAdapter.AttemptPushRecoveryAsync):
+  the same connect / subscribe / pushall cycle as the
+  routine status poll, but with a 20-second wait instead
+  of 6 - a printer waking from standby, or a broker busy
+  with the second bridge's session, may answer slowly.
+  The routine poll is unchanged (FetchReportAsync is now
+  a 6-second wrapper over the shared FetchReportWithWaitAsync
+  helper). Attempts back off: 2 minutes after the first
+  failure, 5 after the second, then every 10 minutes -
+  never flapping. At most one attempt per printer per tick,
+  run inline in the loop tick (sequential, like the status
+  poll - it cannot overlap a poll from this bridge). A
+  printer with no serial/access code is never attempted
+  (new BambuAdapter.HasMqttIdentity; the dashboard already
+  says so) - the 20-second wait is not wasted on it.
+- Reporting: the mqtt_push_silent error report still fires
+  at 10 minutes, once per episode, exactly as 2139 did -
+  the contract defines it as "no Bambu push for 10
+  minutes", so reporting it at 5 minutes while printing
+  would be untrue. Recovery is NOT a new error code: the
+  bridge must not name things the dashboard has not
+  defined, and the dashboard defines no recovery code -
+  so a recovery is logged locally (every detection,
+  attempt, and outcome) and signalled to the dashboard
+  through the resumed status push (the farm card flips
+  back to live). If the dashboard later defines a
+  recovery code, reporting it is a one-line change in the
+  watchdog. No new contract field was needed; no contract
+  change in this build.
+- Escalation: IP changes are NOT probed here - that is the
+  IpReconciler's job (10-minute cycle, probes other LAN
+  IPs for this serial). After 3 failed recovery attempts
+  the watchdog logs that reconciliation is the escalation
+  path if the printer moved.
+- What the watchdog NEVER does: it never restarts the
+  bridge, never touches a running print, never substitutes
+  a printer, never changes config, never sends a start
+  command. It only re-establishes the status feed. A tick
+  with no silent printer costs one timestamp compare per
+  Bambu printer (the same as the 2139 watch).
+
+Why NOT a persistent MQTT session: the current
+architecture has no persistent session - each poll is a
+fresh connect + subscribe + pushall, and that model just
+proved itself by printing the X2D job. A persistent-
+session refactor would change the connection model,
+could worsen two-bridge contention if the printer's
+broker allows one client, and cannot be live-tested
+while a print runs. The watchdog recovers on top of the
+proven polling model instead.
+
+Contract-checker notes (for the parent's check-contract.py run):
+- No new wire key and no new error code in this build.
+  The only dashboard call the watchdog makes is the
+  existing mqtt_push_silent error report (same code,
+  severity, source, and payload shape as 2139).
+- The baseline check against the 0163 dashboard tree
+  already fails on the pre-existing 2139 self_test_report
+  gap (dashboard handler self_test_report not found in
+  class-c3d-bridge.php); this build adds no new failure
+  - the check result is identical before and after 2140.
+
+NOT in this build / not verified here:
+- Nothing was pushed to GitHub, deployed, or run on any
+  live machine; no bridge was restarted, no print started,
+  nothing bought.
+- Live behaviour is UNVERIFIED: the recovery path (a
+  silent printer answering a 20-second pushall, the
+  backoff schedule, the resumed status push flipping the
+  farm card back) can only be proven on a real bridge
+  with a real silent printer - the first deploy is the
+  first live test, and it must wait until the running
+  X2D print finishes.
+- The two-bridge broker contention question (whether the
+  printer's broker allows one MQTT client, and whether
+  the 3d1PC bridge's new-connection attempts are what
+  starve the shop-PC bridge's session) is still open -
+  the watchdog recovers the feed either way, but if
+  contention is the cause, the flapping will keep
+  recurring until the broker behaviour is understood.

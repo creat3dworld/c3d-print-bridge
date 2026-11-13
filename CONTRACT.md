@@ -3,7 +3,7 @@
 **Canonical copy: this file** (`~/workspace/goals/shipping-dashboard-with-auto-rate-shopping/build/CONTRACT.md`).
 The bridge repo holds an exact copy (`~/workspace/bridge-machine-update/CONTRACT.md`); the dashboard copy rules, and the bridge copy must match it exactly at bridge build time. Machine-readable twin: `CONTRACT.json` beside this file. Check script: `tools/check-contract.py` (stdlib only).
 
-**Audited against:** dashboard `2026.1109.0163-blender-mesh-tool` (staged tree) and bridge `2026.1109.2137-blender-serial-ams` (Nov 9, 2026).
+**Audited against:** dashboard `2026.1112.0178-printer-access-codes` (staged tree) and bridge `2026.1112.2143-printer-access-codes` (Nov 12, 2026).
 
 ## The rule (Marlena, Nov 9, 2026)
 
@@ -141,6 +141,7 @@ Bridge sends; dashboard reads. Both routes run the same handler. Response: `{ ok
 | remaining_seconds | Number or null |
 | current_job_key | Dashboard also accepts the alias `current_job`. |
 | detail | Free text |
+| access_code_status | `ok` / `missing` / `rejected` / `''` (unknown). The bridge's LAN-code verdict for a Bambu printer: `ok` = a code is configured and has not been rejected; `missing` = no code configured; `rejected` = the configured code was refused (login denied). `''` when the bridge did not report one (older bridge, deferred printer, or non-Bambu). The dashboard stores it on the live row and alerts on `missing` / `rejected` (§R). |
 | ams | Object: `known` (boolean), `material`, `color`, `detail`, `slots` (array of `{ slot, material, color }`), `observed_unix` (unix time of the reading). **The dashboard does NOT read `ams.observed_unix`** — sent, ignored. `slot` is the printer's own tray id. |
 | light_state | `on` / `off` / `unknown`. Bridge-executed light state. |
 | light_verified | `on` / `off` / `unknown`. Printer-confirmed light mode. **Sent; dashboard does not read it.** |
@@ -217,6 +218,12 @@ Bridge sends; dashboard reads. Response: `{ ok: true }`.
 | file_name | Reported slice file name, `plate<N>.gcode` (§L). Required with `done`. |
 | sliced_for | Target model. `done` falls back to the job's `target_model` when empty. |
 | machine_id | Sent when the bridge has one; omitted in legacy mode. |
+
+### E.3 Per-plate slices (2026.1110.0168-farm-dispatch) — dashboard-internal storage
+
+A library entry holds one slice per (plate, printer model) pair. The `sliced_files` map on the entry is keyed by the normalized printer-model key for a single-plate slice, or by `plate<N>|<model-key>` for a plated slice. Each map entry is `array('id' => int, 'model' => string, 'plate' => int)`: `plate` is the 1-based plate number the slice is for; `0` or absent means the file's single plate (legacy, from before per-plate slices — such an entry matches any plate of that file). The slice job's `plate` field (§E.1) is the source of the plate number: when a slice report completes, the dashboard stores the slice under the plate of its slice job.
+
+Slice-for-all: when a library file is sliced, the dashboard queues a slice job for EVERY (plate, printer model) pair — every plate of the file (1..N from the entry's recorded plate count; 1 when unrecorded) for every printer model in the farm (P2S, X2D, U1). A pair that already has a finished slice, or an active slice job, is skipped, so a re-slice never duplicates work. At dispatch, the dashboard picks the slice whose (plate, printer model) matches the job's plate and the chosen printer; when no slice matches, it queues a slice job for that pair on demand instead of failing. A file with two parts on the same plate slices both parts together into one print — parts are not plates, and no separate slice is made per part.
 
 ## F. Controls & printer moves
 
@@ -479,3 +486,101 @@ A fix result is `{ before: <check result>, after: <check result> }`. The Fix run
 ### P.4 Blender path (bridge-local config, out of scope for the wire)
 
 `blender_path` in `bridge-config.json` is bridge-local only and never crosses the wire. Default `D:\C3D-Tools\Blender\blender.exe` on 3d1PC. Empty or missing = the bridge fails a Blender job honestly ("Blender is not installed on this bridge") instead of guessing a path.
+
+## Q. Bridge configuration health, self-test, machine config & error reporting (0164 / 2139, Nov 10, 2026)
+
+Marlena, Nov 10, 2026: the Nov 2–6 slice failures (22 jobs, "not configured (no executable path)") sat unnoticed for 8 days because nothing surfaced them — no dashboard view of the bridge's slicer setup, no self-test, no error notification. This section makes that impossible: the dashboard shows each bridge's configuration and health, the bridge self-tests on connect, the dashboard holds each machine's config, and **every bridge error is reported and notified**.
+
+### Q.1 Machine config — GET /wp-json/c3d-shipping/v1/bridge/machine-config?machine_id=…
+
+Dashboard serves; bridge reads. The bridge fetches it on startup and whenever a heartbeat/status response carries a `machine_config_version` higher than the version it last applied. The response is one flat object (no envelope).
+
+| Field | Values / notes |
+|---|---|
+| machine_id | Lowercase slug (§L) |
+| machine_name | Display name |
+| slicer_default_locations | Object keyed by slicer word (`bambu-studio` / `snapmaker-orca` / `orcaslicer`) → default install directory path, plus a `fallback` key → the fallback install directory used when a slicer location is blank. The dashboard's Settings option (§Q.5); `''` = not set. The bridge installs/discovers slicers there; absent = the `C:\Program Files` fallback. |
+| slicer_paths | Object keyed by slicer word → configured exe path. The dashboard-held per-machine config (§Q.5); `''` = not configured. The bridge applies these only for slicers whose local path is blank or points at a missing exe — it never clobbers a working local path. A rebuilt bridge has blank paths, so it pulls the whole config down instead of starting blank. |
+| printers | Array of `{ printer_name, printer_ip, printer_type, serial }` — the dashboard's stored printer list for this machine. |
+| bridge_version_latest | Latest known bridge version string, e.g. `2026.1109.2139-bridge-config-health`. The dashboard's option; the bridge logs when it is behind. |
+| machine_config_version | Integer. The dashboard bumps it on every save of the per-machine config, the slicer default locations, or the bridge priority order. |
+| owned_printers | Array of printer IP strings this bridge owns, e.g. `["10.0.0.125", "10.0.0.214"]`. Computed at serve time from the bridge priority order (Settings > LAN bridge) + heartbeat freshness (120 seconds): the highest-priority bridge that is online owns every printer; when it goes offline, the next-highest-priority online bridge takes over. The bridge skips MQTT for printers it does not own. |
+
+### Q.2 Slicer config health — inside the `slice_machine` block (heartbeat + status, §D.4)
+
+The bridge reports one entry per known slicer inside the `slice_machine` block it already sends on every heartbeat/status push, under the key `slicer_config` (an array). The dashboard stores it per machine and flags `missing` / `not_configured` prominently on the Slicer tab, and a missing/not-configured slicer also produces an error report (§Q.4).
+
+| Field (per entry) | Values / notes |
+|---|---|
+| slicer | `bambu-studio` / `snapmaker-orca` / `orcaslicer` |
+| path | Configured exe path, or `''` when unconfigured |
+| exists | Boolean — the exe file is actually present at `path` |
+| version | Exe file version string, or `''` when unknown |
+| status | `ok` = path set and exe exists; `not_configured` = no path; `missing` = path set but exe not found |
+
+### Q.3 Self-test — POST /wp-json/c3d-shipping/v1/bridge/self-test
+
+Bridge sends; dashboard reads. The bridge runs the self-test on startup, on reconnect (heartbeat re-established after a failure), and when the machine config version changes. Response: `{ ok: true }`.
+
+| Field | Values / notes |
+|---|---|
+| machine_id | |
+| machine_name | |
+| version | Bridge version string |
+| ran_unix | Unix seconds the test ran |
+| overall | `pass` / `fail` |
+| checks | Array of check objects: `{ check, printer_ip, printer_name, result, detail }` |
+
+Check words (`check`): `slicer_bambu_studio` / `slicer_snapmaker_orca` / `slicer_orcaslicer` (exe present and runnable); `printer_reachable` (TCP connect to a configured printer; `printer_ip` / `printer_name` name it); `ftp_cache` (FTP `/cache` exists on a Bambu printer); `mqtt_push` (a Bambu push arrived within the last 10 minutes). `result` is `pass` / `fail` / `skip` (`skip` when the check cannot run yet, e.g. no push window since connect — with the reason in `detail`). `detail` is free text. The dashboard stores the latest self-test per machine and shows it with the failing check named; a failed self-test also creates a dashboard bridge-error notification (§Q.4).
+
+### Q.4 Error report — POST /wp-json/c3d-shipping/v1/bridge/error-report
+
+Bridge sends; dashboard reads. **The bridge reports ALL errors here; the dashboard stores them and NOTIFIES — a visible alert (admin notice + Bridge errors card), not a silent list.** No error may sit unreported: slice failures, upload failures, MQTT push silence, printer faults, missing slicer config, anything. Response: `{ ok: true }`.
+
+| Field | Values / notes |
+|---|---|
+| machine_id | |
+| machine_name | |
+| version | Bridge version string that reported it |
+| error_code | Dashboard-defined words (below). A new code is added to this contract in the same change that introduces it (§O). The dashboard stores unknown codes verbatim — never drops an error. |
+| severity | `error` / `warning` |
+| source | `slice` / `upload` / `mqtt` / `printer` / `slicer_config` / `self_test` / `install` / `bridge` |
+| message | Short free text |
+| detail | Longer free text |
+| occurred_unix | Unix seconds |
+| job_id | Dashboard job id when related, else `''` |
+| slice_job_id | Slice job id when related, else `''` |
+
+Error codes: `slicer_not_configured` (slice attempted with no exe path), `slicer_missing` (configured path, exe not found), `slice_failed`, `upload_failed`, `mqtt_push_silent` (no Bambu push for 10 minutes), `printer_fault`, `printer_unreachable`, `self_test_failed`, `config_missing`, `install_failed`, `access_code_missing` (no LAN access code configured for a Bambu printer the bridge cannot reach), `access_code_rejected` (the configured LAN access code was refused by the printer — login denied), `bridge_error` (catch-all). The bridge throttles repeats of the same `error_code` + `source` + job within 15 minutes so one stuck failure does not flood the dashboard — the first report still arrives immediately.
+
+### Q.5 Dashboard-held config & defaults (dashboard side, no new wire beyond §Q.1)
+
+- **Slicer default install locations** (Settings / Configuration): one directory per slicer (`bambu-studio`, `snapmaker-orca`, `orcaslicer`), plus a `fallback` key holding the fallback install directory (used when a slicer location is blank; a blank fallback means `C:\Program Files`), stored in the `c3d_slicer_default_locations` option. The dashboard serves them in §Q.1 and writes them into `bridge-setup.json` (`slicer_default_locations`) for new installs. Fallback when unset: the bridge uses `C:\Program Files`.
+- **Per-machine config**: the dashboard stores each bridge machine's `slicer_paths` and printer list (in the slice-machines record), editable on the Slicer tab, served by §Q.1, versioned by `machine_config_version` (option `c3d_machine_config_version`, bumped on every save).
+- **Latest bridge version**: option `c3d_bridge_latest_version` (default: the bridge version this dashboard build knows). The dashboard shows each machine's reported `version` (from heartbeat, §D.1) with a behind-latest flag when it differs.
+- **Bridge errors**: option `c3d_bridge_errors` (capped list, newest first, with an acknowledged flag). Unacknowledged errors render as an admin notice on C3D dashboard pages and in a Bridge errors card on the Farm tab, with an acknowledge action. Slice failures also keep their existing slice-record `reason` — the error report is in addition, not instead.
+
+## R. Printer LAN access codes (0178 / 2143, Nov 12, 2026)
+
+Marlena, Nov 12, 2026: "The bridges should always get the code from the dashboard." The dashboard is the ONLY place LAN access codes live. A bridge fetches the code from the dashboard whenever it cannot connect to a Bambu printer (missing code, or login denied on a stale one) and keeps the fetched code in memory only — never written to a local config file, installer, or script. A fresh bridge with no code in its local config comes up, fetches the code, and connects. On startup the bridge also fetches the dashboard code for each Bambu printer, so a code entered in the dashboard replaces a local one without waiting for a failure.
+
+### R.1 Code request — GET /wp-json/c3d-shipping/v1/bridge/printer-access-code?serial=…
+
+Bridge sends the serial as a query parameter; dashboard serves one flat object (no envelope).
+
+| Field | Values / notes |
+|---|---|
+| ok | Boolean |
+| serial | The serial asked for, verbatim |
+| has_code | Boolean — a code is stored for this printer |
+| access_code | The stored code, or `''` when none is stored |
+
+Auth: Bearer bridge key, same as the other bridge routes. The code is served only to an authenticated bridge, only for the exact serial asked for — never to the browser, never in a list.
+
+### R.2 Code verdict on the status push (§D.2)
+
+The bridge reports `access_code_status` per printer (`ok` / `missing` / `rejected` / `''`); the dashboard stores it on the live row. A `missing` or `rejected` verdict — or a Bambu printer that is offline with no code stored in the dashboard — raises the top-of-page access-code alert naming the printer (serial + display name).
+
+### R.3 Error codes (new, §Q.4)
+
+`access_code_missing`, `access_code_rejected` (source `printer`).
