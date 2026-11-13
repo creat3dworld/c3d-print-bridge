@@ -220,8 +220,12 @@ public sealed class SlicePoller
             await ReportSliceFailedAsync(job, $"Could not create the slice work folder: {ex.Message}", ct);
             return;
         }
-        var inputPath = Path.Combine(workDir, "input.3mf");
-        var (dlOk, dlReason) = await _dashboard.DownloadFileAsync(job.InputUrl, inputPath, job.InputSha256, ct);
+        // Download to a neutral name first: the library
+        // (dashboard 0181) now accepts STL files as well
+        // as 3MF, and the file is renamed to match what it
+        // actually is once its type is detected below.
+        var downloadedPath = Path.Combine(workDir, "input.download");
+        var (dlOk, dlReason) = await _dashboard.DownloadFileAsync(job.InputUrl, downloadedPath, job.InputSha256, ct);
         if (!dlOk)
         {
             Program.Log($"[slice] Job {job.SliceJobId}: library file download failed ({dlReason}).");
@@ -229,37 +233,48 @@ public sealed class SlicePoller
             RetainFailedSliceDir(workDir, job.SliceJobId);
             return;
         }
-        // The input must be a 3MF (ZIP); anything else is
-        // refused before the slicer ever sees it.
-        try
+        // Detect the input type — 3MF (ZIP, PK magic) or
+        // STL (ASCII "solid" header, or binary STL by the
+        // size check: 84 + 50 * triangle count). Anything
+        // else is refused before the slicer ever sees it.
+        // STL (2026.1112.2144): an STL is fed straight to
+        // the slicer — all three slicers slice STL
+        // natively — and the 3MF-to-STL conversion below
+        // is skipped for it.
+        var inputKind = DetectSliceInputKind(downloadedPath);
+        if (inputKind is null)
         {
-            using var fs = File.OpenRead(inputPath);
-            var magic = new byte[2];
-            if (await fs.ReadAsync(magic, ct) < 2 || magic[0] != (byte)'P' || magic[1] != (byte)'K')
-            {
-                Program.Log($"[slice] Job {job.SliceJobId}: library file is not a 3MF (no PK magic). Refused.");
-                await ReportSliceFailedAsync(job, "Library file is not a 3MF file.", ct);
-                RetainFailedSliceDir(workDir, job.SliceJobId);
-                return;
-            }
-        }
-        catch (Exception ex)
-        {
-            await ReportSliceFailedAsync(job, $"Could not read the library file: {ex.Message}", ct);
+            Program.Log($"[slice] Job {job.SliceJobId}: library file is neither a 3MF nor an STL file. Refused.");
+            await ReportSliceFailedAsync(job, "Library file is neither a 3MF nor an STL file.", ct);
             RetainFailedSliceDir(workDir, job.SliceJobId);
             return;
         }
+        var inputPath = Path.Combine(workDir, inputKind == SliceInputKind.Stl ? "input.stl" : "input.3mf");
+        // Overwrite: a retried job reuses this work folder,
+        // and a previous attempt may have left an input
+        // file behind (a crash mid-slice keeps the folder;
+        // a clean failure moves it away).
+        try { File.Move(downloadedPath, inputPath, overwrite: true); }
+        catch (Exception ex)
+        {
+            await ReportSliceFailedAsync(job, $"Could not prepare the library file: {ex.Message}", ct);
+            RetainFailedSliceDir(workDir, job.SliceJobId);
+            return;
+        }
+        var isStl = inputKind == SliceInputKind.Stl;
 
         // Snapmaker Orca's CLI crashes on 3MF input carrying
         // plate data (upstream issue #935, proven Nov 8,
-        // 2026), so for Snapmaker Orca the model is
+        // 2026), so for Snapmaker Orca a 3MF model is
         // converted to STL first and the STL is fed to the
-        // slicer. Bambu Studio / OrcaSlicer take the 3MF
+        // slicer. An input that is already STL skips the
+        // conversion (2026.1112.2144) — it goes straight
+        // in. Bambu Studio / OrcaSlicer take the 3MF
         // as-is. A failed conversion fails the job honestly
         // — a slice is never started from a bad file.
         var isSnapmakerOrca = slicer == "snapmaker-orca";
         var sliceInputPath = inputPath;
-        if (isSnapmakerOrca)
+        if (isSnapmakerOrca && !isStl)
         {
             var stlPath = Path.Combine(workDir, "input.stl");
             var (convOk, convReason) = await Convert3mfToStlAsync(inputPath, stlPath, ct);
@@ -494,6 +509,54 @@ public sealed class SlicePoller
         catch (Exception ex)
         {
             return $"could not be read ({ex.Message}).";
+        }
+    }
+
+    /// <summary>Library-file input kind for a slice job
+    /// (2026.1112.2144): the dashboard library (0181)
+    /// accepts STL files as well as 3MF.</summary>
+    private enum SliceInputKind { ThreeMf, Stl }
+
+    /// <summary>Detect a downloaded library file's type
+    /// from its bytes — 3MF is a ZIP (PK magic); STL is
+    /// ASCII ("solid" header) or binary (file size ==
+    /// 84 + 50 * triangle count, the count read
+    /// little-endian at offset 80). Returns null when
+    /// the file is neither. A binary STL whose 80-byte
+    /// header happens to start with "solid" is still an
+    /// STL either way, so checking the ASCII header
+    /// first is harmless.</summary>
+    private static SliceInputKind? DetectSliceInputKind(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Length < 5) return null;
+            var head = new byte[84];
+            using (var fs = File.OpenRead(path))
+            {
+                var read = fs.Read(head, 0, head.Length);
+                if (read >= 2 && head[0] == (byte)'P' && head[1] == (byte)'K')
+                    return SliceInputKind.ThreeMf;
+                if (read >= 5
+                    && (head[0] == (byte)'s' || head[0] == (byte)'S')
+                    && (head[1] == (byte)'o' || head[1] == (byte)'O')
+                    && (head[2] == (byte)'l' || head[2] == (byte)'L')
+                    && (head[3] == (byte)'i' || head[3] == (byte)'I')
+                    && (head[4] == (byte)'d' || head[4] == (byte)'D'))
+                    return SliceInputKind.Stl;
+            }
+            if (info.Length >= 84)
+            {
+                uint count = (uint)(head[80] | (head[81] << 8) | (head[82] << 16) | (head[83] << 24));
+                if (info.Length == 84L + 50L * count)
+                    return SliceInputKind.Stl;
+            }
+            return null;
+        }
+        catch
+        {
+            return null;
         }
     }
 
