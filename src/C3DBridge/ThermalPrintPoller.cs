@@ -1,14 +1,18 @@
 // C3D Print Bridge — thermal label print poller
 // (THERMAL LABEL PRINTING, 2026.1115.2146, contract §S,
-// dashboard 0188).
+// dashboard 0188; LOCAL PRINTER DETECTION,
+// 2026.1115.2147, contract §Q.6).
 //
 // The dashboard queues print jobs when a shipping label is
 // bought with thermal auto-print ON (shipping label + 4x6
 // packing sheet), or one test job from the Test Print button
 // in Settings. This poller picks them up on the shop PC and
-// prints them on the FlashLabel Y43BT thermal printer
-// (Windows queue "Y43BT Label" on USB001, official
-// FlashLabel driver 1.1.3.8).
+// prints them on the picked label printer (2026.1115.2146:
+// FlashLabel Y43BT thermal printer, Windows queue
+// "Y43BT Label" on USB001, official FlashLabel driver
+// 1.1.3.8; 2026.1115.2147: the printer is no longer
+// hardcoded — the dashboard picks it in Settings, or the
+// bridge auto-picks the only detected 4x6 printer).
 //
 // FLOW (one job at a time, in the order served — shipping
 // label first, then the packing sheet for the same order):
@@ -82,11 +86,6 @@ public sealed class ThermalPrintPoller
     // means the spooler is stuck, and blocking the worker loop
     // past this would stall heartbeats and status polls.
     private static readonly TimeSpan PrintTimeout = TimeSpan.FromSeconds(120);
-
-    // 4x6 inches, in the hundredths-of-an-inch units
-    // PaperSize.Width/Height use.
-    private const int Paper4x6WidthHundredths = 400;
-    private const int Paper4x6HeightHundredths = 600;
 
     private readonly DashboardClient _dashboard;
     private readonly BridgeConfig _config;
@@ -203,6 +202,30 @@ public sealed class ThermalPrintPoller
             await ReportPrintFailedAsync(job, "The dashboard served no SHA-256 for this print document, so it cannot be verified before printing.", ct);
             return;
         }
+        // LOCAL PRINTER DETECTION (2026.1115.2147,
+        // contract §Q.6): the printer for this job is
+        // resolved fresh, per job, BEFORE the claim — a
+        // dashboard selection wins; with none selected, the
+        // only detected 4x6 printer is auto-picked; two or
+        // more (or none) fails honestly here, before
+        // anything is claimed or downloaded, so the job
+        // stays queued for a retry once a printer is picked
+        // in Settings. (Reporting "failed" without a prior
+        // "started" is the same pattern as the document
+        // validation failures above.)
+        var (printerName, resolveProblem, autoPicked) = MachineInfo.ResolveThermalPrinterName(_config);
+        if (resolveProblem is not null)
+        {
+            Program.Log($"[thermal] Job {job.PrintJobId}: {resolveProblem}");
+            await ReportPrintFailedAsync(job, resolveProblem, ct);
+            return;
+        }
+        // No problem means a name was resolved (selection,
+        // auto-pick, or last-resort default); the fallback
+        // only narrows the type for the compiler.
+        printerName ??= "Y43BT Label";
+        if (autoPicked)
+            Program.Log($"[thermal] Job {job.PrintJobId}: no printer selected; auto-picked '{printerName}' (the only 4x6 printer on this PC).");
         // Claim first (first claim wins): a claim that does
         // not reach the dashboard means the job stays pending
         // there, so printing now could print a label the
@@ -239,7 +262,6 @@ public sealed class ThermalPrintPoller
                 await ReportPrintFailedAsync(job, badPng, ct);
                 return;
             }
-            var printerName = string.IsNullOrWhiteSpace(_config.ThermalPrinterName) ? "Y43BT Label" : _config.ThermalPrinterName!.Trim();
             var copies = job.Copies >= 1 && job.Copies <= 99 ? job.Copies : 1;
             string? printError;
             var timedOut = false;
@@ -344,8 +366,8 @@ public sealed class ThermalPrintPoller
             doc.DocumentName = $"C3D {job.Document} {job.PrintJobId}";
             doc.PrinterSettings.PrinterName = printerName;
             if (!doc.PrinterSettings.IsValid)
-                return $"Thermal printer '{printerName}' was not found on this PC. Check the printer is connected and the name in bridge-config.json (thermal_printer_name).";
-            var paper = Find4x6PaperSize(doc.PrinterSettings);
+                return $"Thermal printer '{printerName}' was not found on this PC. Check the printer is connected and the printer picked in Settings (or thermal_printer_name in bridge-config.json).";
+            var paper = ThermalPaper.Find4x6PaperSize(doc.PrinterSettings);
             if (paper is null)
                 return $"Thermal printer '{printerName}' does not offer a 4x6 paper size. Set the printer preference paper size to 4x6 in Windows (printer properties) and retry — the bridge never prints any other size.";
             doc.DefaultPageSettings.PaperSize = paper;
@@ -381,57 +403,6 @@ public sealed class ThermalPrintPoller
             return TrimReason(ex.Message);
         }
     }
-
-    /// <summary>Find the printer's 4x6 paper size. Exact
-    /// dimensions first (400x600 hundredths of an inch);
-    /// near-exact second — a size within 2% of 400x600 on
-    /// each dimension, because the official FlashLabel
-    /// driver reports its real 100x150mm size as 394x591
-    /// (100mm at 203 dpi rounds to 3.94 in, 150mm to
-    /// 5.91 in); name fallback third — drivers name it
-    /// variously ("4 x 6", "4x6", "100 x 150mm",
-    /// "4\" x 6\""), and "mm" is stripped before matching
-    /// so "100mmx150mm" matches "100x150". A size that is
-    /// neither 4x6 by size nor by name is not a 4x6 size:
-    /// returning null fails the job honestly instead of
-    /// printing on the wrong paper. Still 4x6 ONLY — the
-    /// tolerance and the name strip only widen what counts
-    /// as 4x6 to the driver's real metric size; no other
-    /// size is ever accepted.</summary>
-    private static PaperSize? Find4x6PaperSize(PrinterSettings settings)
-    {
-        foreach (PaperSize size in settings.PaperSizes)
-        {
-            if (size.Width == Paper4x6WidthHundredths && size.Height == Paper4x6HeightHundredths)
-                return size;
-        }
-        foreach (PaperSize size in settings.PaperSizes)
-        {
-            if (IsWithinPercent(size.Width, Paper4x6WidthHundredths, 2)
-                && IsWithinPercent(size.Height, Paper4x6HeightHundredths, 2))
-                return size;
-        }
-        foreach (PaperSize size in settings.PaperSizes)
-        {
-            if (NormalizePaperName(size.PaperName).Contains("4x6") || NormalizePaperName(size.PaperName).Contains("100x150"))
-                return size;
-        }
-        return null;
-    }
-
-    /// <summary>Normalize a driver paper-size name for
-    /// matching: lowercase, no spaces/quotes, and "mm"
-    /// stripped, so "100mm x 150mm" becomes "100x150"
-    /// and "4 x 6" becomes "4x6". Lowercasing first so
-    /// an all-caps "100MM X 150MM" matches too.</summary>
-    private static string NormalizePaperName(string? name)
-        => (name ?? "").ToLowerInvariant().Replace(" ", "").Replace("\"", "").Replace("'", "").Replace("mm", "");
-
-    /// <summary>True when value is within percent% of target
-    /// (integer math, no rounding surprises: 394 is within
-    /// 2% of 400, 591 within 2% of 600).</summary>
-    private static bool IsWithinPercent(int value, int target, int percent)
-        => Math.Abs(value - target) * 100 <= target * percent;
 
     private static string TrimReason(string s)
     {

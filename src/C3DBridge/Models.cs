@@ -460,6 +460,13 @@ public sealed record MachineConfig
     /// <summary>Dashboard-held per-machine slicer exe paths,
     /// keyed by slicer word; '' = not configured.</summary>
     [JsonPropertyName("slicer_paths")] public Dictionary<string, string> SlicerPaths { get; init; } = new();
+    /// <summary>LOCAL PRINTER DETECTION (2026.1115.2147,
+    /// contract §Q.6): the dashboard-selected Windows
+    /// queue name for this machine (Settings > thermal
+    /// card), '' = none selected. Applied only when
+    /// non-empty — an empty value never clobbers the
+    /// printer the bridge is already using.</summary>
+    [JsonPropertyName("thermal_printer_name")] public string ThermalPrinterName { get; init; } = "";
     [JsonPropertyName("printers")] public List<MachineConfigPrinter> Printers { get; init; } = new();
     [JsonPropertyName("bridge_version_latest")] public string BridgeVersionLatest { get; init; } = "";
     [JsonPropertyName("machine_config_version")] public int MachineConfigVersion { get; init; }

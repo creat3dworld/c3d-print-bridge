@@ -1,0 +1,190 @@
+C3D Print Bridge - version 2026.1115.2147-printer-detection
+Nov 15, 2026. The bridge half of local printer detection
+(design: printer-detection-design.md, contract §Q.6).
+The dashboard half is LIVE (2026.1115.0196, which carries
+the 0195 printer-detection dashboard build).
+
+WHAT THIS BUILD DOES
+- The bridge enumerates the printers installed on its
+  machine and reports them in the slice_machine heartbeat
+  block under local_printers: one entry per installed
+  printer — printer_name (verbatim), is_default, offers_4x6,
+  paper_sizes (array of {name, width, height} in hundredths
+  of an inch). ALL installed printers are reported, not
+  just 4x6-capable ones. Plus the block field
+  thermal_printer_name: the effective label-printer name
+  the bridge will use for the next job (selected /
+  auto-picked / local fallback), '' when none.
+- The bridge reads the dashboard's selection: MachineConfig
+  gains thermal_printer_name (contract §Q.1) and
+  MachineConfigSync applies it to local bridge-config.json.
+  Apply rule: the dashboard value wins when non-empty; an
+  empty dashboard value NEVER clobbers a working local name
+  (same rule as slicer_paths) — clearing a selection means
+  picking another printer. The poller is rebuilt with the
+  new name by ApplyUpdatedConfig: no restart.
+- Auto-pick rule (§Q.6), evaluated per job at print time,
+  always fresh: no selection and exactly one detected
+  printer offers 4x6 -> auto-pick it and log the pick. Two
+  or more offer 4x6 and none selected -> do NOT print; fail
+  honestly ("More than one 4x6 printer detected — pick one
+  in Settings"). None offers 4x6 -> fail honestly. A
+  configured selection always wins; the auto-pick never
+  overrides an explicit pick. Enumeration returning nothing
+  -> fall back to the local thermal_printer_name value
+  ("Y43BT Label" default) and fail honestly if that queue
+  does not exist.
+- The 4x6 match rule now lives in one place
+  (ThermalPaper.cs, moved verbatim from ThermalPrintPoller):
+  exact 400x600, within 2% on each dimension, or name match
+  after normalization. The print gate and the printer report
+  can no longer drift apart.
+- Heartbeat safety: the installed-printer list is cached
+  for 5 minutes and refreshed on a background task, so a
+  heartbeat never blocks on a slow driver. A refresh that
+  fails or times out keeps the last known list (retried at
+  most once a minute). Print-time resolution enumerates
+  fresh with a 10-second timeout and falls back to the
+  cached list. Per-printer try/catch: a driver that throws
+  on PaperSizes skips that one printer, never the list.
+- The printer for a job is resolved BEFORE the claim, so a
+  job that cannot print is never claimed or downloaded.
+
+VERSION NUMBER NOTE: 2147 continues the bridge's
+sequential series (2146 was the previous build). A
+clock-time stamp for this build (1131) would sort OLDER
+than the running 2146 under SortableVersion and break
+newest-wins single-instance takeover, so the series
+number is used instead.
+
+Files changed (7):
+- src/C3DBridge/ThermalPaper.cs (NEW) — shared 4x6
+  matching: Find4x6PaperSize, NormalizePaperName,
+  IsWithinPercent, 400x600 constants.
+- src/C3DBridge/MachineInfo.cs — LocalPrinter /
+  LocalPaperSize records, LocalPrinters() (cached +
+  background refresh), LocalPrintersFresh(),
+  EnumerateLocalPrinters(), ResolveThermalPrinterName(),
+  BuildSliceMachineBlock gains local_printers +
+  thermal_printer_name.
+- src/C3DBridge/ThermalPrintPoller.cs — 4x6 helpers moved
+  to ThermalPaper; printer name resolved per job via
+  MachineInfo.ResolveThermalPrinterName before the claim;
+  "not found" message now points at Settings as well as
+  bridge-config.json.
+- src/C3DBridge/Models.cs — MachineConfig gains
+  thermal_printer_name ('' = none selected).
+- src/C3DBridge/MachineConfigSync.cs — applies a
+  non-empty remote thermal_printer_name to the local
+  config (never clobbers on empty).
+- src/C3DBridge/Program.cs — Version
+  2026.1115.2147-printer-detection.
+- CONTRACT.md (bridge copy) — synced byte-identical to
+  the canonical dashboard contract (0195/0196 text).
+  CONTRACT.json (canonical, in the dashboard build dir):
+  slice_machine_fields gains local_printers +
+  thermal_printer_name; machine-config bridge_reads gains
+  thermal_printer_name; audit metadata now names this
+  bridge build and the live dashboard 0196.
+
+Verification:
+- dotnet build Release (SDK 8.0.428 at ~/.dotnet/dotnet):
+  0 warnings, 0 errors.
+- dotnet publish Release to publish-2026.1115.2147/
+  (2.9 MB) with -r win-x64: real Windows PE
+  C3DBridge.exe (151,552 bytes); the DLL contains the new
+  version string and the slice_machine format string shows
+  local_printers + thermal_printer_name in the block.
+  NOTE: this publish lacks the runtimes/ folder the 2146
+  publish had — that folder held only duplicate copies of
+  the two DLLs already at the publish root
+  (System.Diagnostics.EventLog.Messages,
+  System.ServiceProcess.ServiceController), so nothing is
+  missing; the installer builds from source anyway.
+- Contract check (python3 tools/check-contract.py
+  --dashboard-src <staged 0196 tree>): 29 passed, 0
+  failed, PASS. CONTRACT.md in this repo is byte-identical
+  to the canonical dashboard contract.
+- Standalone harness (harness/thermal-harness, loads the
+  REAL built C3DBridge.dll and exercises the pure logic
+  by reflection — kept in the repo now, the /tmp 2146
+  harness was lost): 44 checks, all passed. Version is
+  the new string; SortableVersion strips the suffix;
+  IsNewer true for 2147-over-2146 and false the other way
+  and for the same version; BridgeConfig.ThermalPrinterName
+  defaults to "Y43BT Label"; IsWithinPercent boundaries
+  (392/408 and 588/612 pass, 391/409 and 587/613 fail);
+  NormalizePaperName cases (100mm x 150mm, uppercase,
+  "4 x 6", A4 no false match, null); PNG validation
+  unchanged from 2146 (812x1218 and 1200x1800 accepted;
+  800x600, landscape, 1x1, non-PNG, truncated, empty,
+  no-IHDR refused); MachineConfig deserializes
+  thermal_printer_name and defaults it to ''; resolution
+  with synthetic lists (selection wins over a second 4x6
+  printer; blank selection + one 4x6 auto-picks; two 4x6
+  fail honestly; none 4x6 fail honestly; empty enumeration
+  falls back to "Y43BT Label"; selection wins when
+  enumeration is empty); BuildSliceMachineBlock carries
+  local_printers + thermal_printer_name (JSON verified);
+  LocalPrinters() is empty and fast on Linux.
+  SKIPPED: the Find4x6PaperSize end-to-end group —
+  PrinterSettings.PaperSizes is backed by the Windows
+  printing subsystem and cannot be constructed on Linux,
+  so the full lookup can only run on 3d1PC. Both halves
+  of its logic ARE tested directly, and the resolution
+  logic is tested with synthetic printer lists.
+- The bridge binary cannot run in this VM at all: it
+  needs the Microsoft.WindowsDesktop.App 8.0 runtime,
+  which is not installed on Linux. So the CLI --self-test
+  could not be run here; it runs on 3d1PC as part of the
+  installer (deploy step). No live end-to-end test is
+  possible without the deployed bridge + the Y43BT Label
+  queue; the acceptance check is the deploy: install, then
+  confirm the thermal card's Label printer dropdown lists
+  the Y43BT Label queue (and POS-80, shown as no 4x6),
+  pick it or leave it to auto-pick, and Test Print from
+  the dashboard.
+
+Bugs found and fixed during this build:
+- Two compile errors in my own new code, caught by the
+  compiler before building: (1) PrinterSettings.
+  InstalledPrinters returns the nested
+  PrinterSettings.StringCollection, not
+  System.Collections.Specialized.StringCollection;
+  (2) two early returns in ResolveThermalPrinterName
+  returned 2-element tuples from a 3-element method.
+  Both fixed; neither reached a build.
+- A bug in my own harness: it looked up LocalPrinter as
+  a namespace-level type, but the records are nested in
+  MachineInfo (C3DBridge.MachineInfo+LocalPrinter).
+  Caught by the harness run; fixed in the harness.
+- No pre-existing product bugs found in this build. The
+  4x6 matcher move was verified to preserve behavior by
+  the harness's tolerance/name cases.
+
+What this build does NOT do:
+- NOT deployed, NOT installed on 3d1PC, installer NOT
+  run, nothing pushed to GitHub. Source zip for this
+  build is staged alongside the publish folder.
+- No label is printed by this build; no label is printed
+  by the harness (it never touches a printer).
+- DEPLOY-TIME CHECKS (for the install task):
+  (1) On 3d1PC the live bridge-config.json has NO
+  thermal_printer_name line (confirmed at the 2146
+  deploy), so the new default applies; confirm it still
+  omits the name, or sets it to "Y43BT Label" — an
+  explicit "POS-80" there would keep printing on the
+  old queue until Marlena picks a printer in the card.
+  (2) After install, the thermal card's Label printer
+  dropdown should list both queues on the next heartbeat
+  (Y43BT Label with 4x6, POS-80 shown as no 4x6). With
+  exactly one 4x6 printer, the bridge auto-picks Y43BT
+  Label even before anyone picks in the card.
+  (3) The old "POS-80" queue must NOT be renamed or
+  deleted by the deploy; it simply stops being used.
+- The installer builds the bridge FROM SOURCE itself (it
+  runs dotnet publish from $SourceDir\src\C3DBridge) — so
+  -SourceDir must be the REPO ROOT on the PC, not a
+  publish-output folder. The source tree for this build
+  is staged in the source zip; the publish folder is
+  only the verification artifact.

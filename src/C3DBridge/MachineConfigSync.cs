@@ -115,6 +115,28 @@ public sealed class MachineConfigSync
             changed = true;
         }
 
+        // LOCAL PRINTER DETECTION (2026.1115.2147,
+        // contract §Q.6): the dashboard-selected label
+        // printer. The dashboard value wins when
+        // non-empty; an empty dashboard value NEVER
+        // clobbers a working local name (same rule as
+        // slicer_paths) — clearing a selection means
+        // picking another printer, not blanking the
+        // field. Applied to the local config, so the
+        // thermal poller (rebuilt by ApplyUpdatedConfig)
+        // picks it up with no restart.
+        if (!string.IsNullOrWhiteSpace(remote.ThermalPrinterName))
+        {
+            var remoteName = remote.ThermalPrinterName.Trim();
+            var localName = (cfg.ThermalPrinterName ?? "").Trim();
+            if (!string.Equals(localName, remoteName, StringComparison.Ordinal))
+            {
+                cfg = cfg with { ThermalPrinterName = remoteName };
+                changed = true;
+                Program.Log($"[machine-config] thermal_printer_name: took the dashboard-selected printer '{remoteName}'.");
+            }
+        }
+
         if (cfg.Printers.Count == 0 && remote.Printers.Count > 0)
         {
             var printers = remote.Printers

@@ -14,7 +14,9 @@
 // probe that fails never blanks a known spec. Nothing here is
 // ever guessed: unknown stays blank.
 
+using System.Drawing.Printing;
 using System.Runtime.InteropServices;
+using System.Text.Json.Serialization;
 using Microsoft.Win32;
 
 namespace C3DBridge;
@@ -57,6 +59,14 @@ public static class MachineInfo
     {
         var hw = Hardware.Value;
         var status = sliceStatus == "busy" ? "busy" : sliceStatus == "idle" ? "idle" : null;
+        // LOCAL PRINTER DETECTION (2026.1115.2147, contract
+        // §Q.6): the installed Windows queues + the effective
+        // label-printer name for the next job. The list is
+        // cached (see LocalPrinters), so a heartbeat never
+        // blocks on a slow driver; the effective name is
+        // resolved against that cached list.
+        var printers = LocalPrinters();
+        var effective = ResolveThermalPrinterName(cfg, printers).PrinterName ?? "";
         return new
         {
             machine_id = machineId,
@@ -76,7 +86,205 @@ public static class MachineInfo
             // it per machine and flags missing /
             // not_configured on the Slicer tab.
             slicer_config = SlicerConfigEntries(cfg),
+            local_printers = printers,
+            thermal_printer_name = effective,
         };
+    }
+
+    /// <summary>One paper size a Windows printer offers
+    /// (contract §Q.6): name verbatim, width/height in
+    /// hundredths of an inch, same units as PaperSize.</summary>
+    public sealed record LocalPaperSize(
+        [property: JsonPropertyName("name")] string Name,
+        [property: JsonPropertyName("width")] int Width,
+        [property: JsonPropertyName("height")] int Height);
+
+    /// <summary>One installed Windows printer (contract
+    /// §Q.6): queue name verbatim, whether it is the
+    /// Windows default, whether it offers a 4x6 size
+    /// (same rule as the print gate, so "offers 4x6"
+    /// means exactly "can take a job"), and every paper
+    /// size it reports. ALL installed printers are
+    /// reported, not just 4x6-capable ones.</summary>
+    public sealed record LocalPrinter(
+        [property: JsonPropertyName("printer_name")] string PrinterName,
+        [property: JsonPropertyName("is_default")] bool IsDefault,
+        [property: JsonPropertyName("offers_4x6")] bool Offers4x6,
+        [property: JsonPropertyName("paper_sizes")] IReadOnlyList<LocalPaperSize> PaperSizes);
+
+    // LOCAL PRINTER DETECTION (2026.1115.2147, contract
+    // §Q.6): the installed-printer list, cached for 5
+    // minutes. Enumeration reads every printer's
+    // PaperSizes from the spooler — cheap on a healthy
+    // machine, but a hung driver (e.g. an offline network
+    // printer) could stall the heartbeat if it ran inline
+    // every 30-60 s. So a heartbeat never enumerates
+    // inline: it serves the cache and a background task
+    // refreshes it when stale. A refresh that fails (or
+    // times out) keeps the last known list; the dashboard
+    // never blanks a stored list on an empty report, so a
+    // failed enumeration is a stale list, never a vanished
+    // one. Print-time resolution (ResolveThermalPrinterName
+    // via LocalPrintersFresh) is the only synchronous path,
+    // bounded by a 10-second timeout.
+    private static readonly object _localPrintersLock = new();
+    private static IReadOnlyList<LocalPrinter>? _localPrintersCache;
+    private static DateTime _localPrintersCacheAt = DateTime.MinValue;
+    private static DateTime _localPrintersLastAttempt = DateTime.MinValue;
+    private static bool _localPrintersRefreshRunning;
+    private static readonly TimeSpan LocalPrintersCacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan LocalPrintersAttemptThrottle = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan LocalPrintersEnumerateTimeout = TimeSpan.FromSeconds(10);
+    private static readonly IReadOnlyList<LocalPrinter> NoLocalPrinters = Array.Empty<LocalPrinter>();
+
+    /// <summary>The installed Windows printers, from the
+    /// cache when fresh (≤ 5 minutes). When stale, kicks
+    /// off a background refresh and returns the last known
+    /// list (or empty on the very first call) — never
+    /// blocks the heartbeat on a driver. A failed refresh
+    /// is retried at most once a minute.</summary>
+    public static IReadOnlyList<LocalPrinter> LocalPrinters()
+    {
+        lock (_localPrintersLock)
+        {
+            if (_localPrintersCache is not null && DateTime.UtcNow - _localPrintersCacheAt < LocalPrintersCacheTtl)
+                return _localPrintersCache;
+            if (_localPrintersRefreshRunning || DateTime.UtcNow - _localPrintersLastAttempt < LocalPrintersAttemptThrottle)
+                return _localPrintersCache ?? NoLocalPrinters;
+            _localPrintersRefreshRunning = true;
+            _localPrintersLastAttempt = DateTime.UtcNow;
+        }
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var list = EnumerateLocalPrinters();
+                lock (_localPrintersLock)
+                {
+                    _localPrintersCache = list;
+                    _localPrintersCacheAt = DateTime.UtcNow;
+                }
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"[printers] Local printer enumeration failed ({ex.Message}); keeping the last known list.");
+            }
+            finally
+            {
+                lock (_localPrintersLock) { _localPrintersRefreshRunning = false; }
+            }
+        });
+        lock (_localPrintersLock) { return _localPrintersCache ?? NoLocalPrinters; }
+    }
+
+    /// <summary>The installed Windows printers, enumerated
+    /// fresh right now (print-time path — the auto-pick is
+    /// evaluated per job, always fresh). Bounded by a
+    /// 10-second timeout; on timeout or failure the last
+    /// known list is returned instead, so a hung driver
+    /// delays a job by 10 seconds at most, never stalls
+    /// it forever.</summary>
+    public static IReadOnlyList<LocalPrinter> LocalPrintersFresh()
+    {
+        try
+        {
+            var task = Task.Run(EnumerateLocalPrinters);
+            if (task.Wait(LocalPrintersEnumerateTimeout))
+            {
+                var list = task.Result;
+                lock (_localPrintersLock)
+                {
+                    _localPrintersCache = list;
+                    _localPrintersCacheAt = DateTime.UtcNow;
+                }
+                return list;
+            }
+            Program.Log("[printers] Local printer enumeration timed out after 10 seconds; using the last known list.");
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[printers] Local printer enumeration failed ({ex.Message}); using the last known list.");
+        }
+        return LocalPrinters();
+    }
+
+    /// <summary>Enumerate the installed Windows printers
+    /// once, right now. Per printer inside try/catch — a
+    /// driver that throws on PaperSizes skips that one
+    /// printer (logged once) instead of losing the whole
+    /// list. Off Windows there is no printing subsystem,
+    /// so the list is empty (the Linux harness path).</summary>
+    public static List<LocalPrinter> EnumerateLocalPrinters()
+    {
+        var list = new List<LocalPrinter>();
+        if (!OperatingSystem.IsWindows()) return list;
+        System.Drawing.Printing.PrinterSettings.StringCollection installed;
+        try { installed = PrinterSettings.InstalledPrinters; }
+        catch (Exception ex)
+        {
+            Program.Log($"[printers] Could not list installed printers ({ex.Message}).");
+            return list;
+        }
+        var defaultName = "";
+        try { defaultName = new PrinterSettings().PrinterName ?? ""; } catch { /* no default */ }
+        foreach (string? name in installed)
+        {
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            try
+            {
+                var settings = new PrinterSettings { PrinterName = name };
+                var sizes = new List<LocalPaperSize>();
+                foreach (PaperSize size in settings.PaperSizes)
+                    sizes.Add(new LocalPaperSize(size.PaperName ?? "", size.Width, size.Height));
+                var offers = ThermalPaper.Find4x6PaperSize(settings) is not null;
+                list.Add(new LocalPrinter(
+                    name,
+                    string.Equals(name, defaultName, StringComparison.OrdinalIgnoreCase),
+                    offers,
+                    sizes));
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"[printers] Skipping printer '{name}': could not read its paper sizes ({ex.Message}).");
+            }
+        }
+        return list;
+    }
+
+    /// <summary>LOCAL PRINTER DETECTION (2026.1115.2147,
+    /// contract §Q.6): the effective label-printer name
+    /// for the next job, resolved fresh from the
+    /// detected list when no printer is selected.
+    ///   - A configured selection (local config, set by
+    ///     the dashboard or by hand) always wins — the
+    ///     auto-pick never overrides an explicit pick.
+    ///     Existence + 4x6 are validated at print time
+    ///     by PrintPng, so a stale selection fails
+    ///     honestly there, not here.
+    ///   - No selection and exactly one detected printer
+    ///     offers 4x6 → auto-pick it (AutoPicked true).
+    ///   - No selection and two or more offer 4x6 →
+    ///     Problem, never guess between label printers.
+    ///   - No selection and none offers 4x6 → Problem.
+    ///   - No selection and enumeration returned nothing
+    ///     → the last-resort local default ("Y43BT Label");
+    ///     the print validates the queue exists.
+    /// detectedPrinters null means "enumerate fresh"
+    /// (print-time path); pass a list to resolve against
+    /// a known list (heartbeat path passes the cached
+    /// list; the harness passes synthetic lists).</summary>
+    public static (string? PrinterName, string? Problem, bool AutoPicked) ResolveThermalPrinterName(
+        BridgeConfig cfg, IReadOnlyList<LocalPrinter>? detectedPrinters = null)
+    {
+        var selected = (cfg.ThermalPrinterName ?? "").Trim();
+        if (selected.Length > 0) return (selected, null, false);
+        var printers = detectedPrinters ?? LocalPrintersFresh();
+        if (printers.Count == 0) return ("Y43BT Label", null, false);
+        var fourBySix = printers.Where(p => p.Offers4x6).Select(p => p.PrinterName).ToList();
+        if (fourBySix.Count == 1) return (fourBySix[0], null, true);
+        if (fourBySix.Count == 0)
+            return (null, "No printer on this PC offers a 4x6 paper size — pick a label printer in Settings.", false);
+        return (null, $"More than one 4x6 printer detected ({string.Join(", ", fourBySix)}) — pick one in Settings.", false);
     }
 
     /// <summary>The three known slicer words, in the order

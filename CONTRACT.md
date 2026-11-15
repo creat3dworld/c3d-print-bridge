@@ -181,6 +181,9 @@ When the bridge authenticates with the previous key, the heartbeat/status respon
 | os | Free text |
 | slicers | Array, subset of `bambu-studio` / `snapmaker-orca` / `orcaslicer` |
 | slice_status | `idle` / `busy` / absent |
+| slicer_config | Array of `{ slicer, path, exists, version, status }` — see §Q.2 |
+| local_printers | Array of `{ printer_name, is_default, offers_4x6, paper_sizes }` — the Windows queues the bridge enumerated on its machine, one entry per installed printer (see §Q.6). Reported from the bridge build that implements local printer detection; the dashboard stores the list from the first report and never blanks it on an empty report. |
+| thermal_printer_name | String — the effective label-printer name the bridge will use for the next job (selected / auto-picked / local fallback), `''` when none. Reported from the same bridge build as `local_printers`. |
 
 ## E. Slice jobs — GET /wp-json/c3d-shipping/v1/farm/slice-jobs, POST /farm/slice-report
 
@@ -501,6 +504,7 @@ Dashboard serves; bridge reads. The bridge fetches it on startup and whenever a 
 | machine_name | Display name |
 | slicer_default_locations | Object keyed by slicer word (`bambu-studio` / `snapmaker-orca` / `orcaslicer`) → default install directory path, plus a `fallback` key → the fallback install directory used when a slicer location is blank. The dashboard's Settings option (§Q.5); `''` = not set. The bridge installs/discovers slicers there; absent = the `C:\Program Files` fallback. |
 | slicer_paths | Object keyed by slicer word → configured exe path. The dashboard-held per-machine config (§Q.5); `''` = not configured. The bridge applies these only for slicers whose local path is blank or points at a missing exe — it never clobbers a working local path. A rebuilt bridge has blank paths, so it pulls the whole config down instead of starting blank. |
+| thermal_printer_name | String — the dashboard-selected Windows queue name for this machine (contract §Q.6), `''` = none selected. The bridge applies it only when non-empty; an empty value never clobbers the printer the bridge is already using. The dashboard bumps `machine_config_version` when the selection changes, so the bridge picks it up on its next check (≤ ~60 s). |
 | printers | Array of `{ printer_name, printer_ip, printer_type, serial }` — the dashboard's stored printer list for this machine. |
 | bridge_version_latest | Latest known bridge version string, e.g. `2026.1109.2139-bridge-config-health`. The dashboard's option; the bridge logs when it is behind. |
 | machine_config_version | Integer. The dashboard bumps it on every save of the per-machine config, the slicer default locations, or the bridge priority order. |
@@ -560,6 +564,34 @@ Error codes: `slicer_not_configured` (slice attempted with no exe path), `slicer
 - **Latest bridge version**: option `c3d_bridge_latest_version` (default: the bridge version this dashboard build knows). The dashboard shows each machine's reported `version` (from heartbeat, §D.1) with a behind-latest flag when it differs.
 - **Bridge errors**: option `c3d_bridge_errors` (capped list, newest first, with an acknowledged flag). Unacknowledged errors render as an admin notice on C3D dashboard pages and in a Bridge errors card on the Farm tab, with an acknowledge action. Slice failures also keep their existing slice-record `reason` — the error report is in addition, not instead.
 
+### Q.6 Local printer detection — inside the `slice_machine` block (heartbeat + status, §D.4) (0195, Nov 15, 2026)
+
+Marlena, Nov 15, 2026: "We need to find a way for the local printer to be detected and added back to the dashboard for label printer that get added on the future so it's not hard coded in." The bridge enumerates the printers installed on its machine and reports them; the dashboard shows them in the thermal card and the owner picks one — no printer name is ever hardcoded on either side.
+
+The bridge reports one entry per installed printer inside the `slice_machine` block it already sends on every heartbeat/status push, under the key `local_printers` (an array). The dashboard stores it per machine (option `c3d_slice_machines`) and shows it in the thermal card's "Label printer" dropdown. All installed printers are reported, not just 4×6-capable ones — Windows does not know a printer is thermal; the 4×6 offer is the signal, and a future printer must at least appear so its failure reason is visible.
+
+| Field (per entry) | Values / notes |
+|---|---|
+| printer_name | Windows queue name, verbatim (e.g. `Y43BT Label`, `POS-80`) |
+| is_default | Boolean — this is the Windows default printer |
+| offers_4x6 | Boolean — a 4×6 size is found for this printer (exact 400×600, 2% tolerance, or name match — the same rule as the print gate, §S), so "offers 4×6" means exactly "can take a job" |
+| paper_sizes | Array of `{ name, width, height }` — width/height in hundredths of an inch, same units as `PaperSize` |
+
+Plus one more block field: `thermal_printer_name` (string) — the effective name the bridge will use for the next job (selected / auto-picked / local fallback), `''` when none. The dashboard stores it per machine and shows it in the card as "Bridge is using: X".
+
+**Dashboard storage (per machine, option `c3d_slice_machines`):** `local_printers` (the reported array) + `local_printers_updated_at` (Unix, set only when a non-empty report replaces the list — an empty report never blanks a stored list), `thermal_printer` (selected queue name, `''` = none selected) + `thermal_printer_updated_at`, `thermal_printer_effective` (last reported effective name). The card shows the detected list with `4×6 ✓` or `no 4×6 size — cannot print labels` per printer; printers without a 4×6 size are shown disabled (visible, unpickable). Status line: `Bridge is using: <effective name> · list updated <last_seen>`; if the selected printer is no longer in the detected list, the card warns: "The selected printer 'X' is no longer installed on this machine — pick another printer." Empty state: "No printers reported yet — the bridge reports its printers after its next update."
+
+**Selection flow (dashboard → bridge, §Q.1):** the owner picks a printer in the card → the dashboard stores it per machine and bumps `machine_config_version` → the bridge fetches machine-config on its next check and applies `thermal_printer_name` → the poller is rebuilt with the new name, no restart. The dashboard value wins when non-empty; an empty dashboard value never clobbers a working local name (same rule as `slicer_paths`) — so clearing a selection means picking another printer, not blanking the field. The card help text says so.
+
+**Auto-pick rule (bridge side, evaluated per job at print time, always fresh):**
+
+- Exactly one detected printer offers 4×6 → the bridge auto-picks it, logs the pick, and reports it as the effective name. A fresh install with one label printer just works with zero clicks.
+- Two or more offer 4×6 and none is selected → do NOT print. Fail honestly (`thermal_print_failed`, "more than one 4×6 printer detected — pick one in Settings") and show the choice in the card. Never guess between two label printers.
+- None offers 4×6 → fail honestly with the existing message ("does not offer a 4×6 paper size"); never print on another size.
+- Enumeration itself returns nothing → fall back to the local `thermal_printer_name` value and fail honestly if that queue does not exist.
+
+**Build order:** dashboard first (this build: storage, card, machine-config field, contract), bridge second (report `local_printers` + effective name, read `thermal_printer_name`, implement the auto-pick rule). The dashboard ships harmlessly first: the dropdown shows the empty state and the machine-config field is served but ignored by the old bridge (unknown JSON fields are ignored). The bridge half adds `local_printers` + `thermal_printer_name` to `slice_machine_fields` and `thermal_printer_name` to `bridge_reads` in CONTRACT.json when it implements them — the contract checker enforces both additions at that build.
+
 ## R. Printer LAN access codes (0178 / 2143, Nov 12, 2026)
 
 Marlena, Nov 12, 2026: "The bridges should always get the code from the dashboard." The dashboard is the ONLY place LAN access codes live. A bridge fetches the code from the dashboard whenever it cannot connect to a Bambu printer (missing code, or login denied on a stale one) and keeps the fetched code in memory only — never written to a local config file, installer, or script. A fresh bridge with no code in its local config comes up, fetches the code, and connects. On startup the bridge also fetches the dashboard code for each Bambu printer, so a code entered in the dashboard replaces a local one without waiting for a failure.
@@ -587,9 +619,9 @@ The bridge reports `access_code_status` per printer (`ok` / `missing` / `rejecte
 
 ## S. Thermal label printing (0188, Nov 14, 2026)
 
-The thermal label printer (FlashLabel Y43BT; Windows shows it as `POS-80` on port USB001) is attached by USB to one bridge machine (3d1PC, `machine_id` `3d1pc`). The dashboard cannot print to it directly: the dashboard queues print jobs, the bridge polls them, downloads the document PNGs from the dashboard, prints them on the POS-80, and reports back. Same poll pattern as slice jobs (§E) and blender jobs (§P). Every document is a PNG, 4x6 at 203 dpi — the bridge prints the PNG on the POS-80 through the Windows driver; it never renders a PDF and never talks to EasyPost directly.
+The thermal label printer is attached by USB to one bridge machine (3d1PC, `machine_id` `3d1pc`). The bridge reports the printers installed on that machine (§Q.6) and the dashboard picks which one prints labels (§Q.1 `thermal_printer_name`) — no printer name is hardcoded on either side. The dashboard cannot print to it directly: the dashboard queues print jobs, the bridge polls them, downloads the document PNGs from the dashboard, prints them on the picked printer, and reports back. Same poll pattern as slice jobs (§E) and blender jobs (§P). Every document is a PNG, 4x6 at 203 dpi — the bridge prints the PNG on the picked printer through the Windows driver; it never renders a PDF and never talks to EasyPost directly.
 
-**PAPER SIZE IS 4x6 ONLY (Marlena, Nov 14, 2026 — standing rule).** Test prints, shipping labels, and packaging labels are all 4x6, no other size. The dashboard renders its own PNGs at exactly 4x6 (812x1218 px at 203 dpi) and verifies the EasyPost label PNG is 4x6 (2:3 aspect, at any DPI) before queueing it — a PNG in any other size is refused, never printed. The bridge prints every PNG scaled to fill 4x6 paper, and its POS-80 printer preference paper size is 4x6. It never prints any other size.
+**PAPER SIZE IS 4x6 ONLY (Marlena, Nov 14, 2026 — standing rule).** Test prints, shipping labels, and packaging labels are all 4x6, no other size. The dashboard renders its own PNGs at exactly 4x6 (812x1218 px at 203 dpi) and verifies the EasyPost label PNG is 4x6 (2:3 aspect, at any DPI) before queueing it — a PNG in any other size is refused, never printed. The bridge prints every PNG scaled to fill 4x6 paper on the picked printer. It never prints any other size.
 
 ### S.1 Poll — GET /wp-json/c3d-shipping/v1/farm/print-jobs?machine_id=…
 
@@ -637,7 +669,7 @@ On `done` for a `shipping_label` job, the dashboard marks the shipment label-pri
 - A print job is queued only in the label-buy flow, only when the toggle is ON at buy time, and only for a label bought after the toggle was turned on (the dashboard stores the enable time and checks it). Labels bought before the toggle was turned on never queue a print job — they are reprinted manually.
 - A TEST label (sandbox mode) never queues a print job.
 - A shipment that already has a pending print job never queues a second one.
-- The bridge half of this section is implemented in bridge 2026.1114.2145-thermal-label-print (ThermalPrintPoller): it polls print-jobs every 30 seconds, downloads the PNG (SHA-256 verified), prints it on the POS-80 at 4x6 only, and reports started/done/failed. The contract checker (`tools/check-contract.py`) lists both endpoints in its SEND/SERVE maps.
+- The bridge half of this section is implemented in bridge 2026.1114.2145-thermal-label-print (ThermalPrintPoller): it polls print-jobs every 30 seconds, downloads the PNG (SHA-256 verified), prints it on the picked label printer at 4x6 only, and reports started/done/failed. The contract checker (`tools/check-contract.py`) lists both endpoints in its SEND/SERVE maps.
 
 ### S.5 Error code (new, §Q.4)
 
