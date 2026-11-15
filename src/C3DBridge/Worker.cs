@@ -675,7 +675,7 @@ public sealed class Worker
                         // THERMAL LABEL PRINTING (2026.1114.2145,
                         // contract §S): shipping-label + packing-
                         // sheet print jobs from the dashboard,
-                        // printed on the POS-80 thermal printer
+                        // printed on the Y43BT Label thermal printer
                         // at 4x6 only. Same job-poll tick as the
                         // other pollers; one job at a time, in
                         // the order served. It never starts a

@@ -1,0 +1,180 @@
+C3D Print Bridge - version 2026.1115.2146-100x150-size
+Nov 15, 2026. Marlena chose this fix path Nov 15 (after the
+2145 deploy stopped at the 4x6 gate).
+
+WHAT BROKE (2145 deploy, Nov 14): the official FlashLabel
+Y43BT driver IS installed on 3d1PC (queue "Y43BT Label",
+driver 1.1.3.8, USB001), but the bridge could not print on
+it, for two reasons:
+  (1) The driver's 100x150mm size measures W=394 H=591
+      hundredths of an inch (100mm at 203 dpi rounds to
+      3.94 in, 150mm to 5.91 in), not exactly 400x600.
+      Find4x6PaperSize only accepted exactly 400x600, or
+      a name containing "4x6" or "100x150" after stripping
+      spaces/quotes — and the driver's size name normalizes
+      to "100mmx150mm", which contains neither. Match
+      count: 0, so every job failed honestly at the gate.
+  (2) The bridge looked for the printer named "POS-80"
+      (the default thermal_printer_name), but the official
+      driver's queue is named "Y43BT Label". The old
+      "POS-80" queue still runs the old generic driver and
+      must NOT be used.
+
+THE FIX (this build):
+- (1) Find4x6PaperSize (ThermalPrintPoller.cs) now matches
+      in three passes: exact 400x600 first; then a size
+      within 2% of 400x600 on EACH dimension (394x591 is
+      1.5% off on both; the driver's marketplace sizes at
+      393x590 are the same physical 100x150mm and also
+      match); then the name fallback, with "mm" stripped
+      during normalization so "100mmx150mm" matches
+      "100x150". New helpers: IsWithinPercent (integer
+      math, no rounding surprises) and NormalizePaperName
+      (lowercase first, then strip spaces/quotes/"mm").
+      Still 4x6 ONLY — the tolerance and the name strip
+      only widen what counts as 4x6 to the driver's real
+      metric size; no other size is ever accepted, and a
+      missing 4x6 size still fails the job honestly.
+- (2) Default thermal_printer_name is now "Y43BT Label"
+      (Models.cs BridgeConfig default + the blank-config
+      fallback in ThermalPrintPoller.cs). A value already
+      set in bridge-config.json still overrides it (no
+      rebuild needed to change the name).
+- (3) Version (Program.cs): 2026.1115.2146-100x150-size.
+      The 2146 build is NEWER than 2145 by the fixed
+      SortableVersion, so newest-wins single-instance
+      takeover will replace the running 2145/2144 bridge
+      on install (the 2145 fix for that bug still holds).
+
+Everything else from 2145 is unchanged: poll farm/
+print-jobs every 30 s, claim (started), download PNG with
+SHA-256 verification, validate a real 4x6 PNG (signature +
+IHDR + 2:3 aspect within 1%), print at 4x6 ONLY via
+System.Drawing, report done/failed + thermal_print_failed
+on failure. Pass-through only; the dashboard is the
+authority. Safety rules unchanged: unclaimed job never
+prints; one print per job id per run; a timed-out print
+(120 s, outcome unknown) is never retried in the run;
+downloaded PNG always deleted after the job; missing 4x6
+paper size fails honestly.
+
+Files changed (4):
+- src/C3DBridge/ThermalPrintPoller.cs — Find4x6PaperSize
+  three-pass match, IsWithinPercent + NormalizePaperName
+  helpers, blank-config fallback "Y43BT Label", header
+  comment (version + queue name + paper-size note).
+- src/C3DBridge/Models.cs — BridgeConfig.ThermalPrinterName
+  default "POS-80" -> "Y43BT Label" (+ doc comment, which
+  now warns the old "POS-80" queue must NOT be used);
+  ThermalPrintJob doc comment updated to the new queue.
+- src/C3DBridge/Program.cs — Version
+  2026.1115.2146-100x150-size (+ example in the
+  SortableVersion comment).
+- src/C3DBridge/Worker.cs — one comment line, thermal
+  printer name.
+
+Verification:
+- dotnet build Release (SDK 8.0.428 at ~/.dotnet/dotnet —
+  NOTE: /usr/bin/dotnet 8.0.134 in this VM LACKS the
+  WindowsDesktop targets and cannot build this project;
+  use ~/.dotnet/dotnet): 0 warnings, 0 errors.
+- dotnet publish Release to publish-2026.1115.2146/
+  (3.8 MB, real Windows PE C3DBridge.exe) with
+  -r win-x64. NOTE: the first publish in this build ran
+  without -r and produced a Linux apphost named
+  C3DBridge instead of a Windows exe — caught on the
+  final check, republished with -r win-x64, stale Linux
+  apphost removed, harness re-run against the final
+  win-x64 DLL (39 passed, 0 failed). The installer on
+  3d1PC builds from source anyway; the publish folder is
+  the verification artifact.
+- Contract check (python3 tools/check-contract.py
+  --dashboard-src <staged 0188 tree>): 29 passed, 0
+  failed, PASS. CONTRACT.md in this repo is byte-identical
+  to the canonical dashboard contract — NOT edited here:
+  the contract's §S prose still says "POS-80" (it is the
+  dashboard's text to update in a dashboard build; the
+  printer name is a local config default, not a wire
+  name, so the check passes unchanged).
+- Standalone harness (/tmp/thermal-harness-2146, loads
+  the REAL built C3DBridge.dll and exercises the pure
+  logic by reflection): 39 checks, all passed, 1 group
+  skipped — Version is the new string; SortableVersion
+  strips the suffix; IsNewer true for 2146-over-2145 and
+  false the other way and for the same version;
+  BridgeConfig.ThermalPrinterName defaults to "Y43BT
+  Label"; IsWithinPercent: 394/591 within 2% of 400/600,
+  boundaries 392/408 and 588/612 pass, 391/409 and
+  587/613 fail, wrong sizes fail; NormalizePaperName:
+  "100mm x 150mm" -> "100x150", uppercase "100MM X
+  150MM" -> "100x150", "4 x 6" -> "4x6", "A4" -> "a4"
+  (no false match), null -> ""; PNG validation unchanged
+  from 2145 (812x1218 and 1200x1800 accepted; 800x600,
+  landscape 6x4, 1x1, non-PNG, truncated, empty, no-IHDR
+  refused). SKIPPED: the Find4x6PaperSize end-to-end
+  group — PrinterSettings.PaperSizes is backed by the
+  Windows printing subsystem (comdlg32.dll) and cannot
+  be constructed on Linux, so the full lookup can only
+  run on 3d1PC. Both halves of its logic ARE tested
+  directly (tolerance via IsWithinPercent, name via
+  NormalizePaperName). The 2145 harness was lost with
+  /tmp; this harness is rebuilt for 2146.
+- The bridge binary cannot run in this VM at all: it
+  needs the Microsoft.WindowsDesktop.App 8.0 runtime,
+  which is not installed on Linux (dotnet exec refuses
+  to start it). So the CLI --self-test could not be run
+  here; it runs on 3d1PC as part of the installer
+  (deploy step). No live end-to-end test is possible
+  without the deployed bridge + the Y43BT Label queue;
+  the acceptance check is the deploy: install, then Test
+  Print from the dashboard and confirm the label comes
+  out of the Y43BT at 4x6.
+
+Bugs found and fixed during this build (Marlena, Nov 14,
+2026 — report bugs AND fixes):
+- The 2145 4x6 gate itself (above): the driver's real
+  size is 394x591, not 400x600, and its name normalizes
+  to "100mmx150mm". Fixed by the tolerance + name-strip
+  match in this build.
+- The 2145 default printer name "POS-80" points at the
+  old generic-driver queue, not the official driver's
+  "Y43BT Label" queue. Fixed by the new default in this
+  build.
+- A bug in my own first edit of the name normalization:
+  Replace("mm") ran BEFORE ToLowerInvariant, so an
+  all-caps driver name ("100MM X 150MM") would NOT have
+  matched. Caught on review before building; fixed by
+  lowercasing first (and covered by a harness check).
+- No other bugs found. The tolerance pass was checked
+  against the driver's full size list from the Nov 14
+  deploy: the only sizes within 2% of 400x600 are the
+  100x150mm sizes (394x591 and the 393x590 marketplace
+  variants) — no wrong size sneaks in.
+
+What this build does NOT do:
+- NOT deployed, NOT installed on 3d1PC, installer NOT
+  run, nothing pushed to GitHub. Source zip for this
+  build is staged alongside the publish folder.
+- No label is printed by this build; no label is
+  printed by the harness (it never touches a printer).
+- DEPLOY-TIME CHECK (for the install task): if the live
+  bridge-config.json on 3d1PC already sets
+  thermal_printer_name explicitly to "POS-80", the new
+  default never takes effect — the deploy must confirm
+  the config either omits thermal_printer_name (so the
+  new default applies) or sets it to "Y43BT Label".
+  The old "POS-80" queue must NOT be renamed or
+  deleted by the deploy; it simply stops being used.
+- DASHBOARD FOLLOW-UP (not this build): the dashboard's
+  thermal settings card and contract §S prose still name
+  the printer "POS-80". The bridge does not depend on
+  that text (the name is a local bridge-config default,
+  not a wire name), but the dashboard text should be
+  updated to "Y43BT Label" in a dashboard build so the
+  Settings page matches the queue the bridge prints on.
+- The installer builds the bridge FROM SOURCE itself (it
+  runs dotnet publish from $SourceDir\src\C3DBridge) — so
+  -SourceDir must be the REPO ROOT on the PC, not a
+  publish-output folder. The source tree for this build
+  is staged in the source zip; the publish folder is
+  only the verification artifact.

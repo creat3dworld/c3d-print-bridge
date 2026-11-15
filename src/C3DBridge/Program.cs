@@ -41,7 +41,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1114.2145-thermal-label-print";
+    public const string Version = "2026.1115.2146-100x150-size";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -55,7 +55,7 @@ public static class Program
     {
         // Current format is YYYY.MMDD.BUILD (dotted,
         // zero-padded), plus a "-word" suffix naming the
-        // build (e.g. "2026.1114.2145-thermal-label-print").
+        // build (e.g. "2026.1115.2146-100x150-size").
         // The suffix is NOT part of the ordering: strip it
         // first. BUG FOUND IN THE 2145 BUILD: the old code
         // split the whole suffixed string on '.' and demanded

@@ -217,16 +217,20 @@ public sealed record BridgeConfig
     [JsonPropertyName("non3d_printers")] public List<string> Non3DPrinters { get; init; } = new();
     /// <summary>THERMAL LABEL PRINTING (2026.1114.2145,
     /// contract §S) — Windows printer name of the FlashLabel
-    /// Y43BT thermal label printer (shown as "POS-80" on
-    /// USB001 on 3d1PC). The dashboard queues print jobs for
-    /// this machine and the bridge prints them on this queue
-    /// at 4x6 only. Default "POS-80": a stock config works
-    /// with no edits, and the name is changeable here (no
-    /// rebuild) if Windows ever renames the queue — e.g.
-    /// after a driver reinstall ("POS-80 (Copy 1)"). The
-    /// bridge prints ONLY on this named queue and refuses
-    /// to print when it is not installed.</summary>
-    [JsonPropertyName("thermal_printer_name")] public string ThermalPrinterName { get; init; } = "POS-80";
+    /// Y43BT thermal label printer (official FlashLabel
+    /// driver queue "Y43BT Label" on USB001 on 3d1PC; the
+    /// old generic driver's "POS-80" queue must NOT be
+    /// used — it runs the old driver and offers no 4x6
+    /// size). The dashboard queues print jobs for this
+    /// machine and the bridge prints them on this queue
+    /// at 4x6 only. Default "Y43BT Label" (2026.1115.2146):
+    /// a stock config works with no edits, and the name is
+    /// changeable here (no rebuild) if Windows ever renames
+    /// the queue — e.g. after a driver reinstall
+    /// ("Y43BT Label (Copy 1)"). The bridge prints ONLY on
+    /// this named queue and refuses to print when it is not
+    /// installed.</summary>
+    [JsonPropertyName("thermal_printer_name")] public string ThermalPrinterName { get; init; } = "Y43BT Label";
     /// <summary>Action1 agent installer (2277). LOCAL PATH ONLY, set
     /// when the operator picks the account-tied installer they
     /// downloaded from their own Action1 console. Never a URL,
@@ -406,7 +410,7 @@ public sealed record SliceJob
 /// + 4x6 packing sheet), or one test job from the Test Print
 /// button. The bridge downloads the document PNG from
 /// document_url, verifies it against document_sha256, prints
-/// it on the POS-80 at 4x6 only, and reports started/done/
+/// it on the Y43BT Label queue at 4x6 only, and reports started/done/
 /// failed. The record carries ONLY the fields the bridge
 /// reads (the ✓ fields in §S.1) — status, machine_id,
 /// created_at and reason are served too but the bridge does

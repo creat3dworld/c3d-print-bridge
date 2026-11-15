@@ -1,5 +1,5 @@
 // C3D Print Bridge — thermal label print poller
-// (THERMAL LABEL PRINTING, 2026.1114.2145, contract §S,
+// (THERMAL LABEL PRINTING, 2026.1115.2146, contract §S,
 // dashboard 0188).
 //
 // The dashboard queues print jobs when a shipping label is
@@ -7,7 +7,8 @@
 // packing sheet), or one test job from the Test Print button
 // in Settings. This poller picks them up on the shop PC and
 // prints them on the FlashLabel Y43BT thermal printer
-// (Windows shows it as POS-80 on USB001).
+// (Windows queue "Y43BT Label" on USB001, official
+// FlashLabel driver 1.1.3.8).
 //
 // FLOW (one job at a time, in the order served — shipping
 // label first, then the packing sheet for the same order):
@@ -31,9 +32,13 @@
 //    (Marlena, Nov 14, 2026 — standing rule). The paper size
 //    comes from the printer's own supported sizes (4x6 in =
 //    400x600 hundredths of an inch, name fallback "4x6" /
-//    "100x150"); when the printer offers no 4x6 size the job
-//    fails honestly with a reason naming the fix — it is
-//    NEVER printed on another size.
+//    "100x150"). The official FlashLabel driver names its
+//    size "100mm x 150mm" and, at 203 dpi, reports it as
+//    394x591 — so Find4x6PaperSize also accepts a size
+//    within 2% of 400x600 and a name that matches once
+//    "mm" is stripped. When the printer offers no 4x6 size
+//    the job fails honestly with a reason naming the fix —
+//    it is NEVER printed on another size.
 //  - Report "done" when the label physically printed (the
 //    spooler accepted the job), or "failed" with the reason
 //    when it did not — and a failed job ALSO reports
@@ -234,7 +239,7 @@ public sealed class ThermalPrintPoller
                 await ReportPrintFailedAsync(job, badPng, ct);
                 return;
             }
-            var printerName = string.IsNullOrWhiteSpace(_config.ThermalPrinterName) ? "POS-80" : _config.ThermalPrinterName!.Trim();
+            var printerName = string.IsNullOrWhiteSpace(_config.ThermalPrinterName) ? "Y43BT Label" : _config.ThermalPrinterName!.Trim();
             var copies = job.Copies >= 1 && job.Copies <= 99 ? job.Copies : 1;
             string? printError;
             var timedOut = false;
@@ -379,11 +384,20 @@ public sealed class ThermalPrintPoller
 
     /// <summary>Find the printer's 4x6 paper size. Exact
     /// dimensions first (400x600 hundredths of an inch);
-    /// name fallback second — drivers name it variously
-    /// ("4 x 6", "4x6", "100 x 150mm", "4\" x 6\""). A size
-    /// that is neither 4x6 by size nor by name is not a 4x6
-    /// size: returning null fails the job honestly instead
-    /// of printing on the wrong paper.</summary>
+    /// near-exact second — a size within 2% of 400x600 on
+    /// each dimension, because the official FlashLabel
+    /// driver reports its real 100x150mm size as 394x591
+    /// (100mm at 203 dpi rounds to 3.94 in, 150mm to
+    /// 5.91 in); name fallback third — drivers name it
+    /// variously ("4 x 6", "4x6", "100 x 150mm",
+    /// "4\" x 6\""), and "mm" is stripped before matching
+    /// so "100mmx150mm" matches "100x150". A size that is
+    /// neither 4x6 by size nor by name is not a 4x6 size:
+    /// returning null fails the job honestly instead of
+    /// printing on the wrong paper. Still 4x6 ONLY — the
+    /// tolerance and the name strip only widen what counts
+    /// as 4x6 to the driver's real metric size; no other
+    /// size is ever accepted.</summary>
     private static PaperSize? Find4x6PaperSize(PrinterSettings settings)
     {
         foreach (PaperSize size in settings.PaperSizes)
@@ -393,12 +407,31 @@ public sealed class ThermalPrintPoller
         }
         foreach (PaperSize size in settings.PaperSizes)
         {
-            var name = (size.PaperName ?? "").Replace(" ", "").Replace("\"", "").Replace("'", "").ToLowerInvariant();
-            if (name.Contains("4x6") || name.Contains("100x150"))
+            if (IsWithinPercent(size.Width, Paper4x6WidthHundredths, 2)
+                && IsWithinPercent(size.Height, Paper4x6HeightHundredths, 2))
+                return size;
+        }
+        foreach (PaperSize size in settings.PaperSizes)
+        {
+            if (NormalizePaperName(size.PaperName).Contains("4x6") || NormalizePaperName(size.PaperName).Contains("100x150"))
                 return size;
         }
         return null;
     }
+
+    /// <summary>Normalize a driver paper-size name for
+    /// matching: lowercase, no spaces/quotes, and "mm"
+    /// stripped, so "100mm x 150mm" becomes "100x150"
+    /// and "4 x 6" becomes "4x6". Lowercasing first so
+    /// an all-caps "100MM X 150MM" matches too.</summary>
+    private static string NormalizePaperName(string? name)
+        => (name ?? "").ToLowerInvariant().Replace(" ", "").Replace("\"", "").Replace("'", "").Replace("mm", "");
+
+    /// <summary>True when value is within percent% of target
+    /// (integer math, no rounding surprises: 394 is within
+    /// 2% of 400, 591 within 2% of 600).</summary>
+    private static bool IsWithinPercent(int value, int target, int percent)
+        => Math.Abs(value - target) * 100 <= target * percent;
 
     private static string TrimReason(string s)
     {
