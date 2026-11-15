@@ -1,0 +1,252 @@
+C3D Print Bridge - version 2026.1114.2145-thermal-label-print
+What is new in this version (vs 2026.1112.2144-stl-slice-input):
+
+Thermal label printing on the FlashLabel Y43BT (Windows shows it
+as POS-80 on USB001, attached to 3d1PC). The dashboard (0188,
+live) queues print jobs when a shipping label is bought with
+thermal auto-print ON (shipping label + 4x6 packing sheet), or
+one test job from the Test Print button in Settings. This bridge
+polls those jobs, downloads the document PNGs, prints them on
+the POS-80 at 4x6 ONLY, and reports back. Nothing prints until
+the dashboard queues a job: the bridge never decides whether a
+label should print (BRIDGE = PASS-THROUGH; all gates live on
+the dashboard). SOURCE ONLY - not deployed (deploy needs
+Marlena's separate approval, and the deploy runs the bridge
+self-test on 3d1PC).
+
+- (1) Print job model (Models.cs): new PrintJob record with
+  exactly the ten fields the bridge reads from a served job
+  (contract §S.1): print_job_id, document, source, order_id,
+  shipment_id, tracking, document_url, document_sha256,
+  document_format, copies. status, machine_id, created_at and
+  reason are served too but the bridge does not read them, so
+  they are not in the record — the contract checker enforces
+  the exact set. New BridgeConfig field thermal_printer_name
+  (default "POS-80"): the Windows printer name is changeable
+  in bridge-config.json with no rebuild if Windows ever
+  renames the queue after a driver reinstall.
+- (2) Dashboard client (DashboardClient.cs): PollPrintJobsAsync
+  — GET farm/print-jobs?machine_id=… (machine_id only when
+  configured; a legacy bridge with no machine_id is served
+  nothing, by design) — and ReportPrintAsync — POST
+  farm/print-report with print_job_id, status (started /
+  done / failed), reason, and machine_id when configured.
+  Same Bearer key, same 404/401 handling as the slice poll.
+- (3) Thermal print poller (NEW ThermalPrintPoller.cs), on the
+  same 30-second job-poll tick as the slice/blender/OCR
+  pollers. One job at a time, in the order served. Claim
+  ("started") first — a claim that does not reach the
+  dashboard means the job is NOT printed this tick, so a
+  label is never printed while the dashboard still thinks
+  it is unclaimed. Download over the authenticated
+  print-file route with the existing SHA-256-verified
+  DownloadFileAsync (a mismatch deletes the file and fails
+  the job). The PNG is then validated from its bytes before
+  printing: real PNG signature, IHDR first, and a 4x6 (2:3)
+  aspect within 1% — a wrong-aspect document is refused,
+  never stretched onto 4x6 paper. The print uses
+  System.Drawing.Printing on the configured queue: the
+  printer must exist (IsValid) and must offer a 4x6 paper
+  size (exact 400x600 hundredths of an inch, name fallback
+  "4x6" / "100x150"); when it does not, the job fails
+  honestly naming the fix — it is NEVER printed on another
+  size. The image is drawn scaled to fill the full 4x6
+  page (both are exactly 2:3, so no distortion). One print
+  per job id per run, and a job whose print timed out
+  (120 seconds; outcome unknown, the label may still come
+  out) is never retried in the run — a timeout can never
+  double-print. The downloaded PNG (a buyer-addressed
+  label) is always deleted after the job, like the OCR
+  poller's label files. A failed job reports 'failed' to
+  the print-report route AND thermal_print_failed (source
+  "printer", with the print_job_id) through the
+  error-report funnel — one funnel, same as slices.
+- (4) Worker wiring (Worker.cs): the poller is constructed
+  with the other pollers, runs on the job-poll tick after
+  the OCR poller, and is rebuilt when the config changes
+  (the thermal printer name comes from the config). No
+  in-flight print is lost by the rebuild: PollAsync awaits
+  each print before it returns.
+- (5) Version (Program.cs): 2026.1114.2145-thermal-label-print.
+  The dashboard's known-latest bridge version moves to the
+  same string (dashboard 0188 already serves the endpoints).
+- (6) Contract (CONTRACT.md + CONTRACT.json, dashboard build
+  dir): bridge_version_audited moves to 2145; the print-jobs
+  and print-report notes now say bridge 2145 implements
+  them; CONTRACT.md §S.4 "NOT YET BUILT" bullet replaced
+  with the implemented text. The bridge copy of CONTRACT.md
+  is byte-identical to the dashboard canonical (verified
+  with cmp). The checker maps gain both endpoints
+  (tools/check-contract.py): print-report in SEND_CHECKS,
+  print-jobs in SERVE_CHECKS, plus a new "print_record"
+  kind that reads the served fields from the thermal
+  class's PUBLIC_FIELDS constant. Contract check 29/29 PASS
+  (baseline 27 + the 2 new thermal checks).
+
+Bugs found and fixed during this build (Marlena, Nov 14,
+2026 — report bugs AND fixes, even unknown bugs discovered
+along the way):
+
+1. **2144 shipped without a version bump.** The 2144 commit
+   (52d4ae4) touched only SlicePoller.cs, so Program.Version
+   still read "2026.1112.2143-printer-access-codes" at HEAD:
+   the live bridge reports itself as 2143 while running
+   2144 code, so the dashboard's known-latest comparison
+   cannot tell them apart and the self-test reports the
+   wrong version. Fixed in this build: Version is now
+   2026.1114.2145-thermal-label-print.
+2. **Newest-wins single-instance takeover never fired.**
+   Program.SortableVersion split the whole version string
+   on '.' and demanded every part be digits — but every
+   version string since the build-number scheme carries a
+   "-word" suffix ("2026.1112.2143-printer-access-codes"),
+   so every version sorted as "0000" and IsNewer was
+   always false: a new bridge started while the old one
+   ran exited as "already running" instead of taking
+   over. The deploy procedure (stop the old process
+   first) masked it. Fixed: SortableVersion strips the
+   "-suffix" before splitting, so 2145 correctly sorts
+   above 2143/2144. Verified by the harness (21/21):
+   SortableVersion returns the numeric prefix, IsNewer
+   is true for 2145-over-2143 and false the other way
+   and for the same version.
+3. **A null Graphics surface would have read as a
+   successful print.** The first build of PrintPng called
+   e.Graphics directly (nullable in .NET 8; the build
+   warned CS8602). If the printer ever handed back a null
+   drawing surface, the job would have printed nothing
+   and still reported done. Fixed: the PrintPage handler
+   now checks for null, cancels the page, and the job
+   fails honestly. The build is warning-free (0 warnings,
+   0 errors).
+
+What this build does NOT do:
+
+- No bridge is installed, restarted, or run against a live
+  printer by this build; no label is printed; no label is
+  bought; no print is started. The print path itself
+  (PrintDocument on the POS-80) cannot run in this VM —
+  it needs the WindowsDesktop runtime and the physical
+  printer — so the live test is the deploy step: after
+  the bridge update, Marlena (or the bridge task) clicks
+  Test Print in Settings and confirms a test label
+  physically prints on 4x6 paper, and ONLY then turns
+  thermal auto-print ON. The toggle ships OFF and stays
+  OFF until that test print succeeds.
+- No self-test check word was added for the thermal
+  printer: the contract's self-test check words (§Q.3)
+  have no thermal word, and only the dashboard names
+  things — a new check word needs a dashboard build to
+  publish it first. The thermal printer's health is
+  proven by a successful test print, and every failure
+  surfaces as thermal_print_failed. The bridge self-test
+  itself is unchanged.
+- No print job is claimed or printed by a bridge with no
+  machine_id: the dashboard serves print jobs only to
+  their assigned machine, so the 3d1PC bridge-config.json
+  must carry machine_id "3d1pc" (deploy pre-flight
+  check). A legacy-mode bridge logs once per run that
+  thermal printing needs a machine_id and polls nothing.
+
+Deploy notes (scripted install, no GUI — same path as 2143):
+
+- The supported path is Action1 Run Script (the 3d1PC
+  remote desktop black-screens). Install-C3DBridge.ps1
+  builds the bridge FROM SOURCE itself (it runs dotnet
+  publish from $SourceDir\src\C3DBridge) — so -SourceDir
+  must be the REPO ROOT on the PC, not a publish-output
+  folder. The source tree for this build is staged in
+  the VM clone; get it onto 3d1PC the same way 2143/2144
+  went (git pull on the PC's clone, or the Drive sync
+  folder G:\My Drive in the Admin session — the source
+  zip for this build is staged alongside the publish
+  output; Drive upload is the parent's call).
+- Pre-flight (in the same Run Script, before the
+  installer): confirm the repo and the app are where
+  expected — Test-Path
+  'D:\C3D-Tools\Bridge\src\C3DBridge\C3DBridge.csproj'
+  and Test-Path
+  'D:\C3D-Tools\Bridge\app\C3DBridge.exe'. If either
+  is missing, STOP and find the real paths first (do
+  not guess an install dir). Confirm dotnet resolves:
+  `dotnet --version` should print 8.x. The PC's SDK
+  lives at D:\C3D-Tools\dotnet and is NOT in the
+  installer's search paths, so the script must put it
+  on PATH first ($env:PATH =
+  "D:\C3D-Tools\dotnet;$env:PATH") when it is not
+  already there.
+- Confirm bridge-config.json on 3d1PC carries
+  machine_id "3d1pc" (thermal jobs are served only to
+  that machine). thermal_printer_name defaults to
+  "POS-80" and needs no edit unless Windows renamed
+  the queue. Confirm the POS-80 printer preference
+  paper size is 4x6 in Windows (printer properties) —
+  the bridge refuses to print when the printer offers
+  no 4x6 size.
+- Update commands (3d1PC, Action1 Run Script, runs
+  elevated — the installer self-elevates if needed):
+      $env:PATH = "D:\C3D-Tools\dotnet;$env:PATH"
+      cd D:\C3D-Tools\Bridge
+      git pull origin main
+      powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-C3DBridge.ps1 -InstallDir 'D:\C3D-Tools\Bridge' -SourceDir 'D:\C3D-Tools\Bridge' -FromUpdate
+  If git pull fails on authentication, do NOT paste a
+  token into the script: transfer the source tree
+  another way (Drive sync folder G:\My Drive in the
+  Admin session) and run the installer with -SourceDir
+  pointing at the transferred tree. The installer needs
+  no prompts: it stops the 'C3D Print Bridge'
+  scheduled task and process, preserves bridge-config.json
+  and bridge-key.txt (copies them aside and restores
+  them, verified), clears the old app files, publishes
+  the new build into the app folder, restores config/key,
+  re-registers the logon task, runs --self-test, and
+  starts the bridge. On a failed publish it restores the
+  previous app files from the TEMP backup instead of
+  leaving the bridge broken. NEVER restart the bridge as
+  SYSTEM (the API key is DPAPI-encrypted under Admin) —
+  the scheduled task "C3D Print Bridge" is the restart
+  path.
+- Deploy order: dashboard 0188 is ALREADY LIVE, so the
+  endpoints exist. Then the bridge. After the bridge
+  update, click Test Print in the dashboard Settings
+  thermal card and confirm a test label physically
+  prints on 4x6 paper; only then turn thermal auto-print
+  ON. Watch bridge.log for "[thermal]" lines and the
+  dashboard Settings jobs list for the test job going
+  done.
+
+Verification (this build):
+
+- dotnet build -c Release (SDK 8.0.428, ~/.dotnet): Build
+  succeeded, 0 warnings, 0 errors. (The Ubuntu apt
+  dotnet-sdk-8.0, 8.0.134, cannot build this project —
+  it lacks the WindowsDesktop SDK targets.)
+- dotnet publish -c Release -r win-x64 --self-contained
+  false: succeeded; publish-2026.1114.2145/ (2.9 MB) with
+  C3DBridge.exe.
+- Contract check (python3 tools/check-contract.py
+  --dashboard-src <staged 0188 tree>): 29 passed, 0
+  failed, PASS (baseline 27 + the 2 new thermal checks:
+  sends print-report, serves print-jobs).
+- Standalone harness (/tmp/thermal-harness-2145, loads
+  the REAL built C3DBridge.dll and exercises the pure
+  logic by reflection): 21 checks, all passed — PNG
+  validation (812x1218 and 1200x1800 accepted; 800x600,
+  landscape 6x4, out-of-tolerance, 1x1, non-PNG,
+  truncated, empty, and no-IHDR refused), Program.Version
+  is the new string, SortableVersion strips the suffix,
+  IsNewer is true for 2145-over-2143 and false the other
+  way and for the same version. The harness caught one
+  wrong test expectation (mine, not the code's: "1.1.0"
+  sorts as "0001.0001.0000", older than any 2026 build,
+  exactly as before).
+- The bridge binary cannot run in this VM at all: it
+  needs the Microsoft.WindowsDesktop.App 8.0 runtime,
+  which is not installed on Linux (dotnet exec refuses
+  to start it). So the CLI --self-test could not be run
+  here; it runs on 3d1PC as part of the installer
+  (deploy step above). No live end-to-end test is
+  possible without the deployed bridge + the POS-80;
+  the acceptance check is the deploy-notes step above
+  (Test Print -> physical 4x6 test label -> then turn
+  auto-print ON).

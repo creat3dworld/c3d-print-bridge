@@ -64,6 +64,7 @@ public sealed class Worker
     private readonly FarmPoller _farmPoller;
     private readonly IpReconciler _ipReconciler;
     private SlicePoller _slicePoller;
+    private ThermalPrintPoller _thermalPrintPoller;
     private readonly BlenderPoller _blenderPoller;
     private readonly LithophanePoller _lithophanePoller;
     private readonly OcrPoller _ocrPoller;
@@ -131,6 +132,7 @@ public sealed class Worker
         _farmPoller = new FarmPoller(dashboard, printers, cfg, _errorReporter);
         _ipReconciler = new IpReconciler(dashboard, printers);
         _slicePoller = new SlicePoller(dashboard, cfg, _errorReporter);
+        _thermalPrintPoller = new ThermalPrintPoller(dashboard, cfg, _errorReporter);
         _machineConfigSync = new MachineConfigSync(dashboard);
         _selfTest = new SelfTestRunner(dashboard, _errorReporter);
         _blenderPoller = new BlenderPoller(dashboard, cfg);
@@ -249,6 +251,13 @@ public sealed class Worker
             _slicePoller = new SlicePoller(_dashboard, cfg, _errorReporter);
         else
             Program.Log("Slicer paths updated on disk while a slice is running; the running slice keeps its configuration and the new paths apply to the next slice.");
+        // THERMAL LABEL PRINTING (2026.1114.2145): the thermal
+        // printer name comes from this config, so a fresh
+        // poller picks it up. No in-flight print is lost by
+        // the swap: PollAsync awaits each print before it
+        // returns, so there is never a print running across
+        // a config change.
+        _thermalPrintPoller = new ThermalPrintPoller(_dashboard, cfg, _errorReporter);
         if (_printers.All.Count == 0 && cfg.Printers.Count > 0)
         {
             _printers.Reload(cfg.Printers);
@@ -663,6 +672,17 @@ public sealed class Worker
                         // only posts extracted text back — OCR
                         // jobs are paperwork only.
                         await _ocrPoller.PollAsync(ct);
+                        // THERMAL LABEL PRINTING (2026.1114.2145,
+                        // contract §S): shipping-label + packing-
+                        // sheet print jobs from the dashboard,
+                        // printed on the POS-80 thermal printer
+                        // at 4x6 only. Same job-poll tick as the
+                        // other pollers; one job at a time, in
+                        // the order served. It never starts a
+                        // 3D print and never decides whether a
+                        // label should print — it only prints
+                        // jobs the dashboard queued.
+                        await _thermalPrintPoller.PollAsync(ct);
                     }
                     else if (problem is not null && ShouldLogProblem(problem))
                     {

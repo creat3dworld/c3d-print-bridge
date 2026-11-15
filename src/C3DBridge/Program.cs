@@ -41,7 +41,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1112.2143-printer-access-codes";
+    public const string Version = "2026.1114.2145-thermal-label-print";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -53,11 +53,20 @@ public static class Program
     private static string RunningFilePath => Path.Combine(Path.GetTempPath(), "C3DBridge-running.json");
     private static string SortableVersion(string v)
     {
-        // Current format is YYYY.MMDD.HHMM (dotted, zero-padded),
-        // optionally with a .# suffix for same-minute revisions.
-        // Anything else (1.1.0, DDMMYYYYHHMM, etc.) is treated as older.
-        // Parts are zero-padded so .10 correctly sorts above .2.
-        var parts = v.Split('.');
+        // Current format is YYYY.MMDD.BUILD (dotted,
+        // zero-padded), plus a "-word" suffix naming the
+        // build (e.g. "2026.1114.2145-thermal-label-print").
+        // The suffix is NOT part of the ordering: strip it
+        // first. BUG FOUND IN THE 2145 BUILD: the old code
+        // split the whole suffixed string on '.' and demanded
+        // every part be digits, so every suffixed version
+        // sorted as "0000" — and newest-wins single-instance
+        // takeover NEVER fired (a new bridge started while
+        // the old one ran exited as "already running"
+        // instead of taking over). The deploy procedure
+        // (stop the old process first) masked it.
+        var numeric = v.Split('-')[0];
+        var parts = numeric.Split('.');
         if ((parts.Length == 3 || parts.Length == 4) && parts.All(x => x.All(char.IsDigit)))
             return string.Join(".", parts.Select(x => x.PadLeft(4, '0')));
         return "0000";

@@ -3,7 +3,7 @@
 **Canonical copy: this file** (`~/workspace/goals/shipping-dashboard-with-auto-rate-shopping/build/CONTRACT.md`).
 The bridge repo holds an exact copy (`~/workspace/bridge-machine-update/CONTRACT.md`); the dashboard copy rules, and the bridge copy must match it exactly at bridge build time. Machine-readable twin: `CONTRACT.json` beside this file. Check script: `tools/check-contract.py` (stdlib only).
 
-**Audited against:** dashboard `2026.1112.0178-printer-access-codes` (staged tree) and bridge `2026.1112.2143-printer-access-codes` (Nov 12, 2026).
+**Audited against:** dashboard `2026.1114.0188-thermal-auto-print` (staged tree) and bridge `2026.1114.2145-thermal-label-print` (Nov 14, 2026). §S (thermal label printing) is implemented on both sides in 0188/2145.
 
 ## The rule (Marlena, Nov 9, 2026)
 
@@ -551,7 +551,7 @@ Bridge sends; dashboard reads. **The bridge reports ALL errors here; the dashboa
 | job_id | Dashboard job id when related, else `''` |
 | slice_job_id | Slice job id when related, else `''` |
 
-Error codes: `slicer_not_configured` (slice attempted with no exe path), `slicer_missing` (configured path, exe not found), `slice_failed`, `upload_failed`, `mqtt_push_silent` (no Bambu push for 10 minutes), `printer_fault`, `printer_unreachable`, `self_test_failed`, `config_missing`, `install_failed`, `access_code_missing` (no LAN access code configured for a Bambu printer the bridge cannot reach), `access_code_rejected` (the configured LAN access code was refused by the printer — login denied), `bridge_error` (catch-all). The bridge throttles repeats of the same `error_code` + `source` + job within 15 minutes so one stuck failure does not flood the dashboard — the first report still arrives immediately.
+Error codes: `slicer_not_configured` (slice attempted with no exe path), `slicer_missing` (configured path, exe not found), `slice_failed`, `upload_failed`, `mqtt_push_silent` (no Bambu push for 10 minutes), `printer_fault`, `printer_unreachable`, `self_test_failed`, `config_missing`, `install_failed`, `access_code_missing` (no LAN access code configured for a Bambu printer the bridge cannot reach), `access_code_rejected` (the configured LAN access code was refused by the printer — login denied), `thermal_print_failed` (the bridge could not print a queued thermal print job — printer offline, driver error, or bad document; §S), `bridge_error` (catch-all). The bridge throttles repeats of the same `error_code` + `source` + job within 15 minutes so one stuck failure does not flood the dashboard — the first report still arrives immediately.
 
 ### Q.5 Dashboard-held config & defaults (dashboard side, no new wire beyond §Q.1)
 
@@ -584,3 +584,61 @@ The bridge reports `access_code_status` per printer (`ok` / `missing` / `rejecte
 ### R.3 Error codes (new, §Q.4)
 
 `access_code_missing`, `access_code_rejected` (source `printer`).
+
+## S. Thermal label printing (0188, Nov 14, 2026)
+
+The thermal label printer (FlashLabel Y43BT; Windows shows it as `POS-80` on port USB001) is attached by USB to one bridge machine (3d1PC, `machine_id` `3d1pc`). The dashboard cannot print to it directly: the dashboard queues print jobs, the bridge polls them, downloads the document PNGs from the dashboard, prints them on the POS-80, and reports back. Same poll pattern as slice jobs (§E) and blender jobs (§P). Every document is a PNG, 4x6 at 203 dpi — the bridge prints the PNG on the POS-80 through the Windows driver; it never renders a PDF and never talks to EasyPost directly.
+
+**PAPER SIZE IS 4x6 ONLY (Marlena, Nov 14, 2026 — standing rule).** Test prints, shipping labels, and packaging labels are all 4x6, no other size. The dashboard renders its own PNGs at exactly 4x6 (812x1218 px at 203 dpi) and verifies the EasyPost label PNG is 4x6 (2:3 aspect, at any DPI) before queueing it — a PNG in any other size is refused, never printed. The bridge prints every PNG scaled to fill 4x6 paper, and its POS-80 printer preference paper size is 4x6. It never prints any other size.
+
+### S.1 Poll — GET /wp-json/c3d-shipping/v1/farm/print-jobs?machine_id=…
+
+Dashboard serves envelope `{ jobs }`; the bridge reads the subset marked ✓. Only `pending` jobs are served. A job assigned to a machine is served only to that machine (same rule as §E.1).
+
+| Field | Bridge reads | Values / notes |
+|---|---|---|
+| print_job_id | ✓ | Dashboard job id, `print_…` |
+| document | ✓ | `shipping_label` / `packaging_label` / `test` |
+| source | ✓ | Order source word, e.g. `ebay` / `woocommerce` / `etsy` / `facebook`; `''` for a test job |
+| order_id | ✓ | Dashboard order id; `''` for a test job |
+| shipment_id | ✓ | EasyPost shipment id; `''` for a test job |
+| tracking | ✓ | Tracking number; `''` when none |
+| document_url | ✓ | Dashboard route serving the document PNG bytes (`farm/print-file?print_job_id=…`) |
+| document_sha256 | ✓ | Lowercase hex; a mismatch discards the file, never prints it |
+| document_format | ✓ | `png` — always PNG, 4x6 at 203 dpi |
+| copies | ✓ | Number, 1 |
+| status | — | `pending` / `printing` / `done` / `failed`. Served; the bridge filters on `pending` only. |
+| machine_id | — | Served; the bridge asks with `?machine_id=` and is served only its own jobs |
+| created_at | — | Served; bridge does not read |
+| reason | — | Served; bridge does not read |
+
+`packaging_label` is the 4x6 shipping details sheet (order number, buyer name, items with quantities, ship-by date, tracking) — the same content as the browser "Shipping details sheet", rendered as a PNG for the thermal printer. It never carries the full buyer address (that is on the shipping label).
+
+### S.2 File — GET /wp-json/c3d-shipping/v1/farm/print-file?print_job_id=…
+
+Dashboard serves the document PNG bytes to the authenticated bridge, with the same uploads-directory containment rule and binary-output guard as the slice-file route (§E.1). Served only while the job is `pending` or `printing`. (File-download routes are not listed in CONTRACT.json — same as slice-file and blender-file.)
+
+### S.3 Report — POST /wp-json/c3d-shipping/v1/farm/print-report
+
+Bridge sends; dashboard reads. Response: `{ ok: true }`.
+
+| Field | Values / notes |
+|---|---|
+| print_job_id | |
+| status | `started` / `done` / `failed`. `started` is the claim (first claim wins). |
+| reason | Free text. On `failed`, the printer/driver error text (trimmed). On `done`, a one-line summary. |
+| machine_id | Sent when the bridge has one; omitted in legacy mode. |
+
+On `done` for a `shipping_label` job, the dashboard marks the shipment label-printed (the `c3d_label_printed` flag), so the browser auto-print never opens it again.
+
+### S.4 Dashboard-side rules (no new wire)
+
+- Thermal auto-print is a separate Settings toggle (`c3d_thermal_auto_print`, default OFF), independent of auto-buy (`c3d_auto_buy_label`) and browser auto-print (`c3d_auto_print_label`). It never buys a label.
+- A print job is queued only in the label-buy flow, only when the toggle is ON at buy time, and only for a label bought after the toggle was turned on (the dashboard stores the enable time and checks it). Labels bought before the toggle was turned on never queue a print job — they are reprinted manually.
+- A TEST label (sandbox mode) never queues a print job.
+- A shipment that already has a pending print job never queues a second one.
+- The bridge half of this section is implemented in bridge 2026.1114.2145-thermal-label-print (ThermalPrintPoller): it polls print-jobs every 30 seconds, downloads the PNG (SHA-256 verified), prints it on the POS-80 at 4x6 only, and reports started/done/failed. The contract checker (`tools/check-contract.py`) lists both endpoints in its SEND/SERVE maps.
+
+### S.5 Error code (new, §Q.4)
+
+`thermal_print_failed` (source `printer`): the bridge could not print a queued thermal print job (printer offline, driver error, bad document). Reported via the §Q.4 error-report as well as the print-report `failed` status.

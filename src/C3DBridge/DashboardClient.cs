@@ -722,6 +722,75 @@ public sealed class DashboardClient : IDisposable
         return ok;
     }
 
+    /// <summary>THERMAL LABEL PRINTING (2026.1114.2145,
+    /// CONTRACT.md §S.1): poll GET farm/print-jobs for
+    /// pending thermal print jobs. Same Bearer key as every
+    /// other dashboard request. A bridge with a machine_id
+    /// asks with ?machine_id=&lt;id&gt; and the dashboard
+    /// serves only the pending jobs assigned to that machine;
+    /// a legacy bridge (no machine_id) is served nothing —
+    /// anonymous callers get no jobs, by design. Returns null
+    /// on any failure (caller logs the reason). A 404 means
+    /// the thermal endpoints are not installed yet.</summary>
+    public async Task<(List<PrintJob>? Jobs, string? Problem)> PollPrintJobsAsync(CancellationToken ct)
+    {
+        var url = "/wp-json/c3d-shipping/v1/farm/print-jobs"
+            + (_machineId is null ? "" : "?machine_id=" + Uri.EscapeDataString(_machineId));
+        var (ok, status, body) = await SendAsync(HttpMethod.Get, url, null, ct);
+        if (!ok)
+        {
+            if (status == System.Net.HttpStatusCode.NotFound)
+                return (null, "Dashboard thermal print endpoints are not installed yet.");
+            if (status == System.Net.HttpStatusCode.Unauthorized)
+                return (null, "Bridge API key was rejected by the dashboard.");
+            return (null, $"Print job poll failed ({(int)status}): {Trim(body)}");
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var jobs = new List<PrintJob>();
+            if (doc.RootElement.TryGetProperty("jobs", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    var job = JsonSerializer.Deserialize<PrintJob>(el.GetRawText(), JsonOptions);
+                    if (job is not null) jobs.Add(job);
+                }
+            }
+            return (jobs, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"Dashboard returned a print job list the bridge could not read: {ex.Message}");
+        }
+    }
+
+    /// <summary>THERMAL LABEL PRINTING (2026.1114.2145,
+    /// CONTRACT.md §S.3): report a print outcome to POST
+    /// farm/print-report. Status is "started" (the claim —
+    /// first claim wins, reported the moment the bridge
+    /// takes the job), "done" (the label physically
+    /// printed), or "failed" (reason carried, and the
+    /// caller ALSO reports thermal_print_failed via the
+    /// error-report funnel). Every report carries this
+    /// bridge's machine_id when configured; in legacy mode
+    /// none is sent. NOTE for the contract checker: this
+    /// method contains ONLY the payload Dictionary — no
+    /// other `new {` anywhere in it, or its keys would be
+    /// mistaken for sent keys and fail the check.</summary>
+    public async Task<bool> ReportPrintAsync(string printJobId, string status, string reason, CancellationToken ct)
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["print_job_id"] = printJobId,
+            ["status"] = status,
+            ["reason"] = reason,
+        };
+        if (_machineId is not null) payload["machine_id"] = _machineId;
+        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/print-report", payload, ct);
+        return ok;
+    }
+
     /// <summary>BLENDER MESH TOOL (2026.1109.0163): poll GET
     /// farm/blender-jobs for pending Blender mesh jobs.
     /// Same Bearer key as every other dashboard request.

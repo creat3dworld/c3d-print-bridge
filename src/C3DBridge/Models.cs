@@ -215,6 +215,18 @@ public sealed record BridgeConfig
     /// safety check ever touches them. Label/document output
     /// only, once a dashboard route exists for it.</summary>
     [JsonPropertyName("non3d_printers")] public List<string> Non3DPrinters { get; init; } = new();
+    /// <summary>THERMAL LABEL PRINTING (2026.1114.2145,
+    /// contract §S) — Windows printer name of the FlashLabel
+    /// Y43BT thermal label printer (shown as "POS-80" on
+    /// USB001 on 3d1PC). The dashboard queues print jobs for
+    /// this machine and the bridge prints them on this queue
+    /// at 4x6 only. Default "POS-80": a stock config works
+    /// with no edits, and the name is changeable here (no
+    /// rebuild) if Windows ever renames the queue — e.g.
+    /// after a driver reinstall ("POS-80 (Copy 1)"). The
+    /// bridge prints ONLY on this named queue and refuses
+    /// to print when it is not installed.</summary>
+    [JsonPropertyName("thermal_printer_name")] public string ThermalPrinterName { get; init; } = "POS-80";
     /// <summary>Action1 agent installer (2277). LOCAL PATH ONLY, set
     /// when the operator picks the account-tied installer they
     /// downloaded from their own Action1 console. Never a URL,
@@ -385,6 +397,40 @@ public sealed record SliceJob
     [JsonPropertyName("preset_printer")] public string PresetPrinter { get; init; } = "";
     [JsonPropertyName("preset_process")] public string PresetProcess { get; init; } = "";
     [JsonPropertyName("preset_filament")] public string PresetFilament { get; init; } = "";
+}
+
+/// <summary>One thermal print job from GET farm/print-jobs
+/// (THERMAL LABEL PRINTING, 2026.1114.2145, contract §S.1,
+/// dashboard 0188). The dashboard queues one when a shipping
+/// label is bought with thermal auto-print ON (shipping label
+/// + 4x6 packing sheet), or one test job from the Test Print
+/// button. The bridge downloads the document PNG from
+/// document_url, verifies it against document_sha256, prints
+/// it on the POS-80 at 4x6 only, and reports started/done/
+/// failed. The record carries ONLY the fields the bridge
+/// reads (the ✓ fields in §S.1) — status, machine_id,
+/// created_at and reason are served too but the bridge does
+/// not read them, so they are not in this record (the
+/// contract checker enforces the exact set).</summary>
+public sealed record PrintJob
+{
+    [JsonPropertyName("print_job_id")] public string PrintJobId { get; init; } = "";
+    [JsonPropertyName("document")] public string Document { get; init; } = "";
+    [JsonPropertyName("source")] public string Source { get; init; } = "";
+    [JsonPropertyName("order_id")] public string OrderId { get; init; } = "";
+    [JsonPropertyName("shipment_id")] public string ShipmentId { get; init; } = "";
+    [JsonPropertyName("tracking")] public string Tracking { get; init; } = "";
+    /// <summary>Authenticated dashboard route serving the
+    /// document PNG bytes for this print job (GET
+    /// farm/print-file?print_job_id=…).</summary>
+    [JsonPropertyName("document_url")] public string DocumentUrl { get; init; } = "";
+    [JsonPropertyName("document_sha256")] public string DocumentSha256 { get; init; } = "";
+    /// <summary>Always "png" — the bridge prints PNG only
+    /// and refuses any other format before printing.</summary>
+    [JsonPropertyName("document_format")] public string DocumentFormat { get; init; } = "";
+    /// <summary>Number of copies; the dashboard always sends
+    /// 1.</summary>
+    [JsonPropertyName("copies")] public int Copies { get; init; } = 1;
 }
 
 /// <summary>Dashboard-held per-machine config from GET
