@@ -77,6 +77,40 @@ public static class SliceFilamentResolver
         return (resolved, null);
     }
 
+    /// <summary>Fill in unrecorded slot materials from the
+    /// job preset's family (2026.1203.1790, Alphabet Stamps,
+    /// MakerWorld 2019436). Many MakerWorld profiles record
+    /// NO filament material at all — no filament_type, no
+    /// basematerials, empty filament colours/ids — the file
+    /// relies on the user to assign it. The dashboard
+    /// already chose the material for this job (its preset),
+    /// so an unrecorded slot takes the job preset's material
+    /// family: the dashboard's explicit choice, NOT a guess.
+    /// Recorded materials are kept verbatim; only blank
+    /// slots are filled. Returns (materials, true) with the
+    /// filled list, or (null, false) when a slot is
+    /// unrecorded AND the job preset carries no usable
+    /// family either — that refusal is unchanged: the
+    /// material genuinely cannot be determined from either
+    /// the 3MF or the job.</summary>
+    public static (IReadOnlyList<string>? Materials, bool AllKnown) FillUnrecordedMaterials(
+        IReadOnlyList<string> declaredMaterials, string? jobPresetFamily)
+    {
+        var materials = new List<string>();
+        foreach (var declared in declaredMaterials)
+        {
+            if (!string.IsNullOrWhiteSpace(declared))
+            {
+                materials.Add(declared);
+                continue;
+            }
+            if (string.IsNullOrWhiteSpace(jobPresetFamily))
+                return (null, false);
+            materials.Add(jobPresetFamily);
+        }
+        return (materials, true);
+    }
+
     /// <summary>The job preset's material family, from its
     /// flattened filament_type (a string, or the first entry
     /// of an array). "" when the preset carries no usable

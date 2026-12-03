@@ -21,6 +21,13 @@
          makes an update roll back to the previous app. -->
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.0" />
     <PackageReference Include="Microsoft.Win32.Registry" Version="5.0.0" />
+    <!-- 2026.1203.1790-install-slicers: SystemIdentity queries
+         Win32_BIOS.SerialNumber / Win32_ComputerSystemProduct.UUID
+         via System.Management (WMI, never a wmic shell-out) so the
+         dashboard can dedupe a re-registering bridge on its system
+         serial instead of adding a "-2" record. Windows-only at
+         runtime; the code guards with OperatingSystem.IsWindows(). -->
+    <PackageReference Include="System.Management" Version="8.0.0" />
   </ItemGroup>
 
 </Project>

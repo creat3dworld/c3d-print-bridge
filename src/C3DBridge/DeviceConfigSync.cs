@@ -56,12 +56,26 @@ public sealed class DeviceConfigSync
         _printers = printers;
     }
 
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790): the
+    /// authorization status last logged as a fetch skip
+    /// (see DashboardClient.LogAuthorizationGateSkipOnce).</summary>
+    private string? _lastGatedStatusLogged;
+
     /// <summary>Fetch the device-config pull and merge only
     /// second_address into the local config. Never throws: a
     /// failed fetch, an unreadable config, or an unsavable
     /// config is logged and the local config stays as it is.</summary>
     public async Task SyncSecondAddressesAsync(CancellationToken ct)
     {
+        // AUTHORIZED BRIDGES (2026.1203.1790): the
+        // dashboard serves no device config to a pending or
+        // revoked bridge — skip the fetch instead of
+        // logging a failure every 30 minutes.
+        if (_dashboard.IsAuthorizationGated)
+        {
+            _dashboard.LogAuthorizationGateSkipOnce(ref _lastGatedStatusLogged, "device-config");
+            return;
+        }
         var (rows, problem) = await _dashboard.GetDeviceConfigAsync(ct);
         if (rows is null)
         {

@@ -68,8 +68,22 @@ public sealed class BridgeScriptsSync
     /// how many were in the response. Never throws — a failed
     /// fetch logs the reason and leaves the local scripts in
     /// place.</summary>
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790): the
+    /// authorization status last logged as a fetch skip
+    /// (see DashboardClient.LogAuthorizationGateSkipOnce).</summary>
+    private string? _lastGatedStatusLogged;
+
     public async Task<(int Updated, int Checked)> SyncAsync(CancellationToken ct)
     {
+        // AUTHORIZED BRIDGES (2026.1203.1790): the
+        // dashboard serves no scripts to a pending or
+        // revoked bridge — skip the fetch instead of
+        // logging a failure on every version sighting.
+        if (_dashboard.IsAuthorizationGated)
+        {
+            _dashboard.LogAuthorizationGateSkipOnce(ref _lastGatedStatusLogged, "bridge-scripts");
+            return (0, 0);
+        }
         var (scripts, problem) = await _dashboard.GetBridgeScriptsAsync(ct);
         if (scripts is null)
         {

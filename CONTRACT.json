@@ -1,9 +1,9 @@
 {
-  "bridge_version_audited": "2026.1203.1788-two-filament-slice",
+  "bridge_version_audited": "2026.1203.1790-install-slicers",
   "canonical": "build/CONTRACT.md (dashboard copy rules; bridge copy must match exactly)",
   "contract_version": "1",
-  "dashboard_version_audited": "2026.1203.0325-manual-filament-bed-recheck",
-  "date": "2026-12-02",
+  "dashboard_version_audited": "2026.1203.0326-authorized-bridges",
+  "date": "2026-12-03",
   "endpoints": {
     "GET /wp-json/c3d-lithophane/v1/generation-jobs": {
       "bridge_reads": [
@@ -346,7 +346,8 @@
           "firmware_restart",
           "raw_gcode",
           "set_filament",
-          "bed_clean"
+          "bed_clean",
+          "install_slicers"
         ]
       }
     },
@@ -773,15 +774,19 @@
         "bridge_name",
         "version",
         "timestamp",
-        "slice_machine"
+        "slice_machine",
+        "system_serial",
+        "ip_address"
       ],
       "dashboard_reads": [
         "bridge_name",
         "bridge",
         "version",
-        "slice_machine"
+        "slice_machine",
+        "system_serial",
+        "ip_address"
       ],
-      "notes": "bridge is a legacy alias for bridge_name. timestamp is sent but not read. new_key is returned only when the caller authenticated with the previous key. The heartbeat/status response carries machine_config_version (0164): the bridge re-fetches machine-config when it is higher than the version it last applied. The response also carries scripts_version (0211, contract \u00a7T.3): the bridge syncs its helper scripts when it passes the version last applied.",
+      "notes": "bridge is a legacy alias for bridge_name. timestamp is sent but not read. new_key is returned only when the caller authenticated with the previous key. The heartbeat/status response carries machine_config_version (0164): the bridge re-fetches machine-config when it is higher than the version it last applied. The response also carries scripts_version (0211, contract \u00a7T.3): the bridge syncs its helper scripts when it passes the version last applied. authorization_status / authorization_message (2026.1203.1790, dashboard 0326): the bridge's approval state ('approved' / 'pending' / 'revoked') + the dashboard's plain-language message when not approved \u2014 the bridge reads them on every heartbeat/status body, logs a change once, keeps polling normally while pending (no work, no error spam), and never treats a revoked 401 as a rejected key (polling resumes the moment it is re-approved). system_serial / ip_address (2026.1203.1790): this PC's system serial + primary local IPv4, sent on every heartbeat/status so the dashboard can dedupe a re-register on the serial and update the IP when it changes (DHCP). Dashboard 0326 reads them (dedupes a re-register on the serial; updates the stored IP).",
       "response_serves": [
         "ok",
         "bridge",
@@ -789,10 +794,14 @@
         "printers_kept",
         "new_key",
         "machine_config_version",
-        "scripts_version"
+        "scripts_version",
+        "authorization_status",
+        "authorization_message"
       ],
       "sent_but_ignored": [
-        "timestamp"
+        "timestamp",
+        "system_serial",
+        "ip_address"
       ]
     },
     "POST /wp-json/c3d-shipping/v1/bridge/job-report": {
@@ -864,17 +873,27 @@
       "bridge_sends": [
         "code",
         "machine_id",
-        "machine_name"
+        "machine_name",
+        "pin",
+        "system_serial",
+        "ip_address"
       ],
       "dashboard_reads": [
         "code",
         "machine_id",
-        "machine_name"
+        "machine_name",
+        "pin",
+        "system_serial",
+        "ip_address"
       ],
-      "notes": "No Bearer key; the code is the credential (single-use, 30-minute expiry). The bridge also reads machine_name from the reply but the dashboard does not return it; the bridge keeps its own.",
+      "notes": "No Bearer key; the code is the credential (single-use, 30-minute expiry). The bridge also reads machine_name from the reply but the dashboard does not return it; the bridge keeps its own. pin (2026.1203.1790, dashboard 0326): the bind PIN, sent as null when none was given; required when the dashboard has a bind PIN set \u2014 a missing/wrong PIN fails with a generic 401 and does not burn the code, so the bridge prompts (masked) and retries once. system_serial / ip_address (2026.1203.1790): this PC's system serial (WMI BIOS serial, else the computer-system-product UUID; '' when unavailable) and its primary local IPv4 \u2014 sent so the dashboard can dedupe a re-register on the serial instead of adding a '-2' record, and update the IP when it changes (DHCP). Dashboard 0326 reads them (dedupes a re-register on the serial; updates the stored IP).",
       "response_serves": [
         "bridge_key",
         "machine_id"
+      ],
+      "sent_but_ignored": [
+        "system_serial",
+        "ip_address"
       ]
     },
     "POST /wp-json/c3d-shipping/v1/bridge/self-test": {
@@ -958,7 +977,9 @@
         "capabilities",
         "queue_length",
         "printers",
-        "slice_machine"
+        "slice_machine",
+        "system_serial",
+        "ip_address"
       ],
       "dashboard_reads": [
         "bridge_name",
@@ -966,7 +987,9 @@
         "version",
         "slice_machine",
         "printers",
-        "capabilities"
+        "capabilities",
+        "system_serial",
+        "ip_address"
       ],
       "job_history_fields": [
         "filename",
@@ -985,7 +1008,7 @@
         "width",
         "height"
       ],
-      "notes": "light_verified, light_verified_unix, timestamp, queue_length are sent but not read. ams.dry_status and ams.observed_unix are READ since 2026.1122.0258 (stored per printer as ams_dry_status / ams_dry_observed_unix; the Farm card renders the live report). The decoded dry_* fields (dry_state, dry_sub_status, dry_temp, dry_humidity, dry_remaining_minutes, dry_refusals) and the top-level capabilities list are READ since 2026.1122.0258 against bridge 1760 (stored per printer / per bridge; the card renders from the decoded fields when present, capabilities first for feature detection, version fallback otherwise). Bambu speed_preset / speed_percent are READ since 2026.1122.0258 (stored per printer; shown beside the speed factor as the set_speed readback). The decoded dry fields (dry_state, dry_sub_status, dry_temp, dry_humidity, dry_remaining_minutes, dry_refusals), the Bambu speed readback (speed_preset, speed_percent) and the top-level capabilities list are READ since 2026.1122.0258 / bridge 2026.1122.1760-heater-real-state (stored per printer / per bridge; the heater card renders Idle/Drying + temp + humidity + time remaining from them, and capability detection reads capabilities instead of parsing the version string). feed_type, feed_url and the temperature aliases are read but the bridge does not send them on status. slicer_config (0164/2139) rides inside the slice_machine block: one entry per known slicer with its configured path, whether the exe exists, its file version, and status ok / not_configured / missing. The dashboard stores it per machine and flags missing/not_configured prominently. The heartbeat/status response carries machine_config_version (0164): the bridge re-fetches machine-config when it is higher than the version it last applied. local_printers (0195) rides inside the slice_machine block: one entry per installed printer with its queue name, whether it is the Windows default, whether it offers a 4x6 size, and its paper sizes; the dashboard stores it per machine and shows it in the thermal card. The effective label-printer name rides there too as thermal_printer_name. The response also carries scripts_version (0211, contract \u00a7T.3): the bridge syncs its helper scripts when it passes the version last applied. 2026.1202.1785-fleet-hub-parity: nozzle_target_temp / bed_target_temp / chamber_target_temp / upgrade_new_version_state / upgrade_new_version / upgrade_force / cache_files (+ file_name / md5 / size_bytes) / bed_clean_state / bed_clean_confirmed_unix / ams.slots[].tag_uid are READ since 2026.1202.0322-fleet-hub-parity (stored per printer; target temps shown beside current temps, upgrade shown raw, cache shown as the printer cache table, bed-clean state shown with its Confirm button, tag_uid stored per slot and feeding the set-filament RFID refusal). 2026.1203.1787-bed-clear-recheck: bed_clean_confirmed_by is READ since 2026.1203.0324-bed-clear-recheck (stored per printer; exactly 'bed_clean_control' / 'print_started' / 'auto_release_30min' \u2014 the signal that confirmed the bed \u2014 and names the provenance of the bed-clear pass the dashboard writes from a confirmed push). fault_summary / hms_codes / hms_full_codes / print_error / hms_descriptions / print_error_description are sent but not read on this endpoint (the G4 fault display reads the job-report fields and the dashboard's own table, not the status push's copies).",
+      "notes": "light_verified, light_verified_unix, timestamp, queue_length are sent but not read. ams.dry_status and ams.observed_unix are READ since 2026.1122.0258 (stored per printer as ams_dry_status / ams_dry_observed_unix; the Farm card renders the live report). The decoded dry_* fields (dry_state, dry_sub_status, dry_temp, dry_humidity, dry_remaining_minutes, dry_refusals) and the top-level capabilities list are READ since 2026.1122.0258 against bridge 1760 (stored per printer / per bridge; the card renders from the decoded fields when present, capabilities first for feature detection, version fallback otherwise). Bambu speed_preset / speed_percent are READ since 2026.1122.0258 (stored per printer; shown beside the speed factor as the set_speed readback). The decoded dry fields (dry_state, dry_sub_status, dry_temp, dry_humidity, dry_remaining_minutes, dry_refusals), the Bambu speed readback (speed_preset, speed_percent) and the top-level capabilities list are READ since 2026.1122.0258 / bridge 2026.1122.1760-heater-real-state (stored per printer / per bridge; the heater card renders Idle/Drying + temp + humidity + time remaining from them, and capability detection reads capabilities instead of parsing the version string). feed_type, feed_url and the temperature aliases are read but the bridge does not send them on status. slicer_config (0164/2139) rides inside the slice_machine block: one entry per known slicer with its configured path, whether the exe exists, its file version, and status ok / not_configured / missing. The dashboard stores it per machine and flags missing/not_configured prominently. The heartbeat/status response carries machine_config_version (0164): the bridge re-fetches machine-config when it is higher than the version it last applied. local_printers (0195) rides inside the slice_machine block: one entry per installed printer with its queue name, whether it is the Windows default, whether it offers a 4x6 size, and its paper sizes; the dashboard stores it per machine and shows it in the thermal card. The effective label-printer name rides there too as thermal_printer_name. The response also carries scripts_version (0211, contract \u00a7T.3): the bridge syncs its helper scripts when it passes the version last applied. 2026.1202.1785-fleet-hub-parity: nozzle_target_temp / bed_target_temp / chamber_target_temp / upgrade_new_version_state / upgrade_new_version / upgrade_force / cache_files (+ file_name / md5 / size_bytes) / bed_clean_state / bed_clean_confirmed_unix / ams.slots[].tag_uid are READ since 2026.1202.0322-fleet-hub-parity (stored per printer; target temps shown beside current temps, upgrade shown raw, cache shown as the printer cache table, bed-clean state shown with its Confirm button, tag_uid stored per slot and feeding the set-filament RFID refusal). 2026.1203.1787-bed-clear-recheck: bed_clean_confirmed_by is READ since 2026.1203.0324-bed-clear-recheck (stored per printer; exactly 'bed_clean_control' / 'print_started' / 'auto_release_30min' \u2014 the signal that confirmed the bed \u2014 and names the provenance of the bed-clear pass the dashboard writes from a confirmed push). fault_summary / hms_codes / hms_full_codes / print_error / hms_descriptions / print_error_description are sent but not read on this endpoint (the G4 fault display reads the job-report fields and the dashboard's own table, not the status push's copies). authorization_status / authorization_message and system_serial / ip_address ride the status push exactly as on the heartbeat (2026.1203.1790, dashboard 0326 serves the authorization fields; the identity fields are sent-but-ignored until the next dashboard build).",
       "printer_fields_read": [
         "access_code_status",
         "ams",
@@ -1104,7 +1127,9 @@
         "printers_received",
         "new_key",
         "machine_config_version",
-        "scripts_version"
+        "scripts_version",
+        "authorization_status",
+        "authorization_message"
       ],
       "sent_but_ignored": [
         "queue_length",
@@ -1115,7 +1140,9 @@
         "hms_descriptions",
         "hms_full_codes",
         "print_error",
-        "print_error_description"
+        "print_error_description",
+        "system_serial",
+        "ip_address"
       ],
       "slice_machine_fields": [
         "machine_id",
@@ -1341,7 +1368,10 @@
           "unload_filament",
           "ams_dry_start",
           "ams_dry_stop",
-          "raw_gcode"
+          "raw_gcode",
+          "install_slicers",
+          "set_filament",
+          "bed_clean"
         ]
       }
     },

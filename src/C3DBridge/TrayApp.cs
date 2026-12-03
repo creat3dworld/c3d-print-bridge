@@ -2,7 +2,9 @@
 //
 // When the bridge runs with no arguments on Windows (the normal
 // Scheduled-Task-at-logon case), it lives here: a tray icon by
-// the clock with Configure / Self-test / Get updates / Exit.
+// the clock with Configure / Self-test / Install Slicers / Get
+// updates / Exit, plus a status line showing the dashboard
+// approval state (Approved / Pending / Revoked).
 // The relay loop (Worker) runs in the background exactly as it
 // did as a console app; the tray adds no decisions, no slicing,
 // no listening port, and no inbound connections. The console
@@ -36,6 +38,20 @@ public sealed class TrayApplicationContext : ApplicationContext
     private ToolStripMenuItem? _autoUpdateItem;
     private ToolStripMenuItem? _action1Item;
     private ToolStripMenuItem? _driveItem;
+    // AUTHORIZED BRIDGES (2026.1203.1790): the relay loop's
+    // DashboardClient, kept only so the tray can show the
+    // bridge's approval status (Pending / Approved /
+    // Revoked) in the menu and the tooltip. Non-owning:
+    // the worker task owns and disposes it; this is nulled
+    // when the worker task ends. A plain reference read
+    // from the UI thread; worst case is a stale status
+    // until the next menu open.
+    private DashboardClient? _dashboard;
+    // AUTHORIZED BRIDGES (2026.1203.1790): the disabled
+    // status line at the top of the tray menu ("Bridge:
+    // Approved" / "Bridge: Pending approval" / "Bridge:
+    // Revoked"), refreshed every time the menu opens.
+    private ToolStripMenuItem? _statusItem;
     // UI thread context, captured in the constructor (which runs
     // on the UI thread). The auto-update timer runs on a
     // thread-pool thread, so the Action1 auto-check is posted
@@ -58,10 +74,23 @@ public sealed class TrayApplicationContext : ApplicationContext
             Visible = true,
         };
         var menu = new ContextMenuStrip();
+        // AUTHORIZED BRIDGES (2026.1203.1790): the approval
+        // status line, first in the menu so it is seen at a
+        // glance. Disabled: it is display-only, never a
+        // toggle — approval happens on the dashboard.
+        _statusItem = new ToolStripMenuItem("Bridge: status unknown") { Enabled = false };
+        menu.Items.Add(_statusItem);
         var configureItem = new ToolStripMenuItem("Configure…");
         configureItem.Click += (_, _) => ShowConfigure();
         var selfTestItem = new ToolStripMenuItem("Self-test");
         selfTestItem.Click += (_, _) => RunSelfTest();
+        // INSTALL SLICERS (2026.1203.1790): runs the same
+        // installer as `C3DBridge.exe --install-slicers` in
+        // its own visible console process, so the
+        // per-slicer output is readable and the tray keeps
+        // running.
+        var installSlicersItem = new ToolStripMenuItem("Install Slicers");
+        installSlicersItem.Click += (_, _) => RunInstallSlicers();
         var updatesItem = new ToolStripMenuItem("Get updates…");
         updatesItem.Click += async (_, _) => await GetUpdatesAsync();
         // Auto-update option (2273): a tray toggle mirroring the
@@ -75,6 +104,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         exitItem.Click += (_, _) => ExitApp();
         menu.Items.Add(configureItem);
         menu.Items.Add(selfTestItem);
+        menu.Items.Add(installSlicersItem);
         menu.Items.Add(updatesItem);
         menu.Items.Add(_autoUpdateItem);
         // Action1 client (2277): a checkable tray menu item. The
@@ -154,6 +184,10 @@ public sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add(aboutItem);
         menu.Items.Add(exitItem);
         _icon.ContextMenuStrip = menu;
+        // AUTHORIZED BRIDGES (2026.1203.1790): refresh the
+        // status line + tooltip every time the menu opens,
+        // so the tray never shows a stale approval state.
+        menu.Opening += (_, _) => RefreshStatusMenu();
         // 2281: either mouse button opens the menu. Right-click
         // already opened it (ContextMenuStrip default); a single
         // left click now opens it too, at the cursor, for
@@ -1753,9 +1787,15 @@ public sealed class TrayApplicationContext : ApplicationContext
             }
             var apiKey = Config.ReadKey();
             using var dashboard = new DashboardClient(cfg.DashboardBaseUrl, cfg.BridgeName, apiKey, cfg);
+            // AUTHORIZED BRIDGES (2026.1203.1790): keep the
+            // client for the tray status line (non-owning —
+            // this task still disposes it). Nulled in the
+            // finally below when the worker task ends.
+            _dashboard = dashboard;
             var registry = new PrinterRegistry(cfg.Printers);
             try { await new Worker(cfg, registry, dashboard).RunAsync(ct); }
             catch (OperationCanceledException) { /* restart or exit */ }
+            finally { if (ReferenceEquals(_dashboard, dashboard)) _dashboard = null; }
         }, ct);
     }
 
@@ -1813,6 +1853,66 @@ public sealed class TrayApplicationContext : ApplicationContext
             MessageBox.Show($"Self-test could not start: {ex.Message}", "C3D Print Bridge",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
+    }
+
+    private void RunInstallSlicers()
+    {
+        // INSTALL SLICERS (2026.1203.1790): runs as its own
+        // visible console process so its per-slicer output
+        // is readable and this app keeps running.
+        try
+        {
+            var exe = Environment.ProcessPath ?? Path.Combine(Config.AppDir, "C3DBridge.exe");
+            Process.Start(new ProcessStartInfo(exe, "--install-slicers") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Install Slicers could not start: {ex.Message}", "C3D Print Bridge",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790):
+    /// refresh the tray menu's status line and the icon
+    /// tooltip from the relay loop's last-known approval
+    /// status. Short tooltip words on purpose:
+    /// NotifyIcon.Text caps at 63 characters, and the
+    /// version string alone is already 50. A null client
+    /// (relay not running) reads "unknown", never a
+    /// guessed status.</summary>
+    private void RefreshStatusMenu()
+    {
+        var status = _dashboard?.AuthorizationStatus ?? "";
+        var word = status.ToLowerInvariant() switch
+        {
+            "pending" => "Pending approval",
+            "revoked" => "Revoked",
+            "approved" => "Approved",
+            _ => "Unknown",
+        };
+        if (_statusItem is not null)
+        {
+            _statusItem.Text = _dashboard is null
+                ? "Bridge: status unknown (relay not running)"
+                : word switch
+                {
+                    "Pending approval" => "Bridge: Pending approval — approve it on the dashboard under Authorized Bridges",
+                    "Revoked" => "Bridge: Revoked — approve it again on the dashboard under Authorized Bridges",
+                    "Approved" => "Bridge: Approved",
+                    _ => "Bridge: status unknown (no dashboard reply yet)",
+                };
+        }
+        // Short tooltip word on purpose: the full "Pending
+        // approval" does not fit in 63 characters beside
+        // the version string.
+        var shortWord = word switch
+        {
+            "Pending approval" => "Pending",
+            "Revoked" => "Revoked",
+            "Approved" => "Approved",
+            _ => "Unknown",
+        };
+        try { _icon.Text = $"C3D Print Bridge {Program.Version} — {shortWord}"; } catch { /* over 63 chars: keep the old tooltip */ }
     }
 
     // Auto-update (2273). The option lives in bridge-config.json

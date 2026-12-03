@@ -580,19 +580,30 @@ public sealed class SlicePoller
         if (sliceInspection is not null && quantity == 1)
         {
             var extruders = job.Plate <= 0 ? sliceInspection.AllPlateExtruders : sliceInspection.ExtrudersOnPlate;
-            var materials = new List<string>();
-            var materialsKnown = true;
+            var recorded = new List<string>();
             foreach (var ex in extruders)
             {
                 var idx = ex - 1;
-                if (idx < 0 || idx >= sliceInspection.FilamentTypes.Count || string.IsNullOrWhiteSpace(sliceInspection.FilamentTypes[idx]))
-                {
-                    materialsKnown = false;
-                    break;
-                }
-                materials.Add(sliceInspection.FilamentTypes[idx]);
+                recorded.Add(idx >= 0 && idx < sliceInspection.FilamentTypes.Count
+                    ? sliceInspection.FilamentTypes[idx]
+                    : "");
             }
-            if (!materialsKnown)
+            // NO RECORDED MATERIAL — Alphabet Stamps
+            // (2026.1203.1790): a 3MF may declare extruders on the
+            // plate and record no material for them — many
+            // MakerWorld profiles omit it entirely, and the
+            // file relies on the user to assign it. Do NOT
+            // refuse yet: the job's own preset IS the
+            // dashboard's explicit material choice for this
+            // job, so an unrecorded slot takes the job
+            // preset's family (FillUnrecordedMaterials).
+            // Only when the job preset carries no usable
+            // material either is the job refused — the
+            // material then genuinely cannot be determined
+            // from either the 3MF or the job.
+            var jobFamily = SliceFilamentResolver.JobPresetFamily(filamentJson, _config.SlicerPresetsDir);
+            var (materials, materialsKnown) = SliceFilamentResolver.FillUnrecordedMaterials(recorded, jobFamily);
+            if (!materialsKnown || materials is null)
             {
                 Program.Log($"[slice] Job {job.SliceJobId}: 3MF declares {extruders.Count} filaments on plate {job.Plate} but a filament material is not recorded; refusing rather than guessing a preset.");
                 await ReportSliceFailedAsync(job, $"Library file declares {extruders.Count} filaments on this plate but a filament material is not recorded, so the bridge cannot choose a preset for it.", ct);

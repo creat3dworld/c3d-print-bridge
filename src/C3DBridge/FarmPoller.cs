@@ -195,6 +195,19 @@ public sealed class FarmPoller
     /// is no stale clock to resume from).</summary>
     private readonly Dictionary<string, (DateTime LastRecheckUtc, DateTime FinishedUtc, DateTime PostFinishDoneForUtc)> _bedRecheck = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>INSTALL SLICERS (2026.1203.1790-install-
+    /// slicers, contract §F.1): the in-flight install
+    /// task, if one is running. One install at a time:
+    /// a second `install_slicers` intent while one runs
+    /// is logged and left for the running install to
+    /// report — two NSIS installers racing over the same
+    /// slicers would corrupt both. The task is stored
+    /// only so the next poll can tell "already running";
+    /// it catches everything itself, so an install
+    /// failure can never fault the poller.</summary>
+    private Task? _installSlicersTask;
+    private readonly object _installSlicersGate = new();
+
     public FarmPoller(DashboardClient dashboard, PrinterRegistry printers, BridgeConfig config, ErrorReporter errors)
     {
         _dashboard = dashboard;
@@ -2065,6 +2078,21 @@ public sealed class FarmPoller
         }
         foreach (var control in controls)
         {
+            var command = control.Command.Trim().ToLowerInvariant();
+            if (command == "install_slicers")
+            {
+                // INSTALL SLICERS (2026.1203.1790-install-
+                // slicers, contract §F.1): machine-level,
+                // no printer — handled BEFORE adapter
+                // resolution (there is no printer to resolve
+                // for a slicer install, and an intent naming
+                // no printer must still run). Runs on a
+                // background task so a large download never
+                // stalls the poll loop; the task reports the
+                // per-slicer outcome when it finishes.
+                HandleInstallSlicersControl(control);
+                continue;
+            }
             // 2026.1122.1760-heater-real-state: resolve by
             // NAME first (the farm list), IP only as a
             // fallback — and the legacy `lights` branch
@@ -2078,7 +2106,6 @@ public sealed class FarmPoller
                 await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, "No matching printer configured on this bridge.", ct);
                 continue;
             }
-            var command = control.Command.Trim().ToLowerInvariant();
             if (command == "lights")
             {
                 // LEGACY LIGHTS FARM-LIST CHECK
@@ -2711,6 +2738,91 @@ public sealed class FarmPoller
             var detail = $"Unknown control command '{control.Command}' — never executed.";
             Program.Log($"[farm] Control '{control.Command}' for {adapter.Name} not executed: {detail}");
             await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, detail, ct);
+        }
+    }
+
+    /// <summary>INSTALL SLICERS (2026.1203.1790-install-
+    /// slicers, contract §F.1): start the install for one
+    /// `install_slicers` control intent, or log that one
+    /// is already running. Fire-and-forget by design: the
+    /// download + install of three slicers can take
+    /// minutes, and the poll loop must keep starting jobs
+    /// while it runs. The background task reports the
+    /// per-slicer outcome through the control-report path
+    /// when it finishes, which is what clears the intent
+    /// on the dashboard — nothing is reported until the
+    /// install is done, so the dashboard never shows
+    /// "installed" for a slicer still downloading.</summary>
+    private void HandleInstallSlicersControl(FarmControl control)
+    {
+        lock (_installSlicersGate)
+        {
+            if (_installSlicersTask is { IsCompleted: false })
+            {
+                Program.Log("[farm] Install Slicers is already running; the new intent waits for the running install to report.");
+                return;
+            }
+            _installSlicersTask = RunInstallSlicersAndReportAsync(control);
+        }
+    }
+
+    /// <summary>INSTALL SLICERS (2026.1203.1790): run the
+    /// install, then report one line per slicer through
+    /// the control-report path. Runs on
+    /// CancellationToken.None, not the poll token: the
+    /// install is a machine operation, and a worker
+    /// restart mid-download must not kill it halfway
+    /// through an NSIS install (the installer itself is
+    /// a child process either way; the bridge just stops
+    /// reporting if it exits first). Catches everything:
+    /// an install failure is a failed control-report,
+    /// never a poller fault. The report needs a
+    /// printer_ip (the dashboard 400s without one), so
+    /// the intent's IP is used first, else the first
+    /// configured printer's live-or-configured IP — the
+    /// install is recorded against the machine's first
+    /// printer. With no printer at all on this bridge,
+    /// the outcome goes to the error report only.</summary>
+    private async Task RunInstallSlicersAndReportAsync(FarmControl control)
+    {
+        try
+        {
+            Program.Log("[farm] Install Slicers started (dashboard control).");
+            var results = await SlicerInstaller.InstallSlicersAsync(_errors, CancellationToken.None);
+            var allOk = results.All(r => r.Outcome != "failed");
+            var detail = string.Join(Environment.NewLine,
+                results.Select(r => $"{r.Slicer}: {r.Outcome.Replace('_', ' ')} — {r.Detail}"));
+            Program.Log(allOk
+                ? $"[farm] Install Slicers finished: {string.Join("; ", results.Select(r => $"{r.Slicer} {r.Outcome}"))}."
+                : $"[farm] Install Slicers finished with failures: {string.Join("; ", results.Select(r => $"{r.Slicer} {r.Outcome}"))}.");
+            var reportIp = (control.PrinterIp ?? "").Trim();
+            if (reportIp.Length == 0)
+            {
+                var first = _printers.All.FirstOrDefault();
+                reportIp = (first?.LiveIp ?? first?.Ip ?? "").Trim();
+            }
+            if (reportIp.Length == 0)
+            {
+                Program.Log("[farm] Install Slicers: no printer IP to report against (this bridge has no printers configured) — the per-slicer outcome is in the log and the error report only.");
+                await _errors.ReportAsync("install_failed", "error", "install",
+                    "Install Slicers finished but could not be reported: no printer IP to report against.",
+                    detail, "", "", CancellationToken.None);
+                return;
+            }
+            var reported = await _dashboard.ReportControlAsync(
+                reportIp, "install_slicers", allOk, detail, CancellationToken.None);
+            if (!reported)
+                Program.Log("[farm] Install Slicers: the control-report did not reach the dashboard; the intent stays pending and the install will be re-reported on the next install run. The per-slicer outcome is in the log.");
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[farm] Install Slicers failed unexpectedly ({ex.Message}); reported as an error, never as a poller fault.");
+            try
+            {
+                await _errors.ReportAsync("install_failed", "error", "install",
+                    "Install Slicers failed unexpectedly.", ex.Message, "", "", CancellationToken.None);
+            }
+            catch { /* error reporting must never crash the poller */ }
         }
     }
 

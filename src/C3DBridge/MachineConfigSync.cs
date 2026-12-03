@@ -88,8 +88,24 @@ public sealed class MachineConfigSync
         _dashboard = dashboard;
     }
 
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790): the
+    /// authorization status last logged as a fetch skip
+    /// (see LogAuthorizationGateSkipOnce) — one line per
+    /// status value, never one per 2-minute recheck.</summary>
+    private string? _lastGatedStatusLogged;
+
     public async Task<BridgeConfig?> FetchAndApplyAsync(CancellationToken ct)
     {
+        // AUTHORIZED BRIDGES (2026.1203.1790): the
+        // dashboard serves no machine config to a pending
+        // or revoked bridge — skip the fetch instead of
+        // logging a failure every 2 minutes (the ownership
+        // recheck cadence).
+        if (_dashboard.IsAuthorizationGated)
+        {
+            _dashboard.LogAuthorizationGateSkipOnce(ref _lastGatedStatusLogged, "machine-config");
+            return null;
+        }
         var (remote, problem) = await _dashboard.GetMachineConfigAsync(ct);
         if (remote is null)
         {

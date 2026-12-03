@@ -84,6 +84,147 @@ public sealed class DashboardClient : IDisposable
     /// not wired up; the block then reports 0.</summary>
     public Func<int>? ScriptsVersionProvider { get; set; }
 
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790-install-
+    /// slicers, dashboard 0326): this bridge's approval
+    /// status as the dashboard last reported it —
+    /// "approved" / "pending" / "revoked". Defaults to
+    /// "approved": an older dashboard serves no status
+    /// at all, and on it the bridge is effectively
+    /// approved (there is no authorization list to be
+    /// pending on). Updated from every heartbeat/status
+    /// success body (ReadAuthorizationStatus) and from
+    /// every authorization-gate error body (SendAsync).
+    /// The tray reads it for its status line; the sync
+    /// classes read IsAuthorizationGated before fetching
+    /// anything the dashboard only serves to approved
+    /// bridges.</summary>
+    public string AuthorizationStatus { get; private set; } = "approved";
+
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790):
+    /// the dashboard's plain-language message for the
+    /// current authorization status (its own wording,
+    /// e.g. "This bridge is waiting for approval..."),
+    /// or null when approved / never served. Never a key,
+    /// never a code value — safe to log and to show.</summary>
+    public string? AuthorizationMessage { get; private set; }
+
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790): true
+    /// while the dashboard has this bridge pending or
+    /// revoked. Polls normalize to "no work, no problem"
+    /// while gated; the gated fetches name the gate
+    /// instead of a generic failure; the sync classes
+    /// skip their fetch entirely while gated.</summary>
+    public bool IsAuthorizationGated =>
+        string.Equals(AuthorizationStatus, "pending", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(AuthorizationStatus, "revoked", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790): read
+    /// the authorization gate out of an error body — the
+    /// WP_Error shape {"code": "...", "message": "..."}.
+    /// Returns "pending" for a 403
+    /// c3d_bridge_pending_approval, "revoked" for a 401
+    /// c3d_bridge_revoked, else null. A plain 401 (bad
+    /// key, no revoked code) is NOT a gate — the key is
+    /// genuinely rejected and KeyRejected still applies.</summary>
+    internal static string? ParseAuthorizationGate(HttpStatusCode status, string body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("code", out var codeEl)
+                || codeEl.ValueKind != JsonValueKind.String)
+                return null;
+            var code = codeEl.GetString() ?? "";
+            if (status == HttpStatusCode.Forbidden
+                && string.Equals(code, "c3d_bridge_pending_approval", StringComparison.Ordinal))
+                return "pending";
+            if (status == HttpStatusCode.Unauthorized
+                && string.Equals(code, "c3d_bridge_revoked", StringComparison.Ordinal))
+                return "revoked";
+            return null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790): the
+    /// plain-language problem for a gated fetch — the
+    /// dashboard's own message when one was served, else
+    /// the bridge's wording. Names the status, never a
+    /// generic "fetch failed".</summary>
+    internal string AuthorizationGateProblem(string gate) =>
+        !string.IsNullOrWhiteSpace(AuthorizationMessage) ? AuthorizationMessage!.Trim()
+        : gate == "revoked"
+            ? "This bridge has been revoked on the dashboard. Approve it again under Authorized Bridges before it can work."
+            : "This bridge is waiting for approval on the dashboard. Approve it under Authorized Bridges (Overview > Install bridge client) before it can work.";
+
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790): record
+    /// a new authorization status (from a gate error or a
+    /// success body). A change is logged once, with the
+    /// dashboard's message when one was served — so a
+    /// pending bridge says so in the log instead of
+    /// failing polls silently, and an approval is visible
+    /// the moment it lands. A repeated same-status report
+    /// costs no log line.</summary>
+    private void SetAuthorizationStatus(string status, string? message)
+    {
+        var norm = (status ?? "").Trim().ToLowerInvariant();
+        if (norm is not ("approved" or "pending" or "revoked")) return;
+        if (!string.IsNullOrWhiteSpace(message)) AuthorizationMessage = message.Trim();
+        if (string.Equals(norm, AuthorizationStatus, StringComparison.OrdinalIgnoreCase)) return;
+        AuthorizationStatus = norm;
+        Program.Log(norm == "approved"
+            ? "Bridge authorization: approved on the dashboard — polling resumes normally."
+            : $"Bridge authorization: {norm} on the dashboard. " +
+              (AuthorizationMessage ?? (norm == "revoked"
+                  ? "Approve it again under Authorized Bridges before it can work."
+                  : "Approve it under Authorized Bridges (Overview > Install bridge client) before it can work.")));
+    }
+
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790): log a
+    /// gated-fetch skip once per authorization status
+    /// value. The sync classes call this instead of
+    /// fetching while gated (the dashboard serves nothing
+    /// to a pending/revoked bridge), so a 2-minute
+    /// recheck cadence costs no repeated log line. The
+    /// caller keeps its own last-logged field; a status
+    /// change logs again, so an approval is visible the
+    /// moment it lands.</summary>
+    internal void LogAuthorizationGateSkipOnce(ref string? lastLogged, string area)
+    {
+        var status = AuthorizationStatus;
+        if (string.Equals(status, lastLogged, StringComparison.OrdinalIgnoreCase)) return;
+        lastLogged = status;
+        Program.Log($"[{area}] Not fetched: this bridge is {status} on the dashboard — approve it under Authorized Bridges (Overview > Install bridge client) before it can work.");
+    }
+
+    /// <summary>AUTHORIZED BRIDGES (2026.1203.1790): read
+    /// authorization_status (+ authorization_message) out
+    /// of a heartbeat/status success body — same pattern
+    /// as ReadMachineConfigVersion (a missing or
+    /// unreadable value is not a status — ignore it
+    /// silently, so older dashboards keep the "approved"
+    /// default). Only ever called with a successful
+    /// response body.</summary>
+    private void ReadAuthorizationStatus(string body)
+    {
+        if (string.IsNullOrEmpty(body)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("authorization_status", out var el)
+                || el.ValueKind != JsonValueKind.String)
+                return;
+            var status = el.GetString() ?? "";
+            string? message = null;
+            if (doc.RootElement.TryGetProperty("authorization_message", out var m)
+                && m.ValueKind == JsonValueKind.String)
+                message = m.GetString();
+            SetAuthorizationStatus(status, message);
+        }
+        catch { return; }
+    }
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -269,7 +410,33 @@ public sealed class DashboardClient : IDisposable
         {
             using var res = await client.SendAsync(Request(method, path, body), ct);
             var text = await res.Content.ReadAsStringAsync(ct);
-            if (res.StatusCode == HttpStatusCode.Unauthorized) _keyRejected = true;
+            // AUTHORIZED BRIDGES (2026.1203.1790): a
+            // pending (403) or revoked (401) gate is NOT a
+            // rejected key. A revoked bridge keeps polling
+            // (the polls normalize to empty) so it resumes
+            // the moment Marlena re-approves it — setting
+            // _keyRejected here would stop job polling
+            // outright and the bridge would never notice the
+            // re-approval. A plain 401 (no revoked code)
+            // still sets _keyRejected, as before.
+            var gate = ParseAuthorizationGate(res.StatusCode, text);
+            if (gate is not null)
+            {
+                string? gateMessage = null;
+                try
+                {
+                    using var gateDoc = JsonDocument.Parse(text);
+                    if (gateDoc.RootElement.TryGetProperty("message", out var gm)
+                        && gm.ValueKind == JsonValueKind.String)
+                        gateMessage = gm.GetString();
+                }
+                catch { /* no message in the body — the default wording stands */ }
+                SetAuthorizationStatus(gate, gateMessage);
+            }
+            else if (res.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                _keyRejected = true;
+            }
             LogDebugOutbound(method, path, body, (int)res.StatusCode, text.Length);
             return (res.IsSuccessStatusCode, res.StatusCode, text);
         }
@@ -315,6 +482,17 @@ public sealed class DashboardClient : IDisposable
             ["bridge_name"] = _bridgeName,
             ["version"] = Program.Version,
             ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            // SYSTEM IDENTITY (2026.1203.1790, contract
+            // §D.5): this PC's system serial + primary local
+            // IPv4, on every heartbeat, so the dashboard can
+            // dedupe a re-register on the serial instead of
+            // adding a "-2" record, and update the IP when it
+            // changes (DHCP). The IP is re-evaluated on every
+            // heartbeat (never cached); the serial is stable
+            // per bridge run. Empty serial = the dashboard
+            // falls back to hostname matching.
+            ["system_serial"] = SystemIdentity.SystemSerial,
+            ["ip_address"] = SystemIdentity.LocalIpAddress,
         };
         var block = SliceMachineBlock(sliceStatus);
         if (block is not null) payload["slice_machine"] = block;
@@ -324,6 +502,7 @@ public sealed class DashboardClient : IDisposable
             AdoptRotatedKey(body);
             ReadMachineConfigVersion(body);
             ReadScriptsVersion(body);
+            ReadAuthorizationStatus(body);
         }
         return ok;
     }
@@ -370,6 +549,12 @@ public sealed class DashboardClient : IDisposable
         // bed-clear confirm (G11). Both are Bambu-only;
         // the per-brand gates live in FarmPoller.
         "set_filament", "bed_clean",
+        // 2026.1203.1790-install-slicers: install / update
+        // the three slicers on demand (contract §F.1).
+        // Machine-level, no printer — the per-command
+        // handling lives in FarmPoller, before adapter
+        // resolution.
+        "install_slicers",
     };
 
     public async Task<bool> PushStatusAsync(IReadOnlyList<PrinterStatus> printers, int queueLength, CancellationToken ct, string? sliceStatus = null)
@@ -378,6 +563,14 @@ public sealed class DashboardClient : IDisposable
         {
             ["bridge_name"] = _bridgeName,
             ["version"] = Program.Version,
+            // SYSTEM IDENTITY (2026.1203.1790, contract
+            // §D.5): same two fields as the heartbeat —
+            // the status push runs every ~30 seconds, so the
+            // dashboard learns a changed (DHCP) IP here
+            // first, and a re-register dedupes on the
+            // serial here too.
+            ["system_serial"] = SystemIdentity.SystemSerial,
+            ["ip_address"] = SystemIdentity.LocalIpAddress,
             // 2026.1122.1760-heater-real-state: capability
             // list (see BridgeCapabilities) — the dashboard
             // detects drying / control support from this,
@@ -618,6 +811,7 @@ public sealed class DashboardClient : IDisposable
             AdoptRotatedKey(body);
             ReadMachineConfigVersion(body);
             ReadScriptsVersion(body);
+            ReadAuthorizationStatus(body);
         }
         return ok;
     }
@@ -638,6 +832,8 @@ public sealed class DashboardClient : IDisposable
             "/wp-json/c3d-shipping/v1/bridge/machine-config?machine_id=" + Uri.EscapeDataString(_machineId), null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (null, AuthorizationGateProblem(gate));
             if (status == HttpStatusCode.NotFound)
                 return (null, "Dashboard machine-config endpoint is not installed yet.");
             if (status == HttpStatusCode.Unauthorized)
@@ -682,6 +878,8 @@ public sealed class DashboardClient : IDisposable
             "/wp-json/c3d-shipping/v1/bridge/device-config", null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (null, AuthorizationGateProblem(gate));
             if (status == HttpStatusCode.NotFound)
                 return (null, "Dashboard device-config endpoint is not installed yet.");
             if (status == HttpStatusCode.Unauthorized)
@@ -727,6 +925,8 @@ public sealed class DashboardClient : IDisposable
             "/wp-json/c3d-shipping/v1/bridge/printer-access-code?serial=" + Uri.EscapeDataString(serial), null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (false, null, false, "", AuthorizationGateProblem(gate));
             if (status == HttpStatusCode.NotFound)
                 return (false, null, false, "", "Dashboard printer-access-code endpoint is not installed yet.");
             if (status == HttpStatusCode.Unauthorized)
@@ -764,6 +964,8 @@ public sealed class DashboardClient : IDisposable
         var (ok, status, body) = await SendAsync(HttpMethod.Get, url, null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (null, AuthorizationGateProblem(gate));
             if (status == HttpStatusCode.NotFound)
                 return (null, "Dashboard access-code verify endpoint is not installed yet.");
             if (status == HttpStatusCode.Unauthorized)
@@ -826,6 +1028,8 @@ public sealed class DashboardClient : IDisposable
             "/wp-json/c3d-shipping/v1/bridge/scripts", null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (null, AuthorizationGateProblem(gate));
             if (status == HttpStatusCode.NotFound)
                 return (null, "Dashboard bridge-scripts endpoint is not installed yet.");
             if (status == HttpStatusCode.Unauthorized)
@@ -866,6 +1070,8 @@ public sealed class DashboardClient : IDisposable
             $"/wp-json/c3d-shipping/v1/bridge/jobs?bridge={Uri.EscapeDataString(_bridgeName)}", null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new List<DashboardJob>(), null);
             if (status == HttpStatusCode.NotFound)
                 return (null, "Dashboard bridge endpoints are not installed yet (they ship in a later plugin update).");
             if (status == HttpStatusCode.Unauthorized)
@@ -951,6 +1157,8 @@ public sealed class DashboardClient : IDisposable
         var (ok, status, body) = await SendAsync(HttpMethod.Get, "/wp-json/c3d-shipping/v1/farm/jobs", null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new List<FarmJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
                 return (null, "Dashboard farm endpoints are not installed yet.");
             if (status == System.Net.HttpStatusCode.Unauthorized)
@@ -1144,6 +1352,8 @@ public sealed class DashboardClient : IDisposable
         var (ok, status, body) = await SendAsync(HttpMethod.Get, url, null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new List<SliceJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
                 return (null, "Dashboard slice endpoints are not installed yet.");
             if (status == System.Net.HttpStatusCode.Unauthorized)
@@ -1273,6 +1483,8 @@ public sealed class DashboardClient : IDisposable
         var (ok, status, body) = await SendAsync(HttpMethod.Get, url, null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new List<PrintJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
                 return (null, "Dashboard thermal print endpoints are not installed yet.");
             if (status == System.Net.HttpStatusCode.Unauthorized)
@@ -1337,6 +1549,8 @@ public sealed class DashboardClient : IDisposable
         var (ok, status, body) = await SendAsync(HttpMethod.Get, "/wp-json/c3d-shipping/v1/farm/blender-jobs", null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new List<BlenderJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
                 return (null, "Dashboard Blender endpoints are not installed yet.");
             if (status == System.Net.HttpStatusCode.Unauthorized)
@@ -1409,6 +1623,8 @@ public sealed class DashboardClient : IDisposable
         var (ok, status, body) = await SendAsync(HttpMethod.Get, "/wp-json/c3d-lithophane/v1/generation-jobs", null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new List<LithophaneJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
                 return (null, "Lithophane generation endpoints are not installed yet.");
             if (status == System.Net.HttpStatusCode.Unauthorized)
@@ -1502,6 +1718,8 @@ public sealed class DashboardClient : IDisposable
         var (ok, status, body) = await SendAsync(HttpMethod.Get, "/wp-json/c3d-shipping/v1/farm/controls", null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new List<FarmControl>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
                 return (null, "Dashboard farm controls endpoint is not installed yet.");
             if (status == System.Net.HttpStatusCode.Unauthorized)
@@ -1551,6 +1769,8 @@ public sealed class DashboardClient : IDisposable
         var (ok, status, body) = await SendAsync(HttpMethod.Get, "/wp-json/c3d-shipping/v1/bridge/ocr-jobs", null, ct);
         if (!ok)
         {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new List<OcrJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
                 return (null, "Dashboard OCR endpoints are not installed yet.");
             if (status == System.Net.HttpStatusCode.Unauthorized)

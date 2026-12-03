@@ -12,7 +12,7 @@
 //   C3DBridge setup --key K   Same, with the key as an argument
 //                             (note: the key may land in shell
 //                             history — prefer the prompt form).
-//   C3DBridge setup --pairing-code C [--dashboard U] [--machine N]
+//   C3DBridge setup --pairing-code C [--dashboard U] [--machine N] [--pin P]
 //                             Pairing-code setup (fallback route):
 //                             exchange a single-use dashboard code
 //                             for the bridge key — no typing or
@@ -20,6 +20,22 @@
 //                             A dashboard-prepackaged install needs
 //                             none of this: bridge-setup.json is
 //                             consumed automatically on first start.
+//                             --pin passes the dashboard bind PIN
+//                             when one is set; without it, a 401
+//                             prompts for the PIN on the console and
+//                             retries once.
+//   C3DBridge --install-slicers
+//                             Install / update the three slicers on
+//                             demand (Bambu Studio, OrcaSlicer,
+//                             Snapmaker Orca — latest official
+//                             installers from GitHub, silent NSIS
+//                             install; see SlicerInstaller). Prints
+//                             one line per slicer and exits 0 when
+//                             all three are installed or already
+//                             present, 1 when any failed. Also the
+//                             tray "Install Slicers" menu item and
+//                             the dashboard `install_slicers` farm
+//                             control run this same installer.
 //   C3DBridge --self-test     Check config, key, dashboard reach,
 //                             bridge endpoints, and each printer.
 //   C3DBridge --discover      Probe this PC's own subnet for printer
@@ -41,7 +57,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1203.1789-updater-install-location";
+    public const string Version = "2026.1203.1790-install-slicers";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -260,7 +276,7 @@ public static class Program
             if (pairingIndex >= 0)
             {
                 string? code = pairingIndex + 1 < args.Length ? args[pairingIndex + 1] : null;
-                return await FirstRunProvisioning.RunPairingSetupAsync(code ?? "", ArgValue(args, "--dashboard"), ArgValue(args, "--machine"));
+                return await FirstRunProvisioning.RunPairingSetupAsync(code ?? "", ArgValue(args, "--dashboard"), ArgValue(args, "--machine"), ArgValue(args, "--pin"));
             }
 
             var keyIndex = Array.IndexOf(args, "--key");
@@ -305,6 +321,9 @@ public static class Program
 
         if (args.Contains("--self-test"))
             return await SelfTestAsync(cfg);
+
+        if (args.Contains("--install-slicers"))
+            return await InstallSlicersCommandAsync(cfg);
 
         if (args.Length == 0 && OperatingSystem.IsWindows())
         {
@@ -418,6 +437,48 @@ public static class Program
 
         Console.WriteLine(ok ? "Self-test done." : "Self-test done with failures above.");
         return ok ? 0 : 1;
+    }
+
+    /// <summary>INSTALL SLICERS (2026.1203.1790): the
+    /// `C3DBridge.exe --install-slicers` console command —
+    /// the same installer the tray menu and the dashboard
+    /// `install_slicers` control run. Prints one line per
+    /// slicer; exit 0 when all three are installed or
+    /// already present, 1 when any failed. The dashboard
+    /// key is optional here: without one the per-slicer
+    /// error reports cannot reach the dashboard, but the
+    /// install still runs and the console lines still say
+    /// what happened.</summary>
+    private static async Task<int> InstallSlicersCommandAsync(BridgeConfig cfg)
+    {
+        Console.WriteLine($"C3D Print Bridge {Version} — install slicers");
+        var key = Config.ReadKey();
+        if (key is null)
+            Console.WriteLine("Bridge API key: MISSING — dashboard error reporting is off for this run (the install still proceeds).");
+        using var dashboard = new DashboardClient(cfg.DashboardBaseUrl, cfg.BridgeName, key, cfg);
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+        var errors = new ErrorReporter(dashboard);
+        List<SlicerInstaller.SlicerInstallResult> results;
+        try
+        {
+            results = await SlicerInstaller.InstallSlicersAsync(errors, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            Console.WriteLine("Install cancelled.");
+            return 1;
+        }
+        var failed = 0;
+        foreach (var r in results)
+        {
+            Console.WriteLine($"{r.Slicer}: {r.Outcome.Replace('_', ' ')} — {r.Detail}");
+            if (r.Outcome == "failed") failed++;
+        }
+        Console.WriteLine(failed == 0
+            ? "Install slicers done."
+            : $"Install slicers done with {failed} failure(s) — see the lines above.");
+        return failed == 0 ? 0 : 1;
     }
 
     /// <summary>LOG BACKUP COMMAND (2026.1128.1774-bridge-slice-service):

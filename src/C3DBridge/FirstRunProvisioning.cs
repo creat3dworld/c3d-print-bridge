@@ -34,6 +34,7 @@
 // exactly 64 lowercase hex chars) — if the dashboard ever
 // changes its key format, both places must change together.
 
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -198,12 +199,24 @@ public static class FirstRunProvisioning
     /// and write the dashboard URL + machine identity into the
     /// config. Returns 0 on success, 1 on any failure — and on
     /// failure nothing is stored, so a bad code can never leave
-    /// a partial key behind. The key value is never printed.</summary>
-    public static async Task<int> RunPairingSetupAsync(string code, string? dashboardUrl, string? machineNameArg)
+    /// a partial key behind. The key value is never printed.
+    /// AUTHORIZED BRIDGES (2026.1203.1790): when the dashboard
+    /// has a bind PIN set, the first attempt (no PIN) fails with
+    /// 401 and the exchange is retried once with the PIN —
+    /// passed with --pin, or prompted on the console (masked)
+    /// when none was passed. When no PIN is set, the first
+    /// attempt succeeds and no prompt appears. A missing/wrong
+    /// PIN never burns the pairing code (dashboard 0326), so
+    /// the retry is safe. SYSTEM IDENTITY (2026.1203.1790):
+    /// the exchange carries this PC's system serial +
+    /// primary local IPv4 (contract §K.1) so the dashboard
+    /// can dedupe a re-register on the serial instead of
+    /// adding a "-2" record.</summary>
+    public static async Task<int> RunPairingSetupAsync(string code, string? dashboardUrl, string? machineNameArg, string? pin = null)
     {
         if (string.IsNullOrWhiteSpace(code))
         {
-            Console.WriteLine("No pairing code given. Use: C3DBridge.exe setup --pairing-code <code> [--dashboard <url>] [--machine <name>]");
+            Console.WriteLine("No pairing code given. Use: C3DBridge.exe setup --pairing-code <code> [--dashboard <url>] [--machine <name>] [--pin <pin>]");
             return 1;
         }
 
@@ -213,32 +226,71 @@ public static class FirstRunProvisioning
 
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("C3DBridge/1.0");
-        var body = JsonSerializer.Serialize(new
-        {
-            code = code.Trim(),
-            machine_id = machineId,
-            machine_name = machineName,
-        }, JsonOptions);
 
-        HttpResponseMessage res;
-        try
+        HttpResponseMessage? res = null;
+        var triedPin = pin;
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            using var content = new StringContent(body, Encoding.UTF8, "application/json");
-            res = await http.PostAsync(dashboard + PairingExchangePath, content);
+            var body = JsonSerializer.Serialize(new
+            {
+                code = code.Trim(),
+                machine_id = machineId,
+                machine_name = machineName,
+                pin = string.IsNullOrWhiteSpace(triedPin) ? null : triedPin.Trim(),
+                system_serial = SystemIdentity.SystemSerial,
+                ip_address = SystemIdentity.LocalIpAddress,
+            }, JsonOptions);
+
+            try
+            {
+                using var content = new StringContent(body, Encoding.UTF8, "application/json");
+                res = await http.PostAsync(dashboard + PairingExchangePath, content);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Pairing exchange failed: could not reach the dashboard at {dashboard} ({ex.Message}). Nothing stored.");
+                return 1;
+            }
+
+            if (res.IsSuccessStatusCode) break;
+            // A 401 with no PIN tried yet: the dashboard may
+            // have a bind PIN set — prompt (masked) and retry
+            // once with it. Any other failure, a second 401,
+            // or a PIN already tried: fall through to the
+            // failure report below (the PIN value is never
+            // printed, and the code is not burned by a failed
+            // exchange).
+            if (res.StatusCode != HttpStatusCode.Unauthorized || attempt == 1 || triedPin is not null)
+                break;
+            res.Dispose();
+            res = null;
+            Console.Write("The dashboard requires a bind PIN for this bridge. Enter the bind PIN: ");
+            var entered = ReadMaskedLine();
+            Console.WriteLine();
+            if (string.IsNullOrWhiteSpace(entered))
+            {
+                Console.WriteLine("No PIN entered. Nothing stored.");
+                return 1;
+            }
+            triedPin = entered.Trim();
         }
-        catch (Exception ex)
+
+        if (res is null)
         {
-            Console.WriteLine($"Pairing exchange failed: could not reach the dashboard at {dashboard} ({ex.Message}). Nothing stored.");
+            // Unreachable in practice (the loop always assigns
+            // a response or returns), but the compiler cannot
+            // prove it — fail plainly rather than dereference.
+            Console.WriteLine("Pairing exchange failed: no response from the dashboard. Nothing stored.");
             return 1;
         }
 
-        using (res)
+        using (res!)
         {
             var text = await res.Content.ReadAsStringAsync();
             if (!res.IsSuccessStatusCode)
             {
                 Console.WriteLine($"Pairing exchange failed: HTTP {(int)res.StatusCode} {res.ReasonPhrase}. {SafeErrorDetail(text)}");
-                Console.WriteLine("Nothing stored. Get a fresh pairing code from the dashboard (codes are single-use and expire after 30 minutes).");
+                Console.WriteLine("Nothing stored. The pairing code may be wrong or expired, or the bind PIN was wrong. Get a fresh pairing code from the dashboard (codes are single-use and expire after 30 minutes).");
                 return 1;
             }
 
@@ -415,5 +467,30 @@ public static class FirstRunProvisioning
             return "(dashboard error detail withheld — it mentioned a key)";
         if (detail.Length > 300) detail = detail[..300] + "…";
         return detail;
+    }
+
+    /// <summary>Masked console read for the bind PIN (same
+    /// shape as Program.ReadMaskedLine, local so this class
+    /// stays compilable on its own): the PIN is echoed as
+    /// "*" and is never printed back.</summary>
+    private static string ReadMaskedLine()
+    {
+        var sb = new StringBuilder();
+        while (true)
+        {
+            var key = Console.ReadKey(intercept: true);
+            if (key.Key == ConsoleKey.Enter) break;
+            if (key.Key == ConsoleKey.Backspace && sb.Length > 0)
+            {
+                sb.Length--;
+                Console.Write("\b \b");
+            }
+            else if (!char.IsControl(key.KeyChar))
+            {
+                sb.Append(key.KeyChar);
+                Console.Write("*");
+            }
+        }
+        return sb.ToString();
     }
 }
