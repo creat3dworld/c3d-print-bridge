@@ -31,11 +31,16 @@ public static class SlicerSetup
     /// <summary>C:\Program Files fallback exe paths, per
     /// slicer. Snapmaker Orca has two known exe name
     /// variants on disk ("snapmaker-orca.exe" and
-    /// "Snapmaker Orca.exe") — both are tried.</summary>
+    /// "Snapmaker Orca.exe") — both are tried. OrcaSlicer
+    /// likewise ships as "orca-slicer.exe" (hyphenated),
+    /// not "orcaslicer.exe" — both are tried (Dec 3, 2026:
+    /// the installer looked for the unhyphenated name only
+    /// and falsely reported OrcaSlicer FAILED when it was
+    /// installed).</summary>
     private static IEnumerable<string> ProgramFilesCandidates(string slicer) => slicer switch
     {
         "bambu-studio" => new[] { @"C:\Program Files\Bambu Studio\bambu-studio.exe" },
-        "orcaslicer" => new[] { @"C:\Program Files\OrcaSlicer\orcaslicer.exe" },
+        "orcaslicer" => new[] { @"C:\Program Files\OrcaSlicer\orca-slicer.exe", @"C:\Program Files\OrcaSlicer\orcaslicer.exe" },
         "snapmaker-orca" => new[]
         {
             @"C:\Program Files\Snapmaker Orca\snapmaker-orca.exe",

@@ -46,6 +46,13 @@ public enum UpdateCheckResultKind
     Available,
     NeedsSignIn,
     Failed,
+    /// <summary>Dec 3, 2026 (Marlena): the version could not
+    /// be found or read, so do NOT stop, report "up to date",
+    /// or report "version could not be read" — reinstall the
+    /// latest build from GitHub main instead. Never get stuck
+    /// on an unreadable version; the fallback is always
+    /// reinstall latest.</summary>
+    ReinstallLatest,
 }
 
 public sealed record UpdateCheckResult(UpdateCheckResultKind Kind, string CurrentVersion, string? LatestVersion, string Detail);
@@ -102,8 +109,35 @@ public static class Updater
         return m.Success ? m.Groups[1].Value : null;
     }
 
+    /// <summary>Numeric core of a version string: the
+    /// YYYY.MMDD.HHMM[.N] part with any -slug stripped. The
+    /// Version constant carries a human -slug (e.g.
+    /// "2026.1203.1790-install-slicers") but the slug is NOT
+    /// part of the ordering, so every comparison must run on
+    /// cores, never on the raw string. (Dec 3, 2026: the
+    /// updater compared the parsed GitHub core
+    /// "2026.1203.1790" against the raw local
+    /// "2026.1203.1790-install-slicers"; CompareVersions
+    /// split the suffixed part on '.' and read it as 0, so
+    /// 1790 > 0 and the updater "found" an update every 60
+    /// seconds forever — the 1790 auto-update loop.)</summary>
+    private static string VersionCore(string version)
+    {
+        var m = Regex.Match(version, @"^(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[A-Za-z0-9._-]*)?$");
+        if (m.Success) return m.Groups[1].Value;
+        var stamp = Regex.Match(version, @"^(\d{12})$");
+        if (stamp.Success) return stamp.Groups[1].Value;
+        return version;
+    }
+
     private static int CompareVersions(string a, string b)
     {
+        // Compare cores only: a suffix difference alone
+        // (e.g. -install-slicers vs plain) is never an
+        // update. Equal cores mean up to date; only a
+        // strictly greater GitHub core is an update.
+        a = VersionCore(a);
+        b = VersionCore(b);
         var aStamp = a.Length == 12 && a.All(char.IsDigit);
         var bStamp = b.Length == 12 && b.All(char.IsDigit);
         if (aStamp && bStamp) return string.CompareOrdinal(a, b);
@@ -159,8 +193,11 @@ public static class Updater
                 var text = await res.Content.ReadAsStringAsync();
                 var latest = ParseVersion(text);
                 if (latest is null)
-                    return new UpdateCheckResult(UpdateCheckResultKind.Failed, current, null,
-                        "The version file was fetched but its version could not be read.");
+                    // Dec 3, 2026 (Marlena): a version that
+                    // cannot be read is not a failure to report
+                    // — reinstall the latest from GitHub main.
+                    return new UpdateCheckResult(UpdateCheckResultKind.ReinstallLatest, current, null,
+                        "The version could not be read, so the latest bridge will be reinstalled.");
                 if (CompareVersions(latest, current) <= 0)
                     return new UpdateCheckResult(UpdateCheckResultKind.UpToDate, current, latest,
                         $"Already up to date (v{current}).");
@@ -169,8 +206,11 @@ public static class Updater
             }
             if (res.StatusCode != System.Net.HttpStatusCode.NotFound)
             {
-                return new UpdateCheckResult(UpdateCheckResultKind.Failed, current, null,
-                    $"Version check failed: the update server answered HTTP {(int)res.StatusCode}.");
+                // The server answered but no version could be
+                // determined — reinstall the latest (Dec 3,
+                // 2026 rule) instead of reporting a failure.
+                return new UpdateCheckResult(UpdateCheckResultKind.ReinstallLatest, current, null,
+                    $"The version check got HTTP {(int)res.StatusCode} with no readable version, so the latest bridge will be reinstalled.");
             }
             // 404 on the raw URL: either the repo is still private
             // or the file moved. Fall through to the gh path, which
@@ -178,6 +218,15 @@ public static class Updater
         }
         catch (Exception ex)
         {
+            // Deliberately still Failed, not ReinstallLatest:
+            // an exception here means GitHub could not be
+            // reached at all (no network / DNS / timeout), so
+            // the reinstall download would fail too — and the
+            // update closes the bridge first, which would
+            // strand it down. The bridge stays up and retries
+            // next cycle. The reinstall-latest rule covers a
+            // version that cannot be found or read, not a
+            // server that cannot be reached.
             return new UpdateCheckResult(UpdateCheckResultKind.Failed, current, null,
                 $"Version check failed: {ex.Message}");
         }
@@ -193,8 +242,10 @@ public static class Updater
             $"api repos/{RepoOwner}/{RepoName}/contents/src/C3DBridge/Program.cs --jq .content");
         if (!apiOk)
         {
-            return new UpdateCheckResult(UpdateCheckResultKind.Failed, current, null,
-                "Version check failed through GitHub sign-in. The repo may still be changing visibility; try again shortly.");
+            // Fetch attempted, no version — reinstall the
+            // latest (Dec 3, 2026 rule).
+            return new UpdateCheckResult(UpdateCheckResultKind.ReinstallLatest, current, null,
+                "Version check failed through GitHub sign-in, so the latest bridge will be reinstalled.");
         }
         try
         {
@@ -202,8 +253,8 @@ public static class Updater
             var bytes = Convert.FromBase64String(cleaned);
             var latest = ParseVersion(Encoding.UTF8.GetString(bytes));
             if (latest is null)
-                return new UpdateCheckResult(UpdateCheckResultKind.Failed, current, null,
-                    "The version file was fetched but its version could not be read.");
+                return new UpdateCheckResult(UpdateCheckResultKind.ReinstallLatest, current, null,
+                    "The version could not be read, so the latest bridge will be reinstalled.");
             if (CompareVersions(latest, current) <= 0)
                 return new UpdateCheckResult(UpdateCheckResultKind.UpToDate, current, latest,
                     $"Already up to date (v{current}).");
@@ -212,8 +263,10 @@ public static class Updater
         }
         catch (Exception ex)
         {
-            return new UpdateCheckResult(UpdateCheckResultKind.Failed, current, null,
-                $"Version check failed: {ex.Message}");
+            // Content undecodable = version inconclusive —
+            // reinstall the latest (Dec 3, 2026 rule).
+            return new UpdateCheckResult(UpdateCheckResultKind.ReinstallLatest, current, null,
+                $"Version check could not read the version ({ex.Message}), so the latest bridge will be reinstalled.");
         }
     }
 
@@ -222,9 +275,12 @@ public static class Updater
     /// installer can overwrite the exe. The script itself runs
     /// the installer, verifies the new --version, reports the
     /// result in its own message box, and starts the bridge task.
+    /// latestVersion is null for a reinstall-latest (the version
+    /// could not be read): the script then verifies the new exe
+    /// reports ANY version instead of matching a specific one.
     /// Returns false (with a reason) when the update cannot even
     /// be started; a started update reports its own outcome.</summary>
-    public static bool StartUpdate(string latestVersion, out string reason)
+    public static bool StartUpdate(string? latestVersion, out string reason)
     {
         reason = "";
         try
@@ -269,14 +325,26 @@ public static class Updater
         }
     }
 
-    private static string BuildUpdateScript(string installRoot, string sourceDir, string installer, string appDir, string latestVersion)
+    private static string BuildUpdateScript(string installRoot, string sourceDir, string installer, string appDir, string? latestVersion)
     {
         // No secrets in this script: public repo URLs only, plus
         // local paths. The private-repo fallback (gh) is not used
         // here: if the repo was still private, the check above
         // already required gh sign-in, and git/gh then use that
         // sign-in for the fetch. A public repo needs no auth.
+        // latestVersion is null for a reinstall-latest (the
+        // version could not be read): the script then verifies
+        // the new exe reports ANY version instead of matching
+        // a specific one.
         var zipUrl = $"https://github.com/{RepoOwner}/{RepoName}/archive/refs/heads/{Branch}.zip";
+        var versionLabel = latestVersion is null ? "the latest version" : $"v{latestVersion}";
+        var versionMatch = latestVersion is null ? @"C3D Print Bridge \d" : Regex.Escape(latestVersion);
+        var successText = latestVersion is null
+            ? "'Bridge reinstalled to the latest version (' + $ver + '). It is starting now.'"
+            : "'Bridge updated to ' + $ver + '. It is starting now.'";
+        var failText = latestVersion is null
+            ? "'Bridge reinstall did not verify: the installed program reports ' + $ver + '. Your old config and key were preserved. Try Get updates again, or reinstall with the normal install command.'"
+            : $"'Bridge update did not verify: expected v{latestVersion}, the installed program reports ' + $ver + '. Your old config and key were preserved. Try Get updates again, or reinstall with the normal install command.'";
         return $@"
 $ErrorActionPreference = 'Stop'
 # Self-elevate (admin + Bypass) before doing any work; the non-elevated
@@ -286,7 +354,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
     exit
 }}
-Write-Host 'C3D Print Bridge updater — updating to v{latestVersion}...'
+Write-Host 'C3D Print Bridge updater — updating to {versionLabel}...'
 Start-Sleep -Seconds 3
 Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
@@ -318,11 +386,11 @@ Write-Host 'Running the installer in place ({installRoot}) — your config and k
 powershell -NoProfile -ExecutionPolicy Bypass -File '{installer}' -InstallDir '{installRoot}' -SourceDir '{sourceDir}' -FromUpdate
 $ver = & '{installRoot}\app\C3DBridge.exe' --version 2>$null
 Add-Type -AssemblyName System.Windows.Forms
-if ($ver -match '{Regex.Escape(latestVersion)}') {{
+if ($ver -match '{versionMatch}') {{
     Start-ScheduledTask -TaskName 'C3D Print Bridge' -ErrorAction SilentlyContinue
-    [System.Windows.Forms.MessageBox]::Show('Bridge updated to ' + $ver + '. It is starting now.', 'C3D Print Bridge')
+    [System.Windows.Forms.MessageBox]::Show({successText}, 'C3D Print Bridge')
 }} else {{
-    [System.Windows.Forms.MessageBox]::Show('Bridge update did not verify: expected v{latestVersion}, the installed program reports ' + $ver + '. Your old config and key were preserved. Try Get updates again, or reinstall with the normal install command.', 'C3D Print Bridge')
+    [System.Windows.Forms.MessageBox]::Show({failText}, 'C3D Print Bridge')
 }}
 ";
     }

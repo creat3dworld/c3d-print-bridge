@@ -2259,6 +2259,18 @@ public sealed class TrayApplicationContext : ApplicationContext
                     }
                     ExitApp();
                     break;
+                case UpdateCheckResultKind.ReinstallLatest:
+                    // Dec 3, 2026 (Marlena): the version could
+                    // not be found or read — reinstall the
+                    // latest instead of getting stuck.
+                    Program.Log($"Auto-update: {result.Detail} Reinstalling the latest now.");
+                    if (!Updater.StartUpdate(null, out var reinstallReason))
+                    {
+                        Program.Log($"Auto-update could not start: {reinstallReason}");
+                        break;
+                    }
+                    ExitApp();
+                    break;
                 default:
                     Program.Log($"Auto-update check: {result.Detail}");
                     break;
@@ -2304,6 +2316,22 @@ public sealed class TrayApplicationContext : ApplicationContext
                     // Close now so the installer can overwrite the exe.
                     // The update script verifies the new version and
                     // reports its own result, then starts the bridge.
+                    ExitApp();
+                    break;
+                case UpdateCheckResultKind.ReinstallLatest:
+                    // Dec 3, 2026 (Marlena): the version could
+                    // not be found or read — offer a reinstall
+                    // of the latest instead of a dead end.
+                    var reinstallAnswer = MessageBox.Show(
+                        $"{result.Detail}\n\nReinstall the latest bridge now? The bridge will close so the installer can replace it, then start again with your config and key preserved.",
+                        "C3D Print Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    if (reinstallAnswer != DialogResult.Yes) break;
+                    if (!Updater.StartUpdate(null, out var reinstallReason))
+                    {
+                        MessageBox.Show($"Update could not start: {reinstallReason}", "C3D Print Bridge",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        break;
+                    }
                     ExitApp();
                     break;
             }
