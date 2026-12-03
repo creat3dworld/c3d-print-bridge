@@ -1,6 +1,6 @@
 # 2026.1203.1790-install-slicers — Changes (bridge)
 
-**Base:** the live 1789 tree. **Scope:** four things in one install
+**Base:** the live 1789 tree. **Scope:** six things in one install
 (so there is one install, not two): (1) Install Slicers — the bridge
 can install/update the three slicers on demand (Marlena, Dec 3, 2026:
 "The bridge should have a install Slicers function"); (2) the
@@ -13,7 +13,13 @@ instead of adding a "-2" record (Marlena, Dec 3, 2026: a duplicate
 instead of updating the existing record); (4) the unrecorded-material
 slice fallback — a 3MF that records no filament material takes the
 material from the slice job's own preset instead of refusing
-(Alphabet Stamps, Dec 3, 2026). **Stage only — do NOT install
+(Alphabet Stamps, Dec 3, 2026); (5) rotating bind PIN — a 401 after
+a PIN was tried re-prompts for a FRESH PIN and retries, up to 3
+attempts (Marlena, Dec 3, 2026: the bind PIN is a 90-second rotating
+code, not a static PIN); (6) auto-update default ON + ParseVersion
+fix — the bridge forces an update when it opens when idle, and the
+updater can now read the `-suffix` version format (Marlena, Dec 3,
+2026: vendor model). **Stage only — do NOT install
 on the PC.** 1790 installs only after 1789 is confirmed running.
 Dashboard 0326 does NOT serve `install_slicers` yet and does NOT read
 `system_serial` / `ip_address` yet — both are defined in the contract
@@ -177,6 +183,74 @@ until the next dashboard build); the bridge half is ready.
   the job. Using the job preset's material is the dashboard's
   explicit choice, NOT a guess.
 
+### Rotating bind PIN — re-prompt on 401 (Marlena, Dec 3, 2026)
+
+- The bind PIN is a 90-second rotating code (TOTP, dashboard
+  0326), NOT a static PIN. The 1790 pairing exchange only
+  retried when NO PIN had been tried yet — a PIN passed with
+  `--pin` (or typed at a prompt) that rotated before the
+  exchange got a 401 and the bridge failed outright, with no
+  re-prompt. For a rotating code that is the common failure,
+  so the retry is fixed:
+- `FirstRunProvisioning.cs` — `MaxPairingAttempts = 3`
+  (initial attempt + two re-prompts). Any 401 with attempts
+  left re-prompts (masked) for a FRESH PIN and retries —
+  never resends the expired one. The retry decision is the
+  pure internal `ShouldRetryPinAfter401(status, attempt,
+  maxAttempts)`. The prompt reader is the internal
+  `PinReader` Func (default: the masked console read), so
+  the harness can script the retry without a console. The
+  PIN stays a local variable only: never written to config
+  or disk, never logged, never printed. The failure message
+  now says the code changes every 90 seconds and to use the
+  code currently shown on the dashboard.
+- `Program.cs` — the usage comment now says a 401 re-prompts
+  for the current code and retries, up to 3 attempts total.
+- Contract: the Bind PIN paragraph and the §K.1 pin note
+  (CONTRACT.md + CONTRACT.json, both copies) now say
+  "retries, up to 3 attempts total — re-prompting for a fresh
+  PIN on each 401 (never resending the expired one)" instead
+  of "retries once". The dashboard side (TOTP generation,
+  current-window + previous-window verification, dashboard
+  card with countdown) is dashboard 0326's half.
+
+### Auto-update default ON + ParseVersion fix (Marlena, Dec 3, 2026)
+
+- Vendor model: the bridge forces an update when it opens,
+  so a bridge never sits on an old version. No manual "Get
+  updates" click and no opt-in needed.
+- `Models.cs` — `BridgeConfig.AutoUpdate` now has the `= true`
+  initializer (the same pattern as `DashboardBaseUrl` and the
+  interval defaults): a fresh config and a config file that
+  does not carry `auto_update` both behave as ON. A stored
+  config that already carries `auto_update:false` still wins
+  — an explicit false is never overridden by this default.
+  The setting still exists in bridge-config.json and can be
+  turned off there, and the tray menu + Configure checkbox
+  still show and toggle it.
+- `TrayApp.cs` — the auto-update comment now says default ON
+  from 1790. The startup check (60-second settle delay, then
+  every 24 hours) and the tray state display are unchanged.
+- Safety kept: `AutoUpdateCheckAsync` still defers while a
+  print is in progress (`Worker.AnyPrinting` guard — a print
+  running at startup defers the update until the printer is
+  idle). The update itself still runs the normal Updater
+  path and exits the tray so the installer can replace the
+  exe.
+- `Updater.cs` — `ParseVersion` now reads the `-suffix`
+  version format (`2026.1203.1790-install-slicers` → the
+  numeric core `2026.1203.1790`). The old regex demanded the
+  closing quote right after the numeric core, so EVERY
+  suffixed build — which is every build since 2026.1109 —
+  read as "The version file was fetched but its version could
+  not be read" (the 11:27:59 Dec 3, 2026 flag on the 1789
+  install) and auto-update could never fire. With the default
+  now ON, this fix is what makes the forced update actually
+  work. The suffix is a human label only and is stripped
+  before comparison (CompareVersions would read
+  "1790-install-slicers" as 0); the `.N` same-minute suffix
+  is kept.
+
 ### Contract
 
 - `CONTRACT.md` + `CONTRACT.json` (both copies byte-identical):
@@ -210,17 +284,25 @@ until the next dashboard build); the bridge half is ready.
 ## Verification
 
 - dotnet build: 0 errors, 0 warnings.
-- Harness `harness/install-slicers-harness/`: **92/92 PASS** (Dec 3,
+- Harness `harness/install-slicers-harness/`: **119/119 PASS** (Dec 3,
   2026) — spec table, tag parsing, asset picking (pure JSON, no
   network), installer verification, install-dir rules (never the
   bridge folder), exe discovery, identity fallbacks (empty serial
   on Linux, valid IPv4, placeholder rejection), gate parsing,
-  version + contract pins, and the Alphabet Stamps fallback
+  version + contract pins, the Alphabet Stamps fallback
   (FillUnrecordedMaterials unit cases, JobPresetFamily from
   real preset files, ResolvePresets with filled materials, and
   the real Alphabet Stamps 3MF inspected: 1 extruder on the
   plate, no recorded material, fills from a PETG job preset
-  and resolves to it). Not proven here (live-PC matters):
+  and resolves to it), the rotating PIN (ShouldRetryPinAfter401
+  decision cases + a full flow against a stub dashboard:
+  expired PIN → 401 → re-prompt fresh PIN → 200, key stored;
+  the PIN is never persisted), and the auto-update default ON
+  + ParseVersion (fresh config defaults ON, explicit
+  auto_update:false still wins, ParseVersion reads the
+  -suffix format including the real current Program.cs,
+  CompareVersions orders 1790 > 1789, the print-in-progress
+  deferral guard kept). Not proven here (live-PC matters):
   the actual GitHub download + NSIS install, the WMI serial on
   Windows, the dashboard deduping on `system_serial` (the 0326
   dashboard does not read the fields yet), the tray click, and

@@ -171,13 +171,22 @@ public sealed record BridgeConfig
     /// start a window via machine-config; either way a running
     /// window is never extended.</summary>
     [JsonPropertyName("debug_capture_minutes")] public int DebugCaptureMinutes { get; init; }
-    /// <summary>Auto-update option (2273). Default OFF: nothing
-    /// changes unless the user opts in. When ON, the tray app
-    /// checks for a newer bridge version on startup and every
-    /// 24 hours, and runs the normal update path when one is
-    /// found. Stored in bridge-config.json, preserved by the
-    /// installer like every other local setting.</summary>
-    [JsonPropertyName("auto_update")] public bool AutoUpdate { get; init; }
+    /// <summary>Auto-update option (2273). Default ON from
+    /// 2026.1203.1790 (Marlena, Dec 3, 2026: vendor model —
+    /// the bridge forces an update when it opens, so a bridge
+    /// never sits on an old version). When ON, the tray app
+    /// checks for a newer bridge version on startup (after a
+    /// 60-second settle delay) and every 24 hours, and runs
+    /// the normal update path when one is found — never while
+    /// a print is in progress (the check defers until the
+    /// printer is idle). Stored in bridge-config.json,
+    /// preserved by the installer like every other local
+    /// setting; set it false there to turn auto-update off. A
+    /// stored config that already carries auto_update:false
+    /// still wins (an explicit false is never overridden by
+    /// this default) — the initializer only supplies the
+    /// value when the field is absent.</summary>
+    [JsonPropertyName("auto_update")] public bool AutoUpdate { get; init; } = true;
     /// <summary>AUTO-START BUILD — Home/Power safety gate (A7).
     /// APPROVED Nov 22, 2026 19:58 EST (Marlena: "Yes on 1"):
     /// the bridge may home a printer and the dashboard may

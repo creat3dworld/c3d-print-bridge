@@ -22,8 +22,11 @@
 //                             consumed automatically on first start.
 //                             --pin passes the dashboard bind PIN
 //                             when one is set; without it, a 401
-//                             prompts for the PIN on the console and
-//                             retries once.
+//                             prompts for the PIN on the console.
+//                             The PIN is a 6-digit code that changes
+//                             every 90 seconds — a 401 re-prompts
+//                             for the current code and retries, up
+//                             to 3 attempts total.
 //   C3DBridge --install-slicers
 //                             Install / update the three slicers on
 //                             demand (Bambu Studio, OrcaSlicer,

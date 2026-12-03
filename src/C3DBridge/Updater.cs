@@ -84,7 +84,21 @@ public static class Updater
     {
         var m = Regex.Match(programCs, @"Version\s*=\s*""(\d{12})""");
         if (m.Success) return m.Groups[1].Value;
-        m = Regex.Match(programCs, @"Version\s*=\s*""(\d+\.\d+\.\d+(?:\.\d+)?)""");
+        // The Version constant is YYYY.MMDD.HHMM[-slug] (e.g.
+        // "2026.1203.1790-install-slicers") or a plain dotted
+        // version, with an optional .N for two builds in the
+        // same minute. The -slug is a human label only — the
+        // numeric core is what orders versions, so it is
+        // returned without the suffix. (CompareVersions splits
+        // on '.' and would read "1790-install-slicers" as 0,
+        // so a suffixed version must never reach it whole.
+        // This is the 11:27:59 Dec 3, 2026 failure: the old
+        // regex demanded the closing quote right after the
+        // numeric core, so every suffixed version — which is
+        // every build since 2026.1109 — read as "the version
+        // file was fetched but its version could not be read"
+        // and auto-update could never fire.)
+        m = Regex.Match(programCs, @"Version\s*=\s*""(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[A-Za-z0-9._-]*)?""");
         return m.Success ? m.Groups[1].Value : null;
     }
 

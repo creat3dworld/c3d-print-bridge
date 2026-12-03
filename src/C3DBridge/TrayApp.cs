@@ -1916,10 +1916,16 @@ public sealed class TrayApplicationContext : ApplicationContext
     }
 
     // Auto-update (2273). The option lives in bridge-config.json
-    // ("auto_update", default false). When ON, the tray checks on
-    // startup (after a 60-second settle delay, so the relay loop
-    // is up first) and then every 24 hours. When OFF, nothing
-    // checks in the background at all — manual Get updates only.
+    // ("auto_update", default ON from 2026.1203.1790 — vendor
+    // model: the bridge forces an update when it opens). When
+    // ON, the tray checks on startup (after a 60-second settle
+    // delay, so the relay loop is up first) and then every 24
+    // hours. When OFF (explicit auto_update:false in the
+    // config), nothing checks in the background at all —
+    // manual Get updates only. The ?? false below is only the
+    // null-config fallback (no readable config), not the
+    // default — a readable config without the field is ON via
+    // the Models.cs initializer.
     private void RefreshAutoUpdateMenu()
     {
         var (cfg, _) = Config.Load();

@@ -194,6 +194,28 @@ public static class FirstRunProvisioning
         Log($"First-run provisioning completed: bridge key stored, dashboard {dashboardUrl}, machine {machineId} ({machineName}).");
     }
 
+    /// <summary>Pairing-exchange attempts: the initial attempt
+    /// plus two re-prompts for a fresh rotating PIN. Bounded
+    /// so a wrong PIN can never loop forever; a wrong/expired
+    /// PIN never burns the pairing code, so the retries are
+    /// safe.</summary>
+    internal const int MaxPairingAttempts = 3;
+
+    /// <summary>Whether a pairing-exchange 401 should prompt
+    /// for a fresh PIN and retry: any 401 while attempts
+    /// remain. Pure so the harness can pin it. A rotating PIN
+    /// that expired between reading and sending is the common
+    /// 401 — the retry always prompts for a FRESH PIN, never
+    /// resends the expired one.</summary>
+    internal static bool ShouldRetryPinAfter401(HttpStatusCode status, int attempt, int maxAttempts)
+        => status == HttpStatusCode.Unauthorized && attempt < maxAttempts - 1;
+
+    /// <summary>Read a bind PIN from the operator (masked).
+    /// Overridable so the harness can script the retry without
+    /// a console; production always uses the masked console
+    /// read. The value is never logged or stored.</summary>
+    internal static Func<string> PinReader { get; set; } = ReadMaskedLine;
+
     /// <summary>Pairing-code setup command (fallback route):
     /// exchange a single-use code for the bridge key, store it,
     /// and write the dashboard URL + machine identity into the
@@ -202,16 +224,24 @@ public static class FirstRunProvisioning
     /// a partial key behind. The key value is never printed.
     /// AUTHORIZED BRIDGES (2026.1203.1790): when the dashboard
     /// has a bind PIN set, the first attempt (no PIN) fails with
-    /// 401 and the exchange is retried once with the PIN —
-    /// passed with --pin, or prompted on the console (masked)
-    /// when none was passed. When no PIN is set, the first
-    /// attempt succeeds and no prompt appears. A missing/wrong
-    /// PIN never burns the pairing code (dashboard 0326), so
-    /// the retry is safe. SYSTEM IDENTITY (2026.1203.1790):
-    /// the exchange carries this PC's system serial +
-    /// primary local IPv4 (contract §K.1) so the dashboard
-    /// can dedupe a re-register on the serial instead of
-    /// adding a "-2" record.</summary>
+    /// 401 and the exchange is retried with the PIN — passed
+    /// with --pin, or prompted on the console (masked) when
+    /// none was passed. When no PIN is set, the first attempt
+    /// succeeds and no prompt appears. ROTATING BIND PIN
+    /// (2026.1203, dashboard 0326): the PIN is a 6-digit code
+    /// that changes every 90 seconds. A 401 after a PIN was
+    /// tried almost always means the code rotated between
+    /// reading and sending — so any 401 with attempts left
+    /// re-prompts for a FRESH PIN (never resends the expired
+    /// one) and retries, up to MaxPairingAttempts attempts
+    /// total. A missing/wrong/expired PIN never burns the
+    /// pairing code (dashboard 0326), so the retries are safe.
+    /// The PIN is a local variable only — it is never written
+    /// to config or disk, never logged, and never printed.
+    /// SYSTEM IDENTITY (2026.1203.1790): the exchange carries
+    /// this PC's system serial + primary local IPv4 (contract
+    /// §K.1) so the dashboard can dedupe a re-register on the
+    /// serial instead of adding a "-2" record.</summary>
     public static async Task<int> RunPairingSetupAsync(string code, string? dashboardUrl, string? machineNameArg, string? pin = null)
     {
         if (string.IsNullOrWhiteSpace(code))
@@ -229,7 +259,7 @@ public static class FirstRunProvisioning
 
         HttpResponseMessage? res = null;
         var triedPin = pin;
-        for (var attempt = 0; attempt < 2; attempt++)
+        for (var attempt = 0; attempt < MaxPairingAttempts; attempt++)
         {
             var body = JsonSerializer.Serialize(new
             {
@@ -253,19 +283,25 @@ public static class FirstRunProvisioning
             }
 
             if (res.IsSuccessStatusCode) break;
-            // A 401 with no PIN tried yet: the dashboard may
-            // have a bind PIN set — prompt (masked) and retry
-            // once with it. Any other failure, a second 401,
-            // or a PIN already tried: fall through to the
+            // ROTATING BIND PIN (2026.1203, dashboard 0326):
+            // the PIN is a 6-digit code that changes every 90
+            // seconds. A 401 after a PIN was tried almost
+            // always means the code rotated between reading
+            // and sending — so any 401 with attempts left
+            // re-prompts for a FRESH PIN (never resends the
+            // expired one) and retries. Any other failure, or
+            // a 401 on the last attempt: fall through to the
             // failure report below (the PIN value is never
             // printed, and the code is not burned by a failed
             // exchange).
-            if (res.StatusCode != HttpStatusCode.Unauthorized || attempt == 1 || triedPin is not null)
+            if (!ShouldRetryPinAfter401(res.StatusCode, attempt, MaxPairingAttempts))
                 break;
             res.Dispose();
             res = null;
-            Console.Write("The dashboard requires a bind PIN for this bridge. Enter the bind PIN: ");
-            var entered = ReadMaskedLine();
+            Console.Write(attempt == 0 && triedPin is null
+                ? "The dashboard requires a bind PIN for this bridge. Enter the current bind PIN: "
+                : "That PIN was wrong or has expired (the code changes every 90 seconds). Enter the current bind PIN from the dashboard: ");
+            var entered = PinReader();
             Console.WriteLine();
             if (string.IsNullOrWhiteSpace(entered))
             {
@@ -290,7 +326,7 @@ public static class FirstRunProvisioning
             if (!res.IsSuccessStatusCode)
             {
                 Console.WriteLine($"Pairing exchange failed: HTTP {(int)res.StatusCode} {res.ReasonPhrase}. {SafeErrorDetail(text)}");
-                Console.WriteLine("Nothing stored. The pairing code may be wrong or expired, or the bind PIN was wrong. Get a fresh pairing code from the dashboard (codes are single-use and expire after 30 minutes).");
+                Console.WriteLine("Nothing stored. The pairing code may be wrong or expired, or the bind PIN was wrong or has expired (the code changes every 90 seconds — use the code currently shown on the dashboard). Get a fresh pairing code from the dashboard (codes are single-use and expire after 30 minutes).");
                 return 1;
             }
 
