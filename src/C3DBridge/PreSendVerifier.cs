@@ -56,25 +56,35 @@ public static class PreSendVerifier
     /// plate) on local disk. dualNozzle is the target printer's
     /// kind (X2D true, P2S false). trayIndex is the job's AMS tray
     /// (0-based, from GcodeFileParser.SlotToToolIndex) — null
-    /// refuses, never defaults to 0. live is the printer's fresh
-    /// status from dispatch (AMS slots + aux feed). enforceAms
-    /// (GATE TOGGLES, 2026.1126.1770-gate-toggles): false skips
-    /// the AMS checks only — the aux-feed checks in (2c) and
-    /// the mapped-tray checks in (4) — while the plate-integrity
-    /// checks (1), (2a), (2b), (3) still run. The caller logs
-    /// the bypass line; this method never logs it. Checks, in
-    /// order: (1) real ZIP plate with plate G-code + readable
-    /// config maps; (2) G-code header filament_map present, every
-    /// used filament's nozzle FED, and the plate single-filament
-    /// for a single-tray job; (3) mapping length == project
-    /// filament count (the 0x07008012 guard); (4) the mapped tray
-    /// exists in live AMS state with matching material + color.</summary>
+    /// refuses, never defaults to 0. trayMap is the MULTI-TRAY
+    /// (2026.1203.1790-multi-tray) per-position tray map — trayMap[i]
+    /// is the tray for filament position i, null when that position
+    /// has no tray; null means the job is single-tray (trayIndex
+    /// applies to every used position, exactly as before). live is
+    /// the printer's fresh status from dispatch (AMS slots + aux
+    /// feed). enforceAms (GATE TOGGLES, 2026.1126.1770-gate-toggles):
+    /// false skips the AMS checks only — the aux-feed checks in
+    /// (2c) and the mapped-tray checks in (4) — while the
+    /// plate-integrity checks (1), (2a), (2b), (3) still run. The
+    /// caller logs the bypass line; this method never logs it.
+    /// Checks, in order: (1) real ZIP plate with plate G-code +
+    /// readable config maps; (2) G-code header filament_map present,
+    /// every used filament's nozzle FED, and the plate single-filament
+    /// for a single-tray job — or, for a multi-tray job, every used
+    /// position carrying a tray; (3) mapping length == project
+    /// filament count (the 0x07008012 guard); (4) the mapped tray(s)
+    /// exist in live AMS state with matching material (+ color on
+    /// the single-tray path; a multi-tray plate carries one color
+    /// per position and the job only one color, so the per-position
+    /// color is the dashboard's slot assignment, not a bridge
+    /// comparison — the tray check there is existence + material).</summary>
     public static PreSendVerdict Verify(string platePath, bool dualNozzle, int? trayIndex,
-        string? jobMaterial, string? jobColor, PrinterStatus live, bool enforceAms = true)
+        string? jobMaterial, string? jobColor, PrinterStatus live, bool enforceAms = true,
+        int?[]? trayMap = null)
     {
         try
         {
-            return VerifyCore(platePath, dualNozzle, trayIndex, jobMaterial, jobColor, live, enforceAms);
+            return VerifyCore(platePath, dualNozzle, trayIndex, jobMaterial, jobColor, live, enforceAms, trayMap);
         }
         catch (Exception ex)
         {
@@ -90,7 +100,8 @@ public static class PreSendVerifier
     }
 
     private static PreSendVerdict VerifyCore(string platePath, bool dualNozzle, int? trayIndex,
-        string? jobMaterial, string? jobColor, PrinterStatus live, bool enforceAms)
+        string? jobMaterial, string? jobColor, PrinterStatus live, bool enforceAms,
+        int?[]? trayMap)
     {
         // -- (1) Real ZIP plate -------------------------------------
         if (string.IsNullOrWhiteSpace(platePath) || !File.Exists(platePath))
@@ -162,10 +173,33 @@ public static class PreSendVerifier
             // embedded G-code. The project filament count alone
             // does NOT prove it — a 4-filament project can slice
             // a plate that uses only slot 0 (the router case).
+            // MULTI-TRAY (2026.1203.1790-multi-tray): when the
+            // job specifies a tray per filament position
+            // (trayMap), the plate may use several — but every
+            // used position must carry a tray, and the G-code
+            // tools must not exceed the declared positions (a
+            // tool with no declared position has no tray to map
+            // to). The refusal names exactly which positions are
+            // missing a tray, so the operator knows what to fix.
             var usedCount = Math.Max(usedPositions.Length, distinctTools);
-            if (usedCount > 1)
-                return Fail("multi-filament-single-slot",
-                    $"Plate uses {usedCount} filaments (positions [{string.Join(",", usedPositions)}], tools in G-code: {distinctTools}) but the job specifies one AMS slot. Multi-filament plates need one tray per filament; the farm sends single-tray jobs only.");
+            if (trayMap is null)
+            {
+                if (usedCount > 1)
+                    return Fail("multi-filament-single-slot",
+                        $"Plate uses {usedCount} filaments (positions [{string.Join(",", usedPositions)}], tools in G-code: {distinctTools}) but the job specifies one AMS slot. Multi-filament plates need one tray per filament; the farm sends single-tray jobs only.");
+            }
+            else
+            {
+                var missing = usedPositions
+                    .Where(p => p < 0 || p >= trayMap.Length || trayMap[p] is null)
+                    .ToArray();
+                if (missing.Length > 0)
+                    return Fail("multi-filament-missing-tray",
+                        $"Plate uses {usedCount} filaments (positions [{string.Join(",", usedPositions)}], tools in G-code: {distinctTools}) but the job specifies a tray for only {trayMap.Count(t => t is not null)} of the plate's {usedPositions.Length} used filament position(s). Filament position(s) {string.Join(", ", missing)} have no AMS tray — set one tray per filament position (ams_slots) and retry. Job left queued; nothing was uploaded.");
+                if (distinctTools > usedPositions.Length)
+                    return Fail("multi-filament-tool-mismatch",
+                        $"Plate G-code uses {distinctTools} tools but plate_1.json declares {usedPositions.Length} filament position(s) [{string.Join(",", usedPositions)}] — a tool has no declared position to map a tray to. Re-slice and retry.");
+            }
 
             // -- (2c) Every used filament's nozzle is FED ----------
             foreach (var pos in usedPositions)
@@ -221,7 +255,7 @@ public static class PreSendVerifier
                 return Fail("mapping-length",
                     $"Plate records disagree on the project filament count: slice_info/config says {projectCount}, the G-code header says {filamentCount}. The ams_mapping the bridge would send would be length {filamentCount} for a {projectCount}-filament project — the printer refuses that with print_error 0x07008012. Re-slice and retry.");
 
-            // -- (4) Mapped tray exists in live AMS state ----------
+            // -- (4) Mapped tray(s) exist in live AMS state ------
             // GATE TOGGLE (2026.1126.1770-gate-toggles): with
             // enforceAms false the whole tray block is skipped —
             // a null tray, no live trays, a missing tray, or a
@@ -237,29 +271,68 @@ public static class PreSendVerifier
             // the wrong tray); only the reason gains the live
             // head, so the operator can see that a re-slice for
             // that tray (or a slot correction) is the fix.
+            // MULTI-TRAY (2026.1203.1790-multi-tray): every used
+            // position's tray is verified — it must exist in
+            // live AMS state and its material must match the job
+            // material. The per-position COLOR is NOT checked:
+            // the job carries one color for a multi-color plate,
+            // so the bridge cannot compare it per position —
+            // the dashboard's per-position slot assignment IS
+            // the color decision, and the single-tray color
+            // contradiction check would false-refuse every
+            // multi-color job. A wrong material still refuses
+            // (the print-breaking case); a wrong color is the
+            // operator's explicit slot choice.
             AmsSlot? slot = null;
+            string? multiTrayDetail = null;
             if (enforceAms)
             {
-                if (trayIndex is null)
-                    return Fail("ams-slot-unknown",
-                        "The job specifies no AMS slot that maps to a tray, so the mapped tray cannot be verified against live AMS state. Set the job's AMS slot; the bridge never defaults to tray 0.");
-                var slots = live.Ams?.Slots ?? new List<AmsSlot>();
-                if (slots.Count == 0)
-                    return Fail("ams-unknown",
-                        $"Live AMS state reports no populated trays, so tray {trayIndex.Value} cannot be verified. The printer may not be reporting AMS data right now — retry once it does.");
-                slot = slots.FirstOrDefault(s =>
-                    string.Equals((s.Slot ?? "").Trim(), trayIndex.Value.ToString(), StringComparison.Ordinal));
-                if (slot is null)
-                    return Fail("tray-missing",
-                        $"Tray {trayIndex.Value} is not among the printer's live AMS trays ({string.Join(",", slots.Select(s => s.Slot))}). The job's slot does not exist on the printer right now.{LiveHeadNote(jobMaterial, jobColor, live, trayIndex.Value)}");
-                if (!string.IsNullOrWhiteSpace(jobMaterial) && !string.IsNullOrWhiteSpace(slot.Material) &&
-                    !Safety.MaterialsMatch(jobMaterial, slot.Material))
-                    return Fail("tray-material-mismatch",
-                        $"Live AMS tray {trayIndex.Value} reports material '{slot.Material}', but the job needs '{jobMaterial}'.{LiveHeadNote(jobMaterial, jobColor, live, trayIndex.Value)}");
-                if (!string.IsNullOrWhiteSpace(jobColor) && !string.IsNullOrWhiteSpace(slot.Color) &&
-                    Safety.ColorsContradict(jobColor, slot.Color))
-                    return Fail("tray-color-mismatch",
-                        $"Live AMS tray {trayIndex.Value} reports color '{slot.Color}', but the job needs '{jobColor}'.{LiveHeadNote(jobMaterial, jobColor, live, trayIndex.Value)}");
+                if (trayMap is null)
+                {
+                    if (trayIndex is null)
+                        return Fail("ams-slot-unknown",
+                            "The job specifies no AMS slot that maps to a tray, so the mapped tray cannot be verified against live AMS state. Set the job's AMS slot; the bridge never defaults to tray 0.");
+                    var slots = live.Ams?.Slots ?? new List<AmsSlot>();
+                    if (slots.Count == 0)
+                        return Fail("ams-unknown",
+                            $"Live AMS state reports no populated trays, so tray {trayIndex.Value} cannot be verified. The printer may not be reporting AMS data right now — retry once it does.");
+                    slot = slots.FirstOrDefault(s =>
+                        string.Equals((s.Slot ?? "").Trim(), trayIndex.Value.ToString(), StringComparison.Ordinal));
+                    if (slot is null)
+                        return Fail("tray-missing",
+                            $"Tray {trayIndex.Value} is not among the printer's live AMS trays ({string.Join(",", slots.Select(s => s.Slot))}). The job's slot does not exist on the printer right now.{LiveHeadNote(jobMaterial, jobColor, live, trayIndex.Value)}");
+                    if (!string.IsNullOrWhiteSpace(jobMaterial) && !string.IsNullOrWhiteSpace(slot.Material) &&
+                        !Safety.MaterialsMatch(jobMaterial, slot.Material))
+                        return Fail("tray-material-mismatch",
+                            $"Live AMS tray {trayIndex.Value} reports material '{slot.Material}', but the job needs '{jobMaterial}'.{LiveHeadNote(jobMaterial, jobColor, live, trayIndex.Value)}");
+                    if (!string.IsNullOrWhiteSpace(jobColor) && !string.IsNullOrWhiteSpace(slot.Color) &&
+                        Safety.ColorsContradict(jobColor, slot.Color))
+                        return Fail("tray-color-mismatch",
+                            $"Live AMS tray {trayIndex.Value} reports color '{slot.Color}', but the job needs '{jobColor}'.{LiveHeadNote(jobMaterial, jobColor, live, trayIndex.Value)}");
+                }
+                else
+                {
+                    var slots = live.Ams?.Slots ?? new List<AmsSlot>();
+                    if (slots.Count == 0)
+                        return Fail("ams-unknown",
+                            $"Live AMS state reports no populated trays, so the {usedPositions.Length} trays this plate needs cannot be verified. The printer may not be reporting AMS data right now — retry once it does.");
+                    var traySummaries = new List<string>();
+                    foreach (var pos in usedPositions)
+                    {
+                        var t = trayMap[pos]!.Value;
+                        var posSlot = slots.FirstOrDefault(s =>
+                            string.Equals((s.Slot ?? "").Trim(), t.ToString(), StringComparison.Ordinal));
+                        if (posSlot is null)
+                            return Fail("tray-missing",
+                                $"Filament position {pos} maps to tray {t}, which is not among the printer's live AMS trays ({string.Join(",", slots.Select(s => s.Slot))}). The job's slot for that position does not exist on the printer right now.");
+                        if (!string.IsNullOrWhiteSpace(jobMaterial) && !string.IsNullOrWhiteSpace(posSlot.Material) &&
+                            !Safety.MaterialsMatch(jobMaterial, posSlot.Material))
+                            return Fail("tray-material-mismatch",
+                                $"Filament position {pos} (tray {t}) reports material '{posSlot.Material}', but the job needs '{jobMaterial}'.");
+                        traySummaries.Add($"{pos}->tray {t} ({posSlot.Material} {posSlot.Color})");
+                    }
+                    multiTrayDetail = string.Join(", ", traySummaries);
+                }
             }
 
             var notes = new List<string>();
@@ -271,15 +344,19 @@ public static class PreSendVerifier
                 if (!string.IsNullOrWhiteSpace(jobMaterial) && string.IsNullOrWhiteSpace(slot.Material))
                     notes.Add("tray material unreported; dashboard confirmation stands");
             }
+            if (multiTrayDetail is not null)
+                notes.Add("tray colors per dashboard slot assignment");
             return new PreSendVerdict
             {
                 Ok = true,
                 ReasonCode = "ok",
                 Reason = "Plate verified.",
                 Detail = $"plate valid: {filamentCount} filament(s), used [{string.Join(",", usedPositions)}]"
-                    + (slot is not null
-                        ? $", tray {trayIndex!.Value} ({slot.Material} {slot.Color})"
-                        : ", tray checks bypassed by dashboard toggle")
+                    + (multiTrayDetail is not null
+                        ? $", trays [{multiTrayDetail}]"
+                        : slot is not null
+                            ? $", tray {trayIndex!.Value} ({slot.Material} {slot.Color})"
+                            : ", tray checks bypassed by dashboard toggle")
                     + (notes.Count > 0 ? " — " + string.Join("; ", notes) : ""),
                 FilamentCount = filamentCount,
                 UsedPositions = usedPositions,

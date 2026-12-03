@@ -693,6 +693,24 @@ public static class GcodeFileParser
         return null;
     }
 
+    /// <summary>MULTI-TRAY (2026.1203.1790-multi-tray):
+    /// normalize a dashboard ams_slots array — one slot label
+    /// per filament position, parallel to the plate's filament
+    /// positions — to per-position tool indices. Entry i is the
+    /// tray for filament position i, or null when that entry is
+    /// blank or unmappable (same per-entry rule as
+    /// SlotToToolIndex). A null/empty array returns an empty
+    /// array (no multi-tray spec). Never throws.</summary>
+    public static int?[] SlotsToToolIndexes(string[]? amsSlots)
+    {
+        if (amsSlots is null || amsSlots.Length == 0)
+            return Array.Empty<int?>();
+        var map = new int?[amsSlots.Length];
+        for (var i = 0; i < amsSlots.Length; i++)
+            map[i] = SlotToToolIndex(amsSlots[i]);
+        return map;
+    }
+
     /// <summary>Tool index of a "T<n>" token, or null.</summary>
     public static int? ToolToIndex(string? tool)
     {

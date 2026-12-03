@@ -1699,7 +1699,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         }
     }
 
-    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null)
+    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null, int?[]? trayMap = null)
     {
         // No-underscore rule (Nov 7, 2026): same sanitization as
         // the upload, so the start command names exactly the file
@@ -1710,7 +1710,9 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         // "single-toolhead U1" wording here was wrong; the tray
         // has no meaning for a START, not because the machine
         // has one extruder.) The parameter exists only so the
-        // adapter honours the shared interface.
+        // adapter honours the shared interface. MULTI-TRAY
+        // (2026.1203.1790-multi-tray): trayMap is ignored here
+        // too, for the same reason.
         var startFileName = BambuAdapter.SanitizePrinterFileName(fileName);
         if (!string.Equals(startFileName, fileName, StringComparison.Ordinal))
             Program.Log($"[Snapmaker] Sanitized printer filename '{fileName}' -> '{startFileName}' for start");

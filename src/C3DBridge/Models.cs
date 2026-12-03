@@ -513,6 +513,17 @@ public sealed record FarmJob
     /// GcodeFileParser.SlotToToolIndex; unmappable values
     /// stay unknown, never guessed.</summary>
     [JsonPropertyName("ams_slot")] public string AmsSlot { get; init; } = "";
+    /// <summary>MULTI-TRAY (2026.1203.1790-multi-tray):
+    /// per-filament-position AMS slot labels, parallel to the
+    /// plate's filament positions — AmsSlots[i] is the slot
+    /// (A-form, e.g. "A3") for filament position i. Served by
+    /// the dashboard for a multi-filament job; empty/absent
+    /// means the job carries only the single `ams_slot` (the
+    /// single-tray path, unchanged). A blank or unmappable
+    /// entry for a position the plate uses means that position
+    /// has no tray — the pre-send verifier refuses naming the
+    /// missing positions, never defaults to a tray.</summary>
+    [JsonPropertyName("ams_slots")] public string[] AmsSlots { get; init; } = Array.Empty<string>();
     [JsonPropertyName("library_file_id")] public string LibraryFileId { get; init; } = "";
     /// <summary>Printer model the sliced file was recorded
     /// for ("" = not recorded, never guessed). A known

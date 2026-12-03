@@ -37,7 +37,7 @@ public sealed class GenericAdapter : IPrinterAdapter
         => Task.FromResult(new PrinterStatus { Name = Name, Type = Type, Ip = Ip, Serial = SerialKey, State = "offline", Detail = $"Generic brand '{_cfg.Type}' — no live adapter yet, config saved." });
     public Task<(bool Ok, string Reason)> UploadFileAsync(string localPath, string fileName, CancellationToken ct)
         => Task.FromResult((false, $"Generic brand '{_cfg.Type}' — upload not supported yet."));
-    public Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null)
+    public Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null, int?[]? trayMap = null)
         => Task.FromResult((false, $"Generic brand '{_cfg.Type}' — start not supported yet."));
     /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
     /// no live adapter yet, so no live report clock, no light

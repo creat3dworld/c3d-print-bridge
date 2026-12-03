@@ -2407,6 +2407,13 @@ public sealed class BambuAdapter : IPrinterAdapter
     // invent a second tray. PUBLIC so the replica tests and
     // the pre-send verifier can build the exact mapping the
     // start payload will carry.
+    // MULTI-TRAY (2026.1203.1790-multi-tray): BuildH2MappingMulti
+    // below is the per-position form — mapping[position] is the
+    // tray for that filament position. The single-tray form here
+    // validates (null / out-of-range, with the exact errors the
+    // harness pins) and delegates to it with every used position
+    // on the one tray, so the projection logic lives in exactly
+    // one place.
     public static (bool Ok, int[] Mapping, object[] Mapping2, string? Error) BuildH2Mapping(
         int filamentCount, int[] usedPositions, int? tray, bool dualNozzle = false)
     {
@@ -2416,13 +2423,56 @@ public sealed class BambuAdapter : IPrinterAdapter
         if (tray.Value < 0 || tray.Value > 255)
             return (false, Array.Empty<int>(), Array.Empty<object>(),
                 $"AMS tray {tray.Value} is out of range (0-255); the start is refused rather than sending an impossible tray.");
+        var map = new int?[Math.Max(filamentCount, 1)];
+        foreach (var pos in usedPositions)
+        {
+            if (pos >= 0 && pos < map.Length) map[pos] = tray.Value;
+        }
+        return BuildH2MappingMulti(filamentCount, usedPositions, map, dualNozzle);
+    }
+
+    /// <summary>MULTI-TRAY (2026.1203.1790-multi-tray): build
+    /// ams_mapping / ams_mapping2 from a per-position tray map —
+    /// mapping[position] is the tray for that filament position,
+    /// -1 for unused positions. Every used position must carry a
+    /// tray; a missing one refuses naming the positions (never
+    /// defaults), and an out-of-range tray refuses too. PUBLIC so
+    /// the replica tests and the pre-send verifier build the exact
+    /// mapping the start payload will carry.</summary>
+    public static (bool Ok, int[] Mapping, object[] Mapping2, string? Error) BuildH2MappingMulti(
+        int filamentCount, int[] usedPositions, int?[] trayMap, bool dualNozzle = false)
+    {
+        var missing = usedPositions
+            .Where(p => p < 0 || p >= trayMap.Length || trayMap[p] is null)
+            .ToArray();
+        if (missing.Length > 0)
+            return (false, Array.Empty<int>(), Array.Empty<object>(),
+                $"Filament position(s) {string.Join(", ", missing)} have no AMS tray — the job specifies a tray for only {trayMap.Count(t => t is not null)} of the plate's {usedPositions.Length} used filament position(s). Set one tray per filament position (ams_slots) and retry.");
+        foreach (var pos in usedPositions)
+        {
+            var t = trayMap[pos]!.Value;
+            if (t < 0 || t > 255)
+                return (false, Array.Empty<int>(), Array.Empty<object>(),
+                    $"AMS tray {t} for filament position {pos} is out of range (0-255); the start is refused rather than sending an impossible tray.");
+        }
         var baseMapping = new int[Math.Max(filamentCount, 1)];
         for (var i = 0; i < baseMapping.Length; i++) baseMapping[i] = -1;
         foreach (var pos in usedPositions)
         {
-            if (pos >= 0 && pos < baseMapping.Length) baseMapping[pos] = tray.Value;
+            if (pos >= 0 && pos < baseMapping.Length) baseMapping[pos] = trayMap[pos]!.Value;
         }
-        var projLen = Math.Max(Math.Max(filamentCount, baseMapping.Length), 1);
+        return ProjectH2Mapping(baseMapping, dualNozzle);
+    }
+
+    /// <summary>Project a project-length base mapping (used
+    /// positions set to their tray, the rest -1) into the
+    /// flat ams_mapping + ams_mapping2 pair the start payload
+    /// carries. Shared by the single-tray and multi-tray
+    /// builders so the projection lives in exactly one place.</summary>
+    private static (bool Ok, int[] Mapping, object[] Mapping2, string? Error) ProjectH2Mapping(
+        int[] baseMapping, bool dualNozzle)
+    {
+        var projLen = Math.Max(baseMapping.Length, 1);
         var mapping = new int[projLen];
         for (var i = 0; i < projLen; i++)
         {
@@ -2450,7 +2500,7 @@ public sealed class BambuAdapter : IPrinterAdapter
         return (true, mapping, mapping2, null);
     }
 
-    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null)
+    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null, int?[]? trayMap = null)
     {
         // Repair dashboard-mangled plate filenames (see
         // RepairPlateFileName): the dashboard sanitizes ".gcode.3mf"
@@ -2493,8 +2543,14 @@ public sealed class BambuAdapter : IPrinterAdapter
         // A null tray refuses here as the last line of
         // defence (FarmPoller holds it earlier with the same
         // reason); the refusal names the missing slot so the
-        // operator can set it.
-        var (mapOk, mapping, mapping2, mapError) = BuildH2Mapping(filamentCount, usedPositions, trayIndex, isDualNozzle);
+        // operator can set it. MULTI-TRAY (2026.1203.1790-
+        // multi-tray): when the job specifies a tray per
+        // filament position (trayMap), the mapping is built
+        // per position instead — a missing tray for a used
+        // position refuses here too, with the positions named.
+        var (mapOk, mapping, mapping2, mapError) = trayMap is not null
+            ? BuildH2MappingMulti(filamentCount, usedPositions, trayMap, isDualNozzle)
+            : BuildH2Mapping(filamentCount, usedPositions, trayIndex, isDualNozzle);
         if (!mapOk)
         {
             Program.Log($"[Bambu] StartPrint refused: {mapError}");

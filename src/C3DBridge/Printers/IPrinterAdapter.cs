@@ -62,8 +62,16 @@ public interface IPrinterAdapter
     /// defaults to tray 0 (the Nov 17 P2S incident: job said
     /// A3, the bridge sent tray 0). Non-Bambu adapters ignore
     /// it (their start carries no tray); the legacy Worker path
-    /// passes null because DashboardJob carries no slot.</summary>
-    Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null);
+    /// passes null because DashboardJob carries no slot.
+    /// MULTI-TRAY (2026.1203.1790-multi-tray): trayMap is the
+    /// per-position tray map — trayMap[i] is the tray for
+    /// filament position i, null when that position has no tray.
+    /// When non-null, the Bambu start maps each used filament
+    /// position to its own tray instead of the single trayIndex;
+    /// a used position with no tray refuses. Null means the job
+    /// is single-tray (trayIndex applies to every used position).
+    /// Non-Bambu adapters ignore it too.</summary>
+    Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null, int?[]? trayMap = null);
 
     /// <summary>WAKE / AUTO-RECOVERY (2026.1126.1768-wake-
     /// stale-recovery): UTC time of the last LIVE status report

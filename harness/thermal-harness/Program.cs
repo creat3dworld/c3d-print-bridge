@@ -31,7 +31,7 @@ object? Invoke(Type t, string name, BindingFlags flags, params object?[] a) =>
 // --- 1. Version (public const => a field, not a property) ---
 var program = MustType("Program");
 var version = (string)program.GetField("Version", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
-Check(version == "2026.1115.2147-printer-detection", $"Version is {version}");
+Check(version == "2026.1203.1790-install-slicers", $"Version is {version}");
 
 // --- 2. SortableVersion / IsNewer (private) ---
 var sortable = MustMethod(program, "SortableVersion", BindingFlags.NonPublic | BindingFlags.Static);
@@ -152,7 +152,9 @@ r = Resolve(NewCfg("Custom Queue"), MakePrinterList());
 Check(r.Name == "Custom Queue" && r.Problem is null, "Resolve: explicit selection wins even when enumeration is empty");
 
 // --- 8. BuildSliceMachineBlock shape (Linux: enumeration is empty) ---
-var block = Invoke(machineInfo, "BuildSliceMachineBlock", BindingFlags.Public | BindingFlags.Static, "3d1pc", "3d1PC", NewCfg(""), "idle");
+// 2026.1203.1790-multi-tray: BuildSliceMachineBlock now takes a
+// 5th parameter (scriptsVersion); pass 0 (no scripts).
+var block = Invoke(machineInfo, "BuildSliceMachineBlock", BindingFlags.Public | BindingFlags.Static, "3d1pc", "3d1PC", NewCfg(""), "idle", 0);
 Check(block is not null, "BuildSliceMachineBlock returns a block");
 var blockType = block!.GetType();
 Check(blockType.GetProperty("local_printers") is not null, "slice_machine block has local_printers");
@@ -164,7 +166,7 @@ var blockJson = JsonSerializer.Serialize(block);
 Check(blockJson.Contains("\"local_printers\":[]"), "slice_machine JSON carries local_printers as an array");
 Check(blockJson.Contains("\"thermal_printer_name\":\"Y43BT Label\""), "slice_machine JSON carries the effective thermal_printer_name");
 Check(blockJson.Contains("\"slicer_config\":"), "slice_machine JSON still carries slicer_config");
-var blockSel = Invoke(machineInfo, "BuildSliceMachineBlock", BindingFlags.Public | BindingFlags.Static, "3d1pc", "3d1PC", NewCfg("Y43BT Label"), "idle");
+var blockSel = Invoke(machineInfo, "BuildSliceMachineBlock", BindingFlags.Public | BindingFlags.Static, "3d1pc", "3d1PC", NewCfg("Y43BT Label"), "idle", 0);
 Check((string)blockSel!.GetType().GetProperty("thermal_printer_name")!.GetValue(blockSel)! == "Y43BT Label", "slice_machine thermal_printer_name follows an explicit selection");
 
 // --- 9. LocalPrinters() on Linux returns empty, fast ---

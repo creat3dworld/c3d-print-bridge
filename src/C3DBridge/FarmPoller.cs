@@ -782,6 +782,24 @@ public sealed class FarmPoller
         return $" Live slots hold {job.Material} {job.Color} on T{liveHeadIdx.Value} right now — re-slice for T{liveHeadIdx.Value}.";
     }
 
+    /// <summary>MULTI-TRAY (2026.1203.1790-multi-tray): resolve
+    /// a job's per-position tray map from its ams_slots — entry i
+    /// is the tray (0-based tool index) for filament position i,
+    /// null when that entry is blank or unmappable. Returns null
+    /// for a single-tray job (ams_slots absent, empty, or all
+    /// blank): the single ams_slot then applies to every used
+    /// position, exactly as today. A position beyond the array
+    /// has no tray. Internal static so the harness can call it
+    /// directly, like SliceToolGateHoldReason.</summary>
+    internal static int?[]? ResolveTrayMap(FarmJob job)
+    {
+        if (job.AmsSlots is null || job.AmsSlots.Length == 0)
+            return null;
+        if (job.AmsSlots.All(s => string.IsNullOrWhiteSpace(s)))
+            return null;
+        return GcodeFileParser.SlotsToToolIndexes(job.AmsSlots);
+    }
+
     /// <summary>LIVE-COLOR RESLICE (2026.1126.1771-live-color-
     /// reslice): true only for a QUEUED farm job — the only
     /// status a live-color re-slice diagnosis may be computed
@@ -996,9 +1014,17 @@ public sealed class FarmPoller
         // whose slot cannot be mapped refuses NOW, before any
         // download: an unknown tray never defaults to tray 0
         // (the Nov 17 P2S incident: job said A3, the bridge
-        // sent tray 0).
+        // sent tray 0). MULTI-TRAY (2026.1203.1790-multi-tray):
+        // a job that specifies ams_slots carries a tray per
+        // filament position (trayMap); it is tray-specified
+        // when at least one of those entries maps, even when
+        // the single ams_slot is blank — the per-position
+        // verification happens in the pre-send verifier, which
+        // is the only gate that knows the plate's used positions.
         var trayIdx = GcodeFileParser.SlotToToolIndex(job.AmsSlot);
-        if (adapter is BambuAdapter && trayIdx is null)
+        var trayMap = ResolveTrayMap(job);
+        var hasMultiTray = trayMap is not null && trayMap.Any(t => t is not null);
+        if (adapter is BambuAdapter && trayIdx is null && !hasMultiTray)
         {
             // GATE TOGGLE (2026.1126.1770-gate-toggles): with
             // the job's `ams` toggle OFF an unmappable slot
@@ -1012,8 +1038,11 @@ public sealed class FarmPoller
             }
             else
             {
+                var slotText = job.AmsSlots is { Length: > 0 } && job.AmsSlots.Any(s => !string.IsNullOrWhiteSpace(s))
+                    ? $"AMS slots '{string.Join(",", job.AmsSlots)}' which cannot be mapped to trays"
+                    : $"AMS slot '{job.AmsSlot}' which cannot be mapped to a tray";
                 await ReportHoldAsync(job.JobId, "ams-slot-unknown",
-                    $"[farm] Job {job.JobId} ('{job.Title}') specifies AMS slot '{job.AmsSlot}' which cannot be mapped to a tray. Set a slot like A1-A4 on the job; the bridge never defaults to tray 0. Job left queued.{AmsLog.SlotsSuffix(live)}", ct);
+                    $"[farm] Job {job.JobId} ('{job.Title}') specifies {slotText}. Set a slot like A1-A4 on the job (one per filament position for a multi-filament plate); the bridge never defaults to tray 0. Job left queued.{AmsLog.SlotsSuffix(live)}", ct);
                 return;
             }
         }
@@ -1032,7 +1061,14 @@ public sealed class FarmPoller
         // indices). A material or color contradiction on THAT
         // slot holds the job; an unmappable slot, a missing
         // live slot, or incomparable values mean no hold — the
-        // dashboard's verdict stands.
+        // dashboard's verdict stands. MULTI-TRAY (2026.1203.1790-
+        // multi-tray): this single-slot check is skipped for a
+        // multi-tray job — the job carries one color for a
+        // multi-color plate, so comparing it against any one
+        // tray would false-refuse. The pre-send verifier does
+        // the per-position checks instead (every used position's
+        // tray exists + material matches), which is the
+        // authoritative gate for a multi-tray job.
         var liveSlotIdx = trayIdx;
         if (!gates.Ams)
         {
@@ -1041,6 +1077,10 @@ public sealed class FarmPoller
             // skipped (bypass logged) instead of holding on a
             // live slot that contradicts the job.
             LogGateBypass(job.JobId, "ams");
+        }
+        else if (trayMap is not null)
+        {
+            Program.Log($"[farm] Job {job.JobId} multi-tray job (trays [{string.Join(",", trayMap.Select(t => t is null ? "?" : t.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)))}]) — per-slot live check deferred to the pre-send verifier.");
         }
         else if (liveSlotIdx is not null)
         {
@@ -1611,7 +1651,7 @@ public sealed class FarmPoller
             }
             else
             {
-                var verdict = PreSendVerifier.Verify(startPath, bambuVerify.IsDualNozzle, trayIdx, job.Material, job.Color, live, enforceAms: gates.Ams);
+                var verdict = PreSendVerifier.Verify(startPath, bambuVerify.IsDualNozzle, trayIdx, job.Material, job.Color, live, enforceAms: gates.Ams, trayMap: trayMap);
                 if (!verdict.Ok)
                 {
                     CleanupStartFiles();
@@ -1668,7 +1708,7 @@ public sealed class FarmPoller
                 $"Upload of farm job {job.JobId} to '{adapter.Name}' failed.", upReason, job.JobId, "", ct);
             return;
         }
-        var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx);
+        var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx, trayMap);
         if (!startOk)
         {
             CleanupStartFiles();

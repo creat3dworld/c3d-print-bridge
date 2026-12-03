@@ -1,6 +1,6 @@
 # 2026.1203.1790-install-slicers — Changes (bridge)
 
-**Base:** the live 1789 tree. **Scope:** six things in one install
+**Base:** the live 1789 tree. **Scope:** seven things in one install
 (so there is one install, not two): (1) Install Slicers — the bridge
 can install/update the three slicers on demand (Marlena, Dec 3, 2026:
 "The bridge should have a install Slicers function"); (2) the
@@ -19,7 +19,10 @@ attempts (Marlena, Dec 3, 2026: the bind PIN is a 90-second rotating
 code, not a static PIN); (6) auto-update default ON + ParseVersion
 fix — the bridge forces an update when it opens when idle, and the
 updater can now read the `-suffix` version format (Marlena, Dec 3,
-2026: vendor model). **Stage only — do NOT install
+2026: vendor model); (7) multi-tray dispatch — a job that specifies
+one AMS tray per filament position sends with ALL trays instead of
+refusing (Alphabet Stamps was blocked on this; no multi-color print
+had ever succeeded). **Stage only — do NOT install
 on the PC.** 1790 installs only after 1789 is confirmed running.
 Dashboard 0326 does NOT serve `install_slicers` yet and does NOT read
 `system_serial` / `ip_address` yet — both are defined in the contract
@@ -251,6 +254,61 @@ until the next dashboard build); the bridge half is ready.
   "1790-install-slicers" as 0); the `.N` same-minute suffix
   is kept.
 
+### Multi-tray dispatch — one AMS tray per filament position (Alphabet Stamps, Dec 3, 2026)
+
+- **The block:** no multi-color print had EVER succeeded on
+  this farm. The Alphabet Stamps print (MakerWorld 2019436,
+  white PETG base + black PETG letters) was refused twice
+  (jobs farm_1796318061_9384, farm_1796319088_6870) with
+  "Plate uses 2 filaments (positions [0,1], tools in G-code:
+  2) but the job specifies one AMS slot. Multi-filament
+  plates need one tray per filament; the farm sends
+  single-tray jobs only." A 2026-11-24 job
+  (farm_1795451175_2633) hit the identical refusal 4 times
+  and never printed. Root cause: the bridge wrote a single
+  slot per job and the dashboard job form offered one color
+  picker, so a multi-filament job always specified one AMS
+  slot.
+- **The fix:** when a job specifies MULTIPLE AMS slots (one
+  per filament position), the bridge sends the job with ALL
+  trays instead of refusing. `FarmJob` gains `ams_slots`
+  (`string[]`, A-form `A<n>` per position, parallel to the
+  plate's filament positions; empty/absent = single-tray
+  path, unchanged). `GcodeParse.SlotsToToolIndexes` maps the
+  array to tool indexes. `PreSendVerifier` takes a per-position
+  `trayMap`: a multi-tray job verifies EVERY used position's
+  tray exists in the live AMS and its material matches, and
+  SKIPS the per-position color check (the job carries one
+  color for a multi-color plate; the dashboard's per-position
+  slot assignment IS the color decision — a wrong material
+  still refuses). `BambuAdapter.BuildH2MappingMulti` builds
+  the per-position H2 mapping (single-tray `BuildH2Mapping`
+  now validates null/out-of-range with the exact existing
+  B10/B11 messages and delegates to it). `FarmPoller`
+  resolves the tray map from the job (`ResolveTrayMap`),
+  defers the per-slot live check to the verifier for
+  multi-tray jobs, and passes the map through to the
+  verifier and `StartPrintAsync` (new optional `trayMap`
+  parameter on the adapter interface; non-Bambu adapters
+  ignore it). The alphabet-stamps case dispatches white PETG
+  base on AMS A3 (tray 2) + black PETG letters on AMS A1
+  (tray 0).
+- **Refusal kept, now precise:** a job that does not specify
+  enough trays still refuses — and the message names exactly
+  which filament positions lack a tray
+  (`multi-filament-missing-tray`: "Filament position(s) 1
+  have no AMS tray ..."), plus `tray-missing` and
+  `tray-material-mismatch` per position, so the operator
+  knows what to fix. The single-tray
+  `multi-filament-single-slot` refusal is unchanged.
+- **Dashboard half (0326, same day):** the job form shows one
+  AMS tray picker per filament when the file declares 2+
+  filaments, pre-filled from the live AMS report; the job
+  stores the trays as `ams_slots` and serves them on
+  farm/jobs alongside the single `ams_slot`. Contract
+  `ams_slots` added to farm/jobs `bridge_reads` +
+  `dashboard_serves` and the CONTRACT.md field table.
+
 ### Contract
 
 - `CONTRACT.md` + `CONTRACT.json` (both copies byte-identical):
@@ -270,7 +328,12 @@ until the next dashboard build); the bridge half is ready.
   the missing `set_filament` / `bed_clean` — documentation drift,
   values are not checker-validated); heartbeat + status
   `response_serves` + `authorization_status`,
-  `authorization_message`.
+  `authorization_message`. Farm/jobs `bridge_reads` +
+  `dashboard_serves` + `ams_slots` (multi-tray dispatch, this
+  build) and the CONTRACT.md field table gains the `ams_slots`
+  row (one tray per filament position, A-form, in position
+  order; absent/empty/all-blank falls back to the single
+  `ams_slot`; a position with no tray is `''`, never guessed).
 
 ## Known gap — NOT fixed in this build
 
@@ -283,7 +346,40 @@ until the next dashboard build); the bridge half is ready.
 
 ## Verification
 
-- dotnet build: 0 errors, 0 warnings.
+- dotnet build: 0 errors, 0 warnings (live tree + staged 1790 tree).
+- Harness `harness/plate-harness/`: **164/164 PASS** (Dec 3,
+  2026) — new section I, 16 multi-tray checks: SlotsToToolIndexes
+  ([A3,A1] → [2,0], blanks/unmappable → null, empty → empty),
+  ResolveTrayMap ([A3,A1] → [2,0], no/all-blank ams_slots →
+  null single-tray), BuildH2MappingMulti ([2,0] for used [0,1]
+  with mapping2 {0,2}+{0,0}, missing position 1 refuses naming
+  it, tray 300 out of range refuses), and the stamps plate on
+  the P2S (2 trays [2,0] PASSES — white PETG base on A3, black
+  PETG letters on A1 — with the color check correctly skipped
+  on the black second tray; trayMap [2] only refuses
+  multi-filament-missing-tray naming position 1; tray 3 not
+  live refuses tray-missing naming it; tray 0 reporting PLA
+  refuses tray-material-mismatch naming it; single tray still
+  refuses multi-filament-single-slot; X2D two-colour plate
+  with [2,0] PASSES). The single-tray path is pinned
+  unchanged (D1/D17/B13 still pass).
+- Harness sweep, all green (Dec 3, 2026): two-filament-slice
+  71/71, gate-toggles 78/78, live-color-reslice 90/90,
+  ams-material 38/38, slice-quantity 79/79, wake-recovery
+  41/41, ftps-retry 17/17, printer-controls 194/194,
+  bed-clear-recheck 50/50, gcode-tool-remap 75/75,
+  mqtt-recovery 98/98, optimizations 50/50, slice-service
+  129/129, updater-install-location 20/20, g1-cache-reprint
+  37/37, g4-hms-descriptions 39/39, g7-discovery 27/27 (+4
+  skipped), manual-filament-sync 27/27, thermal 44/44,
+  install-slicers 119/119 (against the staged-tree DLL),
+  u1-tool-slice 6/7 cases match (case 4 qty-T1 exits 254 —
+  pre-existing slicer-side, not a regression). Several
+  harnesses carried stale pins from 1771–1786 (version checks,
+  public-method lookups, a tuple shape, a capabilities count,
+  an FTPS signature, a FakeAdapter missing LiveIp + the new
+  trayMap parameter) and were repaired as part of this run;
+  none of the repairs changes bridge behavior.
 - Harness `harness/install-slicers-harness/`: **119/119 PASS** (Dec 3,
   2026) — spec table, tag parsing, asset picking (pure JSON, no
   network), installer verification, install-dir rules (never the
@@ -308,7 +404,21 @@ until the next dashboard build); the bridge half is ready.
   dashboard does not read the fields yet), the tray click, and
   the end-to-end Alphabet Stamps slice on the P2S after the
   1790 install.
+- Dashboard harness (0326, same day): **206/206 PASS** — new
+  section R (19 checks) covers the multi-slot job form (one
+  tray picker per filament, pre-filled from live slots),
+  `ams_slots` served on farm/jobs, and the contract row.
+  PHP lint clean on all four changed dashboard files (static
+  PHP 8.3.14).
 - Contract check: `build/tools/check-contract.py --bridge-src
   <live bridge tree> --dashboard-src
   .../c3d-shipping-dashboard-2026.1203.0326-authorized-bridges/`
-  — **PASS, 32/32, 0 failed** (Dec 3, 2026).
+  — **PASS, 32/32, 0 failed** (Dec 3, 2026), with `ams_slots`
+  in farm/jobs `bridge_reads` + `dashboard_serves`.
+- Zip rebuilt with the multi-tray dispatch (Dec 3, 2026):
+  `C3DBridge-2026.1203.1790-install-slicers-source.zip`,
+  **903,056 B, SHA-256
+  9cd15cb4fe6298526b99e43ca49e66a392fc67715b18142c31b3230ac546540d**,
+  77 files, Drive file 136u5_C9Zh6Ta3zytHjDmoiEtlyiNuAWT
+  (updated in place, MD5-verified
+  6c286c390b49156ae31c5d30cddb3b99).
