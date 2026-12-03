@@ -48,6 +48,7 @@
 //   an owner-set snapshot_url, if one is configured.
 
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -74,15 +75,40 @@ public sealed class BambuAdapter : IPrinterAdapter
     // the verdict the dashboard alerts on — a timeout or a
     // dropped connection leaves the previous verdict alone.
     private bool _lastAuthDenied;
+    /// <summary>SECOND-ADDRESS FALLBACK (2026.1129.1775):
+    /// the "host:port" live reports last came from, so a
+    /// switch to (or back from) the second address is logged
+    /// once per change instead of once per status tick.</summary>
+    private string? _lastReportAddress;
     /// <summary>BRIDGE-CONFIG HEALTH (2026.1109.2139):
     /// when the last Bambu MQTT push report arrived
     /// (DateTime.MinValue = none yet). Set on every
-    /// successful pushall answer in FetchReportAsync.
-    /// The self-test's mqtt_push check and the Worker's
-    /// mqtt_push_silent watch both read this — a push
-    /// that never arrives for 10 minutes is silence,
-    /// not "unknown".</summary>
+    /// successful pushall answer in FetchReportAsync —
+    /// ANY message on the report topic, whether or not
+    /// it parses into a usable report. It is the
+    /// transport clock, not the live-state clock: a feed
+    /// delivering only bare fragments keeps this fresh
+    /// while the dashboard starves (see
+    /// LastLivePushUtc).</summary>
     public DateTime LastPushUtc { get; private set; } = DateTime.MinValue;
+    /// <summary>MQTT-PUSH RECOVERY (2026.1119.1748):
+    /// when the last LIVE report arrived — a fetched
+    /// message that parsed into a report carrying
+    /// actual printer telemetry (see HasLiveTelemetry).
+    /// A bare fragment (gcode_state + subtask_id only)
+    /// updates LastPushUtc but never this: the P2S
+    /// answered every poll with one on Nov 19, 2026,
+    /// so LastPushUtc stayed fresh, the watchdog stayed
+    /// quiet, and the dashboard got no live AMS or
+    /// state. The watchdog and the self-test's mqtt_push
+    /// check read this, not LastPushUtc — a feed that
+    /// delivers messages but no usable state counts as
+    /// silent.</summary>
+    public DateTime LastLivePushUtc { get; private set; } = DateTime.MinValue;
+    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
+    /// the adapter's last live report, for the wake
+    /// orchestrator — the live MQTT push clock above.</summary>
+    public DateTime LastLiveReportUtc => LastLivePushUtc;
     /// <summary>BRIDGE PRIORITY (2026.1111.2142): true
     /// when the dashboard's machine-config owned_printers
     /// does NOT list this printer's IP — the dashboard
@@ -124,12 +150,111 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// observed; 0 = never observed.</summary>
     public long VerifiedLightUnix => _verifiedLightUtc == DateTime.MinValue
         ? 0 : new DateTimeOffset(_verifiedLightUtc).ToUnixTimeSeconds();
-    // Camera auto-discovery (2275): at most one attempt per
-    // adapter instance; see TryAutoDiscoverSnapshotUrlAsync.
+    // 2026.1202.1785-fleet-hub-parity (G11): bed-confirm
+    // state, owned by this adapter and surfaced on the
+    // status push (CONTRACT.md §D.2 / §F.1). "unknown" =
+    // no finished print seen since bridge start;
+    // "awaiting_confirm" = a print finished or failed and
+    // the bed has not been confirmed clear since (the
+    // FarmPoller holds the next Bambu job on `bed-clean`
+    // until confirmed or the 30-minute auto-release);
+    // "confirmed" = confirmed clear — by the bed_clean
+    // control, by the auto-release, or by a new print's
+    // native start-time foreign-object check passing
+    // (that check IS the automatic, fast detection of a
+    // clear bed; there is no snapshot comparison
+    // anywhere in this build). _bedCleanAwaitingSinceUtc
+    // stamps when the print finished, so the poller can
+    // bound the hold; _bedCleanConfirmedUtc stamps the
+    // last confirmation (MinValue = never).
+    private string _bedCleanState = "unknown";
+    private DateTime _bedCleanAwaitingSinceUtc = DateTime.MinValue;
+    private DateTime _bedCleanConfirmedUtc = DateTime.MinValue;
+    // 2026.1203.1787-bed-clear-recheck: WHICH real signal
+    // confirmed the bed clear — exactly one of
+    // "bed_clean_control" / "print_started" /
+    // "auto_release_30min" (see MarkBedCleanConfirmed);
+    // "" when never confirmed. Sent on the status push
+    // so the dashboard can name the signal as the
+    // provenance of the bed-clear pass it writes; a
+    // confirmation with no named signal never becomes a
+    // pass there.
+    private string _bedCleanConfirmedBy = "";
+    /// <summary>G11: current bed-confirm state —
+    /// "unknown" / "awaiting_confirm" / "confirmed".</summary>
+    public string BedCleanState => _bedCleanState;
+    /// <summary>2026.1203.1787-bed-clear-recheck: the
+    /// signal that confirmed the bed clear —
+    /// "bed_clean_control" / "print_started" /
+    /// "auto_release_30min", "" when never confirmed.</summary>
+    public string BedCleanConfirmedBy => _bedCleanConfirmedBy;
+    /// <summary>G11: when the print that left the bed
+    /// awaiting confirmation finished; MinValue when the
+    /// state is not awaiting_confirm.</summary>
+    public DateTime BedCleanAwaitingSinceUtc => _bedCleanAwaitingSinceUtc;
+    /// <summary>G11: Unix seconds the bed was last
+    /// confirmed clear; null when never confirmed.</summary>
+    public long? BedCleanConfirmedUnix => _bedCleanConfirmedUtc == DateTime.MinValue
+        ? null : new DateTimeOffset(_bedCleanConfirmedUtc).ToUnixTimeSeconds();
+    /// <summary>G11: a print finished or failed on this
+    /// printer — the bed now awaits confirmation. Called
+    /// by the FarmPoller at the terminal transitions it
+    /// already observes. Idempotent: re-marking while
+    /// already awaiting keeps the ORIGINAL finish time,
+    /// so the 30-minute auto-release is measured from
+    /// the first finish, never reset by a re-mark.</summary>
+    public void MarkPrintFinished()
+    {
+        if (_bedCleanState == "awaiting_confirm") return;
+        _bedCleanState = "awaiting_confirm";
+        _bedCleanAwaitingSinceUtc = DateTime.UtcNow;
+    }
+    /// <summary>G11: the bed is confirmed clear — by the
+    /// bed_clean control, by the 30-minute auto-release,
+    /// or by a print confirming started (the printer's
+    /// own start-time foreign-object check passed, which
+    /// is the automatic detection of a clear bed).
+    /// 2026.1203.1787-bed-clear-recheck: `source` names
+    /// the real signal — exactly "bed_clean_control",
+    /// "print_started", or "auto_release_30min". Any
+    /// other word stores "" (never an invented signal):
+    /// the dashboard writes its bed-clear pass only from
+    /// one of the three words.</summary>
+    public void MarkBedCleanConfirmed(string source = "")
+    {
+        _bedCleanState = "confirmed";
+        _bedCleanConfirmedUtc = DateTime.UtcNow;
+        _bedCleanAwaitingSinceUtc = DateTime.MinValue;
+        _bedCleanConfirmedBy = source is "bed_clean_control" or "print_started" or "auto_release_30min" ? source : "";
+    }
+    /// <summary>G11: a print on this printer confirmed
+    /// started — the native start-time check passed, so
+    /// the bed was clear at start. Same effect as a
+    /// confirm; called by the FarmPoller when the monitor
+    /// first sees printing.</summary>
+    public void MarkPrintStarted() => MarkBedCleanConfirmed("print_started");
+    // Camera auto-discovery (2275, retry 2026.1118.2137 B3):
+    // last attempt time — a re-run is allowed at most once per
+    // 10 minutes per printer (SnapshotRules.DiscoveryDue), never
+    // on every snapshot tick. See TryAutoDiscoverSnapshotUrlAsync.
     private string? _discoveredSnapshotUrl;
-    private bool _autoDiscoveryAttempted;
+    private DateTime _lastAutoDiscoveryUtc = DateTime.MinValue;
     private bool _rtspGrabWorks;
     private DateTime _lastRtspGrabFailure = DateTime.MinValue;
+    // AUTO BED CHECK (2026.1118.2137, B2): reason the last
+    // snapshot attempt returned null (SnapshotRules code), or
+    // null when the last attempt succeeded. Set on EVERY null
+    // return from TryGetSnapshotAsync / TryGrabRtspFrameAsync.
+    private string? _lastSnapshotError;
+    /// <summary>Reason the last snapshot attempt returned null
+    /// (SnapshotRules code); null when the last attempt
+    /// succeeded or none has been attempted.</summary>
+    public string? LastSnapshotError => _lastSnapshotError;
+    /// <summary>True when a snapshot URL is known for this
+    /// printer: owner-set or auto-discovered in this run.</summary>
+    public bool HasKnownSnapshotUrl =>
+        !string.IsNullOrWhiteSpace(_cfg.SnapshotUrl) ||
+        !string.IsNullOrWhiteSpace(_discoveredSnapshotUrl);
     public string SnapshotSource => _discoveredSnapshotUrl is not null || _cfg.SnapshotAutoDiscovered
         ? "auto_discovered_bambu_http" : _rtspGrabWorks
         ? "bambu_rtsp_grab" : "owner_snapshot_url";
@@ -143,6 +268,16 @@ public sealed class BambuAdapter : IPrinterAdapter
     public string Name => _cfg.Name;
     public string Type => _cfg.Type;
     public string Ip => _cfg.Ip;
+    /// <summary>IP AUTO-FIX (2026.1130.1780, §F.17): the host
+    /// live MQTT reports last came from (NoteReportAddress) —
+    /// the address the printer verified by serial at. Null
+    /// until the first live report this run; the configured
+    /// Ip is never substituted for it, so callers can tell
+    /// "no live proof yet" from "live at the configured
+    /// address".</summary>
+    public string? LiveIp => string.IsNullOrWhiteSpace(_lastReportAddress)
+        ? null
+        : PrinterAddressFallback.HostPart(_lastReportAddress);
     // 2026.1030.1511-farm-dedupe: Bambu identity is the factory serial.
     public string SerialKey => _cfg.Serial ?? "";
 
@@ -150,18 +285,51 @@ public sealed class BambuAdapter : IPrinterAdapter
     {
         _cfg = cfg;
         _mqttPort = cfg.Port ?? 8883;
+        // 2026.1129.1777-access-code-persist — the code this
+        // adapter was BUILT with (the disk value at build
+        // time), kept apart from the runtime code: PrinterRegistry
+        // .Reload() re-applies an adopted code only when the
+        // rebuilt disk code is unchanged from this value (or
+        // empty) — a deliberately changed disk code stands.
+        _configAccessCode = cfg.AccessCode ?? "";
     }
+
+    /// <summary>2026.1129.1777-access-code-persist — the LAN
+    /// code this adapter was built with (its disk-config value
+    /// at construction), before any dashboard adoption. See
+    /// PrinterRegistry.Reload.</summary>
+    public string ConfigAccessCode => _configAccessCode;
+    private readonly string _configAccessCode;
+
+    /// <summary>2026.1129.1777-access-code-persist — whether
+    /// the last MQTT connect attempt was refused as
+    /// unauthorized (the _lastAuthDenied flag). Read by
+    /// PrinterRegistry.Reload so a rebuild preserves the
+    /// rejection verdict along with the code.</summary>
+    public bool LastAuthDenied => _lastAuthDenied;
+
+    /// <summary>2026.1129.1777-access-code-persist — the MQTT
+    /// port this adapter connects on (the config port, or
+    /// 8883). Read by the Worker's local-code fallback and
+    /// verify tests so they test at the same port the
+    /// adapter itself uses.</summary>
+    public int MqttPort => _mqttPort;
 
     // 2026.1112.2143-printer-access-codes — the LAN code this
     // adapter currently has in memory (local config, or a
     // dashboard code adopted by UpdateAccessCode). Never
-    // logged, never written to disk.
+    // logged. Since 2026.1129.1777-access-code-persist it IS
+    // written to the local config — but only after it first
+    // authenticates (Worker persist-on-proof); an adopted
+    // code that has never authenticated stays in memory only.
     public string CurrentAccessCode => _cfg.AccessCode ?? "";
 
     // 2026.1112.2143-printer-access-codes — adopt a code the
     // dashboard served (Worker.RequestAccessCodesAsync). The
-    // code is kept in memory only: it is never written to a
-    // local config file, and never logged. Whitespace is
+    // code is kept in memory until it first authenticates;
+    // the Worker then persists it to the local config as the
+    // last proven code (2026.1129.1777-access-code-persist).
+    // It is never logged. Whitespace is
     // stripped here as well as in the dashboard, so a pasted
     // code with a space or line break can never reach the
     // printer (a stray line break in a Bambu access code can
@@ -172,6 +340,22 @@ public sealed class BambuAdapter : IPrinterAdapter
         var clean = string.Concat((code ?? "").Where(c => !char.IsWhiteSpace(c)));
         _cfg = _cfg with { AccessCode = clean };
         _lastAuthDenied = false;
+    }
+
+    /// <summary>2026.1129.1777-access-code-persist — restore
+    /// a runtime-adopted code (with its denial flag) onto a
+    /// freshly rebuilt adapter. Used ONLY by
+    /// PrinterRegistry.Reload: the code + verdict the old
+    /// adapter held are carried across the rebuild instead
+    /// of being thrown away with it. Unlike
+    /// UpdateAccessCode, this does NOT clear the denial —
+    /// a code the printer refused before the rebuild is
+    /// still a refused code after it.</summary>
+    public void RestoreAdoptedCode(string code, bool authDenied)
+    {
+        var clean = string.Concat((code ?? "").Where(c => !char.IsWhiteSpace(c)));
+        _cfg = _cfg with { AccessCode = clean };
+        _lastAuthDenied = authDenied;
     }
 
     // 2026.1112.2143-printer-access-codes — the LAN-code
@@ -230,6 +414,14 @@ public sealed class BambuAdapter : IPrinterAdapter
             if (!root.TryGetProperty("print", out var print))
                 return Offline($"Printer '{Name}' returned a report without print state.");
 
+            // MQTT-PUSH RECOVERY (2026.1119.1748): a message
+            // that parses into a live report refreshes the
+            // live clock; a bare fragment does not, so the
+            // watchdog can see a feed that delivers messages
+            // but no usable state.
+            if (HasLiveTelemetry(print))
+                LastLivePushUtc = DateTime.UtcNow;
+
             var gcodeState = print.TryGetProperty("gcode_state", out var gs) ? gs.GetString() ?? "" : "";
         // 2026.1105-push-log: record what the printer actually answered
         // (logging only). print_error is logged when nonzero; HMS entries
@@ -241,15 +433,23 @@ public sealed class BambuAdapter : IPrinterAdapter
         if (print.TryGetProperty("print_error", out var pe))
             {
                 if (pe.ValueKind == JsonValueKind.Number && pe.TryGetUInt32(out var peNum)) printError = peNum;
-                else if (pe.ValueKind == JsonValueKind.String && uint.TryParse(pe.GetString(), out var peStr)) printError = peStr;
-            }        var hmsText = "";
-        // BED WATCH BUILD (2026.1109): the same HMS entries,
-        // canonicalized, ride on the status so the farm
-        // monitor can watch for 0300-8017 (foreign objects
-        // on the build plate) after a delegated start. A
-        // code that cannot be canonicalized is dropped,
-        // never guessed.
+                else if (pe.ValueKind == JsonValueKind.String) TryParsePrintError(pe.GetString(), out printError);
+            }
+        var hmsText = "";
+        // FARM REWRITE (2026.1117.2136, B3): the full 16-digit
+        // HMS code is attr (8 hex) + code (8 hex). The old
+        // code canonicalized the CODE half, so the bed watch
+        // could never match 0300-8017 — that value lives in
+        // the ATTR half. Canonicalize attr for the 8-digit
+        // HmsCodes (the bed watch reads those), and attr+code
+        // for the full HmsFullCodes. A half that cannot be
+        // canonicalized is dropped, never guessed. Never
+        // diagnose from an 8-digit prefix alone: the Nov 17
+        // readings were wrong (0500_0400 = download/file
+        // errors not AMS; 0C00_0100 on the P2S = toolhead
+        // camera not lidar).
         var hmsCodes = new List<string>();
+        var hmsFullCodes = new List<string>();
         if (print.TryGetProperty("hms", out var hms) && hms.ValueKind == JsonValueKind.Array)
             {
                 foreach (var entry in hms.EnumerateArray())
@@ -257,11 +457,20 @@ public sealed class BambuAdapter : IPrinterAdapter
                         var code = entry.TryGetProperty("code", out var hc) ? hc.GetRawText() : "?";
                         var attr = entry.TryGetProperty("attr", out var ha) ? ha.GetRawText() : "?";
                         hmsText += (hmsText.Length == 0 ? "" : ",") + code + ":" + attr;
-                        var canon = CanonicalHmsCode(code);
+                        var canon = CanonicalHmsCodeAttr(attr);
                         if (canon is not null && !hmsCodes.Contains(canon, StringComparer.OrdinalIgnoreCase))
                             hmsCodes.Add(canon);
+                        var full = CanonicalHmsFullCode(attr, code);
+                        if (full is not null && !hmsFullCodes.Contains(full, StringComparer.OrdinalIgnoreCase))
+                            hmsFullCodes.Add(full);
                     }
                 }
+        // FARM REWRITE (2026.1117.2136, B2/B3): the aux-nozzle
+        // feed, from print.vt_tray (the external spool, tray
+        // 254). The X2D's aux nozzle has no AMS by default, so
+        // the pre-send verifier refuses a nozzle-2 job unless
+        // this reports a loaded spool.
+        var (auxVerified, auxMaterial, auxColor) = ParseAuxFeed(print);
         var pushSummary = $"gcode_state={gcodeState} subtask_id={subtaskId}"
             + (printError != 0 ? $" print_error={printError}" : "")
             + (hmsText.Length > 0 ? $" hms=[{hmsText}]" : "");
@@ -279,17 +488,21 @@ public sealed class BambuAdapter : IPrinterAdapter
             _verifiedLightMode = lightMode;
             _verifiedLightUtc = DateTime.UtcNow;
         }
-            var state = gcodeState switch
-            {
-                "RUNNING" => "printing",
-                "PAUSE" => "paused",
-                "IDLE" or "FINISH" => "idle",
-                "FAILED" => "error",
-                _ => "error",
-            };
+            // 2026.1122.1759-printer-controls: live temps /
+            // fan from this same report (see ParseTelemetry).
+            var telemetry = ParseTelemetry(print);
+            // 2026.1202.1785-fleet-hub-parity (G5): upgrade
+            // state, verbatim, from the same report.
+            var upgrade = ParseUpgradeState(print);
+            var state = MapBambuState(gcodeState, printError);
+            var faultSummary = BuildFaultSummary(printError, hmsFullCodes);
             var detail = state == "error" && gcodeState != "FAILED"
                 ? $"Unrecognized printer state '{gcodeState}'."
-                : gcodeState == "FAILED" ? "Printer reports a failed print." : "";
+                : gcodeState == "FAILED" && state == "error"
+                ? (faultSummary.Length > 0
+                    ? $"Printer reports a failed print. Fault: {faultSummary}."
+                    : "Printer reports a failed print. (No print_error or HMS code was reported.)")
+                : "";
 
             double? percent = print.TryGetProperty("mc_percent", out var mc) && mc.ValueKind == JsonValueKind.Number
                 ? mc.GetDouble() : null;
@@ -302,6 +515,7 @@ public sealed class BambuAdapter : IPrinterAdapter
                 Type = Type,
                 Ip = Ip,
                 Serial = SerialKey,
+                Model = ModelFromSerial(_cfg.Serial),
                 State = state,
                 // AUTO-START BUILD: the raw gcode_state word
                 // survives beside the mapped state, so FINISH
@@ -316,17 +530,410 @@ public sealed class BambuAdapter : IPrinterAdapter
                 // BED WATCH BUILD (2026.1109): canonical HMS
                 // codes from this same fresh report.
                 HmsCodes = hmsCodes,
+                // FARM REWRITE (2026.1117.2136, B3): full
+                // 16-digit HMS codes, print_error, and the
+                // fault summary — the dashboard surfaces
+                // these on the job row instead of the bare
+                // "Printer reports a failed print."
+                HmsFullCodes = hmsFullCodes,
+                PrintError = printError,
+                FaultSummary = faultSummary,
+                // FLEET-HUB PARITY GAP G4 (2026.1202.1785):
+                // plain-language descriptions for the fault
+                // above, from the Bambu Lab Wiki — parallel to
+                // HmsFullCodes (same order) and null when no
+                // print_error was reported.
+                HmsDescriptions = ErrorDescriptions.DescribeHmsFullCodes(hmsFullCodes),
+                PrintErrorDescription = ErrorDescriptions.DescribePrintErrorOrNull(printError),
+                // FARM REWRITE (2026.1117.2136, B2): the
+                // aux-nozzle feed from this same report.
+                AuxFeedVerified = auxVerified,
+                AuxFeedMaterial = auxMaterial,
+                AuxFeedColor = auxColor,
                 Ams = ParseAms(print),
                 CameraAvailable = _cfg.Camera, // camera_available means the printer HAS a camera, not that a still URL is configured; snapshot fetching still needs SnapshotUrl separately
                 // 2026.1105-gate-light: printer-confirmed light
                 // mode + observation time (see fields above).
                 LightVerified = _verifiedLightMode,
                 LightVerifiedUnix = VerifiedLightUnix,
+                // 2026.1122.1759-printer-controls: live temps /
+                // part-cooling fan from this same report, for
+                // the card's Live console line (CONTRACT.md
+                // §D.2). Absent keys stay null (Not reported),
+                // never guessed.
+                NozzleTemp = telemetry.Nozzle,
+                BedTemp = telemetry.Bed,
+                ChamberTemp = telemetry.Chamber,
+                FanSpeed = telemetry.FanPercent,
+                // 2026.1122.1760-heater-real-state: Bambu
+                // speed readback (spd_lvl / spd_mag) — the
+                // next status push confirms a set_speed.
+                SpeedPreset = telemetry.SpeedPreset,
+                SpeedPercent = telemetry.SpeedPercent,
+                // 2026.1202.1785-fleet-hub-parity (G5): live
+                // temp targets + upgrade state, same report.
+                // No chamber target exists in the report —
+                // ChamberTargetTemp stays null on Bambu
+                // (never invented); the Worker fills it for
+                // Moonraker heaters on the U1 overlay.
+                NozzleTargetTemp = telemetry.NozzleTarget,
+                BedTargetTemp = telemetry.BedTarget,
+                UpgradeNewVersionState = upgrade.State,
+                UpgradeNewVersion = upgrade.Version,
+                UpgradeForce = upgrade.Force,
+                // 2026.1202.1785-fleet-hub-parity (G11):
+                // bed-confirm state, owned by this adapter
+                // (see MarkPrintFinished / BedCleanAsync).
+                BedCleanState = _bedCleanState,
+                BedCleanConfirmedUnix = BedCleanConfirmedUnix,
+                // 2026.1203.1787-bed-clear-recheck: which
+                // real signal confirmed the bed (see
+                // MarkBedCleanConfirmed) — the dashboard
+                // names it as the provenance of its
+                // bed-clear pass.
+                BedCleanConfirmedBy = _bedCleanConfirmedBy,
+                // 2026.1123.1762-nozzle-sizes-live: live
+                // nozzle diameters from this same report
+                // (see ParseNozzleDiameters). Absent keys
+                // stay an empty map (unknown), never guessed.
+                NozzleDiameters = ParseNozzleDiameters(print, IsDualNozzle),
             };
         }
         catch (Exception ex)
         {
             return Offline($"Printer '{Name}' returned a report the bridge could not read: {ex.Message}");
+        }
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: live
+    /// telemetry from one push report's `print` object, for
+    /// the card's Live console line. Keys (community
+    /// protocol, Bambu MQTT): `nozzle_temper` / `bed_temper`
+    /// / `chamber_temper` in °C (numbers; a string that
+    /// parses as a number is accepted, anything else is
+    /// absent). Fan speeds ride the printer's native 0–15
+    /// scale (`cooling_fan_speed`, string or number — the
+    /// part-cooling fan) and are converted to percent
+    /// (value / 15 × 100, rounded, clamped 0–100), the
+    /// same conversion the Home Assistant Bambu integration
+    /// uses. `chamber_temper` exactly 5 is a firmware
+    /// sentinel for "no chamber sensor" (bambu-printer-
+    /// manager telemetry pipeline), not a real 5 °C
+    /// chamber, so it reads as absent. SPEED READBACK
+    /// (2026.1122.1760-heater-real-state): the push
+    /// report DOES carry the active speed preset —
+    /// `spd_lvl` (1 silent · 2 standard · 3 sport · 4
+    /// ludicrous) and `spd_mag` (multiplier percent,
+    /// 100 = standard) — verified in three independent
+    /// protocol sources (HA X1/X1C MQTT thread verbatim
+    /// printer traffic, Bambu-Lab-Cloud-API MQTT protocol
+    /// doc, desktop-bambulab live consumer). The 0257
+    /// "no verified speed readback" claim is superseded:
+    /// a Bambu speed set now verifies on the next status
+    /// tick. A value outside its range (preset not 1–4,
+    /// magnitude negative) reads as absent, never
+    /// clamped into a preset. A partial fragment that
+    /// omits the speed keys reads as absent — the last
+    /// reported preset is NOT carried forward here (the
+    /// status object is built fresh per report).
+    /// Never throws: an unreadable element is absent.</summary>
+    internal static (double? Nozzle, double? Bed, double? Chamber, double? FanPercent, int? SpeedPreset, int? SpeedPercent, double? NozzleTarget, double? BedTarget) ParseTelemetry(JsonElement print)
+    {
+        try
+        {
+            double? Num(string field)
+            {
+                if (!print.TryGetProperty(field, out var v)) return null;
+                if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d)) return d;
+                if (v.ValueKind == JsonValueKind.String &&
+                    double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sd))
+                    return sd;
+                return null;
+            }
+            int? Int(string field)
+            {
+                if (!print.TryGetProperty(field, out var v)) return null;
+                if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var d)) return d;
+                if (v.ValueKind == JsonValueKind.String &&
+                    int.TryParse(v.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var sd))
+                    return sd;
+                return null;
+            }
+            var nozzle = Num("nozzle_temper");
+            var bed = Num("bed_temper");
+            var chamber = Num("chamber_temper");
+            if (chamber is 5) chamber = null;
+            // 2026.1202.1785-fleet-hub-parity (G5): live
+            // TARGET temperatures from the same `print`
+            // object — `nozzle_target_temper` /
+            // `bed_target_temper`, verified in verbatim
+            // printer traffic (Home Assistant Bambu Lab
+            // MQTT thread, post #165) and the
+            // bambu-mqtt-protocol field table
+            // (heyixuan2/bambu-studio-ai). 0 = not heating,
+            // reported as-is, never mapped to null. There
+            // is NO chamber target field in the report —
+            // no `chamber_target_temper` exists in any
+            // source the bridge read — so no chamber
+            // target is invented here.
+            var nozzleTarget = Num("nozzle_target_temper");
+            var bedTarget = Num("bed_target_temper");
+            double? fan = null;
+            var rawFan = Num("cooling_fan_speed");
+            if (rawFan is not null)
+                fan = Math.Clamp(Math.Round(rawFan.Value / 15.0 * 100.0), 0, 100);
+            var speedPreset = Int("spd_lvl");
+            if (speedPreset is < 1 or > 4) speedPreset = null;
+            var speedPercent = Int("spd_mag");
+            if (speedPercent is < 0) speedPercent = null;
+            return (nozzle, bed, chamber, fan, speedPreset, speedPercent, nozzleTarget, bedTarget);
+        }
+        catch
+        {
+            return (null, null, null, null, null, null, null, null);
+        }
+    }
+
+    /// <summary>2026.1202.1785-fleet-hub-parity (G5):
+    /// firmware-upgrade state from the push report's
+    /// `print.upgrade_state` block, verbatim. The block
+    /// exists in verbatim printer traffic (Home Assistant
+    /// Bambu Lab MQTT thread, P1P dump, page 12) with
+    /// fields `new_version_state`, `ota_new_version_number`
+    /// and `force_upgrade`; `force_upgrade` also appears
+    /// at the top level of `print` when no upgrade_state
+    /// object is present. The MEANINGS of the
+    /// `new_version_state` values are NOT established
+    /// from any source the bridge read, so the number is
+    /// reported as-is and never mapped to "update
+    /// available" — the dashboard displays it raw.
+    /// Returns (state, version, force), each null / ""
+    /// when the report carries no upgrade information.
+    /// Never throws: an unreadable element is absent.</summary>
+    private static (int? State, string Version, bool? Force) ParseUpgradeState(JsonElement print)
+    {
+        try
+        {
+            int? state = null;
+            var version = "";
+            bool? force = null;
+            if (print.TryGetProperty("upgrade_state", out var up)
+                && up.ValueKind == JsonValueKind.Object)
+            {
+                if (up.TryGetProperty("new_version_state", out var s)
+                    && s.ValueKind == JsonValueKind.Number
+                    && s.TryGetInt32(out var n))
+                    state = n;
+                if (up.TryGetProperty("ota_new_version_number", out var v)
+                    && v.ValueKind == JsonValueKind.String)
+                    version = v.GetString() ?? "";
+                if (up.TryGetProperty("force_upgrade", out var f)
+                    && (f.ValueKind == JsonValueKind.True || f.ValueKind == JsonValueKind.False))
+                    force = f.GetBoolean();
+            }
+            // The top-level force_upgrade is the fallback
+            // when no upgrade_state block carries it.
+            if (force is null
+                && print.TryGetProperty("force_upgrade", out var top)
+                && (top.ValueKind == JsonValueKind.True || top.ValueKind == JsonValueKind.False))
+                force = top.GetBoolean();
+            return (state, version, force);
+        }
+        catch
+        {
+            return (null, "", null);
+        }
+    }
+
+    /// <summary>2026.1123.1762-nozzle-sizes-live: live
+    /// nozzle diameters from one push report's `print`
+    /// object, keyed by tool index ("0" = first nozzle).
+    /// Sources (Bambu MQTT, verified against the
+    /// reference parsers ha-bambulab pybambu
+    /// Info.print_update and the bambu-printer-manager
+    /// data dictionary, both validated against
+    /// BambuStudio): single-nozzle printers (P2S) carry
+    /// `print.nozzle_diameter` (a string, e.g. "0.4");
+    /// dual-nozzle printers (X2D) carry
+    /// `print.device.nozzle.info[]`, one entry per
+    /// nozzle with an `id` (0 = right/main, 1 = left/aux)
+    /// and a `diameter` (a string, e.g. "0.4"). The
+    /// top-level `nozzle_diameter` is NEVER read on a
+    /// dual-nozzle printer: on those machines it reports
+    /// whichever nozzle is currently active, so applying
+    /// it to index 0 would stomp the wrong nozzle
+    /// (pybambu's temperature code states the same rule
+    /// for the top-level temp keys). A number or a
+    /// numeric string parses; only positive diameters
+    /// are kept. A missing key, a missing entry, or a
+    /// non-positive value leaves that nozzle out — an
+    /// empty map means unknown, never a guessed value.
+    /// CAVEAT, from the Home Assistant Bambu MQTT
+    /// thread: the printer reports its CONFIGURED nozzle
+    /// size (it defaults to 0.4 and does not detect a
+    /// swap — the size must be changed on the printer
+    /// when the nozzle is changed). This is the
+    /// printer's own live report, not a bridge guess,
+    /// but it is only as current as the printer's
+    /// setting; the first-use check after deploy reads
+    /// what P2S/X2D actually report. Never throws: an
+    /// unreadable element is absent.</summary>
+    internal static Dictionary<string, double> ParseNozzleDiameters(JsonElement print, bool isDualNozzle)
+    {
+        var found = new Dictionary<string, double>();
+        try
+        {
+            if (isDualNozzle)
+            {
+                if (!print.TryGetProperty("device", out var device) ||
+                    device.ValueKind != JsonValueKind.Object ||
+                    !device.TryGetProperty("nozzle", out var nozzle) ||
+                    nozzle.ValueKind != JsonValueKind.Object ||
+                    !nozzle.TryGetProperty("info", out var info) ||
+                    info.ValueKind != JsonValueKind.Array)
+                    return found;
+                foreach (var entry in info.EnumerateArray())
+                {
+                    if (entry.ValueKind != JsonValueKind.Object)
+                        continue;
+                    if (!entry.TryGetProperty("id", out var idEl))
+                        continue;
+                    int id;
+                    if (idEl.ValueKind == JsonValueKind.Number)
+                    {
+                        if (!idEl.TryGetInt32(out id)) continue;
+                    }
+                    else if (idEl.ValueKind == JsonValueKind.String &&
+                        !int.TryParse(idEl.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out id))
+                    {
+                        continue;
+                    }
+                    else continue;
+                    if (id is not (0 or 1))
+                        continue;
+                    if (entry.TryGetProperty("diameter", out var dia) &&
+                        TryParseDiameter(dia, out var mm))
+                        found[id.ToString(CultureInfo.InvariantCulture)] = mm;
+                }
+                return found;
+            }
+            if (print.TryGetProperty("nozzle_diameter", out var single) &&
+                TryParseDiameter(single, out var singleMm))
+                found["0"] = singleMm;
+        }
+        catch
+        {
+            // An unreadable element is absent, never a
+            // reason to fail the status push.
+        }
+        return found;
+    }
+
+    /// <summary>2026.1123.1762-nozzle-sizes-live: one
+    /// diameter value, either wire form. A JSON number
+    /// parses directly; a string parses when it is a
+    /// plain number (Bambu MQTT diameters are strings —
+    /// "0.4" — and Klipper configfile values are strings
+    /// too). Only a POSITIVE value counts; zero,
+    /// negative, non-numeric, and any other kind read as
+    /// absent. Never throws.</summary>
+    internal static bool TryParseDiameter(JsonElement value, out double mm)
+    {
+        mm = 0;
+        try
+        {
+            if (value.ValueKind == JsonValueKind.Number &&
+                value.TryGetDouble(out var d) && d > 0)
+            {
+                mm = d;
+                return true;
+            }
+            if (value.ValueKind == JsonValueKind.String &&
+                double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sd) && sd > 0)
+            {
+                mm = sd;
+                return true;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        return false;
+    }
+
+    /// <summary>MQTT-PUSH RECOVERY (2026.1119.1748, bar
+    /// tightened 2026.1119.1750, corrected 2026.1119.1751,
+    /// narrowed 2026.1119.1752): is this parsed `print`
+    /// object a LIVE report — one carrying AMS data the
+    /// dashboard can use — or only a bare state word?
+    /// The bar is AMS DATA, nothing else. 1751 counted
+    /// a verified external spool (vt_tray with a type or
+    /// color) as live — and the 1751 watch proved that
+    /// still passes: the fragment passes the 1751 bar
+    /// (the 21:01:26 self-test passed mqtt_push with 0
+    /// skips, which is only possible if the first poll
+    /// stamped the live clock) while the dashboard shows
+    /// no AMS data (its gate reads the status's AMS via
+    /// auto_confirm_ams_from_live_slots, so populated
+    /// trays would have confirmed it). The only branch
+    /// left is vt_tray — the P2S's virtual tray carries
+    /// a STALE type/color from a past external-spool use
+    /// (Bambu does not clear it when the spool is
+    /// removed), so "vt_tray has a type" is not evidence
+    /// of a loaded spool. The AMS gate and the AMS
+    /// display consume ONLY AMS data; the aux feed
+    /// serves no dashboard consumer (a job maps to AMS
+    /// trays, never to the virtual tray). So a report is
+    /// live only when it carries at least one populated
+    /// AMS tray (the same rule ParseAms uses). An empty
+    /// ams section, temperatures, progress, HMS entries,
+    /// and vt_tray — verified or not — do NOT count.
+    /// The watchdog keys silence off live reports, so a
+    /// feed delivering only fragments counts as silent.
+    /// Never throws: a malformed element simply has no
+    /// AMS data.</summary>
+    private static bool HasLiveTelemetry(JsonElement print)
+    {
+        // AMS data: at least one populated tray.
+        if (print.TryGetProperty("ams", out var ams) &&
+            ams.TryGetProperty("ams", out var units) &&
+            units.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var unit in units.EnumerateArray())
+            {
+                if (!unit.TryGetProperty("tray", out var trayArr) ||
+                    trayArr.ValueKind != JsonValueKind.Array)
+                    continue;
+                foreach (var tray in trayArr.EnumerateArray())
+                {
+                    var type = tray.TryGetProperty("tray_type", out var t) ? t.GetString() ?? "" : "";
+                    var color = tray.TryGetProperty("tray_color", out var c) ? c.GetString() ?? "" : "";
+                    if (!string.IsNullOrWhiteSpace(type) || !string.IsNullOrWhiteSpace(color))
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>MQTT-PUSH RECOVERY (2026.1119.1748): does
+    /// this raw MQTT payload parse into a LIVE report — a
+    /// `print` object carrying actual printer telemetry?
+    /// Used by the recovery fetch so a bare fragment
+    /// never counts as a recovered feed. Never throws.</summary>
+    private static bool IsLiveReport(string? payload)
+    {
+        if (string.IsNullOrWhiteSpace(payload)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(payload);
+            if (!doc.RootElement.TryGetProperty("print", out var print)) return false;
+            return HasLiveTelemetry(print);
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -342,22 +949,64 @@ public sealed class BambuAdapter : IPrinterAdapter
         // slot (a tray with neither is empty and stays
         // excluded) — a half-reported tray still carries the
         // half the printer did report, instead of vanishing.
-        var trays = new List<(string Type, string Color, string Id)>();
+        // AMS DRYING (2026.1120.1758): each tray also carries
+        // its Bambu filament code (tray_info_idx) and the id
+        // of the AMS unit it belongs to, so a drying start can
+        // resolve the live tray's code without guessing; and
+        // each unit's `info` is kept verbatim as the live
+        // drying state (first non-empty one wins).
+        var trays = new List<(string Type, string Color, string Id, string TrayInfoIdx, int AmsId, string TagUid)>();
+        // 2026.1202.1786-manual-filament-sync: the live AMS
+        // unit ids in this push, so a set_filament for a tray
+        // the printer reports nothing for can resolve its
+        // ams_id from the units instead of from a populated
+        // tray (see ResolveSetFilamentTray). Collected for
+        // every unit block, populated or not.
+        var unitIds = new List<int>();
+        var dryStatus = "";
+        // 2026.1122.1760-heater-real-state: the decoded
+        // drying block, from the first unit reporting ANY
+        // drying datum (info / temp / humidity / dry_time /
+        // refusal list). dry_status above stays verbatim
+        // (first non-empty info); the decoded fields come
+        // from the same first-with-data unit.
+        (string State, string SubStatus, double? Temp, int? Humidity, int? RemainingMinutes, List<int>? Refusals)? dryBlock = null;
         if (print.TryGetProperty("ams", out var ams) && ams.TryGetProperty("ams", out var units) &&
             units.ValueKind == JsonValueKind.Array)
         {
+            var unitIndex = 0;
             foreach (var unit in units.EnumerateArray())
             {
+                var amsId = AmsUnitId(unit, unitIndex);
+                unitIds.Add(amsId);
+                if (dryStatus.Length == 0)
+                    dryStatus = ReadAmsInfo(unit);
+                if (dryBlock is null)
+                    dryBlock = ParseDryBlock(unit);
                 if (!unit.TryGetProperty("tray", out var trayArr) || trayArr.ValueKind != JsonValueKind.Array)
+                {
+                    unitIndex++;
                     continue;
+                }
                 foreach (var tray in trayArr.EnumerateArray())
                 {
                     var type = (tray.TryGetProperty("tray_type", out var t) ? t.GetString() ?? "" : "").Trim();
                     var color = (tray.TryGetProperty("tray_color", out var c) ? c.GetString() ?? "" : "").Trim();
-                    var id = (tray.TryGetProperty("id", out var i) ? i.GetString() ?? "" : "").Trim();
+                    var id = IdText(tray, "id").Trim();
+                    var infoIdx = (tray.TryGetProperty("tray_info_idx", out var ti) ? ti.GetString() ?? "" : "").Trim();
+                    // 2026.1202.1785-fleet-hub-parity (G2):
+                    // the tray's RFID tag UID, verbatim
+                    // (`ams.ams[].tray.tag_uid`).
+                    // "0000000000000000" (or "") = no tag.
+                    // A non-zero tag means the spool is
+                    // RFID-authenticated and the bridge must
+                    // REFUSE any tray edit for it (enforced
+                    // in SetFilamentAsync).
+                    var tagUid = (tray.TryGetProperty("tag_uid", out var tu) ? tu.GetString() ?? "" : "").Trim();
                     if (!string.IsNullOrWhiteSpace(type) || !string.IsNullOrWhiteSpace(color))
-                        trays.Add((type, color, id));
+                        trays.Add((type, color, id, infoIdx, amsId, tagUid));
                 }
+                unitIndex++;
             }
         }
 
@@ -370,13 +1019,212 @@ public sealed class BambuAdapter : IPrinterAdapter
             Slot = t.Id,
             Material = t.Type,
             Color = NormalizeColor(t.Color),
+            TrayInfoIdx = t.TrayInfoIdx,
+            AmsId = t.AmsId,
+            TagUid = t.TagUid,
         }).ToList();
         if (trays.Count == 0)
-            return new AmsState { Known = false, Detail = "No populated AMS tray reported by the printer.", Slots = slots, AmsObservedUnix = observedUnix };
+            return new AmsState { Known = false, Detail = "No populated AMS tray reported by the printer.", Slots = slots, DryStatus = dryStatus, DryState = dryBlock?.State ?? "", DrySubStatus = dryBlock?.SubStatus ?? "", DryTemp = dryBlock?.Temp, DryHumidity = dryBlock?.Humidity, DryRemainingMinutes = dryBlock?.RemainingMinutes, DryRefusals = dryBlock?.Refusals, AmsObservedUnix = observedUnix, UnitIds = unitIds };
         if (trays.Count > 1)
-            return new AmsState { Known = false, Detail = $"Multiple AMS trays populated ({trays.Count}); the active tray cannot be determined from this data, so AMS is reported as unknown rather than guessed.", Slots = slots, AmsObservedUnix = observedUnix };
+            return new AmsState { Known = false, Detail = $"Multiple AMS trays populated ({trays.Count}); the active tray cannot be determined from this data, so AMS is reported as unknown rather than guessed.", Slots = slots, DryStatus = dryStatus, DryState = dryBlock?.State ?? "", DrySubStatus = dryBlock?.SubStatus ?? "", DryTemp = dryBlock?.Temp, DryHumidity = dryBlock?.Humidity, DryRemainingMinutes = dryBlock?.RemainingMinutes, DryRefusals = dryBlock?.Refusals, AmsObservedUnix = observedUnix, UnitIds = unitIds };
         var only = trays[0];
-        return new AmsState { Known = true, Material = only.Type, Color = NormalizeColor(only.Color), Detail = $"AMS tray {only.Id}.", Slots = slots, AmsObservedUnix = observedUnix };
+        return new AmsState { Known = true, Material = only.Type, Color = NormalizeColor(only.Color), Detail = $"AMS tray {only.Id}.", Slots = slots, DryStatus = dryStatus, DryState = dryBlock?.State ?? "", DrySubStatus = dryBlock?.SubStatus ?? "", DryTemp = dryBlock?.Temp, DryHumidity = dryBlock?.Humidity, DryRemainingMinutes = dryBlock?.RemainingMinutes, DryRefusals = dryBlock?.Refusals, AmsObservedUnix = observedUnix, UnitIds = unitIds };
+    }
+
+    /// <summary>An id field as text, whatever JSON kind the
+    /// printer used: a string as-is, a number as its raw
+    /// digits, anything else "". BUG FOUND BY THE 1758
+    /// HARNESS (Nov 20, 2026): the old tray-id read called
+    /// GetString() directly, which THROWS on a number —
+    /// and the harness's real-shape fixture (like the
+    /// existing FullReport fixture) carries numeric tray
+    /// ids, so ParseAms threw and GetStatusAsync reported
+    /// the printer offline ("could not read") on any
+    /// report with a populated tray. Live printers
+    /// evidently report string ids today (AMS data flows),
+    /// but a firmware that reports numeric ids must never
+    /// take the whole status down — so every id read goes
+    /// through here now. Never throws.</summary>
+    private static string IdText(JsonElement obj, string field)
+    {
+        if (!obj.TryGetProperty(field, out var v)) return "";
+        return v.ValueKind switch
+        {
+            JsonValueKind.String => v.GetString() ?? "",
+            JsonValueKind.Number => v.GetRawText(),
+            _ => "",
+        };
+    }
+
+    /// <summary>AMS DRYING (2026.1120.1758): the AMS unit id
+    /// for one `ams.ams[]` element. Bambu reports it as a
+    /// number (0 = first unit); a string id is parsed when
+    /// it reads as one. Anything else falls back to the
+    /// element's position in the array — never guessed
+    /// from a tray id. Never throws.</summary>
+    private static int AmsUnitId(JsonElement unit, int fallbackIndex)
+    {
+        return int.TryParse(IdText(unit, "id"), out var parsed) ? parsed : fallbackIndex;
+    }
+
+    /// <summary>AMS DRYING (2026.1120.1758): the live drying
+    /// state one AMS unit reports in its `info` field,
+    /// verbatim — the bridge does NOT decode it. A string
+    /// is used as-is; a number/boolean as its raw text; an
+    /// object/array as its raw JSON (capped at 256 chars,
+    /// so a verbose block cannot flood the status push).
+    /// "" when the unit reports no info. Never throws.</summary>
+    private static string ReadAmsInfo(JsonElement unit)
+    {
+        try
+        {
+            if (!unit.TryGetProperty("info", out var info)) return "";
+            var raw = info.ValueKind switch
+            {
+                JsonValueKind.String => info.GetString() ?? "",
+                JsonValueKind.Null or JsonValueKind.Undefined => "",
+                _ => info.GetRawText(),
+            };
+            raw = raw.Trim();
+            return raw.Length > 256 ? raw[..256] : raw;
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    /// <summary>AMS DRYING, DECODED (2026.1122.1760-heater-
+    /// real-state): decode one AMS unit's drying datum
+    /// from its `ams.ams[n]` block — the fields the heater
+    /// card renders (Idle/Drying + temp + humidity + time
+    /// remaining), which the verbatim `info` string alone
+    /// cannot give it. Sources (agreeing): BambuStudio
+    /// `DevFilaSystem.cpp ParseAmsInfo()` and the
+    /// bambu-printer-manager data dictionary
+    /// (`AMSDryerState`, telemetry root
+    /// `print.ams.ams[id]`):
+    ///   - `info` is a 32-bit bitfield, hex string.
+    ///     Bits 4–7 = heater state (BambuStudio
+    ///     `DryStatus`): 0 OFF, 1 CHECKING, 2 DRYING,
+    ///     3 COOLING, 4 STOPPING, 5 ERROR,
+    ///     6 CANNOT_STOP_HEAT_OOC, 7 PRODUCT_TEST.
+    ///     Bits 22–25 = sub-status (`DrySubStatus`):
+    ///     0 OFF, 1 HEATING, 2 DEHUMIDIFY.
+    ///   - `temp` = measured AMS temperature (°C).
+    ///   - `humidity_raw` = raw humidity percent (the
+    ///     `humidity` 1–5 index is never a percent).
+    ///   - `dry_time` = remaining drying minutes.
+    ///   - `dry_sf_reason` = why a dry cannot start now
+    ///     (BambuStudio `CannotDryReason`): 0 TASK_OCCUPIED,
+    ///     1 INSUFFICIENT_POWER, 2 AMS_BUSY,
+    ///     3 FILAMENT_AT_OUTLET, 4 INITIATING_DRYING,
+    ///     5 NOT_SUPPORTED_IN_2D_MODE, 6 DRYING_IN_PROGRESS,
+    ///     7 UPGRADING, 8 INSUFFICIENT_POWER_PLUG_IN,
+    ///     10 FILAMENT_AT_OUTLET_MANUAL_UNLOAD. [] = a dry
+    ///     can start; [6] alone = one is running.
+    /// Returns null when the unit reports NO drying datum
+    /// at all (no info, temp, humidity, dry_time, or
+    /// refusal list) — the caller then tries the next unit.
+    /// An unmapped state/sub-status value reads as ""
+    /// (never invented); an absent field reads as null.
+    /// VERIFICATION STATUS, HONEST: the bit layout is
+    /// protocol-verified from the two sources above, but
+    /// no drying command has ever run from this bridge, so
+    /// the decode is not yet live-verified on Marlena's
+    /// AMS 2 Pro — the first real heater start/stop is
+    /// still first-use verification. Never throws.</summary>
+    internal static (string State, string SubStatus, double? Temp, int? Humidity, int? RemainingMinutes, List<int>? Refusals)? ParseDryBlock(JsonElement unit)
+    {
+        try
+        {
+            double? Num(string field)
+            {
+                if (!unit.TryGetProperty(field, out var v)) return null;
+                if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d)) return d;
+                if (v.ValueKind == JsonValueKind.String &&
+                    double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sd))
+                    return sd;
+                return null;
+            }
+            int? Int(string field)
+            {
+                var n = Num(field);
+                if (n is null) return null;
+                var rounded = Math.Round(n.Value);
+                if (rounded < int.MinValue || rounded > int.MaxValue) return null;
+                return (int)rounded;
+            }
+            var infoBits = TryParseInfoBits(unit);
+            var state = infoBits is null ? "" : ((infoBits.Value >> 4) & 0xF) switch
+            {
+                0 => "off",
+                1 => "checking",
+                2 => "drying",
+                3 => "cooling",
+                4 => "stopping",
+                5 => "error",
+                6 => "heat_ooc",
+                7 => "product_test",
+                _ => "",
+            };
+            var subStatus = infoBits is null ? "" : ((infoBits.Value >> 22) & 0xF) switch
+            {
+                0 => "off",
+                1 => "heating",
+                2 => "dehumidify",
+                _ => "",
+            };
+            var temp = Num("temp");
+            if (temp is < -50 or > 200) temp = null;
+            var humidity = Int("humidity_raw");
+            if (humidity is < 0 or > 100) humidity = null;
+            var remaining = Int("dry_time");
+            if (remaining is < 0) remaining = null;
+            List<int>? refusals = null;
+            if (unit.TryGetProperty("dry_sf_reason", out var rf) && rf.ValueKind == JsonValueKind.Array)
+            {
+                refusals = new List<int>();
+                foreach (var item in rf.EnumerateArray())
+                    if (item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out var code))
+                        refusals.Add(code);
+            }
+            if (infoBits is null && state.Length == 0 && subStatus.Length == 0 &&
+                temp is null && humidity is null && remaining is null && refusals is null)
+                return null;
+            return (state, subStatus, temp, humidity, remaining, refusals);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Parse one AMS unit's `info` bitfield as a
+    /// 32-bit value: a hex string (with or without a `0x`
+    /// prefix — the data dictionary calls it a hex string),
+    /// a decimal string, or a JSON number. Anything else
+    /// (absent, wrong kind, unparsable) is null — never
+    /// guessed, never thrown.</summary>
+    internal static uint? TryParseInfoBits(JsonElement unit)
+    {
+        try
+        {
+            if (!unit.TryGetProperty("info", out var info)) return null;
+            if (info.ValueKind == JsonValueKind.Number && info.TryGetUInt32(out var num)) return num;
+            if (info.ValueKind != JsonValueKind.String) return null;
+            var raw = (info.GetString() ?? "").Trim();
+            if (raw.Length == 0) return null;
+            if (raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) raw = raw[2..];
+            if (raw.Length == 0) return null;
+            if (uint.TryParse(raw, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var hex)) return hex;
+            if (uint.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var dec)) return dec;
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string NormalizeColor(string raw)
@@ -400,19 +1248,26 @@ public sealed class BambuAdapter : IPrinterAdapter
     private Task<string?> FetchReportAsync(CancellationToken ct)
         => FetchReportWithWaitAsync(TimeSpan.FromSeconds(6), ct);
 
-    /// <summary>MQTT-PUSH WATCHDOG (2026.1109.2140): a recovery
-    /// fetch — the same connect / subscribe / pushall cycle as
-    /// the routine status poll, but with a 20-second wait
-    /// instead of 6. Called ONLY by MqttPushWatchdog when a
-    /// printer's push feed has gone silent: a printer waking
-    /// from standby, or a broker busy with the second bridge's
-    /// session, may answer slowly, and the routine 6-second
-    /// wait gives up too early. Returns true when a push
-    /// arrived (LastPushUtc is updated by the shared fetch,
-    /// so the next routine poll sees a fresh feed). Never
-    /// throws; a failed attempt returns false and the
-    /// watchdog backs off before trying again. No new
-    /// contract field: recovery is visible on the dashboard
+    /// <summary>MQTT-PUSH WATCHDOG (2026.1109.2140, live
+    /// bar 2026.1119.1748): a recovery fetch — the same
+    /// connect / subscribe / pushall cycle as the routine
+    /// status poll, but with a 20-second wait instead of
+    /// 6, and it waits for a LIVE report (see
+    /// HasLiveTelemetry), not just any message. Called
+    /// ONLY by MqttPushWatchdog when a printer's push
+    /// feed has gone silent: a printer waking from
+    /// standby, or a broker busy with the second
+    /// bridge's session, may answer slowly, and the
+    /// routine 6-second wait gives up too early — and a
+    /// feed answering with bare fragments would
+    /// otherwise "recover" on the first fragment while
+    /// the dashboard still starves. Returns true only
+    /// when a live report arrived (LastLivePushUtc is
+    /// updated by the shared fetch, so the next
+    /// watchdog tick sees a live feed). Never throws; a
+    /// failed attempt returns false and the watchdog
+    /// backs off before trying again. No new contract
+    /// field: recovery is visible on the dashboard
     /// through the resumed status push, and in the bridge
     /// log (every attempt + outcome).</summary>
     public async Task<bool> AttemptPushRecoveryAsync(CancellationToken ct)
@@ -421,9 +1276,28 @@ public sealed class BambuAdapter : IPrinterAdapter
         // printer has no feed to recover — never connect.
         if (Deferred) return false;
         if (!HasMqttIdentity) return false;
-        var report = await FetchReportWithWaitAsync(TimeSpan.FromSeconds(20), ct);
+        var report = await FetchLiveReportWithWaitAsync(TimeSpan.FromSeconds(20), ct);
         return report is not null;
     }
+
+    /// <summary>MQTT-PUSH RECOVERY (2026.1119.1748): one
+    /// connect / subscribe / pushall cycle that waits for
+    /// a LIVE report (see IsLiveReport) instead of
+    /// taking the first message. The first message after
+    /// subscribe may be a stale/retained fragment, and
+    /// the live pushall answer can arrive behind it —
+    /// a fragment re-arms the wait instead of ending
+    /// it, until the wait expires. Any message stamps
+    /// LastPushUtc (transport); only a live report
+    /// stamps LastLivePushUtc. Never throws; a failed
+    /// attempt returns null.</summary>
+    private Task<string?> FetchLiveReportWithWaitAsync(TimeSpan wait, CancellationToken ct)
+        // LIVE-FEED FIX (2026.1119.1750): one fetch — the
+        // routine fetch now waits for a live report too,
+        // so the recovery fetch is the same call with a
+        // longer wait. Two fetches with different liveness
+        // bars is the drift that starved the dashboard.
+        => FetchReportWithWaitAsync(wait, ct);
 
     /// <summary>Whether this printer has the identity (serial
     /// + access code) an MQTT session needs. CheckIdentity
@@ -435,7 +1309,61 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// waste the 20-second wait.</summary>
     public bool HasMqttIdentity => CheckIdentity().Ok;
 
+    /// <summary>SECOND-ADDRESS FALLBACK (2026.1129.1775,
+    /// CONTRACT.md §F.12): one connect / subscribe /
+    /// pushall cycle, tried on each address in order — the
+    /// configured primary first, then the recorded second
+    /// address when the primary does not answer — before
+    /// the printer is declared offline. The first live
+    /// report wins; the address it came from is logged
+    /// once per change (NoteReportAddress). A second
+    /// address never creates a second printer: the report
+    /// is still proven by this printer's serial topic, and
+    /// an open port alone is never an identity. The wait
+    /// is the same on every address — a live printer
+    /// answers pushall well within it on either path.</summary>
     private async Task<string?> FetchReportWithWaitAsync(TimeSpan wait, CancellationToken ct)
+    {
+        // BRIDGE PRIORITY (2026.1111.2142): defense in
+        // depth — every MQTT connect in this adapter goes
+        // through here, so a deferred printer can never
+        // reach the broker even if a caller forgot to
+        // check Deferred first. No report, no error: the
+        // caller reports the printer offline/deferred.
+        if (Deferred) return null;
+
+        // IP AUTO-FIX (2026.1130.1780, §F.17): the live-verified
+        // host is tried first — a printer that moved answers
+        // there at once instead of burning the wait on a dead
+        // configured address first.
+        foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp))
+        {
+            var payload = await FetchReportFromAsync(attempt.Host, attempt.Port, wait, ct);
+            if (payload is null) continue;
+            NoteReportAddress(attempt);
+            return payload;
+        }
+        return null;
+    }
+
+    /// <summary>Log the live-report address only when it
+    /// changes: a switch to the second address, and the
+    /// switch back to the primary. The first report of a
+    /// run (no previous address) logs nothing on the
+    /// primary — a normal start is not an event.</summary>
+    private void NoteReportAddress(AttemptAddress attempt)
+    {
+        var key = attempt.Host + ":" + attempt.Port;
+        if (string.Equals(key, _lastReportAddress, StringComparison.OrdinalIgnoreCase)) return;
+        var was = _lastReportAddress;
+        _lastReportAddress = key;
+        if (attempt.IsSecond)
+            Program.Log($"[Bambu] Printer '{Name}': primary {_cfg.Ip}:{_mqttPort} did not answer; live reports are coming via second address {attempt.Host}:{attempt.Port}.");
+        else if (was is not null)
+            Program.Log($"[Bambu] Printer '{Name}': live reports are back on the primary address {_cfg.Ip}:{_mqttPort}.");
+    }
+
+    private async Task<string?> FetchReportFromAsync(string host, int port, TimeSpan wait, CancellationToken ct)
     {
         // BRIDGE PRIORITY (2026.1111.2142): defense in
         // depth — every MQTT connect in this adapter goes
@@ -447,16 +1375,32 @@ public sealed class BambuAdapter : IPrinterAdapter
 
         var factory = new MqttFactory();
         using var client = factory.CreateMqttClient();
-        var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // LIVE-FEED FIX (2026.1119.1750): one slot per
+        // message — the handler completes the current slot,
+        // the loop validates it, and a non-live message
+        // re-arms a fresh slot. The first message after
+        // subscribe is the broker's retained fragment (a
+        // bare FINISH/IDLE state word), and the live
+        // pushall answer arrives behind it — taking the
+        // first message starved the dashboard while the
+        // watchdog stayed quiet (P2S, Nov 19, 2026).
+        // A message arriving in the re-arm gap is dropped;
+        // the loop keeps waiting for the next one until
+        // the deadline, so nothing is lost but a little
+        // time.
+        var current = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         client.ApplicationMessageReceivedAsync += e =>
         {
             var payload = Encoding.UTF8.GetString(e.ApplicationMessage.PayloadSegment);
-            received.TrySetResult(payload);
+            // DEBUG MODE (2026.1119.1754): every message the
+            // printer sends is captured while a window runs.
+            DebugCapture.LogInbound(Name, Ip, payload);
+            current.TrySetResult(payload);
             return Task.CompletedTask;
         };
 
         var options = new MqttClientOptionsBuilder()
-            .WithTcpServer(_cfg.Ip, _mqttPort)
+            .WithTcpServer(host, port)
             .WithCredentials("bblp", _cfg.AccessCode)
             .WithClientId($"c3d-bridge-{Guid.NewGuid():N}"[..24])
             .WithCleanSession()
@@ -481,18 +1425,30 @@ public sealed class BambuAdapter : IPrinterAdapter
                 .WithQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce)
                 .Build(), ct);
 
-            var completed = await Task.WhenAny(received.Task, Task.Delay(wait, ct));
-            if (completed != received.Task) return null;
-            var report = await received.Task;
-            // BRIDGE-CONFIG HEALTH (2026.1109.2139): a push
-            // arrived — record when, for the mqtt_push
-            // self-test check and the silence watch.
-            LastPushUtc = DateTime.UtcNow;
-            // 2026.1112.2143-printer-access-codes — a report
-            // arrived, so the configured code works: clear any
-            // earlier denial.
-            _lastAuthDenied = false;
-            return report;
+            var deadline = DateTime.UtcNow + wait;
+            while (true)
+            {
+                var remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero) return null;
+                var completed = await Task.WhenAny(current.Task, Task.Delay(remaining, ct));
+                if (completed != current.Task) return null;
+                var payload = await current.Task;
+                // BRIDGE-CONFIG HEALTH (2026.1109.2139): a push
+                // arrived — record when, for the mqtt_push
+                // self-test check and the silence watch. The
+                // broker accepted the login, so a stale code
+                // denial is cleared too.
+                LastPushUtc = DateTime.UtcNow;
+                // 2026.1112.2143-printer-access-codes — a report
+                // arrived, so the configured code works: clear any
+                // earlier denial.
+                _lastAuthDenied = false;
+                if (IsLiveReport(payload))
+                    return payload;
+                // A fragment, not a live report: keep waiting
+                // for the pushall answer behind it.
+                current = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
         }
         catch (MQTTnet.Adapter.MqttConnectingFailedException ex) when (ex.ResultCode == MqttClientConnectResultCode.NotAuthorized)
         {
@@ -526,13 +1482,64 @@ public sealed class BambuAdapter : IPrinterAdapter
     {
         if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
             return (false, $"Printer '{Name}': no LAN access code in config — FTP /cache cannot be checked.");
-        var (ok, entries, reason) = await CurlFtps.ListAsync(_cfg.Ip, "bblp", _cfg.AccessCode, ct);
+        // IP AUTO-FIX (2026.1130.1780, §F.17): list the FTP root
+        // at the first upload address (live host first), not the
+        // configured address only — a moved printer's /cache is
+        // at the live address.
+        var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp)[0].Host;
+        var (ok, entries, reason) = await CurlFtps.ListAsync(host, "bblp", _cfg.AccessCode, ct);
         if (!ok)
             return (false, $"Printer '{Name}': FTP root listing failed ({reason}).");
-        var found = entries.Any(e => string.Equals(e.Trim(), "cache", StringComparison.OrdinalIgnoreCase));
+        var found = entries.Any(e => string.Equals(e.Name.Trim(), "cache", StringComparison.OrdinalIgnoreCase));
         return found
             ? (true, $"Printer '{Name}': FTP /cache exists.")
             : (false, $"Printer '{Name}': FTP root lists {entries.Count} entr(ies) but no 'cache' directory — uploads to /cache will fail until it is restored.");
+    }
+
+    // 2026.1202.1785-fleet-hub-parity (G8): the /cache
+    // inventory, 5-minute cached like the U1 file list
+    // (SnapmakerAdapter.QueryPrinterFilesAsync). Null =
+    // never successfully fetched (dashboard renders "Not
+    // available"); on a fetch failure the last good list
+    // is kept and returned, so a transient FTPS blip
+    // never wipes the inventory.
+    private List<CacheFile>? _cacheFiles;
+    private DateTime _cacheFilesAt = DateTime.MinValue;
+    private static readonly TimeSpan CacheFilesTtl = TimeSpan.FromMinutes(5);
+
+    /// <summary>G8: list the printer's /cache over FTPS
+    /// (file name + size; md5 is always null — no hash
+    /// command exists over Bambu FTPS, so the field is
+    /// present-but-null, never invented). Cached 5
+    /// minutes; forceRefresh re-lists immediately (the
+    /// G1 start-time check uses it). Returns null when
+    /// the list has never been fetched successfully, and
+    /// also when a FORCED refresh fails — the G1 check
+    /// must never skip an upload on a stale list. An
+    /// unforced call keeps the last good list on failure.</summary>
+    public async Task<List<CacheFile>?> ListCacheFilesAsync(CancellationToken ct, bool forceRefresh = false)
+    {
+        if (!forceRefresh && _cacheFiles is not null
+            && DateTime.UtcNow - _cacheFilesAt < CacheFilesTtl)
+            return _cacheFiles;
+        if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
+        {
+            Program.Log($"[Bambu] Printer '{Name}': no LAN access code in config — /cache cannot be listed.");
+            return forceRefresh ? null : _cacheFiles;
+        }
+        var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp)[0].Host;
+        var (ok, entries, reason) = await CurlFtps.ListAsync(host, "bblp", _cfg.AccessCode, ct, "/cache");
+        if (!ok)
+        {
+            Program.Log($"[Bambu] Printer '{Name}': /cache listing failed ({reason}) — {(forceRefresh ? "forced refresh, returning null" : "keeping last good list")}.");
+            return forceRefresh ? null : _cacheFiles;
+        }
+        _cacheFiles = entries
+            .Where(e => !e.IsDirectory)
+            .Select(e => new CacheFile { FileName = e.Name, Md5 = null, SizeBytes = e.Size })
+            .ToList();
+        _cacheFilesAt = DateTime.UtcNow;
+        return _cacheFiles;
     }
 
     /// <summary>AUTO-START BUILD — identify a Bambu MQTT
@@ -548,8 +1555,42 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// can be found before its config is updated.</summary>
     public static async Task<bool> TryIdentifyAsync(string ip, int mqttPort, string serial, string accessCode, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(serial) || string.IsNullOrWhiteSpace(accessCode))
+        // 2026.1129.1777-access-code-persist — thin wrapper
+        // over the outcome-discriminating core below. The
+        // catch-all preserves this method's original contract
+        // (any failure, including cancellation, is false);
+        // callers that need to tell a refusal from an
+        // unreachable printer use TryIdentifyDetailedAsync.
+        try
+        {
+            var (identified, _, _) = await TryIdentifyDetailedAsync(ip, mqttPort, serial, accessCode, ct);
+            return identified;
+        }
+        catch
+        {
             return false;
+        }
+    }
+
+    /// <summary>2026.1129.1777-access-code-persist — the
+    /// outcome-discriminating form of TryIdentifyAsync, for
+    /// the access-code verify flow (CONTRACT.md §R.4) and the
+    /// local-code fallback: connect with the candidate code
+    /// and tell the caller WHY it did or did not identify.
+    /// Outcome is "verified" (a report arrived on the
+    /// serial's topic — the code authenticated), "rejected"
+    /// (the printer answered NotAuthorized — login denied),
+    /// "unreachable" (the printer could not be reached at
+    /// the address — connect failed or no report within 6 s)
+    /// or "error" (the test itself failed; the reason travels
+    /// in Detail). The method is static and touches NO
+    /// adapter state: a verify test never adopts a code, on
+    /// pass or on fail. Cancellation (ct) propagates instead
+    /// of being reported as an outcome.</summary>
+    public static async Task<(bool Identified, string Outcome, string Detail)> TryIdentifyDetailedAsync(string ip, int mqttPort, string serial, string accessCode, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(serial) || string.IsNullOrWhiteSpace(accessCode))
+            return (false, "error", "Verify test needs a serial and a candidate code.");
         var factory = new MqttFactory();
         using var client = factory.CreateMqttClient();
         var received = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -583,11 +1624,39 @@ public sealed class BambuAdapter : IPrinterAdapter
                 .WithQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce)
                 .Build(), ct);
             var completed = await Task.WhenAny(received.Task, Task.Delay(TimeSpan.FromSeconds(6), ct));
-            return completed == received.Task && await received.Task;
+            if (completed == received.Task && await received.Task)
+                return (true, "verified", "The candidate code authenticated against the printer (MQTT identify proof).");
+            return (false, "unreachable", $"The printer did not answer at {ip}:{mqttPort} within 6 seconds.");
         }
-        catch
+        catch (MQTTnet.Adapter.MqttConnectingFailedException ex) when (ex.ResultCode == MqttClientConnectResultCode.NotAuthorized)
         {
-            return false;
+            return (false, "rejected", "The printer refused the candidate code (login denied).");
+        }
+        catch (MQTTnet.Adapter.MqttConnectingFailedException)
+        {
+            return (false, "unreachable", $"The printer could not be reached at {ip}:{mqttPort}.");
+        }
+        catch (MQTTnet.Exceptions.MqttCommunicationException)
+        {
+            // MQTTnet 4.x wraps a refused/reset TCP connect in
+            // this, not in MqttConnectingFailedException: the
+            // printer could not be reached, which is
+            // "unreachable", not an indeterminate error.
+            return (false, "unreachable", $"The printer could not be reached at {ip}:{mqttPort}.");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // A refused/reset connection can also surface as
+            // a bare SocketException/IOException (or wrapped
+            // in one) on this MQTTnet version: same verdict.
+            if (ex is System.Net.Sockets.SocketException or System.IO.IOException
+                || ex.InnerException is System.Net.Sockets.SocketException or System.IO.IOException)
+                return (false, "unreachable", $"The printer could not be reached at {ip}:{mqttPort}.");
+            return (false, "error", $"Verify test failed: {ex.Message}");
         }
         finally
         {
@@ -608,10 +1677,41 @@ public sealed class BambuAdapter : IPrinterAdapter
         var (ok, reason) = CheckIdentity();
         if (!ok) return (false, reason);
 
+        // SECOND-ADDRESS FALLBACK (2026.1129.1775,
+        // CONTRACT.md §F.12): a command goes to the
+        // primary first, then to the recorded second
+        // address when the primary does not answer — the
+        // same address order as the status fetch. A command
+        // carried by the second address is logged (commands
+        // are operator actions, not a 30-second tick). When
+        // every address fails, the PRIMARY's reason is
+        // returned — it names the configured address, the
+        // one the operator checks first.
+        string? firstReason = null;
+        // IP AUTO-FIX (2026.1130.1780, §F.17): a command goes
+        // to the live-verified host first, then the primary,
+        // then the recorded second address — same order as
+        // the status fetch.
+        foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp))
+        {
+            var (attemptOk, attemptReason) = await PublishCommandToAsync(command, attempt.Host, attempt.Port, ct);
+            if (attemptOk)
+            {
+                if (attempt.IsSecond)
+                    Program.Log($"[Bambu] Command to '{Name}' went via second address {attempt.Host}:{attempt.Port} (primary {_cfg.Ip}:{_mqttPort} did not answer).");
+                return (true, "");
+            }
+            firstReason ??= attemptReason;
+        }
+        return (false, firstReason ?? $"Could not send command to printer '{Name}'.");
+    }
+
+    private async Task<(bool Ok, string Reason)> PublishCommandToAsync(object command, string host, int port, CancellationToken ct)
+    {
         var factory = new MqttFactory();
         using var client = factory.CreateMqttClient();
         var options = new MqttClientOptionsBuilder()
-            .WithTcpServer(_cfg.Ip, _mqttPort)
+            .WithTcpServer(host, port)
             .WithCredentials("bblp", _cfg.AccessCode)
             .WithClientId($"c3d-bridge-{Guid.NewGuid():N}"[..24])
             .WithCleanSession()
@@ -702,29 +1802,124 @@ public sealed class BambuAdapter : IPrinterAdapter
         var uploadFileName = RepairPlateFileName(fileName);
         if (!string.Equals(uploadFileName, fileName, StringComparison.Ordinal))
             Program.Log($"[Bambu] Repaired mangled plate filename '{fileName}' -> '{uploadFileName}' for upload");
+        // IP AUTO-FIX (2026.1130.1780, CONTRACT.md §F.17): the
+        // upload used to try the configured address ONLY — the
+        // Nov 29 P2S outage: the printer had moved 10.0.0.125
+        // -> 10.0.0.127 and every FTPS upload timed out (curl
+        // exit 28) against the stale address while the printer
+        // sat live and idle at the new one. The upload now tries
+        // the addresses in order — the live-verified host first
+        // (where the printer's serial-proven MQTT reports come
+        // from), then the configured primary, then the recorded
+        // second address (§F.12) — all on FTPS port 990. A host
+        // that answers takes the file; a host that fails falls
+        // through to the next instead of failing the job. The
+        // curl retry (3 attempts, 1767) still runs per host, so
+        // a dead primary costs its bounded retries before the
+        // next host is tried; with a live host known — the
+        // normal running case — the first host answers at once.
+        // When every host fails, the FIRST host's reason is
+        // returned: it names the live/configured address the
+        // operator checks first.
+        string? firstReason = null;
         try
         {
-            // Primary path: curl reuses the control channel TLS session
-            // for the data channel, which Bambu printers on current
-            // firmware require (proven live Nov 3, 2026: 90MB via curl
-            // succeeded where the built-in uploader failed).
-            var curl = await CurlFtps.UploadAsync(_cfg.Ip, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
-            if (curl.CurlMissing)
+            var targets = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp);
+            for (var i = 0; i < targets.Count; i++)
             {
-                // curl.exe not present (or it failed to start) - fall back to
-                // the built-in uploader, which previously failed on large files.
-                var implicitResult = await ImplicitFtps.UploadAsync(_cfg.Ip, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
-                Program.Log($"[Bambu] Uploaded '{uploadFileName}' to '/cache/{uploadFileName}' ({new System.IO.FileInfo(localPath).Length} bytes)");
-                return implicitResult;
+                var attempt = targets[i];
+                var hasNext = i + 1 < targets.Count;
+                // Primary path: curl reuses the control channel TLS session
+                // for the data channel, which Bambu printers on current
+                // firmware require (proven live Nov 3, 2026: 90MB via curl
+                // succeeded where the built-in uploader failed).
+                var curl = await CurlFtps.UploadAsync(attempt.Host, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
+                if (curl.CurlMissing)
+                {
+                    // curl.exe not present (or it failed to start) - fall back to
+                    // the built-in uploader, which previously failed on large files.
+                    var implicitResult = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
+                    if (implicitResult.Ok)
+                    {
+                        LogUploadTarget(attempt.Host);
+                        Program.Log($"[Bambu] Uploaded '{uploadFileName}' to '/cache/{uploadFileName}' ({new System.IO.FileInfo(localPath).Length} bytes)");
+                        RecordCacheUpload(uploadFileName, localPath);
+                        return implicitResult;
+                    }
+                    firstReason ??= implicitResult.Reason;
+                    Program.Log(hasNext
+                        ? $"[Bambu] FTPS upload to '{Name}' via built-in uploader at {attempt.Host}:990 failed ({implicitResult.Reason}); trying the next address."
+                        : $"[Bambu] FTPS upload to '{Name}' via built-in uploader at {attempt.Host}:990 failed ({implicitResult.Reason}); no more addresses to try.");
+                    continue;
+                }
+                if (curl.Ok)
+                {
+                    LogUploadTarget(attempt.Host);
+                    Program.Log($"[Bambu] Uploaded '{uploadFileName}' to '/cache/{uploadFileName}' ({new System.IO.FileInfo(localPath).Length} bytes)");
+                    RecordCacheUpload(uploadFileName, localPath);
+                    return (true, "");
+                }
+                firstReason ??= curl.Reason;
+                Program.Log(hasNext
+                    ? $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed ({curl.Reason}); trying the next address."
+                    : $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed ({curl.Reason}); no more addresses to try.");
             }
-            if (!curl.Ok) return (false, $"FTPS upload to printer '{Name}' failed: {curl.Reason}");
-            Program.Log($"[Bambu] Uploaded '{uploadFileName}' to '/cache/{uploadFileName}' ({new System.IO.FileInfo(localPath).Length} bytes)");
-            return (true, "");
+            return (false, $"FTPS upload to printer '{Name}' failed: {firstReason ?? "no address answered"}");
         }
         catch (Exception ex)
         {
             return (false, $"FTPS upload to printer '{Name}' failed: {ex.Message}");
         }
+    }
+
+    /// <summary>IP AUTO-FIX (2026.1130.1780, §F.17): log the
+    /// upload's host once per change, like NoteReportAddress
+    /// does for live reports — a switch to (or back from) a
+    /// moved address is one line, not one per upload.</summary>
+    private string? _lastUploadHost;
+
+    /// <summary>G1 UPLOAD JOURNAL (2026.1202.1785-fleet-hub-
+    /// parity): after a successful upload, record the exact
+    /// bytes this bridge put on this printer (full-file MD5
+    /// + size, under the repaired name) so a later identical
+    /// print can skip its upload. Best-effort, never throws:
+    /// a missed record only means the next identical print
+    /// uploads again. The plate-gcode MD5 rides along as
+    /// informational context (the skip decision uses the
+    /// full-file MD5).</summary>
+    private void RecordCacheUpload(string uploadFileName, string localPath)
+    {
+        try
+        {
+            long size;
+            try { size = new FileInfo(localPath).Length; }
+            catch { return; }
+            var fullMd5 = CachedFileReprint.ComputeFileMd5(localPath);
+            if (string.IsNullOrEmpty(fullMd5))
+                return;
+            string? plateMd5 = null;
+            if (uploadFileName.EndsWith(".gcode.3mf", StringComparison.OrdinalIgnoreCase) ||
+                uploadFileName.EndsWith(".3mf", StringComparison.OrdinalIgnoreCase))
+            {
+                var md5 = ReadPlateMetadata(localPath).Md5;
+                plateMd5 = string.IsNullOrEmpty(md5) ? null : md5;
+            }
+            CachedFileReprint.RecordUpload(SerialKey, uploadFileName, size, fullMd5, plateMd5);
+        }
+        catch
+        {
+            // Journal is an optimization record, never a gate.
+        }
+    }
+    private void LogUploadTarget(string host)
+    {
+        if (string.Equals(host, _lastUploadHost, StringComparison.OrdinalIgnoreCase)) return;
+        var was = _lastUploadHost;
+        _lastUploadHost = host;
+        if (!string.Equals(host, _cfg.Ip, StringComparison.OrdinalIgnoreCase))
+            Program.Log($"[Bambu] Upload to '{Name}' went to {host}:990 (configured primary {_cfg.Ip} did not answer or is stale).");
+        else if (was is not null)
+            Program.Log($"[Bambu] Upload to '{Name}' is back on the configured primary {_cfg.Ip}:990.");
     }
     // H2-ONLY (2026.1108, Marlena's decision): EVERY Bambu
     // start uses the H2-style project_file payload — the legacy
@@ -754,9 +1949,35 @@ public sealed class BambuAdapter : IPrinterAdapter
     // (the shop config's Type value for the X2D was not
     // re-verified when this was written — "x2d" mirrors the
     // P2S "p2s" pattern and LithophanePoller's "x2d" slug).
-    private bool IsDualNozzle =>
+    // PUBLIC (2026.1117.1920-gcode3mf-package): FarmPoller
+    // reads it to choose the physical_extruder_map when
+    // packaging a plain G-code slice into a real .gcode.3mf
+    // plate at dispatch.
+    public bool IsDualNozzle =>
         (_cfg.Serial ?? "").StartsWith("20P", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(_cfg.Type, "x2d", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>2026.1202.0319-watchtower-phase2 (gap #21):
+    /// printer model from the factory serial prefix — the
+    /// only printer-derived model signal the bridge
+    /// receives (the MQTT print object carries no model
+    /// field, and the config Type is the dashboard's own
+    /// record, so it must never round-trip as bridge data).
+    /// "20P…" → X2D, "22E…" → P2S: the two verified fleet
+    /// serials (20P9AJ611600877, 22E8AJ5C0900458), the same
+    /// prefix check IsDualNozzle already bets dual-nozzle
+    /// behavior on. Any other prefix reads "" — unknown,
+    /// never guessed; a future Bambu model needs a prefix
+    /// entry here before the bridge names it. The serial
+    /// itself is printer-proven: MQTT login uses it as the
+    /// username, so a wrong serial cannot connect.</summary>
+    internal static string ModelFromSerial(string? serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return "";
+        if (serial.StartsWith("20P", StringComparison.OrdinalIgnoreCase)) return "X2D";
+        if (serial.StartsWith("22E", StringComparison.OrdinalIgnoreCase)) return "P2S";
+        return "";
+    }
 
     // Plate metadata for the H2 start payload, read from the
     // downloaded .3mf at localPath. Returns (filamentCount,
@@ -771,7 +1992,12 @@ public sealed class BambuAdapter : IPrinterAdapter
     // md5 is the MD5 of Metadata/plate_1.gcode — read from the
     // slicer's Metadata/plate_1.gcode.md5 entry when present,
     // else computed over the entry bytes.
-    private static (int FilamentCount, int[] UsedPositions, string Md5) ReadPlateMetadata(string? localPath)
+    // PUBLIC (2026.1129.1779-slice-config-complete): the
+    // regression harness reads the exact filament count
+    // StartPrint derives — the count ReadNozzleMapping is
+    // validated against — so the reproduction uses the real
+    // number, never a hand-counted one.
+    public static (int FilamentCount, int[] UsedPositions, string Md5) ReadPlateMetadata(string? localPath)
     {
         var fallback = (1, new[] { 0 }, "");
         if (string.IsNullOrWhiteSpace(localPath) || !File.Exists(localPath))
@@ -915,47 +2141,227 @@ public sealed class BambuAdapter : IPrinterAdapter
     // Returns null when the maps cannot be read or fail
     // validation — the caller must NOT guess a value.
     // Never throws.
-    private static int[]? ReadNozzleMapping(string? localPath, int filamentCount)
+    // PUBLIC (2026.1129.1779-slice-config-complete): the
+    // regression harness calls the exact StartPrint derivation
+    // — a private method cannot be the proof that the 22:08
+    // failure reproduces and that the fix unblocks it.
+    public static int[]? ReadNozzleMapping(string? localPath, int filamentCount)
     {
         if (string.IsNullOrWhiteSpace(localPath) || !File.Exists(localPath) || filamentCount < 1)
             return null;
         try
         {
             using var zip = new ZipArchive(File.OpenRead(localPath), ZipArchiveMode.Read);
-            // Bambu Studio writes the project settings at
-            // Metadata/project_settings.config (the reference's
-            // 3mf_parser.ts reads that path); fall back to the
-            // archive root for plates written otherwise.
-            var configEntry = zip.GetEntry("Metadata/project_settings.config")
-                ?? zip.GetEntry("project_settings.config");
-            if (configEntry is null) return null;
-            using var configReader = new StreamReader(configEntry.Open());
-            using var doc = JsonDocument.Parse(configReader.ReadToEnd());
-            if (!doc.RootElement.TryGetProperty("filament_map", out var mapEl) || mapEl.ValueKind != JsonValueKind.Array)
-                return null;
-            if (!doc.RootElement.TryGetProperty("physical_extruder_map", out var physEl) || physEl.ValueKind != JsonValueKind.Array)
-                return null;
-            var filamentMap = ParseIntArray(mapEl);
-            var physMap = ParseIntArray(physEl);
-            if (filamentMap is null || physMap is null) return null;
-            if (filamentMap.Length < filamentCount) return null;
-            if (physMap.Length < 2) return null;
-            var result = new int[filamentCount];
-            for (var i = 0; i < filamentCount; i++)
+            var (configMap, configPhys) = ReadConfigMapsFromZip(zip);
+            // (1) The config maps, when they compose — the
+            // normal path, and the only path before 1779.
+            if (configMap is not null && configPhys is not null)
             {
-                var logical = filamentMap[i]; // 1-based: 1 = left, 2 = right
-                if (logical < 1 || logical > 2) return null;
-                if (logical - 1 >= physMap.Length) return null;
-                var physical = physMap[logical - 1];
-                if (physical < 0 || physical > 1) return null;
-                result[i] = physical;
+                var fromConfig = ComposeNozzleMapping(configMap, configPhys, filamentCount);
+                if (fromConfig is not null)
+                    return fromConfig;
             }
-            return result;
+            // (2) HEADER FALLBACK (2026.1129.1779-slice-config-
+            // complete): when the config cannot compose (short
+            // map, bad value, unreadable), derive the mapping
+            // from the plate's own embedded G-code header
+            // filament_map + physical map — but ONLY when the
+            // header map is COMPLETE (covers filamentCount)
+            // and CONSISTENT with whatever the config says
+            // (same value at every position the config covers;
+            // same physical map when both sources carry one).
+            // A short or inconsistent header still returns
+            // null (HOLD) — never a guessed nozzle. This is
+            // defense-in-depth only: dispatch and the slice
+            // service normalize the config first, so a plate
+            // that reaches StartPrint with a short config has
+            // already been repaired; this fallback covers a
+            // plate that bypassed both.
+            var (headerMap, headerPhys) = TryReadHeaderMaps(zip);
+            if (headerMap is not null && headerMap.Count >= filamentCount)
+            {
+                IReadOnlyList<int>? physical = headerPhys is not null && headerPhys.Count >= 2
+                    ? headerPhys
+                    : configPhys;
+                if (physical is not null)
+                {
+                    var consistent = true;
+                    if (configMap is not null)
+                    {
+                        for (var i = 0; i < Math.Min(configMap.Length, filamentCount); i++)
+                        {
+                            if (configMap[i] != headerMap[i])
+                            {
+                                consistent = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (consistent && configPhys is not null && configPhys.Length >= 2 &&
+                        headerPhys is not null && headerPhys.Count >= 2 &&
+                        (configPhys[0] != headerPhys[0] || configPhys[1] != headerPhys[1]))
+                        consistent = false;
+                    if (consistent)
+                    {
+                        var fromHeader = ComposeNozzleMapping(headerMap, physical, filamentCount);
+                        if (fromHeader is not null)
+                        {
+                            Program.Log("[Bambu] nozzle_mapping derived from the plate G-code header (project_settings.config incomplete); the config is normalized at dispatch/slice time — this fallback is defense-in-depth only.");
+                            return fromHeader;
+                        }
+                    }
+                }
+            }
+            return null;
         }
         catch (Exception ex)
         {
             Program.Log($"[Bambu] Nozzle mapping read failed ({ex.GetType().Name}: {ex.Message}); no nozzle_mapping will be sent.");
             return null;
+        }
+    }
+
+    /// <summary>SLICE CONFIG COMPLETE (2026.1129.1779-slice-
+    /// config-complete): the config-only nozzle_mapping
+    /// derivation — the exact 1778 code path (config maps
+    /// composed, nothing else). Returns null when the config
+    /// maps cannot compose (missing, unreadable, short, bad
+    /// value). The regression harness calls this to prove the
+    /// 22:08 failure reproduces on the short-config plate;
+    /// production StartPrint goes through ReadNozzleMapping,
+    /// which falls back to the header when this returns null.
+    /// Never throws.</summary>
+    public static int[]? TryReadNozzleMappingFromConfig(string? localPath, int filamentCount)
+    {
+        if (string.IsNullOrWhiteSpace(localPath) || !File.Exists(localPath) || filamentCount < 1)
+            return null;
+        try
+        {
+            using var zip = new ZipArchive(File.OpenRead(localPath), ZipArchiveMode.Read);
+            var (configMap, configPhys) = ReadConfigMapsFromZip(zip);
+            if (configMap is null || configPhys is null) return null;
+            return ComposeNozzleMapping(configMap, configPhys, filamentCount);
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[Bambu] Nozzle mapping (config) read failed ({ex.GetType().Name}: {ex.Message}); no nozzle_mapping will be sent.");
+            return null;
+        }
+    }
+
+    /// <summary>Read the filament_map + physical_extruder_map
+    /// out of a plate's project_settings.config entry in an
+    /// already-open ZIP. Each side is null when the config is
+    /// missing, unparseable, or carries that map unreadably —
+    /// the caller treats that as "cannot derive", never a
+    /// guess. Bambu Studio writes the project settings at
+    /// Metadata/project_settings.config (the reference's
+    /// 3mf_parser.ts reads that path); the archive root is
+    /// the fallback for plates written otherwise. Never
+    /// throws.</summary>
+    private static (int[]? FilamentMap, int[]? PhysicalMap) ReadConfigMapsFromZip(ZipArchive zip)
+    {
+        try
+        {
+            var configEntry = zip.GetEntry("Metadata/project_settings.config")
+                ?? zip.GetEntry("project_settings.config");
+            if (configEntry is null) return (null, null);
+            using var configReader = new StreamReader(configEntry.Open());
+            using var doc = JsonDocument.Parse(configReader.ReadToEnd());
+            int[]? configMap = null;
+            int[]? configPhys = null;
+            if (doc.RootElement.TryGetProperty("filament_map", out var mapEl) && mapEl.ValueKind == JsonValueKind.Array)
+                configMap = ParseIntArray(mapEl);
+            if (doc.RootElement.TryGetProperty("physical_extruder_map", out var physEl) && physEl.ValueKind == JsonValueKind.Array)
+                configPhys = ParseIntArray(physEl);
+            return (configMap, configPhys);
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
+
+    /// <summary>Compose the flat nozzle_mapping array from a
+    /// filament_map (1-based logical extruders) and a
+    /// physical_extruder_map (0-based physical nozzles):
+    /// physical nozzle for slot i =
+    /// physical_extruder_map[filament_map[i] - 1]. Returns
+    /// null when the maps cannot compose — a map shorter
+    /// than the filament count, a physical map shorter than
+    /// 2, a logical extruder outside [1,2], or a physical
+    /// nozzle outside [0,1]. The caller must NOT guess a
+    /// value. Never throws.</summary>
+    private static int[]? ComposeNozzleMapping(IReadOnlyList<int> filamentMap, IReadOnlyList<int> physMap, int filamentCount)
+    {
+        if (filamentMap.Count < filamentCount) return null;
+        if (physMap.Count < 2) return null;
+        var result = new int[filamentCount];
+        for (var i = 0; i < filamentCount; i++)
+        {
+            var logical = filamentMap[i]; // 1-based: 1 = left, 2 = right
+            if (logical < 1 || logical > 2) return null;
+            if (logical - 1 >= physMap.Count) return null;
+            var physical = physMap[logical - 1];
+            if (physical < 0 || physical > 1) return null;
+            result[i] = physical;
+        }
+        return result;
+    }
+
+    /// <summary>Read the embedded plate G-code header's
+    /// filament_map + physical_extruder_map (the header
+    /// region only, up to EXECUTABLE_BLOCK_START, capped at
+    /// 32 KB like ReadPlateMetadata). Returns (null, null)
+    /// when the plate carries no readable header map — the
+    /// caller treats that as "cannot derive", never a guess.
+    /// Values outside the printer's ranges are dropped by
+    /// the parse, exactly like the packager's header read —
+    /// a header map that lost an entry to a bad value reads
+    /// SHORT, which is itself the refusal. Never throws.</summary>
+    private static (List<int>? HeaderMap, List<int>? HeaderPhys) TryReadHeaderMaps(ZipArchive zip)
+    {
+        try
+        {
+            var gcodeEntry = zip.GetEntry("Metadata/plate_1.gcode");
+            if (gcodeEntry is null) return (null, null);
+            using var gcodeStream = gcodeEntry.Open();
+            var head = new byte[32 * 1024];
+            var read = 0;
+            while (read < head.Length)
+            {
+                var n = gcodeStream.Read(head, read, head.Length - read);
+                if (n == 0) break;
+                read += n;
+            }
+            var headText = Encoding.UTF8.GetString(head, 0, read);
+            var mapMatch = Regex.Match(headText, @";\s*filament_map\s*=\s*([^\r\n]+)", RegexOptions.IgnoreCase);
+            var physMatch = Regex.Match(headText, @";\s*physical_extruder_map\s*=\s*([^\r\n]+)", RegexOptions.IgnoreCase);
+            if (!mapMatch.Success) return (null, null);
+            var headerMap = new List<int>();
+            foreach (var part in mapMatch.Groups[1].Value.Split(',', ';'))
+            {
+                if (int.TryParse(part.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var n)
+                    && n >= 1 && n <= 2)
+                    headerMap.Add(n);
+            }
+            if (headerMap.Count == 0) return (null, null);
+            List<int>? headerPhys = null;
+            if (physMatch.Success)
+            {
+                headerPhys = new List<int>();
+                foreach (var part in physMatch.Groups[1].Value.Split(',', ';'))
+                {
+                    if (int.TryParse(part.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var n)
+                        && n >= 0 && n <= 1)
+                        headerPhys.Add(n);
+                }
+            }
+            return (headerMap, headerPhys);
+        }
+        catch
+        {
+            return (null, null);
         }
     }
 
@@ -988,19 +2394,33 @@ public sealed class BambuAdapter : IPrinterAdapter
     // projLen = max(projectFilamentCount, baseMapping.length, 1);
     // baseMapping is the project-length array with the plate's
     // used positions set to the job's tray and the rest -1.
-    // The bridge only ever sends single-slot jobs (the AMS gate
-    // holds anything else before it reaches StartPrint), and the
-    // tray has always been hardcoded to 0 — so the used positions
-    // map to tray 0 here, preserving current behaviour. Wiring
-    // the job's AMS slot through to the start payload is a
-    // separate follow-up.
-    private static (int[] Mapping, object[] Mapping2) BuildH2Mapping(int filamentCount, int[] usedPositions, bool dualNozzle = false)
+    // FARM REWRITE (2026.1117.2136, B1): the tray is the job's
+    // own AMS tray (0-based tool index, from
+    // GcodeFileParser.SlotToToolIndex) — the Nov 17 P2S job
+    // specified A3 and the bridge sent tray 0, because the
+    // tray used to be hardcoded to 0 here. That hardcode is
+    // deleted: a null tray REFUSES (Ok false, with the
+    // reason), never defaults to 0. The bridge only ever
+    // sends single-tray jobs (the farm rule today); a
+    // multi-filament plate with one tray is refused upstream
+    // by the pre-send verifier, so this builder never has to
+    // invent a second tray. PUBLIC so the replica tests and
+    // the pre-send verifier can build the exact mapping the
+    // start payload will carry.
+    public static (bool Ok, int[] Mapping, object[] Mapping2, string? Error) BuildH2Mapping(
+        int filamentCount, int[] usedPositions, int? tray, bool dualNozzle = false)
     {
+        if (tray is null)
+            return (false, Array.Empty<int>(), Array.Empty<object>(),
+                "No AMS tray was supplied for this job — the job names no AMS slot, so the bridge cannot map the plate's filaments to a tray. Set the job's AMS slot (e.g. A3) instead of letting the bridge guess tray 0.");
+        if (tray.Value < 0 || tray.Value > 255)
+            return (false, Array.Empty<int>(), Array.Empty<object>(),
+                $"AMS tray {tray.Value} is out of range (0-255); the start is refused rather than sending an impossible tray.");
         var baseMapping = new int[Math.Max(filamentCount, 1)];
         for (var i = 0; i < baseMapping.Length; i++) baseMapping[i] = -1;
         foreach (var pos in usedPositions)
         {
-            if (pos >= 0 && pos < baseMapping.Length) baseMapping[pos] = 0;
+            if (pos >= 0 && pos < baseMapping.Length) baseMapping[pos] = tray.Value;
         }
         var projLen = Math.Max(Math.Max(filamentCount, baseMapping.Length), 1);
         var mapping = new int[projLen];
@@ -1010,10 +2430,10 @@ public sealed class BambuAdapter : IPrinterAdapter
             // Dual-nozzle flat form (bambu-printer-mcp
             // amsMappingDualNozzle / bridgeAmsMappingValue):
             // virtual trays 254/255 are -1 here — their real
-            // routing lives in ams_mapping2 only. Unreachable
-            // today (the tray is hardcoded to 0 above); the
-            // guard exists so the future AMS-slot wiring gets
-            // the dual form right.
+            // routing lives in ams_mapping2 only. Reachable
+            // when the job's tray is a virtual tray (external
+            // spool 254 / nothing 255); the guard keeps the
+            // dual form right for those.
             mapping[i] = (dualNozzle && (v == 254 || v == 255)) ? -1 : v;
         }
         // mapping2 is built from the PRE-rewrite tray values —
@@ -1027,10 +2447,10 @@ public sealed class BambuAdapter : IPrinterAdapter
             var v = i < baseMapping.Length ? baseMapping[i] : -1;
             mapping2[i] = H2Mapping2Entry(v, dualNozzle);
         }
-        return (mapping, mapping2);
+        return (true, mapping, mapping2, null);
     }
 
-    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null)
+    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null)
     {
         // Repair dashboard-mangled plate filenames (see
         // RepairPlateFileName): the dashboard sanitizes ".gcode.3mf"
@@ -1068,7 +2488,18 @@ public sealed class BambuAdapter : IPrinterAdapter
         var (filamentCount, usedPositions, md5) = isPlateFile
             ? ReadPlateMetadata(localPath)
             : (1, new[] { 0 }, "");
-        var (mapping, mapping2) = BuildH2Mapping(filamentCount, usedPositions, isDualNozzle);
+        // FARM REWRITE (2026.1117.2136, B1): the mapping is
+        // built from the JOB's tray — never a hardcoded 0.
+        // A null tray refuses here as the last line of
+        // defence (FarmPoller holds it earlier with the same
+        // reason); the refusal names the missing slot so the
+        // operator can set it.
+        var (mapOk, mapping, mapping2, mapError) = BuildH2Mapping(filamentCount, usedPositions, trayIndex, isDualNozzle);
+        if (!mapOk)
+        {
+            Program.Log($"[Bambu] StartPrint refused: {mapError}");
+            return (false, mapError ?? "No AMS tray was supplied for this job.");
+        }
         // nozzle_mapping is logged below when present; the
         // log line reads it.
         var nozzleLog = "";
@@ -1142,15 +2573,25 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// documented Bambu MQTT (Bambu Lab forum "MQTT for A1"
     /// thread; Home Assistant X1/X1C MQTT thread, which also
     /// shows lights_report confirming ledctrl node/mode):
-    /// print pause / stop, system ledctrl chamber_light,
-    /// print gcode_line for G28. These shapes are NOT yet
-    /// proven on P2S/X2D specifically — the first real use
-    /// on each model is a first-use verification (the bridge
-    /// reports the printer's answer honestly either way;
-    /// a rejected command fails the control, never claims
-    /// success). Resume is deliberately NOT added here:
-    /// the dashboard exposes no resume dispatch, and this
-    /// build invents no dashboard feature.</summary>
+    /// print pause / stop / resume, system ledctrl
+    /// chamber_light, print gcode_line for G28, and
+    /// print ams_change_filament for load / unload.
+    /// Command shapes are community-documented Bambu MQTT
+    /// (Bambu Lab forum "MQTT for A1" thread; Home
+    /// Assistant X1/X1C MQTT thread, which also shows
+    /// lights_report confirming ledctrl node/mode):
+    /// print pause / stop / resume, system ledctrl
+    /// chamber_light, print gcode_line for G28. These
+    /// shapes are NOT yet proven on P2S/X2D specifically
+    /// — the first real use on each model is a first-use
+    /// verification (the bridge reports the printer's
+    /// answer honestly either way; a rejected command
+    /// fails the control, never claims success). Resume +
+    /// load/unload arrive with
+    /// 2026.1119.0710-resume-filament (CONTRACT.md
+    /// §D.1 / §F.1); the unload target-255 form is the
+    /// least-proven of the three — see
+    /// UnloadFilamentAsync.</summary>
     public Task<(bool Ok, string Reason)> PausePrintAsync(CancellationToken ct)
     {
         var command = new
@@ -1159,6 +2600,27 @@ public sealed class BambuAdapter : IPrinterAdapter
             {
                 sequence_id = "1",
                 command = "pause",
+            },
+        };
+        return PublishCommandAsync(command, ct);
+    }
+
+    /// <summary>2026.1119.0710-resume-filament: resume a
+    /// paused print (CONTRACT.md §D.1). Same shape as
+    /// PausePrintAsync with command "resume" (community-
+    /// documented Bambu MQTT — the pause/resume pair; the
+    /// first real use on P2S/X2D is a first-use
+    /// verification, as with pause). Only FarmPoller may
+    /// call this — it checks the job is paused AND the
+    /// live state is paused first.</summary>
+    public Task<(bool Ok, string Reason)> ResumePrintAsync(CancellationToken ct)
+    {
+        var command = new
+        {
+            print = new
+            {
+                sequence_id = "1",
+                command = "resume",
             },
         };
         return PublishCommandAsync(command, ct);
@@ -1176,6 +2638,544 @@ public sealed class BambuAdapter : IPrinterAdapter
             },
         };
         return PublishCommandAsync(command, ct);
+    }
+
+    /// <summary>2026.1202.1785-fleet-hub-parity (G2/G3):
+    /// the verified `tray_info_idx` + nozzle-temperature
+    /// range for a material, from intercepted Bambu Handy
+    /// traffic (Home Assistant Bambu Lab X1/X1C MQTT
+    /// thread) and the pybambu filament constants (RFID
+    /// Tag Guide issue #42). These are GENERIC codes,
+    /// correct for third-party Sunlu / Creality spools.
+    /// ONLY the materials below are settable: a material
+    /// with no verified range — notably TPU, whose code
+    /// GFU99 is known but whose temp range was never
+    /// verified in any source read — is REFUSED, never
+    /// guessed. CanonicalName is the `tray_type` value
+    /// sent on the wire.</summary>
+    private static (string Code, int Min, int Max, string CanonicalName)? FilamentSettingForMaterial(string? material)
+    {
+        var m = (material ?? "").Trim().ToUpperInvariant().Replace(" ", "").Replace("-", "");
+        return m switch
+        {
+            "PLA" => ("GFL99", 190, 250, "PLA"),
+            "PLACF" => ("GFL98", 190, 250, "PLA-CF"),
+            "PETG" => ("GFG99", 220, 260, "PETG"),
+            "ABS" => ("GFB99", 240, 270, "ABS"),
+            "ASA" => ("GFB98", 240, 270, "ASA"),
+            "PC" => ("GFC99", 260, 280, "PC"),
+            "PA" => ("GFN99", 270, 300, "PA"),
+            "PACF" => ("GFN98", 270, 300, "PA-CF"),
+            _ => null,
+        };
+    }
+
+    /// <summary>2026.1202.1785-fleet-hub-parity (G2/G3):
+    /// normalize a dashboard color to the RRGGBBAA hex
+    /// the MQTT command needs. Accepts RRGGBB or
+    /// RRGGBBAA, optional leading '#'; 6-digit hex gains
+    /// an opaque "FF" alpha. A color NAME is refused
+    /// (null) — the bridge must not guess name→hex
+    /// (Bambu black is 161616FF, not 000000FF).</summary>
+    internal static string? NormalizeFilamentColorHex(string? color)
+    {
+        var c = (color ?? "").Trim().TrimStart('#');
+        if (c.Length != 6 && c.Length != 8) return null;
+        if (!c.All(ch => (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')))
+            return null;
+        var upper = c.ToUpperInvariant();
+        return upper.Length == 6 ? upper + "FF" : upper;
+    }
+
+    /// <summary>2026.1202.1785-fleet-hub-parity (G2):
+    /// does this tag_uid mean an RFID-authenticated
+    /// spool? The Fleet Hub API doc (§4.1.4) and the
+    /// Bambuddy docs agree: a value with no hex digits,
+    /// or only zeros ("0000000000000000"), counts as NO
+    /// tag. Anything else is a tag, and the tray edit
+    /// must be refused — the printer's own record wins.</summary>
+    internal static bool HasRfidTag(string? tagUid)
+    {
+        if (string.IsNullOrWhiteSpace(tagUid)) return false;
+        var hex = new string(tagUid.Where(ch =>
+            (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')).ToArray());
+        return hex.Length > 0 && hex.Any(ch => ch != '0');
+    }
+
+    /// <summary>2026.1202.1786-manual-filament-sync:
+    /// resolve the (ams_id, tag_uid) a set_filament for
+    /// `tray` must send, from a FRESH live status (the
+    /// caller passes GetStatusAsync's result — never a
+    /// stale or assumed tray). A tray the printer reports
+    /// (a populated slot) resolves from its own slot,
+    /// exactly as before — its live tag_uid feeds the RFID
+    /// guard in SetFilamentAsync. A tray the printer
+    /// reports NOTHING for is still settable when the
+    /// printer is live and reports the AMS unit that tray
+    /// belongs to: tray 0–3 = the first unit, 4–7 = the
+    /// second, and so on — the ams_id comes from the live
+    /// unit ids (AmsState.UnitIds, from the printer's own
+    /// `ams.ams[]` blocks), and the tag is null, because a
+    /// tray with nothing reported has no live tag to
+    /// refuse on. (An RFID spool always reports a type and
+    /// a color, so it is never an unreported tray.) Refuses
+    /// (Ok=false) when the printer is offline, or when no
+    /// live AMS unit covers the tray — never a guessed
+    /// ams_id. Refusal is "offline" or "no-ams-unit"; the
+    /// caller words it for the operator. Pure: no MQTT, no
+    /// network — the harness pins it.</summary>
+    internal static (bool Ok, int AmsId, string? TagUid, string Refusal) ResolveSetFilamentTray(PrinterStatus live, int tray)
+    {
+        var slot = live.Ams.Slots.FirstOrDefault(s =>
+            string.Equals(s.Slot.Trim(), tray.ToString(), StringComparison.Ordinal));
+        if (slot is not null)
+            return (true, slot.AmsId, slot.TagUid, "");
+        if (string.Equals(live.State, "offline", StringComparison.OrdinalIgnoreCase))
+            return (false, 0, null, "offline");
+        var unitIndex = tray / 4;
+        if (live.Ams.UnitIds.Count <= unitIndex)
+            return (false, 0, null, "no-ams-unit");
+        return (true, live.Ams.UnitIds[unitIndex], null, "");
+    }
+
+    /// <summary>2026.1202.1785-fleet-hub-parity (G2):
+    /// set an AMS tray's filament (type + color) on the
+    /// printer (CONTRACT.md §F.1, control `set_filament`).
+    /// VERIFIED MQTT shape — `{"print": {"sequence_id":
+    /// "1", "command": "ams_filament_setting", "ams_id",
+    /// "tray_id", "slot_id", "tray_info_idx", "setting_id":
+    /// "", "tray_color": "RRGGBBAA", "nozzle_temp_min",
+    /// "nozzle_temp_max", "tray_type"}}` on
+    /// `device/{serial}/request`, the same transport as
+    /// the other commands. Sources read: the Home
+    /// Assistant Bambu Lab X1/X1C MQTT thread
+    /// (intercepted Bambu Handy traffic, per-material
+    /// examples); OpenBambuFarmAPI farm-mqtt.md
+    /// (https://github.com/atillllita/openbambufarmapi/
+    /// blob/HEAD/farm-mqtt.md — observed live traffic
+    /// decrypted from live GUI actions); the
+    /// bambu-mqtt-generator PyPI page (payloads extracted
+    /// from Bambu Studio source, validated against real
+    /// printers); Fleet Hub API doc §4.5.
+    /// RFID GUARD (mandatory, in code): a tray whose live
+    /// `tag_uid` is non-zero is RFID-authenticated and
+    /// the edit is REFUSED — `tagUid` must be the live
+    /// value from a fresh GetStatusAsync, never a stale
+    /// or assumed one; the FarmPoller resolves it. An
+    /// unknown material or a non-hex color is likewise
+    /// refused, never guessed. The printer's answer is
+    /// reported honestly; a rejection fails the control,
+    /// never claims success. First real use on P2S/X2D
+    /// is a first-use verification, as with pause.</summary>
+    public async Task<(bool Ok, string Reason)> SetFilamentAsync(
+        int amsId, int trayId, int slotId, string material, string color, string? tagUid, CancellationToken ct)
+    {
+        if (HasRfidTag(tagUid))
+            return (false, $"AMS tray {trayId} carries an RFID tag ({tagUid}) — the printer owns that spool's type and color, so the edit is refused.");
+        var setting = FilamentSettingForMaterial(material);
+        if (setting is null)
+            return (false, $"Unknown material '{material}' — no verified nozzle-temperature range / tray_info_idx exists for it (TPU and other unlisted materials are refused, never guessed).");
+        var colorHex = NormalizeFilamentColorHex(color);
+        if (colorHex is null)
+            return (false, $"Color '{color}' is not a hex color (RRGGBB or RRGGBBAA, optional '#') — a color name cannot be sent; the printer needs hex.");
+        var command = new
+        {
+            print = new
+            {
+                sequence_id = "1",
+                command = "ams_filament_setting",
+                ams_id = amsId,
+                tray_id = trayId,
+                slot_id = slotId,
+                tray_info_idx = setting.Value.Code,
+                setting_id = "",
+                tray_color = colorHex,
+                nozzle_temp_min = setting.Value.Min,
+                nozzle_temp_max = setting.Value.Max,
+                tray_type = setting.Value.CanonicalName,
+            },
+        };
+        var (ok, reason) = await PublishCommandAsync(command, ct);
+        Program.Log(ok
+            ? $"[Bambu] AMS filament set sent to '{Name}': tray {trayId} = {setting.Value.CanonicalName} {colorHex}."
+            : $"[Bambu] AMS filament set to '{Name}' tray {trayId} failed: {reason}");
+        return (ok, reason);
+    }
+
+    /// <summary>2026.1202.1785-fleet-hub-parity (G3):
+    /// set the EXTERNAL spool's filament (CONTRACT.md
+    /// §F.1, control `set_filament` with tray_index 254).
+    /// There is NO separate external command — the
+    /// external spool is `ams_filament_setting` with
+    /// ams_id 255 (OpenBambuFarmAPI farm-mqtt.md states
+    /// this explicitly). IDS — CONFLICTING EVIDENCE,
+    /// DECIDED: the captured BambuStudio→X1C exchange
+    /// (OpenPrintHQ commit 7596725550, issue #1279) says
+    /// external = {ams_id: 255, tray_id: 254, slot_id: 0}
+    /// and tray_id 0 is what the P1S rejects with
+    /// `result: "fail"`; the Fleet Hub API doc §4.5.1
+    /// says P1/A1: 255/0/254, X1C/X1E: 255/0/0, H2D:
+    /// 255(Right)/254(Left); farm-mqtt.md observed
+    /// ams_id 255, tray_id 0 on a C12 farm printer. This
+    /// build sends 255 / 254 / 0 for both P2S and X2D;
+    /// a rejection fails the control honestly, never
+    /// claims success — first use is verification. NO
+    /// RFID GUARD applies here: RFID tags are read by
+    /// the AMS unit and the external spool holder has no
+    /// reader, so no tag_uid exists for the virtual tray.</summary>
+    public Task<(bool Ok, string Reason)> SetExternalFilamentAsync(string material, string color, CancellationToken ct) =>
+        SetFilamentAsync(255, 254, 0, material, color, null, ct);
+
+    /// <summary>2026.1202.1785-fleet-hub-parity (G11):
+    /// confirm the bed is clear after a print (CONTRACT.md
+    /// §F.1, control `bed_clean`). VERIFIED MQTT shape —
+    /// `{"print": {"sequence_id": "...", "command":
+    /// "bed_clean"}}`, `print` namespace, no params:
+    /// OpenBambuFarmAPI farm-mqtt.md device-control table
+    /// ("Device control commands (`opt` → MQTT) …
+    /// bridged 1:1 to a command on `device/{sn}/request`
+    /// … Each row below is one observed control, decrypted
+    /// from live GUI actions"), row `bed_clean | print |
+    /// — | bed-clean / post-print routine`. Corroborated
+    /// by Fleet Hub API §4.4b and the demo
+    /// `device_clean_bed.py` (Hub HTTP only — NOT the
+    /// MQTT transport; the MQTT shape above is the
+    /// separate finding). CAVEAT: observed on a farm-mode
+    /// C12 printer via the farm broker, not a LAN-only
+    /// P2S/X2D — first use on P2S/X2D is a first-use
+    /// verification, as with pause/resume. GATE: the
+    /// printer must be FINISHED or FAILED on a FRESH
+    /// status read — a bed_clean on a printing or idle
+    /// printer is refused naming the live state. On
+    /// success the adapter's bed-confirm state becomes
+    /// "confirmed" (MarkBedCleanConfirmed), so the next
+    /// job's `bed-clean` hold clears.</summary>
+    public async Task<(bool Ok, string Reason)> BedCleanAsync(CancellationToken ct)
+    {
+        var live = await GetStatusAsync(ct);
+        var native = live.NativeState ?? "";
+        if (!string.Equals(native, "FINISH", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(native, "FAILED", StringComparison.OrdinalIgnoreCase))
+            return (false, $"Bed clean refused: printer '{Name}' is {native} ({live.State}) — the bed can only be confirmed clear after a print finishes or fails.");
+        var command = new
+        {
+            print = new
+            {
+                sequence_id = "1",
+                command = "bed_clean",
+            },
+        };
+        var (ok, reason) = await PublishCommandAsync(command, ct);
+        if (ok)
+        {
+            MarkBedCleanConfirmed("bed_clean_control");
+            Program.Log($"[Bambu] Bed clean confirmed on '{Name}' (was {native}).");
+        }
+        else
+        {
+            Program.Log($"[Bambu] Bed clean to '{Name}' failed: {reason}");
+        }
+        return (ok, reason);
+    }
+
+    /// <summary>Load temperature for a material (Bambu
+    /// Studio load defaults): PLA 220, PETG 250, ABS 260,
+    /// ASA 260, TPU 230, PC 270, PETG-CF 260, PLA-CF 230,
+    /// anything else 220. Case-insensitive substring
+    /// match; CF variants are checked before their base
+    /// material ("petg-cf" contains "petg").</summary>
+    private static int LoadTempForMaterial(string? material)
+    {
+        var m = (material ?? "").Trim().ToLowerInvariant();
+        if (m.Contains("petg-cf")) return 260;
+        if (m.Contains("pla-cf")) return 230;
+        if (m.Contains("petg")) return 250;
+        if (m.Contains("pla")) return 220;
+        if (m.Contains("abs")) return 260;
+        if (m.Contains("asa")) return 260;
+        if (m.Contains("tpu")) return 230;
+        if (m.Contains("pc")) return 270;
+        return 220;
+    }
+
+    /// <summary>2026.1119.0710-resume-filament: load a
+    /// filament from the named AMS tray (CONTRACT.md §F.1).
+    /// Community-documented Bambu MQTT
+    /// (print ams_change_filament — bambulab.py / HA MQTT
+    /// threads): ams_id 0, target = the 0-based tray, and
+    /// the nozzle is preheated to the material's load
+    /// temperature first (the AMS change command assumes
+    /// a hot nozzle). The two commands go to the same
+    /// request topic in order; the M109 gcode_line blocks
+    /// until the nozzle reaches temperature, so the change
+    /// runs hot. The first real use on P2S/X2D is a
+    /// first-use verification — a rejected command fails
+    /// the control, never claims success. Only FarmPoller
+    /// may call this: it requires the printer idle
+    /// (dashboard gate + live-state gate) before
+    /// executing, the same pattern as HomeAsync.
+    /// trayIndex null = the printer's default tray.</summary>
+    public async Task<(bool Ok, string Reason)> LoadFilamentAsync(int? trayIndex, string? material, string? color, CancellationToken ct)
+    {
+        var temp = LoadTempForMaterial(material);
+        var heat = await PublishCommandAsync(new
+        {
+            print = new
+            {
+                sequence_id = "1",
+                command = "gcode_line",
+                param = $"M109 S{temp}",
+            },
+        }, ct);
+        if (!heat.Ok)
+            return (false, $"Nozzle preheat to {temp}C failed: {heat.Reason}");
+        var command = new
+        {
+            print = new
+            {
+                sequence_id = "1",
+                command = "ams_change_filament",
+                ams_id = 0,
+                target = trayIndex ?? 0,
+            },
+        };
+        var result = await PublishCommandAsync(command, ct);
+        if (!result.Ok)
+            return (false, $"AMS load failed: {result.Reason}");
+        Program.Log($"[Bambu] Load filament ok (tray {(trayIndex?.ToString() ?? "default")}, material {material ?? ""}, color {color ?? ""}, preheat {temp}C)");
+        return (true, "");
+    }
+
+    /// <summary>2026.1119.0710-resume-filament: unload the
+    /// filament in the named AMS tray (CONTRACT.md §F.1).
+    /// Same ams_change_filament command as
+    /// LoadFilamentAsync with target 255 — the
+    /// community-documented unload value (bambulab.py).
+    /// ⚠️ UNVERIFIED: target 255 is the least-proven
+    /// shape in this build — it has no second source and
+    /// has never run on P2S/X2D. The first real use is a
+    /// first-use verification on an idle printer; a
+    /// rejected command fails the control, never claims
+    /// success. The nozzle is preheated first (same
+    /// temperature as a load) so the pull is clean.
+    /// Only FarmPoller may call this (idle gate, as
+    /// LoadFilamentAsync). trayIndex is informational
+    /// here — the printer unloads whichever tray is
+    /// currently feeding; it is logged, not sent.</summary>
+    public async Task<(bool Ok, string Reason)> UnloadFilamentAsync(int? trayIndex, string? material, CancellationToken ct)
+    {
+        var temp = LoadTempForMaterial(material);
+        var heat = await PublishCommandAsync(new
+        {
+            print = new
+            {
+                sequence_id = "1",
+                command = "gcode_line",
+                param = $"M109 S{temp}",
+            },
+        }, ct);
+        if (!heat.Ok)
+            return (false, $"Nozzle preheat to {temp}C failed: {heat.Reason}");
+        var command = new
+        {
+            print = new
+            {
+                sequence_id = "1",
+                command = "ams_change_filament",
+                ams_id = 0,
+                target = 255,
+            },
+        };
+        var result = await PublishCommandAsync(command, ct);
+        if (!result.Ok)
+            return (false, $"AMS unload failed: {result.Reason}");
+        Program.Log($"[Bambu] Unload filament ok (tray {(trayIndex?.ToString() ?? "default")}, preheat {temp}C)");
+        return (true, "");
+    }
+
+    /// <summary>Drying temperature for a material (Bambu's
+    /// own AMS drying presets, dashboard CONTRACT.md §F.1):
+    /// PLA 45, PETG 65, PP 60, PE 45, everything else 65.
+    /// EXACT match on the trimmed, upper-cased material —
+    /// the same rule as the dashboard's
+    /// ams_dry_temp_for_material, so bridge and dashboard
+    /// never disagree (a "PLA-CF" request dries at 65, not
+    /// at PLA's 45). The dashboard never sends a
+    /// temperature; the bridge resolves it here.</summary>
+    internal static int DryTempForMaterial(string? material)
+    {
+        return (material ?? "").Trim().ToUpperInvariant() switch
+        {
+            "PLA" => 45,
+            "PETG" => 65,
+            "PP" => 60,
+            "PE" => 45,
+            _ => 65,
+        };
+    }
+
+    /// <summary>AMS DRYING (2026.1120.1758): the exact
+    /// `ams_filament_drying` payload the bridge publishes
+    /// to `device/{serial}/request` (CONTRACT.md §F.1).
+    /// Verified shape (reverse-engineered against a real
+    /// P2S on firmware 01.00.05.00, confirmed in
+    /// pybambu's own sent payloads; the bambu-code-details
+    /// table carries the same shape): `mode` 1 start / 0
+    /// stop, `filament` = the live tray's `tray_info_idx`,
+    /// `temp` from DryTempForMaterial, `duration` in
+    /// HOURS, `humidity` 0, `rotate_tray` as requested,
+    /// `cooling_temp` 45, `close_power_conflict` true.
+    /// Two fields are load-bearing on firmware
+    /// 01.02.00.00+ (HA issue #1997 / PR #2052):
+    /// `filament` and `close_power_conflict` must both be
+    /// present, and `close_power_conflict` must be true —
+    /// with false the printer silently ignores the whole
+    /// command. `cooling_temp` must be &gt;= 45 or the
+    /// printer silently ignores the command. The harness
+    /// pins every field, including the two silent-ignore
+    /// traps. `rotate_tray` is a real command field
+    /// (pybambu / Kiln MCP doc / Bambuddy: "Off by
+    /// default") — NOT invented — though Bambu Studio's
+    /// own panel offers no rotation switch, and a spool
+    /// threaded into the feed tube mechanically locks
+    /// rotation for the whole AMS, so a rotation request
+    /// can be refused by the printer; the bridge reports
+    /// the publish outcome honestly either way.
+    /// VERIFICATION STATUS, HONEST: the payload shape is
+    /// verified from the three sources above, but NO
+    /// drying command has ever run from this bridge on a
+    /// P2S/X2D — the first real start/stop is a first-use
+    /// verification on an idle printer (the bridge
+    /// reports the printer's answer honestly; a rejected
+    /// command fails the control, never claims success).
+    /// Only FarmPoller may call Start/StopAmsDryingAsync.
+    /// Internal static so the harness can pin the exact
+    /// JSON the printer receives.</summary>
+    internal static object BuildAmsDryingCommand(int amsId, int mode, string filament, int temp, int durationHours, bool rotateTray)
+    {
+        return new
+        {
+            print = new
+            {
+                sequence_id = "1",
+                command = "ams_filament_drying",
+                ams_id = amsId,
+                mode,
+                filament,
+                temp,
+                duration = durationHours,
+                humidity = 0,
+                rotate_tray = rotateTray,
+                cooling_temp = 45,
+                close_power_conflict = true,
+            },
+        };
+    }
+
+    /// <summary>AMS DRYING (2026.1120.1758): pick the tray
+    /// a drying run uses, from the LIVE AMS state (never
+    /// from a stored record). With a material: the first
+    /// populated tray in slot order whose tray_type matches
+    /// it — exact first (case-insensitive), else substring
+    /// either way ("PETG" matches a "PETG-CF" tray) — AND
+    /// that reports a `tray_info_idx`. A matching tray
+    /// with no code is SKIPPED, not fatal (2026.1122.1760-
+    /// heater-real-state: the old code returned null on
+    /// the first code-less match, refusing the start even
+    /// when a later tray carried the same material with a
+    /// code). Returns null when no populated tray matches,
+    /// or when no matching tray reports a code — the
+    /// `filament` field is load-bearing, so the caller
+    /// refuses honestly instead of sending a command the
+    /// printer will silently ignore.
+    /// Internal static so the harness can pin the
+    /// resolution.</summary>
+    internal static (int AmsId, string Filament)? ResolveDryTray(AmsState ams, string? material)
+    {
+        var wanted = (material ?? "").Trim();
+        foreach (var slot in ams.Slots)
+        {
+            var trayType = (slot.Material ?? "").Trim();
+            if (trayType.Length == 0 && wanted.Length == 0)
+                continue;
+            var matches = wanted.Length == 0
+                || string.Equals(trayType, wanted, StringComparison.OrdinalIgnoreCase)
+                || trayType.Contains(wanted, StringComparison.OrdinalIgnoreCase)
+                || wanted.Contains(trayType, StringComparison.OrdinalIgnoreCase);
+            if (!matches) continue;
+            if (string.IsNullOrWhiteSpace(slot.TrayInfoIdx)) continue;
+            return (slot.AmsId, slot.TrayInfoIdx.Trim());
+        }
+        return null;
+    }
+
+    /// <summary>AMS DRYING (2026.1120.1758): start drying
+    /// the named material on this printer (CONTRACT.md
+    /// §F.1). Reads the LIVE state at execution time and
+    /// proceeds only for an idle printer — the dashboard
+    /// shows Start whenever the bridge is connected, but
+    /// the page can be stale, and heating the whole AMS
+    /// chamber to 65 °C while another tray feeds a print
+    /// risks softening that filament, so the bridge is
+    /// the final gate (same shape as load/unload). The
+    /// tray is resolved live (ResolveDryTray): no
+    /// matching loaded tray, or a tray with no filament
+    /// code, refuses honestly. Duration is clamped to
+    /// 1-24 h (12 when out of range). Only FarmPoller may
+    /// call this. First real use on P2S/X2D is a first-use
+    /// verification — see BuildAmsDryingCommand.</summary>
+    public async Task<(bool Ok, string Reason)> StartAmsDryingAsync(string? material, int durationHours, bool rotate, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(material))
+            return (false, "Drying refused: no material was supplied with the dry request.");
+        var live = await GetStatusAsync(ct);
+        if (live.State == "offline")
+            return (false, $"Drying refused: printer '{Name}' is offline — {live.Detail}");
+        var state = (live.State ?? "").Trim().ToLowerInvariant();
+        if (state != "idle")
+            return (false, $"Drying refused: printer '{Name}' is {state} — the AMS heater only starts on an idle printer, so a drying run can never heat the chamber under a running print.");
+        var tray = ResolveDryTray(live.Ams, material);
+        if (tray is null)
+            return (false, $"Drying refused: no loaded tray with '{material.Trim()}' (with a filament code) was reported on '{Name}' — load a {material.Trim()} spool first. The drying command needs the live tray's filament code, and the printer silently ignores a command without it.");
+        var hours = durationHours is >= 1 and <= 24 ? durationHours : 12;
+        var temp = DryTempForMaterial(material);
+        var command = BuildAmsDryingCommand(tray.Value.AmsId, 1, tray.Value.Filament, temp, hours, rotate);
+        var result = await PublishCommandAsync(command, ct);
+        if (!result.Ok)
+            return (false, $"AMS drying start failed: {result.Reason}");
+        Program.Log($"[Bambu] AMS drying started on {Name} (AMS {tray.Value.AmsId}, filament {tray.Value.Filament}, {material.Trim()} {temp}C, {hours}h, rotate {(rotate ? "on" : "off")}). The printer runs the dry; the bridge reports its live drying state on the next poll.");
+        return (true, "");
+    }
+
+    /// <summary>AMS DRYING (2026.1120.1758): stop a drying
+    /// run (CONTRACT.md §F.1). The same
+    /// `ams_filament_drying` command with `mode: 0`.
+    /// Unlike the start, stopping is allowed in ANY live
+    /// state — turning the heater OFF can never hurt a
+    /// print, so there is no idle gate. The filament code
+    /// comes from the first populated tray the printer
+    /// reports live (a stop carries no material); when no
+    /// tray is populated the stop is refused honestly —
+    /// stop it from Bambu Studio instead. Duration 1 is
+    /// a placeholder: mode 0 stops the run, the duration
+    /// is not used. Only FarmPoller may call this. First
+    /// real use on P2S/X2D is a first-use verification —
+    /// see BuildAmsDryingCommand.</summary>
+    public async Task<(bool Ok, string Reason)> StopAmsDryingAsync(CancellationToken ct)
+    {
+        var live = await GetStatusAsync(ct);
+        if (live.State == "offline")
+            return (false, $"Drying stop refused: printer '{Name}' is offline — {live.Detail}");
+        var tray = ResolveDryTray(live.Ams, null);
+        if (tray is null)
+            return (false, $"Drying stop refused: no loaded tray (with a filament code) was reported on '{Name}' — the stop command needs a filament code, and there is none to send. Stop the heater from Bambu Studio instead.");
+        var temp = DryTempForMaterial(live.Ams.Slots.FirstOrDefault(s => s.AmsId == tray.Value.AmsId && s.TrayInfoIdx == tray.Value.Filament)?.Material);
+        var command = BuildAmsDryingCommand(tray.Value.AmsId, 0, tray.Value.Filament, temp, 1, false);
+        var result = await PublishCommandAsync(command, ct);
+        if (!result.Ok)
+            return (false, $"AMS drying stop failed: {result.Reason}");
+        Program.Log($"[Bambu] AMS drying stopped on {Name} (AMS {tray.Value.AmsId}, filament {tray.Value.Filament}).");
+        return (true, "");
     }
 
     public Task<(bool Ok, string Reason)> SetChamberLedAsync(bool on, CancellationToken ct)
@@ -1207,6 +3207,45 @@ public sealed class BambuAdapter : IPrinterAdapter
         return PublishCommandAsync(command, ct);
     }
 
+    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
+    /// toggle the chamber light to the opposite of the
+    /// printer-verified mode (ON when unknown) — a change of
+    /// light state is what forces the printer to publish a
+    /// fresh report; sending the mode it already has may be
+    /// a no-op the printer ignores. No motion. Only the wake
+    /// orchestrator (PrinterWake) calls this.</summary>
+    public Task<(bool Ok, string Reason)> WakeLightAsync(CancellationToken ct)
+    {
+        var turnOn = !string.Equals(VerifiedLightMode, "on", StringComparison.OrdinalIgnoreCase);
+        return SetChamberLedAsync(turnOn, ct);
+    }
+
+    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
+    /// jog the bed 1 mm down and back up (PrinterWake.
+    /// BedJogLines, down first), one gcode_line publish per
+    /// line. Stop on the first failure — a half-sent jog
+    /// (G91 without the G90 restore) would leave the printer
+    /// in relative mode. ONLY the wake orchestrator may call
+    /// this, after it confirmed the printer idle with no
+    /// print on the bed and no active job.</summary>
+    public async Task<(bool Ok, string Reason)> JogBedAsync(CancellationToken ct)
+    {
+        foreach (var line in PrinterWake.BedJogLines)
+        {
+            var (ok, reason) = await SendRawGcodeAsync(line, ct);
+            if (!ok) return (false, $"Bed jog '{line}' to '{Name}' failed: {reason}");
+        }
+        return (true, "");
+    }
+
+    /// <summary>WAKE / AUTO-RECOVERY (2026.1126.1768-wake-
+    /// stale-recovery): clear the error latch via
+    /// clean_print_error. ONLY the wake orchestrator may call
+    /// this, after a fresh report showed the same fault as
+    /// before the wake.</summary>
+    public Task<(bool Ok, string Reason)> ClearLatchedErrorAsync(CancellationToken ct)
+        => ClearPrintErrorAsync(ct);
+
     /// <summary>GATE-LIGHT BUILD (2026.1105): read the
     /// chamber-light mode the printer itself reports, from
     /// the push report's lights_report. CORRECTED 2026.1105:
@@ -1226,37 +3265,186 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// report". Anything else (missing sections, wrong
     /// shape, any mode other than on/off) is null =
     /// unreported, never a guess.</summary>
-    /// <summary>BED WATCH BUILD (2026.1109): canonicalize one
-    /// HMS code from the printer's report to "XXXX-XXXX"
-    /// form. Bambu reports the code either as a JSON number
-    /// (the 32-bit HMS value, e.g. 50364439 = 0x03008017) or
-    /// as a string ("0300-8017" / "03008017"). Anything else
-    /// returns null — an unparseable code is dropped, never
-    /// guessed. Assumption to confirm on the first live run:
-    /// the numeric form is the packed 32-bit value (module
-    /// in the high 16 bits); the existing push-summary log
-    /// already records the raw hms=[...] text on every
-    /// change, so a code that fails to canonicalize leaves
-    /// evidence instead of silence.</summary>
-    private static string? CanonicalHmsCode(string raw)
+    /// <summary>BED WATCH BUILD (2026.1109), CORRECTED by the
+    /// farm rewrite (2026.1117.2136, B3): the canonicalizable
+    /// half is attr, not code — the full 16-digit code is attr
+    /// (8 hex) + code (8 hex), and the bed watch matches
+    /// 0300-8017, which lives in the attr half. The old
+    /// CanonicalHmsCode canonicalized the code half, so the
+    /// bed watch could never fire; it is deleted. See
+    /// CanonicalHmsCodeAttr / CanonicalHmsFullCode below.
+    /// Bambu reports a half either as a JSON number (the
+    /// 32-bit value, e.g. 50364439 = 0x03008017) or as a
+    /// string ("0300-8017" / "03008017"). Anything else
+    /// returns null — an unparseable half is dropped, never
+    /// guessed. The existing push-summary log already records
+    /// the raw hms=[...] text on every change, so a half that
+    /// fails to canonicalize leaves evidence instead of
+    /// silence.</summary>
+    /// <summary>FARM REWRITE (2026.1117.2136, B3):
+    /// canonicalize ONE 8-hex-digit HMS half (the attr half
+    /// for HmsCodes) to "XXXX-XXXX" form. Bambu reports a
+    /// half either as a JSON number (the packed 32-bit value,
+    /// e.g. 50364439 = 0x03008017) or as a string ("0300-8017"
+    /// / "03008017" / "0x03008017"). Anything else returns
+    /// null — an unparseable half is dropped, never guessed.
+    /// Pass the JSON RAW text (GetRawText): the quotes mark
+    /// the string form, so a quoted "03008017" reads as hex
+    /// while a bare 50364439 reads as a decimal number. A bare
+    /// hex string without quotes or a 0x prefix cannot be told
+    /// apart from a decimal number, so never pre-strip the
+    /// quotes.
+    /// PUBLIC for the replica tests: the bed-watch code
+    /// (0300-8017) lives in the attr half, so canonicalizing
+    /// the code half here would be the old bug. A code-only
+    /// input (e.g. 0x00010001 → "0001-0001") must NEVER
+    /// produce the bed code — the tests prove it.</summary>
+    public static string? CanonicalHmsCodeAttr(string raw)
+        => CanonicalHmsHalf(raw);
+
+    /// <summary>FARM REWRITE (2026.1117.2136, B3):
+    /// canonicalize a full 16-digit HMS code — attr (8 hex)
+    /// + code (8 hex) — to "XXXX-XXXX-XXXX-XXXX" form, e.g.
+    /// attr 0x03008017 + code 0x00010001 →
+    /// "0300-8017-0001-0001". Either half unparseable returns
+    /// null. PUBLIC for the replica tests.</summary>
+    public static string? CanonicalHmsFullCode(string attrRaw, string codeRaw)
     {
-        var t = (raw ?? "").Trim().Trim('"');
+        var attr = CanonicalHmsHalf(attrRaw);
+        var code = CanonicalHmsHalf(codeRaw);
+        if (attr is null || code is null) return null;
+        return attr + "-" + code;
+    }
+
+    private static string? CanonicalHmsHalf(string raw)
+    {
+        var t = (raw ?? "").Trim();
         if (string.IsNullOrWhiteSpace(t)) return null;
-        // Numeric form: the packed 32-bit HMS value.
+        // JSON-string form (GetRawText keeps the quotes): the
+        // value is HEX digits ("03008017" / "0300-8017" /
+        // "0x03008017"). The documented string forms are hex,
+        // never decimal — so a quoted all-digit string is hex.
+        if (t.Length >= 2 && t[0] == '"' && t[^1] == '"')
+            return HexHalf(t[1..^1]);
+        // Bare 0x-prefixed form: hex.
+        if (t.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            return HexHalf(t[2..]);
+        // Bare form with separators ("0300-8017"): hex — a
+        // JSON number never carries separators.
+        if (t.Any(c => !char.IsDigit(c)))
+            return HexHalf(t);
+        // Bare all-digit form: a JSON number — the packed
+        // 32-bit decimal value (e.g. 50364439 = 0x03008017).
+        // A bare hex string without quotes or a 0x prefix
+        // cannot be told apart from a decimal number, so the
+        // caller must pass the JSON raw text (quoted for
+        // strings) — never a pre-stripped value.
         if (uint.TryParse(t, out var num))
         {
             var hex = num.ToString("X8");
             return hex[..4] + "-" + hex[4..];
         }
-        // String form: strip separators, must be exactly
-        // 8 hex digits.
+        return null;
+    }
+
+    private static string? HexHalf(string text)
+    {
         var digits = "";
-        foreach (var c in t)
+        foreach (var c in text)
         {
             if (Uri.IsHexDigit(c)) digits += char.ToUpperInvariant(c);
         }
         if (digits.Length != 8) return null;
         return digits[..4] + "-" + digits[4..];
+    }
+
+    /// <summary>STALE-ERROR FIX (2026.1130): map a Bambu
+    /// `gcode_state` word + the live print_error to the
+    /// dashboard state. `gcode_state` is the last job's
+    /// outcome word — it can stay "FAILED" after the fault
+    /// is cleared (by clean_print_error or on screen),
+    /// because it only resets when a new print starts. A
+    /// FAILED word with no active print error (print_error
+    /// == 0) is not a live fault — the printer is idle and
+    /// ready. Only a non-zero print_error keeps it in
+    /// error. HMS codes alone do not decide the state (they
+    /// are detail-only; some are informational and persist),
+    /// so a fault-free FAILED reads idle and queued jobs
+    /// can dispatch again. The raw word still survives in
+    /// NativeState. INTERNAL for the replica tests.</summary>
+    internal static string MapBambuState(string gcodeState, uint printError)
+    {
+        return (gcodeState ?? "").Trim().ToUpperInvariant() switch
+        {
+            "RUNNING" => "printing",
+            "PAUSE" => "paused",
+            "IDLE" or "FINISH" => "idle",
+            "FAILED" => printError != 0 ? "error" : "idle",
+            _ => "error",
+        };
+    }
+
+    /// <summary>FARM REWRITE (2026.1117.2136, B3): one-line
+    /// fault summary from print_error + the full HMS codes,
+    /// e.g. "print_error=0x0502402D; HMS 0300-8017-0001-0001".
+    /// "" when the printer reports no fault. PUBLIC for the
+    /// replica tests and the FarmPoller monitor.</summary>
+    public static string BuildFaultSummary(uint printError, IEnumerable<string> hmsFullCodes)
+    {
+        var parts = new List<string>();
+        if (printError != 0)
+            parts.Add($"print_error=0x{printError:X8}");
+        var codes = (hmsFullCodes ?? Enumerable.Empty<string>())
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .Select(c => c!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (codes.Count > 0)
+            parts.Add("HMS " + string.Join(", ", codes));
+        return string.Join("; ", parts);
+    }
+
+    /// <summary>FARM REWRITE (2026.1117.2136, B3): parse a
+    /// print_error reported as a string — decimal ("83902466")
+    /// or hex with a 0x prefix ("0x05004002"). Returns false
+    /// (value 0) when the string names no number.</summary>
+    private static bool TryParsePrintError(string? raw, out uint value)
+    {
+        value = 0;
+        var t = (raw ?? "").Trim();
+        if (t.Length == 0) return false;
+        if (t.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            return uint.TryParse(t[2..], System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out value);
+        return uint.TryParse(t, out value);
+    }
+
+    /// <summary>FARM REWRITE (2026.1117.2136, B2): the
+    /// aux-nozzle feed from the live report's print.vt_tray
+    /// (the external spool, tray 254). Verified only when
+    /// vt_tray carries a tray type or a color — an absent or
+    /// empty vt_tray means no aux feed is loaded, never a
+    /// guess. Material/color are the tray's own values
+    /// (color normalized RRGGBBAA → RRGGBB like AMS trays).
+    /// DEPLOY CHECK: confirm vt_tray semantics on the live
+    /// X2D report — the field is documented (OpenBambuAPI /
+    /// P2S PROTOCOL.md: vt_tray = external spool, 254), but
+    /// no live X2D vt_tray has been captured yet.</summary>
+    private static (bool Verified, string Material, string Color) ParseAuxFeed(JsonElement print)
+    {
+        try
+        {
+            if (!print.TryGetProperty("vt_tray", out var vt) || vt.ValueKind != JsonValueKind.Object)
+                return (false, "", "");
+            var type = (vt.TryGetProperty("tray_type", out var t) ? t.GetString() ?? "" : "").Trim();
+            var color = (vt.TryGetProperty("tray_color", out var c) ? c.GetString() ?? "" : "").Trim();
+            var verified = !string.IsNullOrWhiteSpace(type) || !string.IsNullOrWhiteSpace(color);
+            return (verified, type, NormalizeColor(color));
+        }
+        catch
+        {
+            return (false, "", "");
+        }
     }
 
     /// <summary>DIAG BUILD (2026.1105): one-line description
@@ -1337,23 +3525,36 @@ public sealed class BambuAdapter : IPrinterAdapter
         return m is "on" or "off" ? m : null;
     }
 
-    /// <summary>GATE-LIGHT BUILD (2026.1105): turn the chamber
-    /// light on AND verify the printer confirms it. A bare
-    /// PublishCommand only proves the MQTT publish reached
-    /// the broker — the old lights control treated that as
-    /// "on", which is why the dashboard showed Light: On
-    /// while the bed snapshots stayed dark. This publishes
-    /// ledctrl chamber_light on, then fetches a fresh pushall
-    /// report and reads lights_report for the chamber_light
-    /// mode. Verified only when the printer itself reports
-    /// mode "on". Logs the publish result and the observed
-    /// mode on every call (calls are infrequent: lights
-    /// controls and throttled pre-snapshot ensures).</summary>
-    public async Task<(bool Verified, string ObservedMode, string Reason)> VerifyChamberLightOnAsync(CancellationToken ct)
+    /// <summary>GATE-LIGHT BUILD (2026.1105), extended
+    /// 2026.1122.1759-printer-controls for lights_off: turn
+    /// the chamber light on or off AND verify the printer
+    /// confirms it. A bare PublishCommand only proves the
+    /// MQTT publish reached the broker — the old lights
+    /// control treated that as "on", which is why the
+    /// dashboard showed Light: On while the bed snapshots
+    /// stayed dark. This publishes ledctrl chamber_light
+    /// on/off, then fetches a fresh pushall report and
+    /// reads lights_report for the chamber_light mode.
+    /// Verified only when the printer itself reports the
+    /// requested mode. Logs the publish result and the
+    /// observed mode on every call (calls are infrequent:
+    /// lights controls and throttled pre-snapshot ensures).</summary>
+    public Task<(bool Verified, string ObservedMode, string Reason)> VerifyChamberLightOnAsync(CancellationToken ct)
+        => VerifyChamberLightAsync(true, ct);
+
+    /// <summary>2026.1122.1759-printer-controls: the OFF half
+    /// of VerifyChamberLightOnAsync — same publish +
+    /// lights_report verification, expecting mode "off".
+    /// Only FarmPoller may call this (lights_off).</summary>
+    public Task<(bool Verified, string ObservedMode, string Reason)> VerifyChamberLightOffAsync(CancellationToken ct)
+        => VerifyChamberLightAsync(false, ct);
+
+    private async Task<(bool Verified, string ObservedMode, string Reason)> VerifyChamberLightAsync(bool on, CancellationToken ct)
     {
-        var (ok, reason) = await SetChamberLedAsync(true, ct);
+        var want = on ? "on" : "off";
+        var (ok, reason) = await SetChamberLedAsync(on, ct);
         Program.Log(ok
-            ? $"[Bambu] Chamber light ledctrl publish sent to '{Name}'."
+            ? $"[Bambu] Chamber light ledctrl publish sent to '{Name}' (mode {want})."
             : $"[Bambu] Chamber light ledctrl publish to '{Name}' failed: {reason}");
         if (!ok) return (false, _verifiedLightMode, reason);
         var report = await FetchReportAsync(ct);
@@ -1364,7 +3565,7 @@ public sealed class BambuAdapter : IPrinterAdapter
             // caller (pre-snapshot ensure) discards the
             // reason, so nothing in the log said why.
             Program.Log($"[Bambu] Chamber light verify on '{Name}': verification report request returned no report — not verified.");
-            return (false, _verifiedLightMode, "Light command sent, but the printer did not answer the verification report request.");
+            return (false, _verifiedLightMode, $"Light command sent, but the printer did not answer the verification report request.");
         }
         try
         {
@@ -1381,7 +3582,7 @@ public sealed class BambuAdapter : IPrinterAdapter
             _verifiedLightMode = mode;
             _verifiedLightUtc = DateTime.UtcNow;
             Program.Log($"[Bambu] Chamber light on '{Name}': printer reports chamber_light mode '{mode}' ({desc}).");
-            return (string.Equals(mode, "on", StringComparison.OrdinalIgnoreCase), mode, "");
+            return (string.Equals(mode, want, StringComparison.OrdinalIgnoreCase), mode, "");
         }
         catch (Exception ex)
         {
@@ -1400,17 +3601,20 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// keeps failing — a failed ensure logs inside the
     /// verify call and returns false, and the caller still
     /// grabs the frame so a dark frame is visible in the log
-    /// instead of no frame at all.</summary>
+    /// instead of no frame at all. The throttle decision is
+    /// SnapshotRules.LightEnsureAction (shared with the U1
+    /// ensure, B1); verified-on here means the printer's own
+    /// lights_report said "on".</summary>
     public async Task<bool> EnsureChamberLightOnAsync(CancellationToken ct)
     {
+        var action = SnapshotRules.LightEnsureAction(_lastLightEnsureOk, _lastLightEnsureUtc,
+            string.Equals(_verifiedLightMode, "on", StringComparison.OrdinalIgnoreCase),
+            _verifiedLightUtc, DateTime.UtcNow);
         // Already verified on, recently: nothing to do.
-        if (string.Equals(_verifiedLightMode, "on", StringComparison.OrdinalIgnoreCase) &&
-            DateTime.UtcNow - _verifiedLightUtc < TimeSpan.FromMinutes(10))
-            return true;
+        if (action == "verified") return true;
         // A failed ensure less than 10 minutes ago: do not
         // hammer the printer on every snapshot tick.
-        if (DateTime.UtcNow - _lastLightEnsureUtc < TimeSpan.FromMinutes(10) && !_lastLightEnsureOk)
-            return false;
+        if (action == "blocked") return false;
         _lastLightEnsureUtc = DateTime.UtcNow;
         var (verified, _, _) = await VerifyChamberLightOnAsync(ct);
         _lastLightEnsureOk = verified;
@@ -1464,27 +3668,304 @@ public sealed class BambuAdapter : IPrinterAdapter
         return PublishCommandAsync(command, ct);
     }
 
+    /// <summary>2026.1122.1759-printer-controls: the exact
+    /// `print_speed` payload published to
+    /// `device/{serial}/request` (CONTRACT.md §F.1):
+    /// `{"print":{"sequence_id":"1","command":"print_speed",
+    /// "param":"&lt;preset&gt;"}}`, preset 1 silent · 2
+    /// standard · 3 sport · 4 ludicrous (P2S protocol notes,
+    /// firmware 01.00.05.00; OpenBambuFarmAPI farm-mqtt.md).
+    /// `param` is a STRING, per the design. Internal static
+    /// so the harness pins the exact JSON the printer
+    /// receives. VERIFY first use on X2D (the P2S shape is
+    /// proven; the X2D runs the same MQTT dialect, but the
+    /// first X2D use is still a first-use verification).
+    /// Only FarmPoller may call SetPrintSpeedAsync (printing
+    /// gate).</summary>
+    internal static object BuildPrintSpeedCommand(int preset) => new
+    {
+        print = new
+        {
+            sequence_id = "1",
+            command = "print_speed",
+            param = preset.ToString(CultureInfo.InvariantCulture),
+        },
+    };
+
+    /// <summary>2026.1122.1759-printer-controls: the exact
+    /// `skip_objects` payload (CONTRACT.md §F.1):
+    /// `{"print":{"command":"skip_objects","obj_list":[ids]}}`
+    /// (P2S protocol notes §2.6; bambu-printer-mcp). Object
+    /// ids come from the sliced plate's object list — the
+    /// dashboard never lets the operator type one. Internal
+    /// static so the harness pins the exact JSON. VERIFY
+    /// first use. Only FarmPoller may call SkipObjectsAsync
+    /// (printing gate).</summary>
+    internal static object BuildSkipObjectsCommand(IReadOnlyList<int> ids) => new
+    {
+        print = new
+        {
+            command = "skip_objects",
+            obj_list = ids.ToArray(),
+        },
+    };
+
+    /// <summary>2026.1122.1759-printer-controls: the exact
+    /// `clean_print_error` payload (CONTRACT.md §F.1):
+    /// `{"print":{"command":"clean_print_error"}}`
+    /// (bambu-printer-mcp `clear_hms_errors`). Clears the
+    /// printer's error latch only; it does not clear the
+    /// job's failed state in the dashboard and does not
+    /// restart a failed print. Internal static so the
+    /// harness pins the exact JSON. VERIFY first use. Only
+    /// FarmPoller may call ClearPrintErrorAsync (error
+    /// gate).</summary>
+    internal static object BuildClearPrintErrorCommand() => new
+    {
+        print = new
+        {
+            command = "clean_print_error",
+        },
+    };
+
+    /// <summary>2026.1122.1759-printer-controls: the exact
+    /// `calibration` payload (CONTRACT.md §F.1):
+    /// `{"print":{"command":"calibration","option":bitmask}}`,
+    /// 2 bed-leveling · 4 vibration · 8 flow, OR'd
+    /// (OpenBambuFarmAPI farm-mqtt.md). Internal static so
+    /// the harness pins the exact JSON. VERIFY first use.
+    /// Only FarmPoller may call CalibrateAsync (idle gate —
+    /// a calibration run moves the toolhead and heats the
+    /// bed; it must never run under a print).</summary>
+    internal static object BuildCalibrateCommand(int option) => new
+    {
+        print = new
+        {
+            command = "calibration",
+            option,
+        },
+    };
+
+    /// <summary>2026.1122.1759-printer-controls: is this a
+    /// calibration bitmask the printer accepts — non-zero,
+    /// using only bits 2 / 4 / 8? Any other bit (e.g. 1, 16)
+    /// is refused, never masked away silently.</summary>
+    internal static bool IsValidCalibrationOption(int option)
+        => option != 0 && (option & ~14) == 0;
+
+    /// <summary>2026.1122.1759-printer-controls: the
+    /// `gcode_line` param for a temperature set. Heater
+    /// `nozzle` → M104 (max 300 °C), `bed` → M140 (max
+    /// 120 °C), `chamber` → M141 (max 65 °C, X2D only —
+    /// the bridge carries no printer-model field, so the
+    /// X2D-only gate is dashboard-side: the button never
+    /// renders on a P2S). The P2S protocol doc shows the
+    /// exact form WITH a trailing newline
+    /// (`"M104 S&lt;temp&gt;\n"`), so the param carries
+    /// one — unlike the older G28/M109 sends, which omit
+    /// it. A target above the heater's max, below 0, or a
+    /// missing/unknown heater is REFUSED (never clamped
+    /// down silently — a refused temp names its limit).
+    /// No-wait form only — never M109/M190 here.</summary>
+    internal static bool TryBuildTempGcode(string? heater, int? target, out string gcode, out string reason)
+    {
+        gcode = "";
+        reason = "";
+        var h = (heater ?? "").Trim().ToLowerInvariant();
+        var (code, max) = h switch
+        {
+            "nozzle" => ("M104", 300),
+            "bed" => ("M140", 120),
+            "chamber" => ("M141", 65),
+            _ => ("", 0),
+        };
+        if (code.Length == 0)
+        {
+            reason = $"Unknown Bambu heater '{heater ?? ""}' — expected nozzle, bed, or chamber.";
+            return false;
+        }
+        if (target is null)
+        {
+            reason = $"No target temperature was supplied for the {h} heater.";
+            return false;
+        }
+        if (target.Value < 0 || target.Value > max)
+        {
+            reason = $"Temperature {target.Value}°C for the {h} heater is outside 0–{max}°C — refused, not clamped.";
+            return false;
+        }
+        gcode = $"{code} S{target.Value}\n";
+        return true;
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: fan percent
+    /// (0–100, clamped) → M106 S value (0–255). Percent 0
+    /// is M107, not M106 S0. The dashboard never sends a
+    /// raw S value; the conversion lives here, in the
+    /// bridge. The gcode_line param carries the trailing
+    /// newline, same form as the temp sets.</summary>
+    internal static int FanPercentToS(int percent)
+    {
+        var p = Math.Clamp(percent, 0, 100);
+        return (int)Math.Round(p * 255.0 / 100.0);
+    }
+
+    internal static string BuildFanGcode(int percent)
+    {
+        var p = Math.Clamp(percent, 0, 100);
+        return p == 0 ? "M107\n" : $"M106 S{FanPercentToS(p)}\n";
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: set a Bambu
+    /// heater temperature via `gcode_line` (no-wait only).
+    /// Validation is TryBuildTempGcode's; a refusal never
+    /// publishes. Only FarmPoller may call this (idle or
+    /// printing gate — it adjusts the running print's
+    /// heater while printing, or preheats while idle).
+    /// VERIFY first use for a temp set (the gcode_line
+    /// transport is proven; this payload is not).</summary>
+    public async Task<(bool Ok, string Reason)> SetTempAsync(string? heater, int? target, CancellationToken ct)
+    {
+        if (!TryBuildTempGcode(heater, target, out var gcode, out var reason))
+            return (false, reason);
+        var result = await PublishCommandAsync(new
+        {
+            print = new
+            {
+                sequence_id = "1",
+                command = "gcode_line",
+                param = gcode,
+            },
+        }, ct);
+        return result.Ok
+            ? (true, "")
+            : (false, $"Temperature set failed: {result.Reason}");
+    }
+
+    /// <summary>2026.1123.1761-u1-raw-gcode-nozzle-detect:
+    /// one raw G-code line via MQTT `gcode_line` — the
+    /// verified form the typed temp/fan/home sends already
+    /// use (P2S protocol doc: param carries a trailing
+    /// newline). The line is NOT validated here: only
+    /// FarmPoller may call this, after ValidateRawGcode
+    /// refused every print-starting / over-max-temp /
+    /// M112 / M999 form. A publish only proves the command
+    /// was sent — the printer gives no readback for a
+    /// gcode_line, so the caller reports "sent,
+    /// unconfirmed" honestly.</summary>
+    public Task<(bool Ok, string Reason)> SendRawGcodeAsync(string line, CancellationToken ct)
+        => PublishCommandAsync(new
+        {
+            print = new
+            {
+                sequence_id = "1",
+                command = "gcode_line",
+                param = line + "\n",
+            },
+        }, ct);
+
+    /// <summary>2026.1122.1759-printer-controls: set the
+    /// part-cooling fan via `gcode_line` (M106 S / M107).
+    /// Percent is clamped 0–100 here (BuildFanGcode). Only
+    /// FarmPoller may call this (printing, or idle for a
+    /// test). VERIFY first use.</summary>
+    public Task<(bool Ok, string Reason)> SetFanAsync(int? percent, CancellationToken ct)
+    {
+        if (percent is null)
+            return Task.FromResult((false, "No fan percent was supplied with the fan request."));
+        var gcode = BuildFanGcode(percent.Value);
+        return PublishCommandAsync(new
+        {
+            print = new
+            {
+                sequence_id = "1",
+                command = "gcode_line",
+                param = gcode,
+            },
+        }, ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: set the
+    /// print-speed preset (1–4) via `print_speed`. A preset
+    /// outside 1–4 is refused, never mapped. The publish
+    /// only proves the command was sent: the live preset
+    /// is confirmed from the next push report (`spd_lvl` /
+    /// `spd_mag`, see ParseTelemetry — 2026.1122.1760-
+    /// heater-real-state wired that readback; the 0257
+    /// "no verified speed readback" claim is superseded),
+    /// so the caller reports the set as sent and the
+    /// dashboard confirms it when the reported preset
+    /// matches. Only FarmPoller may call this (printing
+    /// gate). VERIFY first use on X2D.</summary>
+    public Task<(bool Ok, string Reason)> SetPrintSpeedAsync(int? preset, CancellationToken ct)
+    {
+        if (preset is null or < 1 or > 4)
+            return Task.FromResult((false, $"Speed preset '{preset?.ToString() ?? ""}' is outside 1–4 (1 silent, 2 standard, 3 sport, 4 ludicrous) — refused."));
+        return PublishCommandAsync(BuildPrintSpeedCommand(preset.Value), ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: skip plate
+    /// objects via `skip_objects`. An empty or missing id
+    /// list is refused. Only FarmPoller may call this
+    /// (printing gate). VERIFY first use.</summary>
+    public Task<(bool Ok, string Reason)> SkipObjectsAsync(IReadOnlyList<int>? ids, CancellationToken ct)
+    {
+        if (ids is null || ids.Count == 0)
+            return Task.FromResult((false, "No object ids were supplied with the skip request."));
+        return PublishCommandAsync(BuildSkipObjectsCommand(ids), ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: clear the
+    /// printer's HMS / print-error latch via
+    /// `clean_print_error`. Only FarmPoller may call this
+    /// (error gate). VERIFY first use.</summary>
+    public Task<(bool Ok, string Reason)> ClearPrintErrorAsync(CancellationToken ct)
+        => PublishCommandAsync(BuildClearPrintErrorCommand(), ct);
+
+    /// <summary>2026.1122.1759-printer-controls: run a
+    /// calibration via `calibration` with the option
+    /// bitmask (2/4/8 OR'd). Any other bit is refused.
+    /// Only FarmPoller may call this (idle gate). VERIFY
+    /// first use.</summary>
+    public Task<(bool Ok, string Reason)> CalibrateAsync(int? option, CancellationToken ct)
+    {
+        if (option is null || !IsValidCalibrationOption(option.Value))
+            return Task.FromResult((false, $"Calibration option '{option?.ToString() ?? ""}' is not a combination of 2 (bed-leveling), 4 (vibration), 8 (flow) — refused."));
+        return PublishCommandAsync(BuildCalibrateCommand(option.Value), ct);
+    }
+
     public async Task<byte[]?> TryGetSnapshotAsync(CancellationToken ct)
     {
         var url = !string.IsNullOrWhiteSpace(_cfg.SnapshotUrl) ? _cfg.SnapshotUrl : _discoveredSnapshotUrl;
         if (string.IsNullOrWhiteSpace(url))
         {
             // No HTTP JPEG URL (the normal P2S/X2D case):
-            // fall back to a single RTSP frame grab.
+            // fall back to a single RTSP frame grab. The grab
+            // sets LastSnapshotError itself (B2).
             return await TryGrabRtspFrameAsync(ct);
         }
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
             var bytes = await http.GetByteArrayAsync(url, ct);
-            if (bytes.Length < 100 || bytes.Length > 2_000_000) return null;
+            if (bytes.Length < 100 || bytes.Length > 2_000_000)
+            {
+                _lastSnapshotError = SnapshotRules.NonJpegOrBadSize;
+                return null;
+            }
             // Must look like a JPEG (SOI marker); anything else is not
             // a snapshot and is discarded, never forwarded.
-            if (bytes[0] != 0xFF || bytes[1] != 0xD8) return null;
+            if (bytes[0] != 0xFF || bytes[1] != 0xD8)
+            {
+                _lastSnapshotError = SnapshotRules.NonJpegOrBadSize;
+                return null;
+            }
+            _lastSnapshotError = null;
             return bytes;
         }
         catch
         {
+            _lastSnapshotError = SnapshotRules.HttpUnreachable;
             return null;
         }
     }
@@ -1499,11 +3980,38 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// resolves from C:\C3D_Bridge\tools\ffmpeg\bin\ffmpeg.exe
     /// first, then PATH. Failures back off 10 minutes so a
     /// broken camera path cannot stall the worker loop; a
-    /// 30-second process timeout bounds each attempt.</summary>
+    /// 30-second process timeout bounds each attempt. AUTO BED
+    /// CHECK (2026.1118.2137, B2): every null return sets
+    /// LastSnapshotError — no_access_code (no LAN code, so no
+    /// stream can be opened), ffmpeg_missing (the executable
+    /// itself is absent), rtsp_failed (timeout / stream error /
+    /// bad exit), non_jpeg_or_bad_size (ffmpeg answered with
+    /// bytes that are not a valid JPEG).</summary>
     private async Task<byte[]?> TryGrabRtspFrameAsync(CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(_cfg.AccessCode)) return null;
-        if (DateTime.UtcNow - _lastRtspGrabFailure < TimeSpan.FromMinutes(10)) return null;
+        if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
+        {
+            _lastSnapshotError = SnapshotRules.NoAccessCode;
+            return null;
+        }
+        if (DateTime.UtcNow - _lastRtspGrabFailure < TimeSpan.FromMinutes(10))
+        {
+            // Still in backoff from an earlier grab failure.
+            // A missing ffmpeg stays ffmpeg_missing (the
+            // pre-check below would say so again); any other
+            // earlier failure stays rtsp_failed.
+            _lastSnapshotError = string.Equals(_lastSnapshotError, SnapshotRules.FfmpegMissing, StringComparison.Ordinal)
+                && !FfmpegAvailable()
+                ? SnapshotRules.FfmpegMissing : SnapshotRules.RtspFailed;
+            return null;
+        }
+        if (!FfmpegAvailable())
+        {
+            _lastSnapshotError = SnapshotRules.FfmpegMissing;
+            _lastRtspGrabFailure = DateTime.UtcNow;
+            Program.Log($"Bambu RTSP grab for '{Name}' failed: ffmpeg is missing (not in C:\\C3D_Bridge\\tools\\ffmpeg\\bin\\ and not on PATH); retry in 10 minutes.");
+            return null;
+        }
         try
         {
             // URL built in memory only - never logged. The
@@ -1521,7 +4029,12 @@ public sealed class BambuAdapter : IPrinterAdapter
                 CreateNoWindow = true,
             };
             using var proc = Process.Start(psi);
-            if (proc is null) return null;
+            if (proc is null)
+            {
+                _lastSnapshotError = SnapshotRules.RtspFailed;
+                _lastRtspGrabFailure = DateTime.UtcNow;
+                return null;
+            }
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -1533,9 +4046,18 @@ public sealed class BambuAdapter : IPrinterAdapter
                 _ = await stderrTask; // Drained only to avoid a pipe stall; never logged (may echo the URL).
                 if (proc.ExitCode != 0) throw new InvalidOperationException($"ffmpeg exited {proc.ExitCode}");
                 var bytes = ms.ToArray();
-                if (bytes.Length < 100 || bytes.Length > 2_000_000) return null;
-                if (bytes[0] != 0xFF || bytes[1] != 0xD8) return null;
+                if (bytes.Length < 100 || bytes.Length > 2_000_000)
+                {
+                    _lastSnapshotError = SnapshotRules.NonJpegOrBadSize;
+                    return null;
+                }
+                if (bytes[0] != 0xFF || bytes[1] != 0xD8)
+                {
+                    _lastSnapshotError = SnapshotRules.NonJpegOrBadSize;
+                    return null;
+                }
                 _rtspGrabWorks = true;
+                _lastSnapshotError = null;
                 return bytes;
             }
             finally
@@ -1546,12 +4068,14 @@ public sealed class BambuAdapter : IPrinterAdapter
         catch (OperationCanceledException)
         {
             if (ct.IsCancellationRequested) throw;
+            _lastSnapshotError = SnapshotRules.RtspFailed;
             _lastRtspGrabFailure = DateTime.UtcNow;
             Program.Log($"Bambu RTSP grab for '{Name}' timed out after 30 seconds; retry in 10 minutes.");
             return null;
         }
         catch (Exception ex)
         {
+            _lastSnapshotError = SnapshotRules.ClassifyRtspSpawnFailure(ex);
             _lastRtspGrabFailure = DateTime.UtcNow;
             Program.Log($"Bambu RTSP grab for '{Name}' failed ({ex.GetType().Name}); retry in 10 minutes.");
             return null;
@@ -1565,6 +4089,24 @@ public sealed class BambuAdapter : IPrinterAdapter
         return "ffmpeg";
     }
 
+    /// <summary>AUTO BED CHECK (2026.1118.2137, B2): is an
+    /// ffmpeg executable actually available to spawn — the
+    /// tools path, or a `ffmpeg` / `ffmpeg.exe` on PATH.
+    /// Checked (without spawning) before every RTSP grab so a
+    /// missing ffmpeg reports ffmpeg_missing instead of
+    /// failing the spawn and being misread as rtsp_failed.
+    /// Internal so the harness can assert the lookup itself
+    /// (SnapshotRules.FindOnPath, with synthetic PATHs) — the
+    /// live grab is never run in a test.</summary>
+    internal static bool FfmpegAvailable()
+    {
+        const string toolsPath = @"C:\C3D_Bridge\tools\ffmpeg\bin\ffmpeg.exe";
+        if (File.Exists(toolsPath)) return true;
+        var path = Environment.GetEnvironmentVariable("PATH");
+        return SnapshotRules.FindOnPath("ffmpeg", path) ||
+            SnapshotRules.FindOnPath("ffmpeg.exe", path);
+    }
+
     /// <summary>Camera auto-discovery (2275), best-effort only.
     /// Never overwrites an owner-set URL. Tries ONLY
     /// http://&lt;ip&gt;:6000/recording/JPG/snapshot.jpg - the
@@ -1574,13 +4116,18 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// returned for the Worker to persist to the LOCAL config
     /// only. On any miss, the URL stays blank and snapshots
     /// fall back to the RTSP frame grab (see
-    /// TryGetSnapshotAsync). No URL is logged.</summary>
+    /// TryGetSnapshotAsync). No URL is logged. AUTO BED CHECK
+    /// (2026.1118.2137, B3): the once-per-startup latch is now
+    /// a 10-minute throttle — a miss at startup no longer
+    /// sticks for the whole run; a snapshot request with no
+    /// known URL re-runs discovery at most once per 10
+    /// minutes per printer (SnapshotRules.DiscoveryDue).</summary>
     public async Task<string?> TryAutoDiscoverSnapshotUrlAsync(CancellationToken ct)
     {
-        if (_autoDiscoveryAttempted) return null;
-        _autoDiscoveryAttempted = true;
         if (!string.IsNullOrWhiteSpace(_cfg.SnapshotUrl)) return null;
         if (!string.IsNullOrWhiteSpace(_discoveredSnapshotUrl)) return _discoveredSnapshotUrl;
+        if (!SnapshotRules.DiscoveryDue(_lastAutoDiscoveryUtc, DateTime.UtcNow)) return null;
+        _lastAutoDiscoveryUtc = DateTime.UtcNow;
         var url = $"http://{_cfg.Ip}:6000/recording/JPG/snapshot.jpg";
         try
         {
@@ -1608,6 +4155,7 @@ public sealed class BambuAdapter : IPrinterAdapter
         Type = Type,
         Ip = Ip,
         Serial = SerialKey,
+        Model = ModelFromSerial(_cfg.Serial),
         State = "offline",
         Detail = detail,
         // 2026.1112.2143-printer-access-codes — this
@@ -1712,6 +4260,22 @@ internal static class ImplicitFtps
 /// they cannot leak into the bridge log or the dashboard.</summary>
 internal static class CurlFtps
 {
+    // FTPS UPLOAD RETRY (2026.1126.1767-ftps-upload-retry): the Nov 25
+    // uploads to both Bambu printers failed once each with curl exit 28
+    // (FTP response timeout) ~60 s after pre-send verification passed,
+    // and the bridge attempted the upload exactly once, so both jobs
+    // failed with no re-queue. The upload now retries up to 3 attempts
+    // with a fresh curl process each time and a 5 s pause between
+    // attempts. Each attempt is verified by the existing %{size_upload}
+    // check, so a retry can never fake success — a partial upload fails
+    // the size check and is retried, not accepted. The job fails only
+    // after the last attempt. Every failed attempt is logged with its
+    // duration and reason, so the next failure is diagnosable from the
+    // log alone. curl-missing is NOT retried: it returns immediately
+    // and the caller falls back to ImplicitFtps once, as before.
+    private const int MaxUploadAttempts = 3;
+    private const int RetryDelaySeconds = 5;
+
     public static async Task<(bool Ok, string Reason, bool CurlMissing)> UploadAsync(
         string host, string user, string password,
         string localPath, string remotePath, CancellationToken ct)
@@ -1721,6 +4285,42 @@ internal static class CurlFtps
         long fileLen;
         try { fileLen = new FileInfo(localPath).Length; }
         catch (Exception ex) { return (false, $"cannot read local file: {ex.Message}", false); }
+        string lastReason = "";
+        for (var attempt = 1; attempt <= MaxUploadAttempts; attempt++)
+        {
+            var started = DateTime.UtcNow;
+            var (ok, reason) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, ct);
+            var elapsed = DateTime.UtcNow - started;
+            if (ok)
+            {
+                if (attempt > 1)
+                    Program.Log($"[CurlFtps] Upload succeeded on attempt {attempt} of {MaxUploadAttempts} after {elapsed.TotalSeconds:F1}s");
+                return (true, "", false);
+            }
+            lastReason = reason;
+            Program.Log($"[CurlFtps] Upload attempt {attempt} of {MaxUploadAttempts} failed after {elapsed.TotalSeconds:F1}s: {reason}");
+            if (attempt < MaxUploadAttempts)
+                await Task.Delay(TimeSpan.FromSeconds(RetryDelaySeconds), ct);
+        }
+        return (false, lastReason, false);
+    }
+
+    // One curl upload attempt: fresh temp config file, fresh curl
+    // process, verified by %{size_upload} against the local file
+    // length. CURL CONFIG HARDENING (2026.1126.1767): ssl-reqd
+    // instead of ftp-ssl (require TLS — correct for implicit FTPS on
+    // port 990; removes the "insecure option" warning), plus explicit
+    // connect-timeout 30 and max-time 300 so a stall is bounded and
+    // diagnosable instead of depending on curl's internal default.
+    // --disable-epsv was considered and NOT included: EPSV is proven
+    // to work live (Nov 3, 2026: 90 MB via curl) and PASV against
+    // these printers is untested, so forcing PASV could regress the
+    // upload; it stays a hypothesis to test live after deploy, not a
+    // change in this build.
+    private static async Task<(bool Ok, string Reason)> UploadOnceAsync(
+        string curlExe, string host, string user, string password,
+        string localPath, string remotePath, long fileLen, CancellationToken ct)
+    {
         var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
         try
         {
@@ -1731,7 +4331,9 @@ internal static class CurlFtps
             var config = string.Join("\n",
                 "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                 "insecure",
-                "ftp-ssl",
+                "ssl-reqd",
+                "connect-timeout = 30",
+                "max-time = 300",
                 "ftp-create-dirs",
                 "upload-file = \"" + Esc(localPath) + "\"",
                 "url = \"ftps://" + host + ":990" + urlPath + "\"",
@@ -1758,15 +4360,15 @@ internal static class CurlFtps
             {
                 var err = Redact(stderr.Trim(), password);
                 if (err.Length > 300) err = err[..300];
-                return (false, $"curl FTPS upload failed (exit {proc.ExitCode}): {err}", false);
+                return (false, $"curl FTPS upload failed (exit {proc.ExitCode}): {err}");
             }
             if (!long.TryParse(stdout.Trim(), out var uploaded) || uploaded != fileLen)
-                return (false, $"curl FTPS upload size mismatch (uploaded {stdout.Trim()} of {fileLen} bytes)", false);
-            return (true, "", false);
+                return (false, $"curl FTPS upload size mismatch (uploaded {stdout.Trim()} of {fileLen} bytes)");
+            return (true, "");
         }
         catch (Exception ex)
         {
-            return (false, $"curl FTPS upload failed: {Redact(ex.Message, password)}", false);
+            return (false, $"curl FTPS upload failed: {Redact(ex.Message, password)}");
         }
         finally
         {
@@ -1774,29 +4376,50 @@ internal static class CurlFtps
         }
     }
 
+    /// <summary>2026.1202.1785-fleet-hub-parity (G8): one
+    /// FTP listing entry. `Size` is null when the listing
+    /// did not carry a size (NLST-style bare names) — a
+    /// null size never matches a G1 cache check, so a
+    /// size-less listing can only report, never skip an
+    /// upload.</summary>
+    internal sealed record FtpEntry(string Name, long? Size, bool IsDirectory);
+
     /// <summary>BRIDGE-CONFIG HEALTH (2026.1109.2139):
-    /// list the printer's FTP root (FTPS, implicit TLS
-    /// on 990) via curl, same credential handling as
-    /// UploadAsync (temp config file, never on the
-    /// command line, redacted in reasons, deleted
-    /// afterwards). Returns (ok, entry names, reason).
-    /// A LIST line is either a bare name or a long
-    /// listing whose name is the last token — either
-    /// way the name is what is returned.</summary>
-    public static async Task<(bool Ok, List<string> Entries, string Reason)> ListAsync(
-        string host, string user, string password, CancellationToken ct)
+    /// list a directory on the printer's FTP root (FTPS,
+    /// implicit TLS on 990) via curl, same credential
+    /// handling as UploadAsync (temp config file, never
+    /// on the command line, redacted in reasons, deleted
+    /// afterwards). Returns (ok, entries, reason). A LIST
+    /// line is either a bare name or a long listing whose
+    /// name is the last token — either way the name is
+    /// what is returned; a long listing also yields the
+    /// byte size (token 4) for regular files, and a
+    /// leading 'd' marks a directory. `path` defaults to
+    /// the root ("/"); "/cache" lists the cached print
+    /// files (G8). 2026.1202.1785-fleet-hub-parity: the
+    /// path parameter and size parsing are new; the root
+    /// call keeps its old shape (names only, sizes null
+    /// when the listing omits them).</summary>
+    public static async Task<(bool Ok, List<FtpEntry> Entries, string Reason)> ListAsync(
+        string host, string user, string password, CancellationToken ct, string path = "/")
     {
         var curlExe = FindCurlExe();
-        if (curlExe is null) return (false, new List<string>(), "curl.exe not found");
+        if (curlExe is null) return (false, new List<FtpEntry>(), "curl.exe not found");
         var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
         try
         {
             string Esc(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+            var urlPath = "/" + string.Join("/", path.Split('/', StringSplitOptions.RemoveEmptyEntries)
+                .Select(Uri.EscapeDataString));
             var config = string.Join("\n",
                 "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                 "insecure",
-                "ftp-ssl",
-                "url = \"ftps://" + host + ":990/\"",
+                // Same hardening as UploadOnceAsync (2026.1126.1767):
+                // ssl-reqd instead of ftp-ssl, explicit timeouts.
+                "ssl-reqd",
+                "connect-timeout = 30",
+                "max-time = 300",
+                "url = \"ftps://" + host + ":990" + urlPath + "\"",
                 "silent",
                 "show-error");
             await File.WriteAllTextAsync(configPath, config, ct);
@@ -1819,25 +4442,37 @@ internal static class CurlFtps
             {
                 var err = Redact(stderr.Trim(), password);
                 if (err.Length > 300) err = err[..300];
-                return (false, new List<string>(), $"curl FTP listing failed (exit {proc.ExitCode}): {err}");
+                return (false, new List<FtpEntry>(), $"curl FTP listing failed (exit {proc.ExitCode}): {err}");
             }
-            var entries = new List<string>();
+            var entries = new List<FtpEntry>();
             foreach (var raw in stdout.Split('\n'))
             {
                 var line = raw.Trim();
                 if (line.Length == 0) continue;
-                // Long listing: "drwxr-xr-x 2 ... cache" —
-                // the name is the last whitespace token.
-                // A bare name (NLST-style) is the whole line.
+                // Long listing: "-rw-r--r-- 1 ... 123456 name"
+                // or "drwxr-xr-x 2 ... cache" — the name is
+                // the last whitespace token, the size is
+                // token 4 for regular files, and a leading
+                // 'd' marks a directory. A bare name
+                // (NLST-style) is the whole line, size
+                // unknown. (Printer file names carry no
+                // spaces, so last-token is the name — the
+                // same assumption the old listing made.)
                 var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
                 var name = parts.Length == 0 ? "" : parts[^1];
-                if (name.Length > 0) entries.Add(name);
+                if (name.Length == 0) continue;
+                var isDir = line.StartsWith('d');
+                long? size = null;
+                if (!isDir && parts.Length >= 9
+                    && long.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var s))
+                    size = s;
+                entries.Add(new FtpEntry(name, size, isDir));
             }
             return (true, entries, "");
         }
         catch (Exception ex)
         {
-            return (false, new List<string>(), $"curl FTP listing failed: {Redact(ex.Message, password)}");
+            return (false, new List<FtpEntry>(), $"curl FTP listing failed: {Redact(ex.Message, password)}");
         }
         finally
         {

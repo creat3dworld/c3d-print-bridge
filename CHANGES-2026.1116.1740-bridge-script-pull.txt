@@ -1,0 +1,77 @@
+# CHANGES — Bridge 2026.1116.1740-bridge-script-pull
+
+## What this build does
+
+The bridge now pulls its helper scripts from the dashboard — the
+long-term fix for the installer wiping `tools/` on every deploy.
+
+Marlena, Nov 16, 2026: "The bridge might need to pull scripts from the
+dashboard to prevent this in the future?" The installer cleared the app
+folder on every deploy, and the helper scripts (`tools\3mf-to-stl.py`,
+`tools\lithophane-mesh.py`, `tools\blender\*.py`) were not in its
+expected-files list, so they were wiped every time — twice on Nov 16
+alone (the 1224 cap deploy and the 1538 timeout-fix deploy), breaking
+U1 3MF slicing until someone restored them by hand.
+
+## Fix — bridge fetches scripts from the dashboard (contract §T)
+
+- New endpoint `GET /wp-json/c3d-shipping/v1/bridge/scripts` on the
+  dashboard (2026.1116.0210-bridge-script-pull): envelope `{ scripts }`,
+  each script `{ name, version, sha256, content_base64 }`.
+- New `BridgeScriptsSync` class:
+  - Fetches on startup (in `ApplyConfigChangeAsync`, after the first
+    successful heartbeat, before the self-test) and re-fetches whenever
+    a needed script is missing at use time (slice, blender,
+    lithophane).
+  - For each script: if the local file is missing or its SHA-256
+    differs, decode, verify the hash, and write atomically (temp file
+    in the same folder, then move over the old one). A hash mismatch is
+    logged and the local file is left untouched.
+  - A failed fetch (dashboard unreachable, 401, 404, unreadable
+    response) never deletes or overwrites a local script: the bridge
+    keeps the last-known-good copy and logs the reason.
+  - Names are allow-listed to the six scripts the bridge uses
+    (`3mf-to-stl.py`, `lithophane-mesh.py`, `blender/batch_convert.py`,
+    `blender/clean_for_print.py`, `blender/mesh_report.py`,
+    `blender/product_render.py`); anything else in a response is
+    ignored, and a name with `..` or an absolute path is rejected.
+- New `DashboardClient.GetBridgeScriptsAsync` (same Bearer key, same
+  404/401 handling as the machine-config fetch) and a `BridgeScript`
+  record in `Models.cs`.
+- The three missing-script sites now heal instead of failing outright:
+  `SlicePoller.Convert3mfToStlAsync`, `BlenderPoller` (mesh_report.py,
+  clean_for_print.py, and its own 3MF converter), and
+  `LithophanePoller` (default script path only — a custom
+  `lithophane_mesh_script` path is the owner's own file and is never
+  fetched). Each tries one dashboard fetch, then fails honestly as
+  before when the script is still missing.
+- The honest "script is missing" failure is unchanged when no local
+  copy exists and no fetch succeeds.
+
+## Quick fix — installer copies tools/ (same build)
+
+`Install-C3DBridge.ps1` now copies `$SourceDir\tools` into
+`$appDir\tools` after a successful publish (new step 2b, with a file
+count on success and a warning when the source has no tools folder).
+This is the belt: the tools land with the install, and the dashboard
+pull is the braces. Installer verified before deploy: 470 lines,
+28,819 bytes, SHA-256
+26bc138fa9a59d35e4d647dab5367f683e23525ce14a51184137cc66abc894b8
+(was 445 lines, 27,365 bytes, cec6aaa4…).
+
+## What does NOT change
+
+No wire names changed. No slice, print, label, or settings behavior
+changed. The bridge still slices, prints, and reports exactly as
+before; the only new traffic is one small GET on startup (and one
+more only when a script is actually missing).
+
+## Verification
+
+- VM build: 0 warnings, 0 errors (dotnet 8.0.428 at ~/.dotnet/dotnet).
+- Contract check (`build/tools/check-contract.py`, with
+  `--dashboard-src` the 0210 tree): PASS 30/30, including
+  `serves GET /wp-json/c3d-shipping/v1/bridge/scripts` (new
+  SERVE_CHECKS entry added for the endpoint).
+- Installer: 470 lines, 28,819 bytes, SHA-256 as above; PowerShell
+  5.1 parse check on 3d1PC at deploy time.

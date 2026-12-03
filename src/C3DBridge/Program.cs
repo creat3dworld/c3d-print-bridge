@@ -41,7 +41,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1115.2147-printer-detection";
+    public const string Version = "2026.1203.1789-updater-install-location";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -115,10 +115,15 @@ public static class Program
                 continue; // retry acquiring, now as the newest
             }
             // Older or same: exit, do not run side by side.
-            if (OperatingSystem.IsWindows())
-                System.Windows.Forms.MessageBox.Show($"C3D Print Bridge {runningVersion} is already running. Only the newest version runs, so this version ({Version}) will exit.", "C3D Print Bridge");
-            else
-                Console.WriteLine($"Bridge {runningVersion} is already running; this version ({Version}) will exit.");
+            // 2026.1119.1755: NEVER show a dialog here. This
+            // bridge runs headless from a scheduled task — a
+            // modal MessageBox blocks the process forever on a
+            // session nobody watches. That is how the 1754
+            // deploy hung at startup: the installer instance
+            // lingered at the same version and the new instance
+            // sat behind the dialog, logging nothing after its
+            // capture-ON line. Log and exit instead.
+            Log($"Bridge {runningVersion} is already running (pid {runningPid}). Only the newest version runs, so this version ({Version}) will exit.");
             return false;
         }
         return false;
@@ -144,7 +149,21 @@ public static class Program
         var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}";
         lock (LogLock)
         {
-            Console.WriteLine(line);
+            // 2026.1119.1756: Console.WriteLine MUST be guarded.
+            // The tray path calls FreeConsole() at startup; a
+            // Console.Out that was first used while the console
+            // was still attached keeps the (now invalid) handle
+            // and every later WriteLine throws IOException
+            // ("The handle is invalid"). That throw escaped Log
+            // (only the file write was guarded) and faulted the
+            // Worker task on its first log line — which is how
+            // the 1754 and 1755 debug builds hung at startup:
+            // the capture-ON line (logged before FreeConsole)
+            // landed, then nothing, process alive, CPU frozen.
+            // Logging must never crash the bridge: a dead
+            // console degrades to file-only logging.
+            try { Console.WriteLine(line); }
+            catch { /* console gone — file log below still runs */ }
             try { File.AppendAllText(Config.LogPath, line + Environment.NewLine); }
             catch { /* logging must never crash the bridge */ }
         }
@@ -171,6 +190,34 @@ public static class Program
         {
             Console.WriteLine($"C3D Print Bridge {Version}");
             return 0;
+        }
+
+        // LOG BACKUP (2026.1128.1774-bridge-slice-service): the installer
+        // runs this BEFORE stopping the bridge or replacing any
+        // file, so a deploy can never truncate bridge.log or
+        // remove the failed-slices folders without a verified
+        // backup first. A short command like --version: no
+        // config, no single-instance check, no dashboard, no
+        // printer. Exit 0 = backup verified, 1 = backup failed
+        // (the installer then fails loudly and replaces nothing).
+        if (args.Contains("--backup-log"))
+            return RunBackupLogCommand(args);
+
+        // LOG ROTATION (2026.1128.1774-bridge-slice-service): a restart
+        // never truncates the log — the only log writes in this
+        // codebase append — but an oversized log is rotated into
+        // the backup dir on startup instead of growing forever.
+        // Runs before any Log call in this process (and before
+        // provisioning), and never blocks startup: a rotation
+        // failure only logs and appends to the existing log.
+        {
+            var (rotated, rotateMessage) = BridgeLogBackup.RotateLogIfOversized(
+                Config.AppDir, BridgeLogBackup.BackupRootForAppDir(Config.AppDir),
+                Version, BridgeLogBackup.DefaultMaxLogBytes);
+            _ = rotated;
+            if (rotateMessage.Contains("rotated at", StringComparison.Ordinal) ||
+                rotateMessage.Contains("skipped", StringComparison.Ordinal))
+                Log($"[backup] {rotateMessage}");
         }
 
         // FIRST-RUN PROVISIONING (2026.1109): a dashboard-prepackaged
@@ -263,6 +310,21 @@ public static class Program
         {
             if (!TryTakeSingleInstance()) return 0;
             try { FreeConsole(); } catch { }
+            // DEBUG MODE (2026.1119.1756): a configured capture
+            // window starts at bridge start, AFTER the
+            // single-instance check AND after FreeConsole.
+            // The order matters: the first Console.WriteLine
+            // must happen AFTER the console is detached, so
+            // Console.Out initialises to a null stream and
+            // later writes are no-ops (the 1753 condition).
+            // A write made while the console was still
+            // attached binds Console.Out to the real handle,
+            // which FreeConsole then invalidates — every later
+            // Log threw, faulting the Worker on its first line
+            // (the 1754/1755 startup hang). The window ends
+            // itself when the minutes run out and is never
+            // extended.
+            if (cfg.DebugCaptureMinutes > 0) DebugCapture.Start(cfg.DebugCaptureMinutes);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new TrayApplicationContext());
@@ -276,6 +338,10 @@ public static class Program
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
+        // DEBUG MODE (console path, 2026.1119.1755): no
+        // single-instance check runs here, so start the window
+        // before the Worker.
+        if (cfg.DebugCaptureMinutes > 0) DebugCapture.Start(cfg.DebugCaptureMinutes);
         Log("C3D Print Bridge starting. Press Ctrl+C to stop.");
         SleepPreventer.Prevent();
         await new Worker(cfg, registry, dashboard).RunAsync(cts.Token);
@@ -352,6 +418,26 @@ public static class Program
 
         Console.WriteLine(ok ? "Self-test done." : "Self-test done with failures above.");
         return ok ? 0 : 1;
+    }
+
+    /// <summary>LOG BACKUP COMMAND (2026.1128.1774-bridge-slice-service):
+    /// `C3DBridge.exe --backup-log [--backup-root DIR]` — back up
+    /// bridge.log + failed-slices from this install into
+    /// &lt;root&gt;\pre-&lt;version&gt;-&lt;stamp&gt;\ and verify every
+    /// copied file. Returns 0 when the backup verified, 1 when it
+    /// failed (nothing is replaced or deleted either way). Public
+    /// so the harness can invoke the real installer path.</summary>
+    public static int RunBackupLogCommand(string[] args)
+    {
+        var root = ArgValue(args, "--backup-root")
+            ?? BridgeLogBackup.BackupRootForAppDir(Config.AppDir);
+        if (!BridgeLogBackup.Backup(Config.AppDir, root, Version, out var dir, out var error))
+        {
+            Console.WriteLine($"Bridge log backup FAILED: {error}");
+            return 1;
+        }
+        Console.WriteLine($"Bridge log backup OK: {dir}");
+        return 0;
     }
 
     /// <summary>Value after a named argument ("--dashboard <url>"),

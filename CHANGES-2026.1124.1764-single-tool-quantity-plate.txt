@@ -1,0 +1,172 @@
+C3DBridge 2026.1124.1764-single-tool-quantity-plate — PRE-SEND SENTINEL TOOLS
+====================================================================================
+Built: Nov 24, 2026. Supersedes 2026.1123.1763-slice-quantity (rollback).
+Rollback = 1763.
+BUILD ONLY — NOT deployed. Parent deploys through the still-signed-in
+Action1 session on 3d1PC: verify zip SHA + known-good installer first;
+confirm ZERO C3DBridge processes before the install AND before the
+restart; install with -InstallDir 'D:\C3D-Tools\Bridge'
+-SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1124.1764-single-tool-quantity-plate';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin.
+NO print. This build starts no print, buys nothing, and touches no
+printer state by itself — it only changes how the pre-send verifier
+counts tools in a plate's embedded G-code. No live printer contact was
+made from this VM at any point in this build (all G-code evidence below
+comes from real emitted G-code files already in the workspace and from
+the P2S machine preset the bridge slices with).
+
+SPEC — DIAGNOSIS FIRST (full evidence: SPEC-2026.1124.1764-single-tool-quantity-plate.md)
+------------------------------------------------------------------------------
+BASELINE VERIFIED: the source tree matches the shipped 1763 source zip
+(C3DBridge-2026.1123.1763-slice-quantity-source.zip, SHA-256
+d04338da9aed34105376d0fcd5647454f7eb8bb05d7cb9b6431d90403fcb33d2)
+exactly — diff exit 0 on src/ (bin/obj excluded) and CONTRACT.md
+identical — before any 1764 change was made. This tree IS 1763 plus
+the changes below, nothing else drifted.
+
+PROBLEM: collar x3 job farm_1795451175_2633 (Ryobi Stick Collar, P2S,
+PETG Black, one AMS slot) is PENDING, 0 of 3, because the bridge's
+pre-send verification refused its plate (plate1.gcode-195.3mf, sliced
+by 1763 via --load-assemble-list, count 3): "Plate uses 2 filaments
+(positions [0], tools in G-code: 2)".
+
+ROOT CAUSE (proven, not guessed): the verifier counted Bambu's
+machine end-G-code sentinel as a second tool. The plate uses ONE
+filament — plate_1.json filament_ids = [0] says so, and the
+assemble-list source proves all copies get the same extruder
+(orca-fixed-branch/src/Snapmaker_Orca.cpp, construct_assemble_list:
+filaments [1] + count 3 -> array_index 0 for every copy -> extruder 1).
+The second "tool" is T65535, hardcoded in the P2S machine end-G-code
+preset (p2s-machine.json: "M620 S65535 / T65535 / M621 S65535", the
+"pull back filament to AMS" block) meaning "no filament slot". Measured
+on real emitted G-code with the verifier's own rule: every P2S plate
+in the workspace — qty-1 mount PETG, qty-1 cube, qty-2 assemble cube,
+qty-2 repetitions cube — counts as {T0, T65535}; the real X2D collar
+G-code counts as {T1, T65279, T65535}. Even a single-copy slice reads
+as two tools. The 1763 quantity verification never checked tools
+(bbox_objects only), so the plate passed slice verification and the
+pre-send check was the first place tools were counted — against a
+rule never run on a real Bambu plate.
+
+FIX: exclude Bambu's end-G-code sentinel values (65535 = 0xFFFF = -1;
+65279 = 0xFEFF) from the distinct-tool count. The rule lives in one
+place — GcodeFileParser.IsRealToolIndex(int) — used by both
+PreSendVerifier.ReadEmbeddedGcode and GcodeFileParser.ParseAsync, so
+the two copies of "what counts as a tool" cannot diverge again. This
+does NOT weaken the check: a plate with two REAL tools still refuses
+with multi-filament-single-slot (D19 unchanged + new D22 with the
+sentinel on top of two real tools). The slice was left alone on
+purpose: it already produces a single-tool plate, and stripping
+T65535 would mean altering Bambu's AMS pull-back end G-code to
+satisfy a miscount. No dashboard change (the dashboard does no
+G-code tool counting).
+
+RESIDUAL: the actual plate file plate1.gcode-195.3mf was NOT examined
+(no copy in the workspace). The diagnosis is proven from source +
+real G-code, but the plate's exact tool set is confirmed at first-use
+after deploy (see below). If the re-sliced plate genuinely carried
+two REAL tools, the check would still — correctly — refuse it.
+
+CHANGES (3 source files + harness)
+------------------------------------------------------------------------------
+1. src/C3DBridge/GcodeParse.cs
+   - New shared predicate GcodeFileParser.IsRealToolIndex(int) +
+     SentinelToolValues { 65279, 65535 }, with the evidence in the
+     doc comment (preset pull-back block, 0xFFFF = -1, 0xFEFF).
+   - ParseAsync: a bare-T line whose value is a sentinel is no
+     longer added to ToolsInOrder (FirstTool unaffected on real
+     plates — the sentinel is always last, in the end G-code).
+   - Header comment's "what counts as a tool change" rule updated
+     to document the sentinel exclusion.
+2. src/C3DBridge/PreSendVerifier.cs
+   - ReadEmbeddedGcode: distinct-tool set now adds a bare-T value
+     only when GcodeFileParser.IsRealToolIndex(tool). Doc comment
+     updated with the reason.
+   - No other check touched: (2a) header map, (2c) nozzle-fed,
+     (3) mapping-length, (4) tray match all behave exactly as
+     before. A two-real-tool plate still fails (2b).
+3. src/C3DBridge/Program.cs
+   - Version 2026.1123.1763-slice-quantity ->
+     2026.1124.1764-single-tool-quantity-plate.
+4. harness/plate-harness/Program.cs
+   - New SentinelGcode fixture (P2S shape: one real tool T0
+     selected twice by the start G-code + the T65535 pull-back
+     block) and SentinelMultiToolGcode (two real tools + T65535).
+   - D21: one real tool + T65535 passes P2S single-tray.
+   - D22: two real tools + T65535 still refuses
+     (multi-filament-single-slot).
+   - D23: GcodeParse on the sentinel file declares T0 only,
+     FirstTool T0.
+   - Stale version assertion updated (was pinning
+     2026.1118.2137-auto-bed-check — a pre-existing failure — now
+     pins 2026.1124.1764; that failure is gone).
+5. harness/printer-controls-harness/Program.cs + harness/slice-quantity-harness/
+   (Program.cs banner, .csproj comment): version references updated
+   to 2026.1124.1764-single-tool-quantity-plate.
+6. CONTRACT.md: NOT re-synced (see SPEC). Prose drift is 115 diff
+   lines, two-way — a one-way copy would delete the bridge copy's
+   newer nozzle_diameters (1762 live sources) and dry_* rows. The
+   machine-readable CONTRACT.json is the authority; the contract
+   check passes 30/30. The merge is owed as a separate docs task.
+
+VERIFICATION (all on this VM, no printer, no dashboard, no network)
+------------------------------------------------------------------------------
+- dotnet build -c Release src/C3DBridge/C3DBridge.csproj:
+  Build succeeded. 0 Warning(s), 0 Error(s).
+- plate-harness: 147 passed, 1 failed. The 1 failure is H15c
+  (Snapmaker no URLs -> LastSnapshotError no_snapshot_source) —
+  PRE-EXISTING staleness, also failing in 1763. New checks D21/D22/
+  D23 all PASS; D19 (two bare-T tools refuses) still PASS; version
+  assertion now PASS.
+- slice-quantity-harness: 54 passed, 0 failed.
+- mqtt-recovery-harness: 98 passed, 0 failed.
+- printer-controls-harness: ALL PASS (186 checks).
+- Contract check (build/tools/check-contract.py --dashboard-src
+  c3d-shipping-dashboard-2026.1124.0271-heartbeat-autoprint-dispatch):
+  30 passed, 0 failed. RESULT: PASS.
+- No PHP changed (bridge-only build); no PHP lint needed. No
+  placeholder text. No $variable edits (Python used for the
+  version-string replacements; verified by grep counts).
+
+FIRST-USE CHECK AFTER DEPLOY (parent runs this; do not run as part
+of the build)
+------------------------------------------------------------------------------
+1. Deploy 1764 (see header: zero processes, Admin-only /End + /Run).
+   Confirm the new bridge self-test 10/10 and the version string in
+   the header.
+2. In the dashboard, re-slice the collar x3 job farm_1795451175_2633
+   (Slice/Re-slice, quantity 3). Confirm the slice reports 3 copies
+   and the new plate is a real .gcode.3mf.
+3. Confirm the new plate's tools: the bridge log / plate record
+   should show ONE real tool (T0) — the T65535 sentinel must not
+   appear in the tool count. (If the plate genuinely shows two REAL
+   tools, STOP: the check will correctly refuse it and a slice-side
+   fix is needed — report that, do not bypass.)
+4. Confirm pre-send verification passes (no multi-filament hold)
+   and the job starts on the P2S. Watch the first layer via the live
+   camera; the job should print 3 black PETG collars.
+5. Confirm the old plate (plate1.gcode-195.3mf) is superseded by the
+   new slice; do not re-send the old plate.
+
+SHIP — ZIP + DRIVE + README (verified)
+------------------------------------------------------------------------------
+- Zip: C3DBridge-2026.1124.1764-single-tool-quantity-plate-source.zip
+  (633,739 bytes; SHA-256
+  0ff24b966d4d6e75ac80c37c858cd9eee6b9c591ba43780548e78edaae865a0c).
+  Contains the top-level folder
+  C3DBridge-2026.1124.1764-single-tool-quantity-plate/ with
+  CONTRACT.md + src/ (bin/obj excluded). Verified byte-identical to
+  the tree via diff -r after extraction (exit 0). NOTE: unlike the
+  1763 zip (no top-level folder), this zip carries the version
+  folder at the top, per the build instruction; the installer
+  supports it — its direct src/ check falls through to the
+  recursive C3DBridge.csproj search, which finds the project
+  inside the folder. At deploy, -SourceDir may point at the
+  extracted version folder (recursive search finds src/) or at
+  the inner folder itself.
+- Drive: uploaded to "source code 3d"
+  (1eI61RraAXf_f-aCm6trOwDWk45c8GVot), file ID
+  1PXJ4oObch3WjjhcN0HYx0ndKn3f3XdSP, size confirmed 633739.
+- README: entry added at the top of build/README.md locally AND
+  on Drive (README file 1uf7w5dsxGXnn0dB5Wmg1hodSZiXw84HZ);
+  re-fetched Drive copy matches the local file byte-for-byte.

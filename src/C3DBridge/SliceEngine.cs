@@ -1,0 +1,909 @@
+// C3D Print Bridge — shared slice execution core
+// (2026.1128.1774-bridge-slice-service).
+//
+// Extracted from SlicePoller, verbatim where it matters:
+// the CLI arguments, the process start, the timeout, the
+// output verification (G-code / plate / quantity / target
+// tool). Used by BOTH the dashboard poller and the new HTTP
+// slice service, so the two can never disagree about what a
+// slice is. The engine never reports to the dashboard and
+// never downloads — the caller owns the input and the
+// report.
+//
+// The poller runs slices across ticks (start now, check
+// later), so the engine splits the same way: Start() launches
+// the slicer and returns a RunningSlice; TryComplete() is
+// the non-blocking per-tick check (timeout kill, exit-code
+// handling, verification). RunAsync() is the convenience
+// wrapper for the service's worker loop.
+//
+// Retry ladder (analysis §2.8): invocation hygiene
+// (--skip-modified-gcodes on the Orca-family CLIs, per-job
+// HOME/TMPDIR/TEMP/TMP, timeout, slicer log kept) and the
+// out-of-range clamp (one retry: a setting the slicer
+// reports "not in range [lo, hi]" is clamped to the nearest
+// bound in the job's process-settings copy and the slice
+// re-runs once). The U1 zero-temperature fill (analysis
+// §2.7) runs on the job-local process-preset copy before
+// the first attempt.
+
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace C3DBridge;
+
+public static class SliceEngine
+{
+    /// <summary>One slice at a time across BOTH front-ends.
+    /// The poller and the service each WaitAsync(0) — a busy
+    /// gate means "wait for the next poll / stay queued",
+    /// never a block.</summary>
+    public static readonly SemaphoreSlim Gate = new(1, 1);
+
+    /// <summary>Everything the engine needs. TargetTool is
+    /// the EFFECTIVE tool (already resolved: 0 unless the
+    /// slicer is snapmaker-orca — see EffectiveTargetTool).
+    /// FilamentPresetPaths is the per-filament preset list
+    /// in order; FilamentIds is the optional 1-based mapping
+    /// the CLI takes ("2", "1,2"). ExpertSettings are the
+    /// validated x_ params (unknown keys already dropped).
+    /// JobLabel is the id used in log lines.</summary>
+    public sealed record SliceRequest(
+        string InputPath,
+        string Slicer,
+        string ExePath,
+        string PrinterPresetPath,
+        string ProcessPresetPath,
+        IReadOnlyList<string> FilamentPresetPaths,
+        string? FilamentIds,
+        int Plate,
+        int Quantity,
+        int TargetTool,
+        string WorkDir,
+        string OutDir,
+        TimeSpan Timeout,
+        bool IsU1Target,
+        IReadOnlyDictionary<string, string>? ExpertSettings,
+        string JobLabel);
+
+    /// <summary>The result of a finished slice. GcodePath is
+    /// set for plain-G-code slicers, PlatePath for Bambu
+    /// Studio's real .gcode.3mf plate. ErrorKind is "bed"
+    /// (plate empty / nothing fits), "fit" (overflow /
+    /// partially outside the printable area), or "error"
+    /// (anything else) when Ok is false.</summary>
+    public sealed record SliceOutcome(
+        bool Ok,
+        string? Error,
+        string? ErrorKind,
+        int ExitCode,
+        string? GcodePath,
+        string? PlatePath,
+        string StdOutTail,
+        string StdErrTail,
+        bool PlateTempFilled,
+        string PlateTempNote,
+        string? LogPath);
+
+    /// <summary>A slice in flight. Mutable: a retry replaces
+    /// Process / StdOutTask / StdErrTask / StartedAt and
+    /// bumps Attempt.</summary>
+    public sealed class RunningSlice
+    {
+        public required SliceRequest Request { get; init; }
+        public required Process Process { get; set; }
+        public required string WorkDir { get; init; }
+        public required string OutDir { get; init; }
+        public required DateTime StartedAt { get; set; }
+        public required Task<string> StdOutTask { get; set; }
+        public required Task<string> StdErrTask { get; set; }
+        public required string ProcessPresetCopyPath { get; init; }
+        public string? AssembleListPath { get; init; }
+        public string? LogPath { get; init; }
+        public int Attempt { get; set; } = 1;
+        /// <summary>Whether the U1 zero-temperature fill ran
+        /// on the process-preset copy, and its note.</summary>
+        public bool PlateTempFilled { get; init; }
+        public string PlateTempNote { get; init; } = "";
+        /// <summary>Expert-setting keys dropped as unknown
+        /// against the flattened process preset.</summary>
+        public List<string> XDropped { get; init; } = new();
+    }
+
+    // ---- Shared rules (moved from SlicePoller, verbatim) ----
+
+    /// <summary>LIVE-COLOR RESLICE (2026.1126.1771): the tool
+    /// a slice job actually slices for. Only snapmaker-orca
+    /// honors target_tool — Bambu plates carry their own
+    /// filament map. Any other slicer slices for T0 exactly
+    /// as before. One rule, used by the invocation and the
+    /// output verification alike.
+    /// CONVINCE MODE (2026.1129.1779-slice-config-complete,
+    /// Marlena Nov 4 + Nov 8, confirmed Nov 29): for the X2D
+    /// the slice must use convince mode — the slicer does NOT
+    /// force one head or another, but picks the head
+    /// automatically based on the colors loaded. This rule IS
+    /// the convince mode for the slice service: a dashboard
+    /// target_tool is zeroed for Bambu here (and in
+    /// SlicePoller, which shares it), so the Bambu CLI loads
+    /// the filament presets in order and decides the
+    /// filament_map itself — no --load-filament-ids forcing
+    /// from a target tool ever reaches a Bambu invocation.
+    /// FilamentIds, when the dashboard supplies it, only pins
+    /// OBJECTS to filament slots; the slot-to-nozzle mapping
+    /// stays the slicer's own auto choice. The dispatch remap
+    /// (to the main nozzle) is what guarantees the model goes
+    /// to the fed head — separate from, and consistent with,
+    /// the slice-time auto mapping.</summary>
+    public static int EffectiveTargetTool(string? slicer, int targetTool) =>
+        string.Equals((slicer ?? "").Trim(), "snapmaker-orca", StringComparison.OrdinalIgnoreCase) ? targetTool : 0;
+
+    /// <summary>Verify a sliced G-code file declares the tool
+    /// the caller asked for. Returns the failure reason, or
+    /// null when the file proves it is for the right head. A
+    /// file that declares a DIFFERENT tool fails — the slicer
+    /// invocation is not proof. A file that declares NO tool
+    /// fails too: an unverifiable slice is not a proven
+    /// T&lt;n&gt; slice. A file that cannot be read at all fails
+    /// with its parse error.</summary>
+    public static string? TargetToolMismatchReason(GcodeDeclaration decl, int targetTool)
+    {
+        if (!decl.ParseOk)
+            return $"Sliced output could not be read to verify its tool ({decl.ParseError}); the slice is not proven to be for T{targetTool}.";
+        var idx = GcodeFileParser.ToolToIndex(decl.FirstTool);
+        if (idx is null)
+            return $"Sliced output declares no tool, but the dashboard asked for T{targetTool} — the slice cannot be proven to be for the right head.";
+        if (idx.Value != targetTool)
+            return $"Sliced output declares tool T{idx.Value}, but the dashboard asked for T{targetTool} — the slice is for the wrong head.";
+        return null;
+    }
+
+    /// <summary>U1 TOOL ASSIGNMENT (2026.1125.1765): build
+    /// the filament arguments. A single filament with a
+    /// target tool &gt; 0 loads that one preset (targetTool +
+    /// 1) times and maps the object to the last position
+    /// with --load-filament-ids (proven on real slices:
+    /// ids "2" + white;black declares T1; ids "3" +
+    /// white;white;black declares T2). A multi-filament job
+    /// loads its presets in order and maps with the
+    /// caller's filament_ids when supplied. Target 0 returns
+    /// the plain single-list argument and no ids flag.
+    /// --load-filament-ids is NOT used with
+    /// --load-assemble-list (the two together exit -2,
+    /// proven) — the quantity path carries the assignment in
+    /// the assemble list instead.</summary>
+    public static (string FilamentArg, string? FilamentIdsArg) BuildToolFilamentArgs(
+        IReadOnlyList<string> filamentJsons, int targetTool, string? filamentIds = null)
+    {
+        if (filamentJsons.Count == 0)
+            return ("", null);
+        if (targetTool > 0 && filamentJsons.Count == 1)
+        {
+            var repeated = string.Join(";", Enumerable.Repeat(filamentJsons[0], targetTool + 1));
+            return ($"--load-filaments \"{repeated}\"", $"--load-filament-ids \"{targetTool + 1}\"");
+        }
+        var joined = string.Join(";", filamentJsons);
+        var ids = string.IsNullOrWhiteSpace(filamentIds) ? null : $"--load-filament-ids \"{filamentIds.Trim()}\"";
+        return ($"--load-filaments \"{joined}\"", ids);
+    }
+
+    /// <summary>FARM REWRITE (2026.1117.2136, B4): Bambu
+    /// Studio treats --export-3mf as a filename relative to
+    /// --outputdir. Passing an absolute path makes it join
+    /// the two into an invalid doubled path and the export
+    /// fails with exit code -13. Pass just the filename.</summary>
+    public static string BambuExport3mfArg(int plate)
+    {
+        var exportPlate = plate <= 0 ? 1 : plate;
+        return $" --export-3mf \"plate{exportPlate}.gcode.3mf\"";
+    }
+
+    /// <summary>Byte-level G-code verification, mirroring the
+    /// dashboard's sliced-file rule: plain text with real
+    /// G/M/T command lines, never a ZIP, never binary junk.
+    /// Returns null when the file passes, else the failure
+    /// reason. This does NOT prove the bed size or start
+    /// G-code match the target printer.</summary>
+    public static string? VerifyGcode(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Length < 1024) return "file is suspiciously small (< 1 KB).";
+            using var fs = File.OpenRead(path);
+            var head = new byte[Math.Min(65536, (int)info.Length)];
+            var read = fs.Read(head, 0, head.Length);
+            if (read >= 2 && head[0] == (byte)'P' && head[1] == (byte)'K')
+                return "file is a ZIP archive, not G-code.";
+            var text = Encoding.UTF8.GetString(head, 0, read);
+            if (text.Contains('\0')) return "file contains NUL bytes; not plain G-code text.";
+            var commands = 0;
+            foreach (var line in text.Split('\n'))
+            {
+                var t = line.TrimStart();
+                if (t.Length >= 2 && (t[0] == 'G' || t[0] == 'M' || t[0] == 'T') && char.IsDigit(t[1]))
+                    commands++;
+                if (commands >= 5) break;
+            }
+            if (commands < 5) return "fewer than 5 G/M/T command lines in the file head; not recognizable G-code.";
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return $"could not be read ({ex.Message}).";
+        }
+    }
+
+    /// <summary>Log the tail of the slicer's combined
+    /// stdout/stderr (last 30 non-blank lines, stderr
+    /// first, each line truncated) so the slicer's own
+    /// error text survives in bridge.log when it exits
+    /// non-zero or is killed. A slicer that printed
+    /// nothing says so in one line.</summary>
+    public static void LogSlicerOutputTail(string jobLabel, string stdout, string stderr)
+    {
+        var tail = new Queue<string>();
+        void AddLines(string? text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            foreach (var raw in text.Split('\n'))
+            {
+                var line = raw.Trim();
+                if (line.Length == 0) continue;
+                if (line.Length > 300) line = line[..300] + "…";
+                tail.Enqueue(line);
+                while (tail.Count > 30) tail.Dequeue();
+            }
+        }
+        AddLines(stderr);
+        AddLines(stdout);
+        if (tail.Count == 0)
+        {
+            Program.Log($"[slice] Job {jobLabel}: slicer printed nothing to stdout/stderr.");
+            return;
+        }
+        Program.Log($"[slice] Job {jobLabel}: slicer output (last {tail.Count} lines):");
+        foreach (var line in tail)
+            Program.Log($"[slice] Job {jobLabel} slicer: {line}");
+    }
+
+    // ---- Argument building ----
+
+    /// <summary>Build the slicer command line for a request,
+    /// given the job-local process-preset copy and the
+    /// assemble-list path (quantity &gt; 1 only). The poller's
+    /// invocation, moved verbatim, plus the invocation
+    /// hygiene from analysis §2.8: --skip-modified-gcodes on
+    /// the Orca-family CLIs (foreign custom G-code stays out
+    /// of the print while the file's own pauses/color
+    /// changes survive). Bambu Studio is excluded from that
+    /// flag — its CLI already rejects --export-statistics
+    /// and --logfile, and its flag set is verified
+    /// separately. --export-statistics and --logfile stay
+    /// OrcaSlicer-only (Snapmaker Orca and Bambu Studio
+    /// reject them, proven Nov 8, 2026).</summary>
+    public static string BuildArguments(SliceRequest req, string processPresetCopyPath, string? assembleListPath)
+    {
+        var (filamentArg, filamentIdsArg) = BuildToolFilamentArgs(req.FilamentPresetPaths, req.TargetTool, req.FilamentIds);
+        var args = req.Quantity > 1
+            ? $"--load-assemble-list \"{assembleListPath}\" --load-settings \"{req.PrinterPresetPath};{processPresetCopyPath}\" " +
+              $"{filamentArg} --slice {req.Plate} " +
+              $"--outputdir \"{req.OutDir}\""
+            : $"\"{req.InputPath}\" --load-settings \"{req.PrinterPresetPath};{processPresetCopyPath}\" " +
+              $"{filamentArg}{(filamentIdsArg is not null ? $" {filamentIdsArg}" : "")} --slice {req.Plate} " +
+              $"--outputdir \"{req.OutDir}\"";
+        var slicer = (req.Slicer ?? "").Trim().ToLowerInvariant();
+        if (slicer is "orcaslicer" or "snapmaker-orca")
+            args += " --skip-modified-gcodes";
+        if (slicer == "orcaslicer")
+            args += $" --export-statistics --logfile \"{Path.Combine(req.WorkDir, "slice.log")}\"";
+        if (slicer == "bambu-studio")
+            args += BambuExport3mfArg(req.Plate);
+        return args;
+    }
+
+    // ---- Process-preset copy ----
+
+    /// <summary>Prepare the job-local process-preset copy:
+    /// copy the shared preset into the work dir, apply the
+    /// U1 zero-temperature fill when this is a U1 target,
+    /// and apply the validated expert settings. Returns
+    /// (CopyPath, PlateTempFilled, PlateTempNote, XDropped,
+    /// Error). Error is set when the copy itself fails —
+    /// then the slice must not start.</summary>
+    public static (string? CopyPath, bool PlateTempFilled, string PlateTempNote, List<string> XDropped, string? Error)
+        PrepareProcessPreset(SliceRequest req)
+    {
+        var copyPath = Path.Combine(req.WorkDir, "process.json");
+        try
+        {
+            Directory.CreateDirectory(req.WorkDir);
+            Directory.CreateDirectory(req.OutDir);
+            File.Copy(req.ProcessPresetPath, copyPath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            return (null, false, "", new List<string>(), $"Could not copy the process preset for slicing: {ex.Message}");
+        }
+        var filled = false;
+        var note = "";
+        if (req.IsU1Target)
+        {
+            var (wasFilled, fillNote) = SlicerProfiles.ApplyU1PlateTempFill(copyPath);
+            filled = wasFilled;
+            note = fillNote;
+        }
+        var dropped = new List<string>();
+        if (req.ExpertSettings is { Count: > 0 })
+        {
+            try
+            {
+                var flat = SlicerProfiles.FlattenPreset(req.ProcessPresetPath);
+                var (applied, wasDropped) = SlicerProfiles.ValidateExpertSettings(flat, req.ExpertSettings);
+                dropped = wasDropped;
+                if (applied.Count > 0)
+                {
+                    var text = File.ReadAllText(copyPath);
+                    var obj = System.Text.Json.Nodes.JsonNode.Parse(text)?.AsObject();
+                    if (obj is not null)
+                    {
+                        SlicerProfiles.ApplyExpertSettings(obj, applied);
+                        File.WriteAllText(copyPath, obj.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // Expert settings are best-effort: a preset
+                // that cannot be edited slices as-is, and the
+                // note says so. The slice itself never fails
+                // on an expert-settings edit.
+                note = AppendNote(note, $"expert settings could not be applied ({ex.Message}); slicing with the preset as-is.");
+                dropped = req.ExpertSettings.Keys.ToList();
+            }
+        }
+        return (copyPath, filled, note, dropped, null);
+    }
+
+    private static string AppendNote(string note, string extra)
+        => string.IsNullOrWhiteSpace(note) ? extra : note + " " + extra;
+
+    // ---- Start / finish ----
+
+    /// <summary>Launch the slicer for a request. Prepares
+    /// the process-preset copy and the assemble list, builds
+    /// the arguments, and starts the process with stdout /
+    /// stderr captured. Returns (Run, Error). Error is set
+    /// when the slice cannot start (preset copy failed,
+    /// assemble list failed, process would not start) —
+    /// then nothing was launched.</summary>
+    public static (RunningSlice? Run, string? Error) Start(SliceRequest req)
+    {
+        var (copyPath, filled, note, dropped, prepError) = PrepareProcessPreset(req);
+        if (prepError is not null || copyPath is null)
+            return (null, prepError ?? "Process preset copy failed.");
+        string? assembleListPath = null;
+        if (req.Quantity > 1)
+        {
+            assembleListPath = Path.Combine(req.WorkDir, "assemble.json");
+            try
+            {
+                File.WriteAllText(assembleListPath,
+                    SliceQuantity.BuildAssembleList(req.InputPath, req.Quantity, req.Plate, req.TargetTool + 1));
+            }
+            catch (Exception ex)
+            {
+                return (null, $"Could not write the copy-arrangement file: {ex.Message}");
+            }
+        }
+        var args = BuildArguments(req, copyPath, assembleListPath);
+        var logPath = (req.Slicer ?? "").Trim().Equals("orcaslicer", StringComparison.OrdinalIgnoreCase)
+            ? Path.Combine(req.WorkDir, "slice.log")
+            : null;
+        Program.Log($"[slice] Job {req.JobLabel}: running {req.ExePath} {args}");
+        var start = new ProcessStartInfo
+        {
+            FileName = req.ExePath,
+            Arguments = args,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        // Per-job temp dirs (analysis §2.8): the slicer's
+        // 3MF unpack dir cannot collide with a root-owned
+        // /tmp folder, and everything the slicer writes
+        // lands inside the job folder, which the caller
+        // cleans up. The reads start immediately so a chatty
+        // slicer can never block on a full pipe.
+        start.Environment["HOME"] = req.WorkDir;
+        start.Environment["TMPDIR"] = req.WorkDir;
+        start.Environment["TEMP"] = req.WorkDir;
+        start.Environment["TMP"] = req.WorkDir;
+        Process proc;
+        try
+        {
+            proc = Process.Start(start)!;
+            if (proc is null) throw new InvalidOperationException("Process.Start returned nothing.");
+        }
+        catch (Exception ex)
+        {
+            return (null, $"Could not start the slicer: {ex.Message}");
+        }
+        var run = new RunningSlice
+        {
+            Request = req,
+            Process = proc,
+            WorkDir = req.WorkDir,
+            OutDir = req.OutDir,
+            StartedAt = DateTime.UtcNow,
+            StdOutTask = proc.StandardOutput.ReadToEndAsync(),
+            StdErrTask = proc.StandardError.ReadToEndAsync(),
+            ProcessPresetCopyPath = copyPath,
+            AssembleListPath = assembleListPath,
+            LogPath = logPath,
+            Attempt = 1,
+            PlateTempFilled = filled,
+            PlateTempNote = note,
+            XDropped = dropped,
+        };
+        if (filled)
+            Program.Log($"[slice] Job {req.JobLabel}: U1 plate-temp fill applied ({note})");
+        if (dropped.Count > 0)
+            Program.Log($"[slice] Job {req.JobLabel}: expert settings dropped as unknown: {string.Join(", ", dropped)}");
+        return (run, null);
+    }
+
+    /// <summary>Non-blocking per-tick check. Returns (Done,
+    /// Outcome): (false, null) while the slicer is still
+    /// running; (true, outcome) when it finished, timed out,
+    /// or failed. A timeout kills the process tree. An
+    /// out-of-range failure re-runs once after clamping the
+    /// setting in the process-preset copy — then it returns
+    /// (false, null) with the new process in flight.</summary>
+    public static async Task<(bool Done, SliceOutcome? Outcome)> TryCompleteAsync(RunningSlice run, CancellationToken ct)
+    {
+        var req = run.Request;
+        if (!run.Process.HasExited && DateTime.UtcNow - run.StartedAt > req.Timeout)
+        {
+            try { run.Process.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            var timeoutStdout = await ReadOutputSoonAsync(run.StdOutTask);
+            var timeoutStderr = await ReadOutputSoonAsync(run.StdErrTask);
+            run.Process.Dispose();
+            LogSlicerOutputTail(req.JobLabel, timeoutStdout, timeoutStderr);
+            return (true, new SliceOutcome(false,
+                $"Slicing timed out after {req.Timeout.TotalMinutes} minutes.", "error",
+                -1, null, null, timeoutStdout, timeoutStderr, run.PlateTempFilled, run.PlateTempNote, run.LogPath));
+        }
+        if (!run.Process.HasExited)
+            return (false, null);
+        var exitCode = run.Process.ExitCode;
+        var stdout = await ReadOutputSoonAsync(run.StdOutTask);
+        var stderr = await ReadOutputSoonAsync(run.StdErrTask);
+        run.Process.Dispose();
+        if (exitCode != 0)
+        {
+            LogSlicerOutputTail(req.JobLabel, stdout, stderr);
+            // Out-of-range clamp, one retry (analysis §2.8):
+            // the slicer names a setting outside [lo, hi];
+            // clamp it in the job's process-settings copy
+            // and re-run once. One retry, then the error
+            // stands.
+            if (run.Attempt == 1 && TryClampOutOfRange(run, stdout, stderr, out var clamped))
+            {
+                Program.Log($"[slice] Job {req.JobLabel}: slicer reported {clamped}; clamped and re-running once.");
+                var (retryRun, retryError) = StartAttempt(run);
+                if (retryRun is not null)
+                {
+                    run.Process = retryRun.Process;
+                    run.StdOutTask = retryRun.StdOutTask;
+                    run.StdErrTask = retryRun.StdErrTask;
+                    run.StartedAt = retryRun.StartedAt;
+                    run.Attempt = 2;
+                    return (false, null);
+                }
+                Program.Log($"[slice] Job {req.JobLabel}: retry could not start ({retryError}); the original error stands.");
+            }
+            var (kind, reason) = ClassifyError(stdout, stderr, exitCode);
+            return (true, new SliceOutcome(false, reason, kind, exitCode, null, null,
+                stdout, stderr, run.PlateTempFilled, run.PlateTempNote, run.LogPath));
+        }
+        return (true, await VerifyOutputAsync(run, stdout, stderr, exitCode, ct));
+    }
+
+    /// <summary>Blocking convenience for the service worker:
+    /// start, then poll TryCompleteAsync until done.</summary>
+    public static async Task<(RunningSlice? Run, SliceOutcome Outcome)> RunAsync(SliceRequest req, CancellationToken ct)
+    {
+        var (run, startError) = Start(req);
+        if (run is null)
+            return (null, new SliceOutcome(false, startError ?? "Slicer could not start.", "error",
+                -1, null, null, "", "", false, "", null));
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (done, outcome) = await TryCompleteAsync(run, ct);
+            if (done && outcome is not null)
+                return (run, outcome);
+            try { await Task.Delay(TimeSpan.FromMilliseconds(500), ct); }
+            catch (OperationCanceledException)
+            {
+                try { run.Process.Kill(entireProcessTree: true); } catch { /* best effort */ }
+                throw;
+            }
+        }
+    }
+
+    private static (RunningSlice? Run, string? Error) StartAttempt(RunningSlice run)
+    {
+        var req = run.Request;
+        var args = BuildArguments(req, run.ProcessPresetCopyPath, run.AssembleListPath);
+        Program.Log($"[slice] Job {req.JobLabel}: retry running {req.ExePath} {args}");
+        var start = new ProcessStartInfo
+        {
+            FileName = req.ExePath,
+            Arguments = args,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        start.Environment["HOME"] = req.WorkDir;
+        start.Environment["TMPDIR"] = req.WorkDir;
+        start.Environment["TEMP"] = req.WorkDir;
+        start.Environment["TMP"] = req.WorkDir;
+        try
+        {
+            var proc = Process.Start(start)!;
+            if (proc is null) throw new InvalidOperationException("Process.Start returned nothing.");
+            return (new RunningSlice
+            {
+                Request = req,
+                Process = proc,
+                WorkDir = run.WorkDir,
+                OutDir = run.OutDir,
+                StartedAt = DateTime.UtcNow,
+                StdOutTask = proc.StandardOutput.ReadToEndAsync(),
+                StdErrTask = proc.StandardError.ReadToEndAsync(),
+                ProcessPresetCopyPath = run.ProcessPresetCopyPath,
+                AssembleListPath = run.AssembleListPath,
+                LogPath = run.LogPath,
+                Attempt = 2,
+            }, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, ex.Message);
+        }
+    }
+
+    private static readonly Regex OutOfRangeLine =
+        new(@"([A-Za-z_][A-Za-z0-9_]*)\D*?not in range\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>Parse an "X not in range [lo, hi]" line out
+    /// of the slicer output (or its log file) and clamp X to
+    /// the nearest bound in the job's process-preset copy.
+    /// Returns true when a setting was clamped (the caller
+    /// re-runs); false when no clampable setting was found
+    /// (the error stands).</summary>
+    private static bool TryClampOutOfRange(RunningSlice run, string stdout, string stderr, out string clamped)
+    {
+        clamped = "";
+        try
+        {
+            var text = stderr + "\n" + stdout;
+            if (run.LogPath is not null && File.Exists(run.LogPath))
+            {
+                try { text += "\n" + File.ReadAllText(run.LogPath); } catch { /* log is best-effort */ }
+            }
+            var m = OutOfRangeLine.Match(text);
+            if (!m.Success)
+                return false;
+            var key = m.Groups[1].Value;
+            if (!double.TryParse(m.Groups[2].Value, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var lo))
+                return false;
+            if (!double.TryParse(m.Groups[3].Value, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var hi))
+                return false;
+            var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(run.ProcessPresetCopyPath))?.AsObject();
+            if (json is null || !json.ContainsKey(key))
+                return false;
+            if (!double.TryParse(json[key]?.ToJsonString().Trim('"'),
+                    System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var current))
+                return false;
+            var clampedValue = Math.Clamp(current, lo, hi);
+            if (Math.Abs(clampedValue - current) < 1e-9)
+                return false;
+            json[key] = System.Text.Json.Nodes.JsonValue.Create(clampedValue);
+            File.WriteAllText(run.ProcessPresetCopyPath,
+                json.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+            clamped = $"'{key}' = {current} not in range [{lo}, {hi}] (clamped to {clampedValue})";
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Classify a failed slice from the slicer's own
+    /// output: an Orca "plate is empty / no object fully
+    /// inside" error is a bed error; an "overflow" or
+    /// "partially outside the printable area" / "prime tower
+    /// is partially outside" is a fit error (how many of how
+    /// many parts fit, when the log says so); anything else
+    /// is a generic error carrying the slicer's last line.</summary>
+    public static (string Kind, string Reason) ClassifyError(string stdout, string stderr, int exitCode)
+    {
+        var combined = (stderr + "\n" + stdout).Trim();
+        var lower = combined.ToLowerInvariant();
+        if (lower.Contains("plate is empty") || lower.Contains("no object fully inside"))
+            return ("bed", "The slicer reports the plate is empty (no object fully inside the printable area).");
+        if (lower.Contains("partially outside the printable area") || lower.Contains("prime tower is partially outside")
+            || lower.Contains("unprintable area") || lower.Contains("overflow"))
+        {
+            var last = LastNonBlankLine(combined);
+            return ("fit", string.IsNullOrWhiteSpace(last)
+                ? "The model does not fit the printer's bed."
+                : $"The model does not fit the printer's bed: {TrimReason(last)}");
+        }
+        var tail = LastNonBlankLine(combined);
+        return ("error", string.IsNullOrWhiteSpace(tail)
+            ? $"Slicer exited with code {exitCode}."
+            : $"Slicer exited with code {exitCode}: {TrimReason(tail)}");
+    }
+
+    private static string LastNonBlankLine(string text)
+    {
+        foreach (var raw in text.Split('\n').Reverse())
+        {
+            var line = raw.Trim();
+            if (line.Length > 0)
+                return line;
+        }
+        return "";
+    }
+
+    private static string TrimReason(string s)
+    {
+        s = (s ?? "").Trim();
+        return s.Length <= 200 ? s : s[..200] + "…";
+    }
+
+    private static async Task<string> ReadOutputSoonAsync(Task<string> task)
+    {
+        var done = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(10)));
+        if (done != task) return "";
+        try { return await task; } catch { return ""; }
+    }
+
+    // ---- 3MF -> STL conversion (shared by both front-ends) ----
+
+    /// <summary>Convert a 3MF model to STL with the bundled
+    /// Python script (tools\3mf-to-stl.py, trimesh) — the
+    /// Snapmaker Orca slice path, and the slice-quantity
+    /// path (--load-assemble-list takes STL paths only).
+    /// Returns (ok, reason); a failure means the slice must
+    /// not start. Moved here from SlicePoller so the service
+    /// uses the same conversion, never its own copy.</summary>
+    public static async Task<(bool Ok, string Reason)> Convert3mfToStlAsync(
+        string input3mf, string outputStl, string? pythonPath, BridgeScriptsSync? scripts, CancellationToken ct)
+    {
+        // Python: the bridge's shared install, the same one
+        // the lithophane mesh step uses (lithophane_python_
+        // path in bridge-config.json, default "python" from
+        // PATH). trimesh AND networkx must be installed
+        // (pip install trimesh networkx) — trimesh's 3MF
+        // loader needs networkx for its scene graph.
+        var python = string.IsNullOrWhiteSpace(pythonPath) ? "python" : pythonPath!.Trim();
+        var pythonExe = python.Contains(Path.DirectorySeparatorChar) || python.Contains(Path.AltDirectorySeparatorChar)
+            ? (File.Exists(python) ? python : null)
+            : FindOnPath(python.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? python : python + ".exe")
+              ?? FindOnPath(python);
+        if (pythonExe is null)
+            return (false, "Python is not installed on the shop PC, so the 3MF model could not be converted to STL for Snapmaker Orca. Install Python 3.10+ with trimesh and networkx (pip install trimesh networkx) and make python available on PATH.");
+        var script = Path.Combine(Config.AppDir, "tools", "3mf-to-stl.py");
+        // BRIDGE SCRIPT PULL (2026.1116.0210, contract §T):
+        // a wiped tools/ folder heals itself — fetch the
+        // dashboard scripts once and re-check before failing
+        // the slice honestly.
+        if (!File.Exists(script) && scripts is not null && !await scripts.EnsureScriptAsync("3mf-to-stl.py", ct))
+            return (false, "The 3MF-to-STL script is missing on the shop PC (tools\\3mf-to-stl.py). Redeploy the bridge.");
+        if (!File.Exists(script))
+            return (false, "The 3MF-to-STL script is missing on the shop PC (tools\\3mf-to-stl.py). Redeploy the bridge.");
+        var (ok, text, reason) = await RunToolWithOutputAsync(
+            pythonExe, $"\"{script}\" --in \"{input3mf}\" --out \"{outputStl}\"", TimeSpan.FromMinutes(5), ct);
+        if (!ok)
+            return (false, string.IsNullOrWhiteSpace(reason) ? "the converter failed." : reason);
+        if (!File.Exists(outputStl) || new FileInfo(outputStl).Length == 0)
+            return (false, "the converter reported success but wrote no STL file.");
+        Program.Log($"[slice] 3MF converted to STL for Snapmaker Orca ({new FileInfo(outputStl).Length} bytes; {TrimReason(text)}).");
+        return (true, "");
+    }
+
+    private static string? FindOnPath(string exe)
+    {
+        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var dir in path.Split(Path.PathSeparator))
+        {
+            if (string.IsNullOrWhiteSpace(dir)) continue;
+            try
+            {
+                var candidate = Path.Combine(dir.Trim(), exe);
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch { /* ignore an unusable PATH entry */ }
+        }
+        return null;
+    }
+
+    private static async Task<(bool Ok, string Text, string Reason)> RunToolWithOutputAsync(
+        string exe, string args, TimeSpan timeout, CancellationToken ct)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = args,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var proc = Process.Start(psi);
+            if (proc is null) return (false, "", "");
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(timeout);
+            var outTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            try
+            {
+                await proc.WaitForExitAsync(timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { /* best effort */ }
+                return (false, "", "Tool timed out.");
+            }
+            var text = await outTask;
+            var err = await errTask;
+            return (proc.ExitCode == 0, text, TrimReason(err));
+        }
+        catch (Exception ex)
+        {
+            return (false, "", ex.Message);
+        }
+    }
+
+    // ---- Output verification (exit 0) ----
+
+    private static async Task<SliceOutcome> VerifyOutputAsync(RunningSlice run, string stdout, string stderr, int exitCode, CancellationToken ct)
+    {
+        var req = run.Request;
+        var plate = req.Plate <= 0 ? 1 : req.Plate;
+        var slicer = (req.Slicer ?? "").Trim().ToLowerInvariant();
+        var filled = run.PlateTempFilled;
+        var note = run.PlateTempNote;
+        if (slicer == "bambu-studio")
+        {
+            var exportPath = Path.Combine(run.OutDir, $"plate{plate}.gcode.3mf");
+            if (!File.Exists(exportPath))
+                return new SliceOutcome(false, $"Bambu Studio finished but produced no .gcode.3mf plate export.", "error",
+                    exitCode, null, null, stdout, stderr, filled, note, run.LogPath);
+            if (!BambuPlatePackager.IsValidPlate(exportPath, out var plateError))
+                return new SliceOutcome(false, $"Bambu Studio plate export failed plate validation: {plateError}", "error",
+                    exitCode, null, null, stdout, stderr, filled, note, run.LogPath);
+            // SLICE CONFIG COMPLETE (2026.1129.1779-slice-
+            // config-complete): the CLI export's
+            // project_settings.config can carry a filament_map
+            // SHORTER than the project filament count (Echo
+            // Spot: 4 entries for a 5-filament project). The
+            // plate still validates — IsValidPlate only
+            // requires non-empty maps — but StartPrint then
+            // refuses it on a dual-nozzle printer, 13 times.
+            // Normalize the export IN PLACE through the same
+            // routine dispatch uses, so every plate the slice
+            // service produces carries a complete config. A
+            // plate that cannot be normalized fails the slice
+            // here with the reason — it could never print on
+            // the X2D, and failing here names the cause instead
+            // of failing at dispatch. The dual-nozzle kind is
+            // derived from the plate's own printer_model
+            // (null = derive).
+            var normalizedExportPath = exportPath + ".normalized";
+            var (normOk, normOut, normComplete, normError, normDetail) =
+                BambuPlatePackager.TryNormalizePlateConfig(exportPath, normalizedExportPath, dualNozzle: null);
+            if (!normComplete && normOk && normOut is not null)
+            {
+                File.Move(normOut, exportPath, overwrite: true);
+                Program.Log($"[slice] Job {req.JobLabel}: plate config normalized at slice time: {normDetail}");
+            }
+            else if (!normComplete && !normOk)
+            {
+                return new SliceOutcome(false, $"Bambu Studio plate export has an incomplete project_settings.config that cannot be completed from the plate G-code header: {normError}", "error",
+                    exitCode, null, null, stdout, stderr, filled, note, run.LogPath);
+            }
+            var qty = SliceQuantity.NormalizeQuantity(req.Quantity);
+            if (qty > 1)
+            {
+                var (bboxCount, bboxError) = SliceQuantity.CountPlateBBoxObjects(exportPath, plate);
+                var qtyMismatch = SliceQuantity.CopyCountMismatch(bboxCount, qty, qty,
+                    bboxError ?? $"Metadata/plate_{plate}.json \"bbox_objects\" in the exported plate");
+                if (qtyMismatch is not null)
+                    return new SliceOutcome(false, qtyMismatch, "error", exitCode, null, null,
+                        stdout, stderr, filled, note, run.LogPath);
+            }
+            return new SliceOutcome(true, null, null, exitCode, null, exportPath, stdout, stderr, filled, note, run.LogPath);
+        }
+        // Find plate_N.gcode in the output dir; if the slicer
+        // only wrote a sliced 3MF, extract Metadata/plate_N.gcode
+        // from it (a sliced 3MF is a ZIP carrying its plate
+        // G-code).
+        var gcodePath = Path.Combine(run.OutDir, $"plate_{plate}.gcode");
+        if (!File.Exists(gcodePath))
+        {
+            var threeMf = Directory.GetFiles(run.OutDir, "*.3mf").FirstOrDefault();
+            if (threeMf is not null)
+            {
+                try
+                {
+                    using var zip = ZipFile.OpenRead(threeMf);
+                    var entry = zip.GetEntry($"Metadata/plate_{plate}.gcode");
+                    if (entry is not null)
+                    {
+                        entry.ExtractToFile(gcodePath, overwrite: true);
+                        Program.Log($"[slice] Job {req.JobLabel}: plate G-code extracted from the sliced 3MF.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Program.Log($"[slice] Job {req.JobLabel}: could not extract plate G-code from the sliced 3MF ({ex.Message}).");
+                }
+            }
+        }
+        if (!File.Exists(gcodePath))
+            return new SliceOutcome(false, $"Slicer finished but produced no plate_{plate}.gcode.", "error",
+                exitCode, null, null, stdout, stderr, filled, note, run.LogPath);
+        var verify = VerifyGcode(gcodePath);
+        if (verify is not null)
+            return new SliceOutcome(false, $"Sliced G-code failed verification: {verify}", "error",
+                exitCode, null, null, stdout, stderr, filled, note, run.LogPath);
+        var qty2 = SliceQuantity.NormalizeQuantity(req.Quantity);
+        if (qty2 > 1)
+        {
+            string? qtyMismatch;
+            if (slicer == "orcaslicer")
+            {
+                var statsPath = Path.Combine(run.OutDir, $"plate_{plate}.statistics.json");
+                var (statsCount, statsError) = SliceQuantity.CountStatisticsObjects(statsPath);
+                qtyMismatch = SliceQuantity.CopyCountMismatch(statsCount, qty2, qty2,
+                    statsError ?? $"plate_{plate}.statistics.json \"objects\" in the slicer output");
+            }
+            else
+            {
+                var (markerCount, markerError) = SliceQuantity.CountGcodeObjectMarkers(gcodePath);
+                qtyMismatch = SliceQuantity.CopyCountMismatch(markerCount, qty2, qty2,
+                    markerError ?? "object markers in the sliced G-code");
+            }
+            if (qtyMismatch is not null)
+                return new SliceOutcome(false, qtyMismatch, "error", exitCode, null, null,
+                    stdout, stderr, filled, note, run.LogPath);
+        }
+        var sliceTool = req.TargetTool;
+        if (sliceTool != 0)
+        {
+            var decl = await GcodeFileParser.ParseAsync(gcodePath, ct);
+            if (TargetToolMismatchReason(decl, sliceTool) is { } toolMismatch)
+                return new SliceOutcome(false, toolMismatch, "error", exitCode, null, null,
+                    stdout, stderr, filled, note, run.LogPath);
+            Program.Log($"[slice] Job {req.JobLabel}: sliced output declares T{sliceTool} as requested.");
+        }
+        return new SliceOutcome(true, null, null, exitCode, gcodePath, null, stdout, stderr, filled, note, run.LogPath);
+    }
+}

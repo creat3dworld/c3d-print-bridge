@@ -27,6 +27,17 @@ namespace C3DBridge;
 public sealed class DashboardClient : IDisposable
 {
     private readonly HttpClient _http;
+    /// <summary>SLICE REPORT TIMEOUT (2026.1116.1538):
+    /// a second client for large uploads only. The shared
+    /// client times out at 30 s, but a slice report carries
+    /// a whole G-code file base64-encoded (~75 MB for the
+    /// Christmas Tree Dragon) — upload + WordPress parsing
+    /// + base64-decoding + saving cannot finish in 30 s, so
+    /// every large report timed out identically and the
+    /// bridge re-sliced from scratch in a loop. This client
+    /// allows 10 minutes; only ReportSliceAsync uses it.
+    /// Every other request keeps the 30 s client.</summary>
+    private readonly HttpClient _httpLarge;
     private readonly string _baseUrl;
     private readonly string _bridgeName;
     private string? _apiKey;
@@ -53,6 +64,25 @@ public sealed class DashboardClient : IDisposable
     /// config when this passes the version it last
     /// applied (CONTRACT.md §Q.1).</summary>
     public int MachineConfigVersionSeen { get; private set; }
+
+    /// <summary>SCRIPT VERSIONS (2026.1116.0211, contract
+    /// §T.3): highest scripts_version seen in a
+    /// heartbeat/status/machine-config/scripts response
+    /// body so far (0 = none seen yet — an older
+    /// dashboard serves no scripts version). The Worker
+    /// syncs the helper scripts when this passes the
+    /// version last applied; the before-print gate reads
+    /// it fresh at job start.</summary>
+    public int ScriptsVersionSeen { get; private set; }
+
+    /// <summary>SCRIPT VERSIONS (2026.1116.0211, contract
+    /// §T.3): the scripts version this bridge has
+    /// applied, supplied by the Worker (it owns the
+    /// BridgeScriptsSync that tracks it). The heartbeat
+    /// slice_machine block reports it so the dashboard
+    /// can show Current / Behind per machine. Null =
+    /// not wired up; the block then reports 0.</summary>
+    public Func<int>? ScriptsVersionProvider { get; set; }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -81,6 +111,8 @@ public sealed class DashboardClient : IDisposable
         }
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("C3DBridge/1.0");
+        _httpLarge = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        _httpLarge.DefaultRequestHeaders.UserAgent.ParseAdd("C3DBridge/1.0");
     }
 
     public void UpdateKey(string? apiKey)
@@ -114,6 +146,25 @@ public sealed class DashboardClient : IDisposable
             if (!doc.RootElement.TryGetProperty("machine_config_version", out var el) || el.ValueKind != JsonValueKind.Number) return;
             if (!el.TryGetInt32(out var version) || version <= 0) return;
             if (version > MachineConfigVersionSeen) MachineConfigVersionSeen = version;
+        }
+        catch { return; }
+    }
+
+    /// <summary>SCRIPT VERSIONS (2026.1116.0211, contract
+    /// §T.3): read scripts_version out of a
+    /// heartbeat/status/machine-config/scripts response
+    /// body — same pattern as ReadMachineConfigVersion
+    /// (a missing or unreadable value is not a version).
+    /// Only ever moves forward.</summary>
+    private void ReadScriptsVersion(string body)
+    {
+        if (string.IsNullOrEmpty(body)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("scripts_version", out var el) || el.ValueKind != JsonValueKind.Number) return;
+            if (!el.TryGetInt32(out var version) || version <= 0) return;
+            if (version > ScriptsVersionSeen) ScriptsVersionSeen = version;
         }
         catch { return; }
     }
@@ -207,23 +258,48 @@ public sealed class DashboardClient : IDisposable
     /// caller reports that plainly instead of treating it as a
     /// printer problem.</summary>
     private async Task<(bool Ok, HttpStatusCode Status, string Body)> SendAsync(
-        HttpMethod method, string path, object? body, CancellationToken ct)
+        HttpMethod method, string path, object? body, CancellationToken ct, bool longTimeout = false)
     {
+        // SLICE REPORT TIMEOUT (2026.1116.1538): a
+        // longTimeout call rides the 10-minute client
+        // instead of the shared 30 s one. Only
+        // ReportSliceAsync asks for it.
+        var client = longTimeout ? _httpLarge : _http;
         try
         {
-            using var res = await _http.SendAsync(Request(method, path, body), ct);
+            using var res = await client.SendAsync(Request(method, path, body), ct);
             var text = await res.Content.ReadAsStringAsync(ct);
             if (res.StatusCode == HttpStatusCode.Unauthorized) _keyRejected = true;
+            LogDebugOutbound(method, path, body, (int)res.StatusCode, text.Length);
             return (res.IsSuccessStatusCode, res.StatusCode, text);
         }
         catch (TaskCanceledException) when (!ct.IsCancellationRequested)
         {
+            LogDebugOutbound(method, path, body, 0, 0);
             return (false, 0, "Request timed out.");
         }
         catch (HttpRequestException ex)
         {
+            LogDebugOutbound(method, path, body, 0, 0);
             return (false, 0, $"Could not reach the dashboard: {ex.Message}");
         }
+    }
+
+    /// <summary>DEBUG MODE (2026.1119.1754): log one outbound
+    /// call — request body truncated, response as status +
+    /// byte count only. Response bodies are NEVER logged
+    /// (dashboard replies can carry printer LAN access codes).
+    /// No-op while capture is off.</summary>
+    private void LogDebugOutbound(HttpMethod method, string path, object? body, int statusCode, long responseBytes)
+    {
+        if (!DebugCapture.IsActive) return;
+        string? reqJson = null;
+        if (body is not null)
+        {
+            try { reqJson = JsonSerializer.Serialize(body, JsonOptions); }
+            catch { reqJson = "(unserializable body)"; }
+        }
+        DebugCapture.LogOutbound(method.Method, path, reqJson, statusCode, responseBytes);
     }
 
     /// <summary>MULTI-BRIDGE (2026.1108): slice_status is the
@@ -247,6 +323,7 @@ public sealed class DashboardClient : IDisposable
         {
             AdoptRotatedKey(body);
             ReadMachineConfigVersion(body);
+            ReadScriptsVersion(body);
         }
         return ok;
     }
@@ -258,8 +335,42 @@ public sealed class DashboardClient : IDisposable
     private object? SliceMachineBlock(string? sliceStatus)
     {
         if (_machineId is null || _config is null) return null;
-        return MachineInfo.BuildSliceMachineBlock(_machineId, _machineName, _config, sliceStatus);
+        return MachineInfo.BuildSliceMachineBlock(_machineId, _machineName, _config, sliceStatus, ScriptsVersionProvider?.Invoke() ?? 0);
     }
+
+    /// <summary>2026.1122.1760-heater-real-state: the
+    /// control commands this bridge build can execute,
+    /// sent as `capabilities` on every status push so the
+    /// dashboard can detect a feature for real instead of
+    /// parsing the version string (the push already
+    /// carries `version` — the dashboard stores it — but
+    /// a capability list is explicit: a dashboard that
+    /// sees `ams_dry_start` here knows this bridge sends
+    /// live `dry_status` and executes drying, whatever
+    /// the version string says). Bridge-build level, not
+    /// per-printer: a command listed here runs on the
+    /// brands that support it (the per-brand gates live
+    /// in FarmPoller — e.g. `set_flow` is U1-only). `power`
+    /// is deliberately ABSENT: no verified power path
+    /// exists on any brand, so it is never claimed as a
+    /// capability. `home` is listed: it executes behind
+    /// the owner-approved `home_power_allowed` flag.</summary>
+    internal static readonly string[] BridgeCapabilities = new[]
+    {
+        "lights", "lights_off", "home", "reboot",
+        "load_filament", "unload_filament",
+        "ams_dry_start", "ams_dry_stop",
+        "set_temp", "set_fan", "set_speed", "set_flow",
+        "skip_object", "exclude_object", "clear_error",
+        "calibrate", "emergency_stop", "restart",
+        "firmware_restart", "set_z_offset", "motors_off",
+        "set_filament_record", "raw_gcode",
+        // 2026.1202.1785-fleet-hub-parity: Bambu AMS /
+        // external-spool filament set (G2/G3) and the
+        // bed-clear confirm (G11). Both are Bambu-only;
+        // the per-brand gates live in FarmPoller.
+        "set_filament", "bed_clean",
+    };
 
     public async Task<bool> PushStatusAsync(IReadOnlyList<PrinterStatus> printers, int queueLength, CancellationToken ct, string? sliceStatus = null)
     {
@@ -267,6 +378,11 @@ public sealed class DashboardClient : IDisposable
         {
             ["bridge_name"] = _bridgeName,
             ["version"] = Program.Version,
+            // 2026.1122.1760-heater-real-state: capability
+            // list (see BridgeCapabilities) — the dashboard
+            // detects drying / control support from this,
+            // not from parsing the version string.
+            ["capabilities"] = BridgeCapabilities,
             ["queue_length"] = queueLength,
             ["printers"] = printers.Select(p => new
             {
@@ -283,6 +399,12 @@ public sealed class DashboardClient : IDisposable
                     // forever. Every adapter populates Serial
                     // (Bambu serial / Moonraker hostname).
                     serial = p.Serial,
+                    // 2026.1202.0319-watchtower-phase2 (gap
+                    // #21): the printer model as the bridge
+                    // determines it (CONTRACT.md §D.2) — "P2S"
+                    // / "X2D" from the Bambu serial prefix,
+                    // "" when unknown. Never the config Type.
+                    model = p.Model,
                     status = p.State,
                     state = p.State,
                     // AUTO-START BUILD: the printer's own raw
@@ -293,6 +415,22 @@ public sealed class DashboardClient : IDisposable
                     remaining_seconds = p.RemainingSeconds,
                     current_job_key = p.CurrentJobKey,
                     detail = p.Detail,
+                    // FLEET-HUB PARITY GAP G4 (2026.1202.1785):
+                    // the fault codes the printer currently
+                    // reports + their plain-language Bambu Wiki
+                    // descriptions. The status push never
+                    // carried the codes before (only the
+                    // terminal job report did) — the codes ride
+                    // here too now, because a description
+                    // without its code is unpaired. Older
+                    // dashboards ignore unknown fields, so
+                    // this is backward compatible.
+                    hms_codes = p.HmsCodes,
+                    hms_full_codes = p.HmsFullCodes,
+                    print_error = FormatPrintError(p.PrintError == 0 ? null : p.PrintError),
+                    fault_summary = p.FaultSummary,
+                    hms_descriptions = p.HmsDescriptions,
+                    print_error_description = p.PrintErrorDescription,
                     // 2026.1112.2143-printer-access-codes — the
                     // bridge's LAN-code verdict for this printer
                     // (contract §D.2 / §R.2), so the dashboard can
@@ -313,7 +451,40 @@ public sealed class DashboardClient : IDisposable
                             slot = s.Slot,
                             material = s.Material,
                             color = s.Color,
+                            // 2026.1202.1785-fleet-hub-parity
+                            // (G2): the tray's RFID tag UID,
+                            // verbatim. "0000000000000000" /
+                            // "" = no tag. Sent; the dashboard
+                            // does not read it yet.
+                            tag_uid = s.TagUid,
                         }),
+                        // AMS DRYING (2026.1120.1758): the live
+                        // drying state the printer itself
+                        // reports (verbatim `ams.ams[n].info`),
+                        // "" when it reports none. The
+                        // dashboard's own dry-session record
+                        // counts time remaining; this is the
+                        // printer's own word beside it. Sent;
+                        // the dashboard does not read it yet.
+                        dry_status = p.Ams.DryStatus,
+                        // AMS DRYING, DECODED
+                        // (2026.1122.1760-heater-real-state):
+                        // the same unit block, decoded for
+                        // the heater card — Idle/Drying state,
+                        // measured temp, humidity percent,
+                        // minutes remaining, and why a dry
+                        // cannot start (`dry_refusals`, e.g.
+                        // 8 = plug in the external AMS power
+                        // adapter). "" / null when the printer
+                        // reported nothing for that field.
+                        // Sent; the dashboard does not read
+                        // these yet.
+                        dry_state = p.Ams.DryState,
+                        dry_sub_status = p.Ams.DrySubStatus,
+                        dry_temp = p.Ams.DryTemp,
+                        dry_humidity = p.Ams.DryHumidity,
+                        dry_remaining_minutes = p.Ams.DryRemainingMinutes,
+                        dry_refusals = p.Ams.DryRefusals,
                         // GATE-AMS BUILD (2026.1105): when this
                         // AMS reading was observed, so the
                         // dashboard can show its age.
@@ -329,6 +500,63 @@ public sealed class DashboardClient : IDisposable
                     light_verified = p.LightVerified,
                     light_verified_unix = p.LightVerifiedUnix,
                     camera_available = p.CameraAvailable,
+                    // 2026.1122.1759-printer-controls: live
+                    // temps / fan / motion factors for the
+                    // card's Live console line + speed/flow
+                    // readback (CONTRACT.md §D.2). Null when
+                    // the printer did not report them — the
+                    // dashboard renders those as Not reported.
+                    // The projection must carry every field
+                    // the dashboard reads; anything not listed
+                    // here never arrives.
+                    nozzle_temp = p.NozzleTemp,
+                    bed_temp = p.BedTemp,
+                    chamber_temp = p.ChamberTemp,
+                    fan_speed = p.FanSpeed,
+                    speed_factor = p.SpeedFactor,
+                    extrude_factor = p.ExtrudeFactor,
+                    // 2026.1122.1760-heater-real-state: Bambu
+                    // live speed readback (`spd_lvl` preset
+                    // 1–4 / `spd_mag` percent) — the readback
+                    // for a Bambu `set_speed`, confirmed on
+                    // the next push. Null when the report
+                    // carried no speed fields. Sent; the
+                    // dashboard does not read these yet.
+                    speed_preset = p.SpeedPreset,
+                    speed_percent = p.SpeedPercent,
+                    // 2026.1202.1785-fleet-hub-parity (G5):
+                    // live temp targets + upgrade state
+                    // (CONTRACT.md §D.2). Targets are null
+                    // when the printer reported none; the
+                    // chamber target is always null on Bambu
+                    // (no such field exists) — the Worker
+                    // fills it for Moonraker heaters. The
+                    // upgrade state number is verbatim; its
+                    // value meanings are unverified, so the
+                    // dashboard displays it raw. Sent; the
+                    // dashboard does not read these yet.
+                    nozzle_target_temp = p.NozzleTargetTemp,
+                    bed_target_temp = p.BedTargetTemp,
+                    chamber_target_temp = p.ChamberTargetTemp,
+                    upgrade_new_version_state = p.UpgradeNewVersionState,
+                    upgrade_new_version = p.UpgradeNewVersion,
+                    upgrade_force = p.UpgradeForce,
+                    // 2026.1202.1785-fleet-hub-parity (G11):
+                    // bed-confirm state + last confirmation
+                    // time (CONTRACT.md §D.2 / §F.1).
+                    // "unknown" / "awaiting_confirm" /
+                    // "confirmed". Sent; the dashboard does
+                    // not read these yet (stage-2 adds the
+                    // "Confirm bed clear" button + display).
+                    bed_clean_state = p.BedCleanState,
+                    bed_clean_confirmed_unix = p.BedCleanConfirmedUnix,
+                    // 2026.1203.1787-bed-clear-recheck: which
+                    // real signal confirmed the bed —
+                    // "bed_clean_control" / "print_started" /
+                    // "auto_release_30min", "" when never
+                    // confirmed. The dashboard names it as
+                    // the provenance of its bed-clear pass.
+                    bed_clean_confirmed_by = p.BedCleanConfirmedBy,
                     // FLUIDD SLICE 1 FIX: the Worker overlays
                     // nozzle diameters, last-parse fields, and
                     // now thermals / printer files / job history
@@ -363,6 +591,18 @@ public sealed class DashboardClient : IDisposable
                         duration = h.Duration,
                         started = h.Started,
                     }),
+                    // 2026.1202.1785-fleet-hub-parity (G8):
+                    // the printer's cached print files
+                    // (Bambu /cache, U1 gcode store). Null
+                    // = never fetched; md5 null for Bambu
+                    // (no hash over FTPS). Sent; the
+                    // dashboard does not read it yet.
+                    cache_files = p.CacheFiles == null ? null : p.CacheFiles.Select(f => new
+                    {
+                        file_name = f.FileName,
+                        md5 = f.Md5,
+                        size_bytes = f.SizeBytes,
+                    }),
                 }),
             };
         // MULTI-BRIDGE (2026.1108): the status route runs the
@@ -377,6 +617,7 @@ public sealed class DashboardClient : IDisposable
         {
             AdoptRotatedKey(body);
             ReadMachineConfigVersion(body);
+            ReadScriptsVersion(body);
         }
         return ok;
     }
@@ -407,11 +648,63 @@ public sealed class DashboardClient : IDisposable
         {
             var config = JsonSerializer.Deserialize<MachineConfig>(body, JsonOptions);
             if (config is null) return (null, "Dashboard returned a machine config the bridge could not read (empty).");
+            // SCRIPT VERSIONS (2026.1116.0211, contract
+            // §T.3): machine-config carries the scripts
+            // version too — the before-print gate reads it
+            // fresh here, and the heartbeat watch reads it
+            // from heartbeat/status bodies.
+            if (config.ScriptsVersion > ScriptsVersionSeen) ScriptsVersionSeen = config.ScriptsVersion;
             return (config, null);
         }
         catch (Exception ex)
         {
             return (null, $"Dashboard returned a machine config the bridge could not read: {ex.Message}");
+        }
+    }
+
+    /// <summary>SECOND-ADDRESS FALLBACK (2026.1129.1775,
+    /// CONTRACT.md §K.3 / §F.12): fetch the dashboard-held
+    /// device config — GET bridge/device-config. The
+    /// dashboard returns its stored blob rows with the
+    /// registry's second_address merged in (matched by
+    /// serial first, then by IP; absent when none is
+    /// recorded). The bridge reads ONLY ip / deviceId /
+    /// serial / second_address from it (DeviceConfigPrinter)
+    /// — the runtime never touches the blob's credentials.
+    /// Returns null on any failure; the caller logs the
+    /// reason and keeps the local config. An empty list is
+    /// a valid answer (no device config stored) — the
+    /// caller treats it as "nothing to merge", not an
+    /// error.</summary>
+    public async Task<(List<DeviceConfigPrinter>? Rows, string? Problem)> GetDeviceConfigAsync(CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Get,
+            "/wp-json/c3d-shipping/v1/bridge/device-config", null, ct);
+        if (!ok)
+        {
+            if (status == HttpStatusCode.NotFound)
+                return (null, "Dashboard device-config endpoint is not installed yet.");
+            if (status == HttpStatusCode.Unauthorized)
+                return (null, "Bridge API key was rejected by the dashboard.");
+            return (null, $"Device config fetch failed ({(int)status}): {Trim(body)}");
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var rows = new List<DeviceConfigPrinter>();
+            if (doc.RootElement.TryGetProperty("printers", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    var row = JsonSerializer.Deserialize<DeviceConfigPrinter>(el.GetRawText(), JsonOptions);
+                    if (row is not null) rows.Add(row);
+                }
+            }
+            return (rows, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"Dashboard returned a device config the bridge could not read: {ex.Message}");
         }
     }
 
@@ -421,8 +714,10 @@ public sealed class DashboardClient : IDisposable
     /// The dashboard is the ONLY place codes live: the bridge
     /// asks here whenever it cannot connect to a Bambu printer
     /// (missing code, or login denied on a stale one). A fetched
-    /// code is kept in memory only — never written to a local
-    /// config file, and never logged (the value must not appear
+    /// code is kept in memory until it first authenticates;
+    /// the Worker then persists it to the local config as the
+    /// last proven code (2026.1129.1777-access-code-persist).
+    /// It is never logged (the value must not appear
     /// in any log). Returns the code, or "" with HasCode false
     /// when the dashboard has none stored for that printer.</summary>
     public async Task<(bool Ok, string? Serial, bool HasCode, string AccessCode, string Problem)>
@@ -447,6 +742,118 @@ public sealed class DashboardClient : IDisposable
         catch (Exception ex)
         {
             return (false, null, false, "", $"Could not parse the dashboard access-code response: {ex.Message}");
+        }
+    }
+
+    /// <summary>ACCESS-CODE VERIFY (2026.1129.1777,
+    /// CONTRACT.md §R.4): poll GET
+    /// bridge/access-code-verify-requests?machine_id=… for
+    /// pending verify requests the dashboard queued when a
+    /// LAN access code was typed in the Add/Edit printer
+    /// form. Served only for printers this machine owns
+    /// (same ownership rule as slice jobs); a request is
+    /// served until it is reported or expires (15 minutes).
+    /// Legacy mode (no machine_id) polls nothing — the
+    /// dashboard cannot scope requests without one. The
+    /// candidate code is never logged. Returns null on any
+    /// failure (caller logs the reason).</summary>
+    public async Task<(List<AccessCodeVerifyRequest>? Requests, string? Problem)> GetAccessCodeVerifyRequestsAsync(CancellationToken ct)
+    {
+        if (_machineId is null) return (new List<AccessCodeVerifyRequest>(), null);
+        var url = "/wp-json/c3d-shipping/v1/bridge/access-code-verify-requests?machine_id=" + Uri.EscapeDataString(_machineId);
+        var (ok, status, body) = await SendAsync(HttpMethod.Get, url, null, ct);
+        if (!ok)
+        {
+            if (status == HttpStatusCode.NotFound)
+                return (null, "Dashboard access-code verify endpoint is not installed yet.");
+            if (status == HttpStatusCode.Unauthorized)
+                return (null, "Bridge API key was rejected by the dashboard.");
+            return (null, $"Access-code verify poll failed ({(int)status}): {Trim(body)}");
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var requests = new List<AccessCodeVerifyRequest>();
+            if (doc.RootElement.TryGetProperty("verify_requests", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    var row = JsonSerializer.Deserialize<AccessCodeVerifyRequest>(el.GetRawText(), JsonOptions);
+                    if (row is not null) requests.Add(row);
+                }
+            }
+            return (requests, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"Dashboard returned an access-code verify list the bridge could not read: {ex.Message}");
+        }
+    }
+
+    /// <summary>ACCESS-CODE VERIFY (2026.1129.1777,
+    /// CONTRACT.md §R.4): report one verify outcome — POST
+    /// bridge/access-code-verify-report with verify_id,
+    /// serial, ok, result, detail. ok is true exactly when
+    /// result is "verified". The dashboard marks the stored
+    /// code verified (with verified_at) only on a verified
+    /// report; any other result records the failure and the
+    /// code stays unserved on §R.1.</summary>
+    public async Task<bool> ReportAccessCodeVerifyAsync(string verifyId, string serial, bool ok, string result, string detail, CancellationToken ct)
+    {
+        var (sent, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/bridge/access-code-verify-report",
+            new
+            {
+                verify_id = verifyId,
+                serial,
+                ok,
+                result,
+                detail,
+            }, ct);
+        return sent;
+    }
+
+    /// <summary>BRIDGE HELPER SCRIPTS (2026.1116.0210,
+    /// CONTRACT.md §T): fetch the dashboard-hosted canonical
+    /// helper scripts — GET bridge/scripts. Follows the
+    /// machine-config fetch pattern (same Bearer <redacted>, same
+    /// 404/401 handling). Returns null on any failure; the caller
+    /// logs the reason and keeps the local scripts. An empty
+    /// list is a valid answer (no scripts published) — the
+    /// caller treats it as "nothing to update", not an error.</summary>
+    public async Task<(List<BridgeScript>? Scripts, string? Problem)> GetBridgeScriptsAsync(CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Get,
+            "/wp-json/c3d-shipping/v1/bridge/scripts", null, ct);
+        if (!ok)
+        {
+            if (status == HttpStatusCode.NotFound)
+                return (null, "Dashboard bridge-scripts endpoint is not installed yet.");
+            if (status == HttpStatusCode.Unauthorized)
+                return (null, "Bridge API key was rejected by the dashboard.");
+            return (null, $"Bridge scripts fetch failed ({(int)status}): {Trim(body)}");
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var scripts = new List<BridgeScript>();
+            if (doc.RootElement.TryGetProperty("scripts", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    var script = JsonSerializer.Deserialize<BridgeScript>(el.GetRawText(), JsonOptions);
+                    if (script is not null) scripts.Add(script);
+                }
+            }
+            // SCRIPT VERSIONS (2026.1116.0211, contract
+            // §T.3): the envelope carries the scripts'
+            // version — a successful fetch applies that
+            // version (see BridgeScriptsSync).
+            ReadScriptsVersion(body);
+            return (scripts, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"Could not parse the dashboard bridge-scripts response: {ex.Message}");
         }
     }
 
@@ -581,13 +988,73 @@ public sealed class DashboardClient : IDisposable
     /// start dispatch (see FarmPoller.ReportHoldAsync): the
     /// dashboard shows "Held: &lt;reason&gt;" on the job and
     /// leaves it queued, so the bridge retries on its next
-    /// poll once the problem is cleared.</summary>
-    public async Task<bool> ReportFarmJobAsync(string jobId, string status, string reason, double? filamentUsedG, CancellationToken ct)
+    /// poll once the problem is cleared.
+    /// FARM REWRITE (2026.1117.2136, B3 follow-up): failed
+    /// reports also carry the fault as STRUCTURED fields —
+    /// hms_full_codes (full 16-digit HMS codes) + print_error
+    /// (null when none reported) — so the dashboard can
+    /// store and link them without parsing the reason text.
+    /// The same detail still rides in 'reason' as the
+    /// FaultSummary ("print_error=0x........; HMS ..."), which
+    /// the dashboard extracts as a fallback. Both keys are
+    /// null on non-failed reports. NEW BRIDGE FIELDS — now in
+    /// bridge_sends for farm/job-report (contract); see the
+    /// 2136 changes file.
+    /// FLEET-HUB PARITY GAP G4 (2026.1202.1785): failed
+    /// reports also carry hms_descriptions (parallel to
+    /// hms_full_codes, same order) + print_error_description
+    /// (null when no print_error) — the Bambu Wiki plain-
+    /// language text for each fault code, so the dashboard
+    /// can display the description without its own lookup.
+    /// 2026.1202.0319-watchtower-phase2 (gaps #10, #25):
+    /// filamentUsedGBasis names how filamentUsedG was
+    /// measured ("moonraker_mm", CONTRACT.md §C.2; null =
+    /// no measurement — Bambu always sends null here).
+    /// finishedUnix is the Unix time the bridge observed the
+    /// terminal state; null here means "stamp it now when
+    /// the status is terminal (finished/failed), leave it
+    /// null on any other status" — the observation and the
+    /// send happen on the same poll tick, so send time IS
+    /// observation time. The dashboard stores both beside
+    /// its own receipt time for the latency audit.</summary>
+    public async Task<bool> ReportFarmJobAsync(string jobId, string status, string reason, double? filamentUsedG, CancellationToken ct,
+        IReadOnlyList<string>? hmsFullCodes = null, uint? printError = null, string? filamentUsedGBasis = null, long? finishedUnix = null,
+        bool? printedFromCache = null)
     {
+        var terminalUnix = finishedUnix ?? ((status is "finished" or "failed")
+            ? DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+            : (long?)null);
+        // 2026.1202.1785-fleet-hub-parity (G1): whether the
+        // start skipped the upload because the file was
+        // already in the printer's cache. Sent only with
+        // "started" (null otherwise); the dashboard does
+        // not read it yet.
         var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report",
-            new { job_id = jobId, status, reason, filament_used_g = filamentUsedG }, ct);
+            new { job_id = jobId, status, reason, filament_used_g = filamentUsedG, filament_used_g_basis = filamentUsedGBasis, finished_unix = terminalUnix, hms_full_codes = hmsFullCodes, print_error = FormatPrintError(printError),
+                // FLEET-HUB PARITY GAP G4 (2026.1202.1785):
+                // plain-language descriptions for the fault
+                // fields above, from the Bambu Lab Wiki
+                // (ErrorDescriptions) — hms_descriptions is
+                // parallel to hms_full_codes (same order).
+                // Both are null on non-failed reports, like
+                // the code fields themselves.
+                hms_descriptions = hmsFullCodes is { Count: > 0 } ? ErrorDescriptions.DescribeHmsFullCodes(hmsFullCodes) : null,
+                print_error_description = ErrorDescriptions.DescribePrintErrorOrNull(printError), printed_from_cache = printedFromCache }, ct);
         return ok;
     }
+
+    /// <summary>FARM REWRITE (2026.1117.2136, B3 follow-up):
+    /// print_error goes on the wire ONLY as a hex string with
+    /// a 0x prefix, e.g. "0x0502402D" — the dashboard's
+    /// parse_fault_print_error (0213, D4) refuses a bare
+    /// decimal ("the base must never be guessed"), so a JSON
+    /// number would be silently dropped from the structured
+    /// fields (and the reason fallback would not run when
+    /// hms_full_codes parsed fine). The uint is therefore
+    /// formatted here at the send boundary. Null when no
+    /// fault was reported.</summary>
+    public static string? FormatPrintError(uint? printError) =>
+        printError is uint v ? "0x" + v.ToString("X8") : null;
 
     /// <summary>AMS SAFETY REPORT (2026.1109): report one AMS
     /// verdict for a queued farm job to POST farm/safety-report.
@@ -616,8 +1083,16 @@ public sealed class DashboardClient : IDisposable
     /// dashboard's file_parsed branch). A failed report is
     /// informational only: the caller must NOT hold or fail
     /// the job for it, and an older dashboard that rejects
-    /// the unknown status simply never stores the parse.</summary>
-    public async Task<bool> ReportFileParseAsync(string jobId, GcodeDeclaration decl, CancellationToken ct)
+    /// the unknown status simply never stores the parse.
+    /// 2026.1119.0710-resume-filament: the file totals ride
+    /// the same report (CONTRACT.md §C.1) — grams from the
+    /// declaration's TotalGrams (header or E-sum), minutes
+    /// from TotalMinutes (header only). Totals are slicer
+    /// estimates, never measured use: they are never sent
+    /// as filament_used_g. Null totals are sent as null;
+    /// the dashboard stores only a positive figure.</summary>
+    public async Task<bool> ReportFileParseAsync(string jobId, GcodeDeclaration decl, CancellationToken ct,
+        double? fileTotalG = null, string? fileTotalGBasis = null, double? fileTotalMinutes = null, string? fileTotalMinutesBasis = null)
     {
         var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report",
             new
@@ -630,6 +1105,10 @@ public sealed class DashboardClient : IDisposable
                 file_nozzle_mm = decl.SlicedNozzleMm,
                 slicer = decl.Slicer,
                 layers = decl.Layers,
+                file_total_g = fileTotalG,
+                file_total_g_basis = fileTotalGBasis,
+                file_total_minutes = fileTotalMinutes,
+                file_total_minutes_basis = fileTotalMinutesBasis,
             }, ct);
         return ok;
     }
@@ -704,9 +1183,20 @@ public sealed class DashboardClient : IDisposable
     /// the same job. Every report carries this bridge's
     /// machine_id when configured; in legacy mode none is
     /// sent and the job keeps its assignment (or stays
-    /// unassigned, as today).</summary>
-    public async Task<bool> ReportSliceAsync(string sliceJobId, string status, string reason,
-        string? gcodeBase64, string? fileName, string? slicedFor, CancellationToken ct)
+    /// unassigned, as today). SLICE REPORT TIMEOUT
+    /// (2026.1116.1538): the report rides the 10-minute
+    /// client — a "done" report carries the whole G-code
+    /// file base64-encoded, and the 30 s client timed out
+    /// on every large report. Returns (ok, reason): the
+    /// failure detail (HTTP status + body, or "Request
+    /// timed out.") on a failed report, so the caller can
+    /// log WHY it failed instead of only that it failed —
+    /// the old bool-only return hid the error by design.</summary>
+    public async Task<(bool Ok, string Reason)> ReportSliceAsync(string sliceJobId, string status, string reason,
+        string? gcodeBase64, string? fileName, string? slicedFor, CancellationToken ct, string? plateBase64 = null,
+        string? thumbnailPngBase64 = null, List<Dictionary<string, object?>>? gramPlan = null,
+        string? declaredTool = null, string? declaredFilamentMaterial = null,
+        string? declaredFilamentColor = null, string? plateType = null)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -716,10 +1206,54 @@ public sealed class DashboardClient : IDisposable
             ["gcode_base64"] = gcodeBase64,
             ["file_name"] = fileName,
             ["sliced_for"] = slicedFor,
+            // BAMBU PLATE REMAP (2026.1129.1778-remap-before-
+            // verify, contract §E.2): the slice declares what
+            // it is, so the dashboard never has to guess from
+            // the bytes — declared_tool is the parsed G-code's
+            // first tool ("T0"/"T1", "" when the slice
+            // declares no tool, same name/shape as the
+            // file_parsed report's declared_tool);
+            // declared_filament_material / declared_filament_
+            // color are the used filament's material and color
+            // (color is the bare upper-case hex, no '#', the
+            // same form as the gram plan's color — "" when
+            // unknown); plate_type is "plate" for a real
+            // .gcode.3mf plate and "gcode" for plain G-code.
+            // Null on started/failed reports (no file yet).
+            // The dashboard 0310 side reads these four keys;
+            // an older dashboard ignores unknown keys.
+            ["declared_tool"] = declaredTool,
+            ["declared_filament_material"] = declaredFilamentMaterial,
+            ["declared_filament_color"] = declaredFilamentColor,
+            ["plate_type"] = plateType,
+            // FARM REWRITE (2026.1117.2136, B4 + dashboard D1):
+            // a Bambu Studio slice reports the real .gcode.3mf
+            // plate here (base64) with a file_name ending
+            // .gcode.3mf, and gcode_base64 stays null. The
+            // dashboard 0213 slice-report endpoint reads
+            // plate_base64 (D1); the 0212 endpoint does not —
+            // a plate report to 0212 is refused and the slice
+            // job stays pending (safe, retried). NEW BRIDGE
+            // FIELD — needs a contract entry (dashboard side);
+            // see the 2136 changes file.
+            ["plate_base64"] = plateBase64,
+            // BRIDGE SLICE SERVICE (2026.1128.1774, contract
+            // §E.2): the rendered model thumbnail (PNG,
+            // base64; the largest profile spec, capped at 1
+            // MB — over the cap it is sent as null) and the
+            // per-slot gram plan ({slot, tool, grams,
+            // material, color}) parsed from the sliced
+            // G-code footer. The dashboard merge that reads
+            // them lands in a later dashboard build; until
+            // then the contract check is expected to fail on
+            // exactly these two keys.
+            ["thumbnail_png_base64"] = thumbnailPngBase64 is not null && thumbnailPngBase64.Length <= 1024 * 1024
+                ? thumbnailPngBase64 : null,
+            ["gram_plan"] = gramPlan,
         };
         if (_machineId is not null) payload["machine_id"] = _machineId;
-        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/slice-report", payload, ct);
-        return ok;
+        var (ok, code, body) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/slice-report", payload, ct, longTimeout: true);
+        return ok ? (true, "") : (false, $"Slice report answered {(int)code}: {Trim(body)}");
     }
 
     /// <summary>THERMAL LABEL PRINTING (2026.1114.2145,
@@ -1159,7 +1693,17 @@ public sealed class DashboardClient : IDisposable
         try
         {
             var req = new HttpRequestMessage(HttpMethod.Get, url);
-            if (!string.IsNullOrEmpty(_apiKey))
+            // 2026.1202.1785-fleet-hub-parity (G10): the
+            // Bearer key goes ONLY to the dashboard. This
+            // method also downloads from dashboard-supplied
+            // external URLs (source_url) — sending the
+            // bridge's API key to a third-party host would
+            // leak it. A relative URL is always a dashboard
+            // URL (resolved against _baseUrl above); an
+            // absolute URL carries the key only when it
+            // starts with the dashboard base URL.
+            var isDashboardUrl = url.StartsWith(_baseUrl, StringComparison.OrdinalIgnoreCase);
+            if (isDashboardUrl && !string.IsNullOrEmpty(_apiKey))
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
             using var res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!res.IsSuccessStatusCode)
@@ -1190,5 +1734,9 @@ public sealed class DashboardClient : IDisposable
 
     private static string Trim(string s) => s.Length <= 200 ? s : s[..200] + "…";
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        _http.Dispose();
+        _httpLarge.Dispose();
+    }
 }

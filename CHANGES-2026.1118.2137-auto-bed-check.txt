@@ -1,0 +1,250 @@
+CHANGES — C3D Bridge 2026.1118.2137-auto-bed-check
+=================================================
+Date: 2026-11-18
+Base: 2026.1117.2136-farm-rewrite (src/C3DBridge tree at 2136)
+Design: ~/workspace/auto-bed-check/DESIGN.md, items B1–B5 (bridge half)
+Version bump: Program.cs 2026.1117.2136-farm-rewrite -> 2026.1118.2137-auto-bed-check
+Deploy: NOT deployed. No print started. No printer touched. No dashboard
+contacted. Build + verify only, offline. Deploy needs Marlena's separate
+go-ahead (bridge deploy rule).
+Hard constraint honoured: C3DBridge-2026.1117.2136-farm-rewrite-source.zip
+was NOT rebuilt, overwritten, or touched — sha256 e29cbeb6061879eea56c6709
+b87fd8907902159eb6a210747465d60f897267a6 before and after this build.
+
+B1 — U1 light ensure before snapshots (mirror of the Bambu ensure)
+-------------------------------------------------------------------
+- SnapmakerAdapter.EnsureCavityLightOnAsync (new, public): the U1 mirror
+  of BambuAdapter.EnsureChamberLightOnAsync, same throttling semantics
+  via the shared SnapshotRules.LightEnsureAction — verified-on within 10
+  minutes does no work; a failed ensure within 10 minutes is not
+  retried; otherwise SET_LED LED=cavity_led WHITE=1 is sent (the
+  existing SetCavityLedAsync) and the outcome recorded. A failed ensure
+  logs and the grab still runs, so a dark frame is visible, never hidden.
+- Worker.CaptureBedSnapshotsAsync now calls the U1 ensure for
+  SnapmakerAdapter exactly where it calls the Bambu ensure, and logs
+  "cavity light ... is not verified on; grabbing the snapshot anyway"
+  on failure. No light control was added to the dashboard — the bridge
+  owns the ensure; the dashboard only measures brightness from the image.
+- ONE REAL DIFFERENCE, stated in the code (not hidden): Moonraker
+  reports no light state to read back, so "verified on" for the U1 means
+  the last SET_LED command was acknowledged (Moonraker 2xx) within 10
+  minutes — a command acknowledgement, NOT the independent lights_report
+  verification the Bambu ensure gets. The Bambu ensure is unchanged and
+  still verifies against the printer's own lights_report. This is a
+  light switch only — it never passes a bed check.
+
+B2 — Snapshot failure reporting (fix the silence)
+-------------------------------------------------
+- New file: src/C3DBridge/Printers/SnapshotRules.cs — pure helpers, no
+  network/printer/dashboard: the six primary reason codes
+  (no_snapshot_source, no_access_code, ffmpeg_missing, rtsp_failed,
+  http_unreachable, non_jpeg_or_bad_size), BambuSnapshotPath,
+  ForHttpFetch, ForSnapmakerCandidates, LightEnsureAction (shared
+  10-minute throttle decision), DiscoveryDue, ClassifyRtspSpawnFailure,
+  FindOnPath (PATH lookup without spawning), DescribeReason (plain-words
+  message text). light_not_verified is deliberately NOT a primary code:
+  it travels only as a secondary note appended to the detail
+  ("<reason>;light_not_verified") when the light ensure failed — a
+  failed ensure alone never blocks the grab.
+- IPrinterAdapter gains `string? LastSnapshotError { get; }` (set on
+  EVERY null return from TryGetSnapshotAsync; null when the last attempt
+  succeeded) and `bool HasKnownSnapshotUrl { get; }` (B3). The public
+  `byte[]?` return shape of TryGetSnapshotAsync is UNCHANGED in all
+  three adapters. All implementers updated: BambuAdapter,
+  SnapmakerAdapter, GenericAdapter.
+- Reason mapping, where each null is produced:
+  - Bambu HTTP path: request throw -> http_unreachable; bytes failing
+    the 100 B–2 MB / SOI check -> non_jpeg_or_bad_size.
+  - Bambu RTSP grab: no LAN access code -> no_access_code; ffmpeg
+    absent (tools path + PATH pre-check, no spawn) -> ffmpeg_missing;
+    spawn failure classified by exception type (Win32/FileNotFound ->
+    ffmpeg_missing, anything else -> rtsp_failed); 30 s timeout, bad
+    exit code, or backoff re-entry -> rtsp_failed; ffmpeg bytes failing
+    the JPEG/size check -> non_jpeg_or_bad_size. A backoff re-entry
+    keeps ffmpeg_missing when ffmpeg is still missing, so the reason
+    does not flip to rtsp_failed while the real cause is a missing exe.
+  - Snapmaker: no candidate URL at all -> no_snapshot_source; all
+    candidates tried (FetchJpegAsync now returns (bytes, error)) — a
+    candidate that answered with non-JPEG bytes wins over one that did
+    not answer (non_jpeg_or_bad_size over http_unreachable).
+  - Generic: no owner URL -> no_snapshot_source; throw ->
+    http_unreachable; bad bytes -> non_jpeg_or_bad_size.
+- Worker.ReportSnapshotFailureAsync (new, private): on a null snapshot
+  (or an unexpected throw with a recorded reason, when not shutting
+  down) it reports via the existing ErrorReporter (POST
+  bridge/error-report) with error_code='snapshot_failed',
+  source=<printer name>, message naming the printer + reason in plain
+  words, detail=<reason code> (+ ";light_not_verified" when the light
+  ensure failed). Reported ONLY when a fetch was actually attempted and
+  returned null AND (a refresh was requested for that printer OR the
+  reason changed since the last report for that printer — tracked in
+  _lastSnapshotFailureReported). The existing 15-minute
+  same-code+source throttle in ErrorReporter is relied on, never
+  bypassed — no new throttle was invented.
+- KNOWN INTERACTION (documented, not silently worked around): a reason
+  change inside ErrorReporter's 15-minute window is recorded locally as
+  reported but may be dropped by that throttle, since its key is
+  (error_code, source, job) and does not include the reason. The
+  dashboard already holds a fresh snapshot_failed alert for that printer
+  in that window, with the earlier reason; the next refresh request or
+  reason change after the window reports again.
+- ReportSafetyAsync is UNTOUCHED (still job_id + ams_match only). The
+  bridge NEVER sends bed_vacant — no change to the safety-report path.
+
+B3 — Re-run camera discovery when a snapshot is needed
+-------------------------------------------------------
+- Worker.CaptureBedSnapshotsAsync: after the once-a-minute throttle,
+  when the adapter reports HasKnownSnapshotUrl == false AND the last
+  discovery attempt for that printer was at least 10 minutes ago (or
+  never — seeded by the startup run), it re-runs discovery for THAT
+  printer only (new DiscoverCameraUrlsForAsync, the per-adapter body
+  extracted unchanged from DiscoverCameraUrlsAsync; the startup method
+  now loops over it and seeds _lastCameraDiscoveryUtc per adapter).
+  Never overwrites an owner-set URL (same rule, same code path); the
+  outcome is logged the same way as the startup run (source label only,
+  never a URL or credential).
+- Adapters enforce the same 10-minute throttle themselves, so a repeat
+  call inside the window is a cheap no-op: BambuAdapter replaces its
+  once-per-instance `_autoDiscoveryAttempted` latch with
+  `_lastAutoDiscoveryUtc` + SnapshotRules.DiscoveryDue; SnapmakerAdapter
+  replaces `_cameraDiscoveryAttempted` the same way in the shared
+  DiscoverCameraAsync pass (snapshot + feed). The interface doc now
+  states the retry rule instead of "at most once per adapter instance".
+
+B4 — Version + changes file
+----------------------------
+- Program.cs Version const -> 2026.1118.2137-auto-bed-check.
+- This file: CHANGES-2026.1118.2137-auto-bed-check.txt in
+  ~/workspace/bridge-machine-update/ (same style as the 2136 file).
+- CONTRACT SYNC PENDING (coordinator action, NOT done here per the
+  task): the dashboard half has already added `snapshot_failed` to the
+  values.error_code list in build/CONTRACT.json (line 538) and
+  build/CONTRACT.md (line 561, with the reason codes named in the
+  detail). The bridge copy ~/workspace/bridge-machine-update/CONTRACT.md
+  does NOT yet contain it (grep count 0 vs 1; cmp: differ at line 269).
+  The coordinator copies build/CONTRACT.md to
+  ~/workspace/bridge-machine-update/CONTRACT.md byte-identical after the
+  dashboard half lands. build/CONTRACT.json and build/CONTRACT.md were
+  NOT edited by this build, as instructed. The only contract change is
+  that one error_code VALUE; no new keys or endpoints.
+
+B5 — Tests (harness extended, section H)
+-----------------------------------------
+- harness/plate-harness/Program.cs: version check updated to
+  2026.1118.2137-auto-bed-check; new section H (55 checks). Run (from
+  ~/workspace/bridge-machine-update, after building bridge Release):
+    ~/.dotnet/dotnet run -c Release --project harness/plate-harness/plate-harness.csproj
+  Exit 0 = all pass. No printer, no dashboard, no network in any test.
+- H1 reason codes (6 distinct, light_not_verified excluded as primary);
+  H2 snapshot-source selection (URL wins, RTSP fallback only with no
+  URL, no code -> no_access_code); H3 HTTP fetch mapping; H4 Snapmaker
+  candidate mapping (bad payload beats unreachable); H5 light-ensure
+  throttle decision matrix (verified / stale / blocked / window elapsed
+  / never); H6 discovery-retry throttle (never / 9 min / exactly 10 min
+  / 11 min); H7 plain-words descriptions; H8 RTSP spawn classification
+  (Win32/FileNotFound -> ffmpeg_missing, InvalidOperation/Timeout ->
+  rtsp_failed); H9 PATH lookup with synthetic dirs (no spawn).
+- Live adapter checks, only on paths that return BEFORE any I/O (no
+  fetch, no ffmpeg spawn, no Moonraker probe — reflection sets the
+  throttle/backoff state): H10 Bambu no URL + no code -> null +
+  no_access_code; H11 Bambu RTSP backoff -> null + rtsp_failed; H12/H13
+  Bambu ensure verified-on -> true / failed-recent -> false; H14 Bambu
+  discovery inside 10 min -> null, known URL returned as-is; H15
+  Snapmaker no URLs -> null + no_snapshot_source; H16 Snapmaker URL
+  preference order (snapmaker_snapshot_url > snapshot_url); H17 U1
+  ensure acknowledged-recently -> true / failed-recent -> false; H18
+  Snapmaker discovery inside 10 min -> null; H19 Generic no URL -> null
+  + no_snapshot_source, owner URL -> HasKnownSnapshotUrl true; H20
+  Bambu owner URL -> HasKnownSnapshotUrl true; H21 LastSnapshotError
+  starts null on fresh adapters.
+- SCOPE LIMIT, stated plainly: the Bambu HTTP fetch itself has no live
+  harness coverage — TryGetSnapshotAsync builds its own HttpClient, so
+  there is no seam to observe it without a listener or a real URL, and
+  neither is allowed in a test. The mapping the fetch uses
+  (http_unreachable / non_jpeg_or_bad_size) is covered by the pure
+  SnapshotRules functions the live path calls, and the no-access-code +
+  backoff live paths cover the null+reason contract end to end. The
+  ffmpeg spawn is likewise never run in a test (ffmpeg IS present in
+  this VM, so a live grab would attempt a real RTSPS connection);
+  ffmpeg_missing is covered by the spawn classifier (H8) and the
+  PATH-lookup seam (H9).
+
+Contract
+--------
+- bridge/error-report (bridge_sends, unchanged keys): the bridge now
+  sends error_code='snapshot_failed' with detail=<reason code>
+  (+ ";light_not_verified" as a secondary note). The value was added to
+  the contract's values.error_code list by the dashboard half; the
+  error-report contract already stores unknown error_code values
+  verbatim, so this is a list update, not a wire change.
+- No other wire change: no new endpoints, no new keys.
+  ReportSafetyAsync still sends job_id + ams_match only; bed_vacant is
+  still bridge-never-sends.
+
+Verification
+------------
+- Bridge build (from ~/workspace/bridge-machine-update):
+    ~/.dotnet/dotnet build -c Release src/C3DBridge/C3DBridge.csproj --nologo -v q
+  -> Build succeeded. 0 Warning(s) 0 Error(s).
+- Harness build:
+    ~/.dotnet/dotnet build -c Release harness/plate-harness/plate-harness.csproj --nologo -v q
+  -> Build succeeded. 0 Warning(s) 0 Error(s).
+- Harness run:
+    ~/.dotnet/dotnet run -c Release --project harness/plate-harness/plate-harness.csproj --no-build
+  -> 145 passed, 0 failed. (90 pre-existing A–G tests still pass
+  unchanged; 55 new H tests pass on the first run.)
+- Contract check (from
+  ~/workspace/goals/shipping-dashboard-with-auto-rate-shopping/build):
+    python3 tools/check-contract.py --dashboard-src \
+      ~/workspace/goals/shipping-dashboard-with-auto-rate-shopping/build/c3d-shipping-dashboard-2026.1118.0214-auto-bed-check
+  -> 30 passed, 0 failed. RESULT: PASS — bridge and dashboard agree
+  with CONTRACT.json.
+- 2136 zip untouched (sha256 before = after =
+  e29cbeb6061879eea56c6709b87fd8907902159eb6a210747465d60f897267a6).
+
+Files changed
+-------------
+New:
+- src/C3DBridge/Printers/SnapshotRules.cs (B1–B3 pure helpers: reason
+  codes, source selection, fetch mapping, light-ensure + discovery
+  throttles, RTSP spawn classification, PATH lookup, plain-words text)
+- CHANGES-2026.1118.2137-auto-bed-check.txt (this file)
+Modified:
+- src/C3DBridge/Program.cs (version bump)
+- src/C3DBridge/Printers/IPrinterAdapter.cs (LastSnapshotError,
+  HasKnownSnapshotUrl, discovery doc: 10-minute retry throttle)
+- src/C3DBridge/Printers/BambuAdapter.cs (LastSnapshotError on every
+  null return incl. RTSP paths, ffmpeg pre-check + spawn
+  classification, backoff reason preservation, discovery latch ->
+  10-minute throttle, ensure via shared LightEnsureAction)
+- src/C3DBridge/Printers/SnapmakerAdapter.cs (EnsureCavityLightOnAsync
+  (B1), LastSnapshotError + FetchJpegAsync (bytes, error) tuple (B2),
+  discovery latch -> 10-minute throttle (B3))
+- src/C3DBridge/Printers/GenericAdapter.cs (LastSnapshotError,
+  HasKnownSnapshotUrl)
+- src/C3DBridge/Worker.cs (B1 U1 ensure in the snapshot loop, B2
+  ReportSnapshotFailureAsync with refresh-or-reason-changed gate, B3
+  per-printer discovery retry + DiscoverCameraUrlsForAsync extraction,
+  per-printer discovery/failure-reason clocks)
+- harness/plate-harness/Program.cs (version check, section H: 55 tests)
+
+Deploy-check items (open, need the live machine / Marlena)
+-----------------------------------------------------------
+- P2S snapshot source on the live farm: which path actually delivers
+  (HTTP JPEG endpoint vs RTSP grab), ffmpeg present at
+  C:\C3D_Bridge\tools\ffmpeg\bin\ffmpeg.exe, LAN access code in
+  bridge-config. The first live snapshot_failed report will now name
+  the reason instead of failing silently — that report is the
+  deploy-time diagnostic for this.
+- U1 webcam endpoint that actually answers (Moonraker /server/webcams
+  list vs the common still paths), and whether the U1 SET_LED cavity
+  light is visibly on in the snapshot the bridge grabs.
+- Contract copy sync (coordinator): copy build/CONTRACT.md to
+  ~/workspace/bridge-machine-update/CONTRACT.md byte-identical and
+  re-verify with cmp.
+- The U1 "verified on" difference (B1, above) is a deploy-time
+  observation, not a code gap: confirm on the live U1 that a SET_LED
+  acknowledgement actually leaves the cavity light on for the snapshot.
+- First live print from a packaged plate is still owed (carried from
+  2136). Nothing here starts, dispatches, or reports anything to the
+  live site.

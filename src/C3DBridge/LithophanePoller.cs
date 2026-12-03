@@ -56,6 +56,7 @@ public sealed class LithophanePoller
 {
     private readonly DashboardClient _dashboard;
     private readonly BridgeConfig _config;
+    private readonly BridgeScriptsSync _scripts;
     private RunningLitho? _running;
     private readonly HashSet<string> _reported = new(StringComparer.OrdinalIgnoreCase);
     private bool _endpointMissingLogged;
@@ -75,10 +76,11 @@ public sealed class LithophanePoller
         string PrinterSlug,
         DateTime StartedAt);
 
-    public LithophanePoller(DashboardClient dashboard, BridgeConfig config)
+    public LithophanePoller(DashboardClient dashboard, BridgeConfig config, BridgeScriptsSync scripts)
     {
         _dashboard = dashboard;
         _config = config;
+        _scripts = scripts;
     }
 
     public async Task PollAsync(CancellationToken ct)
@@ -121,6 +123,11 @@ public sealed class LithophanePoller
 
     private async Task StartGenerationAsync(LithophaneJob job, CancellationToken ct)
     {
+        // SCRIPT VERSIONS (2026.1116.0211, contract §T.3):
+        // before-print gate — when the dashboard's scripts
+        // version is newer than the one applied here, sync
+        // the scripts first, then generate on the update.
+        await _scripts.EnsureCurrentAsync(ct);
         var slicer = (job.Slicer ?? "").Trim().ToLowerInvariant();
         var exe = slicer switch
         {
@@ -191,7 +198,13 @@ public sealed class LithophanePoller
         var script = string.IsNullOrWhiteSpace(_config.LithophaneMeshScript)
             ? Path.Combine(Config.AppDir, "tools", "lithophane-mesh.py")
             : _config.LithophaneMeshScript!.Trim();
-        if (!File.Exists(script))
+        // BRIDGE SCRIPT PULL (2026.1116.0210, contract §T):
+        // a missing DEFAULT script is fetched from the
+        // dashboard once before the job fails — a custom
+        // lithophane_mesh_script path is the owner's own file
+        // and is never fetched.
+        var isDefaultScript = string.IsNullOrWhiteSpace(_config.LithophaneMeshScript);
+        if (!File.Exists(script) && (!isDefaultScript || !await _scripts.EnsureScriptAsync("lithophane-mesh.py", ct)))
         {
             if (!_scriptMissingLogged)
             {
@@ -236,7 +249,7 @@ public sealed class LithophanePoller
         }
 
         var safeJob = Sanitize(job.JobId);
-        var workDir = Path.Combine(Config.TempDir, "litho_" + safeJob);
+        var workDir = Path.Combine(Config.TempDir, FileNames.WorkDirName("litho", safeJob));
         var outDir = Path.Combine(workDir, "out");
         try { Directory.CreateDirectory(outDir); }
         catch (Exception ex)
@@ -649,8 +662,12 @@ public sealed class LithophanePoller
 
     private static string Sanitize(string name)
     {
+        // FARM REWRITE (2026.1117.2136, B5): invalid filename
+        // characters become hyphens, never underscores, and
+        // underscores already in the name are hyphenated too.
         foreach (var c in Path.GetInvalidFileNameChars())
-            name = name.Replace(c, '_');
+            name = name.Replace(c, '-');
+        name = FileNames.Hyphenate(name);
         return string.IsNullOrWhiteSpace(name) ? "litho-job" : name;
     }
 

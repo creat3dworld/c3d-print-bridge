@@ -1,0 +1,113 @@
+C3DBridge 2026.1119.1756-console-log-fix — DEBUG MODE, REAL STARTUP-HANG FIX
+============================================================================
+Built: Nov 20, 2026 ~00:18 EST. Supersedes 2026.1119.1755-debug-mode-fixed (rollback).
+Rollback = 1753 (Drive ID 12j1H_7i2O9KJ84BOR74C-EzKo8ZqRERe).
+Deploy: same Action1 window; verify zip SHA + known-good installer first;
+confirm ZERO C3DBridge processes before the install AND before the
+restart; install with -InstallDir 'D:\C3D-Tools\Bridge' -SourceDir
+'D:\C3D-Tools\Bridge-Update\2026.1119.1756-console-log-fix';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin.
+Set debug_capture_minutes to 5 in bridge-config.json BEFORE the restart
+with a TARGETED edit (Python json.load/set/dump, or PowerShell
+ConvertTo-Json -Depth 10) — never a full ConvertTo-Json round-trip at
+default depth (it truncates nested fields). Reset it to 0 after the
+watch. NO print.
+
+WHY THIS BUILD EXISTS — THE REAL CAUSE, FOUND IN CODE
+------------------------------------------------------
+1754 and 1755 BOTH hung at startup in exactly the same way: the
+bridge logged its capture-ON line and then nothing — no version
+line, no self-test, no polls, no pushes — process alive, CPU
+frozen, no visible window, all 8 threads in Wait/UserRequest.
+The 1755 pop-up-dialog fix did not fix it (the theory was
+disproven: 1755 logs capture-ON AFTER the single-instance check,
+and zero processes were confirmed before the restart).
+
+The real cause is in Program.Log (Program.cs:147): Console.WriteLine
+sat OUTSIDE the try/catch — only the file write was guarded, even
+though the comment says "logging must never crash the bridge".
+The tray path calls FreeConsole() at startup. A Console.Out that
+was first used while the console was still attached keeps the
+(now invalid) handle, and every later WriteLine throws
+IOException ("The handle is invalid"). The 1754/1755 builds were
+the first to log BEFORE FreeConsole (DebugCapture.Start() ran
+before it), so:
+  1. capture-ON logged fine (console still attached) — the one
+     line that always appeared;
+  2. FreeConsole() detached the console;
+  3. the Worker's first log line threw inside Program.Log;
+  4. the throw escaped StartWorker's Task.Run lambda (it only
+     catches OperationCanceledException), so the Worker task
+     faulted silently — the tray kept running, the message loop
+     sat in its normal wait, the thread pool went idle, CPU
+     froze, and no further log line could ever appear.
+1753 never hit it because its first Console.WriteLine happens
+AFTER FreeConsole, when Console.Out initialises to a null stream
+and writes are no-ops. The installer instance (SYSTEM, console
+mode, no FreeConsole) also logged fine. The correlation that
+gave it away: the hang happened ONLY when debug_capture_minutes
+was 5 — the only builds that log before FreeConsole.
+
+WHAT CHANGED (vs 1755)
+----------------------
+- Program.cs, Log: Console.WriteLine is now wrapped in try/catch
+  (a dead console degrades to file-only logging). Logging can
+  never throw, and can never fault the Worker again. This is the
+  fix that matters.
+- Program.cs, Main (tray path): DebugCapture.Start() now runs
+  AFTER FreeConsole() (and after the single-instance check), so
+  the first Console.WriteLine happens after the console is
+  detached — the 1753 condition. Belt and braces with the Log
+  guard above.
+- Program.cs, Main (console path): Start() still runs before the
+  Worker; console mode never calls FreeConsole, so the console
+  stays valid there.
+- The 1755 single-instance change (log + exit, never a dialog)
+  is kept — it is still a genuine robustness fix.
+- Version -> "2026.1119.1756-console-log-fix".
+- Everything else is 1755 unchanged: the full debug mode
+  (DebugCapture engine, [debug-in] MQTT/Moonraker hooks,
+  [debug-out] SendAsync hook, traffic summary, 8000-char
+  truncation, response bodies never logged, API key never logged,
+  window never extends, off by default).
+- Harness: 1 NEW test — "log: a throwing Console.Out does not
+  escape Program.Log" (a TextWriter that throws IOException
+  "The handle is invalid", standing in for a FreeConsole-detached
+  console). It FAILS on the 1755 code and PASSES on this build.
+  BUG FOUND + FIXED (reported per Marlena's bug rule): the
+  unguarded Console.WriteLine in Program.Log could fault the
+  Worker and hang the bridge at startup.
+
+VERIFICATION (my VM)
+--------------------
+- dotnet build (SDK 8.0.428): 0 warnings / 0 errors.
+- Harness mqtt-recovery-harness: 56/56 (55 existing + 1 new).
+- Contract check vs dashboard 2026.1119.0220-camera-autoplay-auto-slice: 30/30 PASS.
+- Zip: C3DBridge-2026.1119.1756-console-log-fix-source.zip,
+  571,888 bytes, SHA-256 d263e32ab53157e357ef4e3831c374e4b84b37a1eb4dc7dc5e743d158c003c9b,
+  54 entries (file list identical to 1755's zip), NO installer bundled
+  (deploys use the known-good installer already on 3d1PC).
+- Drive "source code 3d": ID 16BhTi1gZOfpoyndsxF9xxt1wo7E10YIC (list-back verified, 571,888 B).
+
+DEPLOY WATCH (5 min, window ON)
+-------------------------------
+Must report the [debug-out] status-push lines VERBATIM — does the
+push body carry ams.slots, and what response came back? That decides
+push-vs-dashboard for the AMS gate. Also [debug-in] counts per
+printer, the traffic summary, the collar job's gate state, and
+self-test mqtt_push. After the watch, reset debug_capture_minutes
+to 0 (no restart needed for that edit).
+
+STILL TO DO (dashboard debug mode — 0221)
+------------------------------------------
+- Settings toggle "Debug logging" (default OFF) + minutes
+  (default 5) + a debug-log viewer card.
+- When ON: the status-push handler logs the received payload
+  (truncated) + the stored live rows (per-printer state +
+  ams_slots) + the gate verdict per queued job; dispatch and
+  machine-config endpoints log outbound. Entries in a capped WP
+  option (last 200), auto-expire after the window. Access codes
+  never logged.
+- The toggle writes debug_capture_minutes into machine-config,
+  which this bridge build will then honour on sync (the field
+  will be added to the contract with that dashboard version).

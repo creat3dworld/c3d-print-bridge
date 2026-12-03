@@ -1,11 +1,11 @@
-# C3D Print Bridge — repair and reinstall (Windows).
+﻿# C3D Print Bridge - repair and reinstall (Windows).
 #
 # REPAIR / REINSTALL: keeps config files and updates the files.
 # Uninstalls the bridge, then reinstalls it fresh, KEEPING your printers
 # and key: bridge-config.json and bridge-key.txt are backed up to
 # Desktop\C3DBridge-backup first, the install is removed, the installer
 # runs again, and the backup is restored into the new app folder.
-# This is the "repair" uninstaller — use it when the app files are
+# This is the "repair" uninstaller - use it when the app files are
 # broken but you want to keep your setup.
 # The "fresh start" uninstaller is Uninstall-C3DBridge.ps1, which
 # removes everything and does NOT reinstall or restore your config.

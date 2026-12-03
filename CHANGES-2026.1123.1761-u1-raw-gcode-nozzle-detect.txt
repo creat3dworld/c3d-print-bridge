@@ -1,0 +1,349 @@
+C3DBridge 2026.1123.1761-u1-raw-gcode-nozzle-detect — RAW G-CODE CONSOLE + PER-TOOLHEAD NOZZLE DETECTION
+====================================================================================================
+Built: Nov 23, 2026 ~12:00 EST. Supersedes 2026.1122.1760-heater-real-state (rollback).
+Rollback = 1759/1760.
+BUILD ONLY — NOT deployed. Parent deploys through the still-signed-in
+Action1 session on 3d1PC: verify zip SHA + known-good installer first;
+confirm ZERO C3DBridge processes before the install AND before the
+restart; install with -InstallDir 'D:\C3D-Tools\Bridge'
+-SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1123.1761-u1-raw-gcode-nozzle-detect';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin.
+NO print. This build starts no print, buys nothing, and touches no
+printer state by itself — it adds one validated control path and
+pins the nozzle parser. No live printer contact was made from this
+VM at any point in this build.
+
+VERIFIED FACTS BUILT FROM (not re-derived)
+-------------------------------------------
+- 0257 design §5 rule 4 said "No raw G-code console" — this build
+  deliberately overrides that rule on the parent's instruction, but
+  keeps the design's own safety pattern: three-layer gating, never
+  claimed until confirmed, the bridge clamps (the dashboard clamps).
+  The validator is the second layer.
+- Bambu `gcode_line` IS a verified transport in this codebase: the
+  typed temp set (M104/M140/M141), fan set (M106/M107), M109 preheat
+  and G28 home already send arbitrary G-code lines that way via
+  PublishCommandAsync — so raw_gcode runs on Bambu too, not U1-only.
+  U1 runs via Moonraker POST /printer/gcode/script, the verified
+  form the typed SET_LED / AUTO_FEEDING sends already use.
+- Nozzle ground truth (Marlena, Nov 23 voice call): T0 (slot 1,
+  `extruder`) 0.2 mm; T1–T3 (slots 2–4, `extruder1`–`extruder3`)
+  0.4 mm. The Nov 22 photo's "nozzle 0.4" was the ACTIVE toolhead's
+  size, not all four. These values are CHECK values for the parser
+  fixture only — they are never hardcoded in the bridge.
+- AMS `known` semantics are UNCHANGED (U1-FILAMENT-DIAGNOSIS):
+  multi-slot reads stay Known=false with a full slots list; the
+  job-level AMS gate is untouched; no dashboard file was changed.
+
+WHAT CHANGED (vs 1760)
+----------------------
+1. RAW G-CODE CONSOLE — `raw_gcode` (FarmPoller dispatch +
+   ExecBambuRawGcodeAsync / ExecSnapmakerRawGcodeAsync +
+   BambuAdapter.SendRawGcodeAsync / SnapmakerAdapter.SendRawGcodeAsync).
+   One owner-typed line, carried as `gcode_line` on the control
+   record (CONTRACT.md §F.1). Idle or printing only (offline /
+   error / paused refused via RequireStateAsync). Execution:
+   Bambu MQTT `gcode_line` (param with trailing newline, the P2S
+   protocol-doc form); U1 Moonraker POST /printer/gcode/script.
+   Neither printer gives an execution readback for a raw line, so
+   every send is reported honestly as "sent, unconfirmed" through
+   the control-report path — the next status push shows the effect.
+   It never starts a print and never touches a job's gates.
+2. VALIDATOR — FarmPoller.ValidateRawGcode (pure, internal static,
+   harness-pinned). A line must pass ALL of this before sending:
+   - One line only (multi-line blocks refused); max 200 chars; a
+     `;` comment is stripped before validation and can never hide
+     a second command.
+   - REFUSED, with a plain reason: print-starting codes (M23/M24/
+     M32/M30, M21/M26 file/SD selection, M0/M1/M25 pause),
+     filament-change codes (M600/M701/M702 — load/unload owns
+     those), bare tool changes (T0–T3), extrusion-mode changes
+     (M82/M83), position sets (G92), config writes (M500/M502,
+     SAVE_CONFIG), firmware update/restart (M997/M999, RESTART,
+     FIRMWARE_RESTART), cold-extrude allow (M302), PID autotune
+     (M303), blocking-wait heat (M109/M190/M191 — use the no-wait
+     form or set_temp), M112 emergency stop (use the
+     emergency_stop control on the U1, Cancel/stop on a Bambu),
+     motion into a print (G0/G1/G2/G3 and G28 while printing),
+     G28 while home_power_allowed is off (same A7 gate as `home`),
+     M84 under a print, M108 (would abort a load/unload heat
+     wait), and ANY Klipper SET_* command (every one has a typed
+     control: set_temp, set_filament_record, lights, set_z_offset).
+   - TEMPERATURE SETS are checked against the printer's own max,
+     never clamped: Bambu M104/M140/M141 → nozzle 300 / bed 120 /
+     chamber 65 (the same maxima TryBuildTempGcode enforces); U1
+     M104 → the ACTIVE toolhead's max_temp from the configfile
+     (via QueryHeaterMaxTempsAsync + QueryMotionAsync's active
+     extruder; a T parameter names the toolhead instead, T0–T3
+     only), M140 → heater_bed max_temp; a U1 temp line with no
+     known max, or an unknown active toolhead, is REFUSED, never
+     guessed. U1 M141 is refused outright — the chamber heater's
+     config name is unknown until probed (HELD, see probe (a)).
+     An attached parameter still counts (M104S301 is refused
+     exactly like M104 S301). M220/M221 are allowed only inside
+     the owner-approved 50–150% clamp; M106 S must be 0–255.
+   - The line the validator returns (comment-stripped) is the
+     line that gets sent.
+3. WIRE CARRIER — `gcode_line` arrives on FarmControl via
+   [JsonExtensionData], NOT a named property, ON PURPOSE: the
+   dashboard half of the console (record_control serving
+   `gcode_line`) lands in the next dashboard build, and a named
+   property would fail the contract check against the current
+   0260 tree (the checker requires the dashboard handler to
+   serve every FarmControl field). The name itself is already
+   defined in CONTRACT.md §F.1 prose, so the bridge never
+   invents it. The dashboard builder MUST promote it to a named
+   `gcode_line` FarmControl property + CONTRACT.json
+   bridge_reads/dashboard_serves entries in that build, at which
+   point the check verifies it end to end. Until then no
+   dashboard intent can carry a line, so this branch can only
+   refuse "no G-code line was supplied". FarmControl.RawGcodeLine
+   is the [JsonIgnore] accessor the dispatch reads.
+4. CAPABILITIES — `raw_gcode` joins BridgeCapabilities (23
+   executable commands; `power` still never listed).
+5. NOZZLE DIAMETERS — (i) VERIFIED WIRED, no wire change needed:
+   Worker.cs already overlays QueryNozzleDiametersAsync onto
+   PrinterStatus.NozzleDiameters, DashboardClient already projects
+   `nozzle_diameters` on the status push, and CONTRACT.md §D.2 +
+   CONTRACT.json printer_fields_sent already list it. The gap was
+   only prose: the contract now states the map is per toolhead,
+   an empty map (or a missing key) means UNKNOWN, never a guessed
+   value. The scan itself is now a harness-pinned parser:
+   SnapmakerAdapter.ParseNozzleDiameters (extracted from
+   QueryNozzleDiametersAsync, behavior identical) — configfile
+   `extruder`/`extruder1`–`extruder3` `nozzle_diameter`, both
+   Moonraker configfile shapes, only positive numbers kept.
+   (ii) NO SECOND READER BUILT — determined from the research doc
+   + existing code, not guessed: no other Moonraker object is a
+   plausible source. The extruder objects carry NO nozzle field
+   (temperature / target / power / can_extrude /
+   pressure_advance / smooth_time / motion_queue only);
+   `toolhead` names only the active extruder; `print_task_config`
+   carries filament fields only. Configfile is the only plausible
+   source, and the method found nothing on this U1 — the live
+   probe below settles whether this firmware's configfile
+   actually carries the values. If it does not, the bridge keeps
+   reporting "unknown" per toolhead rather than inventing values.
+   The Nov 22 filament-probe files live on 3d1PC only (not in
+   this VM); the probe steps below re-capture what they need
+   rather than depending on them.
+
+CONTRACT
+--------
+- Bridge copy (~/workspace/bridge-machine-update/CONTRACT.md):
+  §D.1 `capabilities` row (raw_gcode added); §D.2
+  `nozzle_diameters` row (per-toolhead, empty = unknown, never
+  guessed); §F.1 `command` list (raw_gcode added), new
+  `gcode_line` row (present only with raw_gcode; dashboard
+  serves from the next build; bridge carries via extension data
+  in 1761), and the raw_gcode execution paragraph (validator
+  refusal list, per-brand maxima, "sent, unconfirmed", Bambu
+  emergency stop stays EXCLUDED).
+- Machine-readable twin (build/CONTRACT.json — the checker reads
+  this file): `raw_gcode` added to values.command for
+  farm/controls AND farm/control-report (24 commands each).
+  `gcode_line` is DELIBERATELY NOT in bridge_reads /
+  dashboard_serves yet — the 0260 handler does not serve it,
+  and listing it would fail the check; the dashboard-half build
+  adds it (with the named FarmControl property) and the check
+  then verifies it. bridge_version_audited bumped to this build,
+  date 2026-11-23. The dashboard build copy of CONTRACT.md was
+  NOT edited (dashboard builder owns it; same precedent as 1760
+  — the two copies already differed in wording).
+- NOTE: the checker does not verify `values` lists — only keys.
+  The 30/30 pass below therefore proves the wire keys agree;
+  the `raw_gcode` value entries are contract documentation the
+  next dashboard build's control_commands() list must match.
+
+VERIFICATION
+------------
+- dotnet build -c Release: 0 warnings, 0 errors.
+- NEW harness harness/printer-controls-harness/ (170 checks, ALL
+  PASS — 109 carried over from 1760 + 61 new): raw-gcode
+  refusals (print-starting M24/M32/M23, M600, blocking M109/
+  M190, M112, M999, M303, M500, SET_*, AUTO_FEEDING,
+  SAVE_CONFIG, G28/G1/M84 into a print, bare T1, G92, M82,
+  multi-line, comment-only, M220 S200, G28 with home gated,
+  error/paused states; over-max Bambu M104 S301 / M140 S121 /
+  M141 S66 / M106 S300, U1 M104 S301 / no max map / unknown
+  active toolhead / M141 HELD / M140 S130 / M104 T5 / Bambu T1)
+  + allows with the exact clean line sent (M106 S128, M117,
+  M104 S200/S300, attached M104S200 allowed / M104S301 refused,
+  comment stripped, G28/G1/M84 idle, M107/M106 printing, U1
+  M104 on active extruder1, M104 T2, M140 S60, M220 S120,
+  M221 S90); nozzle parser (ground-truth configfile T0 0.2 /
+  T1–T3 0.4 → per-toolhead map; flat shape; missing sections →
+  empty; non-numeric → skipped; zero/negative → skipped);
+  capabilities lists the 23 executable commands incl. raw_gcode
+  and never `power`; FarmControl deserializes `gcode_line`
+  (extension data) via RawGcodeLine; PrinterStatus serializes
+  nozzle_diameters {"0":0.2,"1":0.4}.
+- mqtt-recovery-harness: 98 passed, 0 failed.
+- plate-harness: 143 passed, 2 failed — BOTH PRE-EXISTING
+  STALENESS, not 1761 regressions (same two as 1759/1760:
+  hardcoded version assertion "2026.1118.2137-auto-bed-check";
+  H15c "Snapmaker no URLs -> LastSnapshotError
+  no_snapshot_source", unreachable since the 0710 monitor.jpg
+  fallback). Left as-is.
+- Contract check: python3 build/tools/check-contract.py
+  --dashboard-src <0260 tree> — 30 passed, 0 failed, RESULT:
+  PASS. The 0260 dashboard tree + this build's CONTRACT.json
+  updates agree; no dashboard file was changed.
+- Zip: C3DBridge-2026.1123.1761-u1-raw-gcode-nozzle-detect-source.zip,
+  617,212 bytes, SHA-256
+  aae5f89a31c9011f63b4573532a5329beb817daf5c023237b32f43486dbef60a,
+  53 entries (CONTRACT.md + src/C3DBridge/**, no bin/obj; file
+  set identical to the 1760 zip). Drive: folder "source code 3d"
+  (id 1eI61RraAXf_f-aCm6trOwDWk45c8GVot, found by name — never
+  duplicated), file ID 1r-u03vGCjcJqfkPH6rt2Oqblyqgh8w8k, listed
+  back, size matches (617212).
+- README: build/README.md updated (1761 entry at TOP, above the
+  0260 entry); uploaded as an update of the existing Drive README
+  file (id 1uf7w5dsxGXnn0dB5Wmg1hodSZiXw84HZ — verified: local
+  copy was 182,771 bytes, exactly the Drive size, before editing;
+  Drive now 186,235 bytes, matching local).
+
+FIRST-USE VERIFICATION OWED (live, after deploy — harness only
+from here; no printer access from this VM)
+---------------------------------------------------------------
+- FIRST RAW G-CODE SEND — needs the owner's go-ahead for the
+  first live send (it is a new execution path). On an IDLE
+  printer, send one harmless line first (e.g. `M117` on either
+  brand, or `M106 S128` on the U1): confirm the control report
+  says "sent" with the line named, the printer accepts it, and
+  the next status push shows the effect (fan speed / display).
+  Then confirm a refusal surfaces with its plain reason: send
+  `M24` (must refuse "starting a print"), `M104 S301` on a
+  Bambu (must refuse ">300"), `M112` (must refuse, and must
+  NOT stop anything). Do NOT first-use with a temperature,
+  motion, or homing line.
+- Nozzle diameters: after deploy, confirm the U1's status push
+  carries `nozzle_diameters` — if the probe (d) below finds
+  the values in configfile, the push should read
+  {"0":0.2,"1":0.4,"2":0.4,"3":0.4}; if the probe finds nothing,
+  the push carries an empty map and the dashboard renders
+  "unknown" per toolhead (correct — never a guessed value).
+- Every other executor, per command, on its printer (carried
+  over from 1759/1760 — none of their code paths changed
+  except the two additions above).
+- Deploy-time config step (carried over from 1759):
+  home_power_allowed defaults to TRUE in this build, but a
+  stored bridge-config.json on 3d1PC carrying
+  home_power_allowed:false still wins over the code default.
+  After the install, check D:\C3D-Tools\Bridge\bridge-config.json
+  and flip home_power_allowed to true if it is false — a raw
+  G28 is refused while the flag is off, same as `home`.
+- Pre-deploy evidence preservation (carried over from 1759): a
+  deploy wipes the old bridge.log and the failed-slices folders.
+  Before ANY deploy, copy off 3d1PC the current bridge.log and
+  any failed-slices folders/result.json files still needed.
+
+DELIBERATELY LEFT OUT (with why + the exact live probe needed)
+---------------------------------------------------------------
+- U1 chamber-temp set: HELD — the chamber heater's config name
+  is unknown. The bridge refuses a chamber set_temp on the U1
+  AND a raw M141 there, rather than guessing.
+- U1 named fans: HELD — only the primary fan (exact `fan`,
+  else first `fan_generic`) is read/controlled. The raw
+  console's M106 addresses the primary fan only.
+- Bambu emergency stop: EXCLUDED — Cancel / stop is the abort;
+  no emergency-stop command exists on Bambu, and the raw
+  console can never be used to send one either (M112 is
+  refused by the validator on both brands).
+- Power execution path: none. No verified power path exists on
+  any brand; the bridge reports "not supported" and never claims
+  `power` as a capability.
+- Dashboard half of the console (0261): the console UI, the
+  admin-handler re-check, record_control serving `gcode_line`,
+  `raw_gcode` in control_commands(), and the named FarmControl
+  `gcode_line` property + CONTRACT.json bridge_reads /
+  dashboard_serves entries. The bridge half in this build is
+  complete and idle until then — no dashboard intent can carry
+  a line today.
+
+EXACT READ-ONLY PROBE STEPS (for the parent's Action1 run on 3d1PC)
+--------------------------------------------------------------------
+All steps are GETs against http://10.0.0.231:7125 from 3d1PC (same
+LAN). No POST, no print start, no load/unload, no heater start.
+Auth: try unauthenticated first (LAN trusted clients); if a call
+401s, repeat it with the bridge's stored key/login (the same auth
+SnapmakerAdapter.AddAuthAsync uses). Save every raw response to
+the folder named per probe and copy the files off the PC before
+any bridge deploy (a deploy wipes the bridge log and
+failed-slices folders; keep probe evidence the same way).
+
+(a) U1 CHAMBER-TEMP SET — save to D:\C3D-Tools\u1-chamber-probe-2026-11-23\
+  1. curl.exe -s "http://10.0.0.231:7125/printer/objects/list" -o D:\C3D-Tools\u1-chamber-probe-2026-11-23\objects-list.json
+     Found it if: the JSON lists a heater object whose name
+     contains "chamber" or "cavity" (e.g. `heater_generic
+     chamber`). Record the EXACT object name verbatim — that
+     name is the SET_HEATER_TEMPERATURE heater name.
+  2. curl.exe -s "http://10.0.0.231:7125/printer/objects/query?configfile" -o D:\C3D-Tools\u1-chamber-probe-2026-11-23\configfile.json
+     Found it if: `result.status.configfile.config` has a
+     section whose name contains "chamber" or "cavity" (e.g.
+     `[heater_generic chamber]`). Record the section name AND
+     its `max_temp` — the bridge refuses a chamber set without
+     a known max_temp.
+  3. curl.exe -s "http://10.0.0.231:7125/printer/objects/query?heater_generic%20chamber" -o D:\C3D-Tools\u1-chamber-probe-2026-11-23\chamber-heater.json
+     (Use the EXACT name found in step 1, URL-escaped, in place
+     of `heater_generic chamber`.) Found it if: the object
+     answers with `temperature` / `target` / `power` — that
+     proves it is a live heater, not just a config section.
+     Not found if: no chamber/cavity heater object exists in
+     steps 1–2 — then record that, and the chamber set stays
+     refused (the heater may be driven another way, which is a
+     new research question, not a guess).
+  4. Compare: the heater name from step 1 must equal the
+     configfile section name from step 2 (minus brackets).
+     If they disagree, record both — do not pick one.
+
+(b) U1 NAMED FANS — save to D:\C3D-Tools\u1-fan-probe-2026-11-23\
+  1. curl.exe -s "http://10.0.0.231:7125/printer/objects/list" -o D:\C3D-Tools\u1-fan-probe-2026-11-23\objects-list.json
+     Found it if: the JSON lists `fan` and/or one or more
+     `fan_generic <name>` objects. Record EVERY fan object
+     name verbatim — do not guess which is which from the
+     name alone.
+  2. curl.exe -s "http://10.0.0.231:7125/printer/objects/query?configfile" -o D:\C3D-Tools\u1-fan-probe-2026-11-23\configfile.json
+     Found it if: `result.status.configfile.config` has `[fan]`
+     and/or `[fan_generic <name>]` sections. Record each
+     section name with its settings (pin, max_power,
+     kick_start_time) — the section names are the
+     SET_FAN_SPEED FAN=<name> names.
+  3. curl.exe -s "http://10.0.0.231:7125/printer/objects/query?fan" -o D:\C3D-Tools\u1-fan-probe-2026-11-23\fan.json
+     plus one call per `fan_generic <name>` found in step 1,
+     e.g. curl.exe -s "http://10.0.0.231:7125/printer/objects/query?fan_generic%20chamber" -o D:\C3D-Tools\u1-fan-probe-2026-11-23\fan-generic-chamber.json
+     Found it if: each object answers with a `speed` value.
+     Record which fan is the part-cooling fan (the `fan`
+     object, per Klipper convention) vs chamber/aux — state
+     what the probe shows, not what the name suggests.
+  4. If no `fan_generic` object exists, record that — named
+     fans stay HELD and the primary fan is the only fan.
+
+(d) NOZZLE DIAMETER SOURCE — save to D:\C3D-Tools\u1-nozzle-probe-2026-11-23\
+  Ground truth to check against (Marlena, Nov 23 — check values,
+  NOT constants to hardcode): T0 (slot 1, `extruder`) 0.2 mm;
+  T1–T3 (slots 2–4, `extruder1`–`extruder3`) 0.4 mm. The Nov 22
+  photo's "nozzle 0.4" was the ACTIVE toolhead's size.
+  1. curl.exe -s "http://10.0.0.231:7125/printer/objects/list" -o D:\C3D-Tools\u1-nozzle-probe-2026-11-23\objects-list.json
+     Which objects exist (extruder, extruder1–3, toolhead,
+     print_task_config, configfile)?
+  2. curl.exe -s "http://10.0.0.231:7125/printer/objects/query?configfile" -o D:\C3D-Tools\u1-nozzle-probe-2026-11-23\configfile.json
+     Dump `result.status.configfile.config` keys; look for any
+     `extruder*` section and any `nozzle_diameter` value, PER
+     section. This is the source the bridge already reads —
+     the probe settles whether this firmware carries the
+     values at all.
+  3. curl.exe -s "http://10.0.0.231:7125/printer/objects/query?extruder&extruder1&extruder2&extruder3&toolhead&print_task_config" -o D:\C3D-Tools\u1-nozzle-probe-2026-11-23\extruders-toolhead-ptc.json
+     Check every returned object for a `nozzle_diameter` (or
+     equivalent) field, per toolhead. Expected per the research
+     doc: none of these objects carries one (extruder objects
+     report temperature/target/power only; toolhead names only
+     the active extruder; print_task_config carries filament
+     fields only) — record whatever is actually there, even if
+     it contradicts that expectation; a found field is a new
+     source, not a contradiction to argue with.
+  4. Compare whatever is found against ground truth T0 0.2 mm,
+     T1–T3 0.4 mm. If nothing carries a diameter, report that
+     — the bridge keeps reporting "unknown" per toolhead
+     rather than inventing values, and the dashboard half
+     renders "unknown" per slot.

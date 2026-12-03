@@ -1,0 +1,135 @@
+C3D Bridge 2026.1117.1920-gcode3mf-package — CHANGES
+========================================================
+Nov 17, 2026. Supersedes 2026.1116.1753-script-versions (live).
+
+THE BUG — BAMBU SLICES WERE NEVER REAL .gcode.3mf PLATES
+--------------------------------------------------------
+Bambu Studio's CLI slice produces only plain plate_N.gcode (+
+result.json). The bridge reported that plain G-code to the
+dashboard, and at print time BambuAdapter.RepairPlateFileName
+just renamed it to ".gcode.3mf" — a plain G-code file wearing a
+3MF name. A real .gcode.3mf is a ZIP carrying
+Metadata/project_settings.config (filament_map /
+physical_extruder_map), and BambuAdapter.ReadNozzleMapping opens
+the plate as a ZIP to read it. On plain G-code the ZIP open
+throws InvalidDataException ("End of Central Directory record
+could not be found"), the mapping comes back null, and
+StartPrint is REFUSED on the dual-nozzle X2D. That was the
+Blink failure on Nov 17 (17:59) and the same failure for
+Flexifier Bread STL and the Ryobi Compact Router; farm success
+rate 11.5% (3 finished, 23 failed). A hand-built corrected
+Blink plate (real ZIP, forward-slash entries) passed the
+bridge's exact reader logic (nozzle_mapping=[1]) and its
+G-code was byte-identical to the original slice — only the
+packaging was wrong.
+
+WHAT'S NEW — PACKAGING AT DISPATCH (FarmPoller + BambuPlatePackager)
+----------------------------------------------------------------------
+- New file BambuPlatePackager.cs: packages a plain Bambu G-code
+  file into a real .gcode.3mf ZIP. Pure file logic, no
+  dashboard/printer calls, never throws (failures return an
+  error string). Entry set copied from real Bambu Studio plates
+  that printed on the X2D (Ryobi-Router-X2D-PETG, Nov 10):
+  [Content_Types].xml, _rels/.rels, Metadata/plate_1.gcode,
+  Metadata/plate_1.gcode.md5 (UPPERCASE hex), Metadata/plate_1.json
+  (filament_ids [0], first_extruder), Metadata/slice_info.config,
+  Metadata/project_settings.config (filament_map /
+  physical_extruder_map as STRING arrays, printer_model).
+  All entry names use FORWARD slashes via
+  ZipArchive.CreateEntry — ZipFile.CreateFromDirectory stores
+  backslashes, which the bridge's forward-slash GetEntry lookup
+  cannot find (proven on 3d1PC, Nov 17).
+- FarmPoller.TryStartFarmJobAsync: for Bambu printers only,
+  after every file gate and before upload, the downloaded file
+  is packaged; the packaged file is what gets uploaded and
+  started, under the same file name. An already-packaged plate
+  is used as-is. A packaging failure HOLDS the job
+  ("plate-package") and files an error report (plate_package_failed,
+  source farm) — the job stays queued for retry, and a print is
+  NEVER started from an unpackaged or bad file. Both temp files
+  are cleaned up on every exit path after packaging.
+- BambuAdapter.IsDualNozzle is now public so FarmPoller can
+  choose the physical_extruder_map. No other adapter change.
+
+WHY NOT AT SLICE TIME
+---------------------
+The dashboard's slice-report endpoint re-verifies reported bytes
+with is_gcode_text and REJECTS anything that does not read as
+G-code (400 c3d_slice_not_gcode) — a packaged ZIP starts with PK
+magic, so reporting the ZIP as the slice would be refused and
+nothing would attach. The dashboard keeps storing plain G-code
+slices (unchanged), and the bridge packages at dispatch. That
+also fixes every slice ALREADY stored on the dashboard, not
+just future ones. No dashboard change, no new wire names,
+no slice-report payload change. Contract check: 30/30 PASS.
+
+DERIVED VALUES, NEVER INVENTED
+------------------------------
+filament_map and physical_extruder_map come from the G-code
+header ("; filament_map = 1,1,1,1", "; physical_extruder_map =
+1,0") when present; the physical map falls back to the printer
+([1,0] dual-nozzle X2D, [0] single-nozzle P2S — both verified
+against real Bambu Studio plates). printer_model comes from the
+header or the printer's configured name. Times, weights and
+layer counts come from the header lines Bambu Studio writes.
+Anything that cannot be derived is omitted, never guessed.
+The thumbnail (Metadata/plate_1.png) is omitted: Bambu Studio
+writes no thumbnail into the G-code and at dispatch time the
+slicer's output folder is gone, so there is no honest source.
+The 3D model and Auxiliaries photos are plater data, not print
+data, and are omitted too.
+
+PLATE NUMBER NORMALIZATION
+--------------------------
+Internal entries are ALWAYS plate_1.* — the bridge's start path
+and ReadPlateMetadata both address "Metadata/plate_1.gcode"
+unconditionally. The job's real plate number is kept in the
+file NAME and in slice_info.config's index. Plate 2+ jobs were
+already broken in the start path regardless; normalization makes
+them work instead of failing.
+
+NOT DONE / REJECTED
+-------------------
+- Fallback option (ReadNozzleMapping falls back to the job's
+  filament/nozzle for plain .gcode): REJECTED, not implemented.
+  StartPrintAsync receives only (fileName, jobKey, ct, localPath)
+  — no farm job — so threading the job through is not small or
+  safe, and the codebase forbids guessing nozzle values ("the
+  caller must NOT guess a value"). Packaging at dispatch covers
+  every bridge print.
+- First live print from a packaged plate is still owed: deploy
+  needs Marlena's go-ahead (bridge deploy rule), then a real
+  Bambu job must be started and verified printing.
+
+VERIFICATION (this VM, Nov 17)
+------------------------------
+- Build: dotnet build -c Release — 0 warnings, 0 errors.
+- Contract check (check-contract.py, dashboard 0212 tree):
+  30 passed, 0 failed — PASS.
+- Replica test (/tmp/plate-test, direct DLL reference, the
+  bridge's exact ReadPlateMetadata / ReadNozzleMapping via
+  reflection — the same code path StartPrintAsync uses):
+  64 passed, 0 failed. Real router G-code packaged and the
+  full chain resolved (filamentCount 4, usedPositions [0],
+  nozzle_mapping [1,1,1,1]); the packaged plate's MD5 entry
+  is byte-identical to the MD5 Bambu Studio wrote into the
+  real plate (0C10C50A5929DA51A561B87A0C684058). Plain G-code
+  still fails the same readers with the production error
+  ("End of Central Directory record could not be found"),
+  proving the test discriminates. Single-colour Blink-like
+  X2D case: mapping [1]. P2S case: physical map ["0"]
+  (single-nozzle fallback). Already-packaged plate used
+  as-is, no output written. ZIP-with-gcode-but-no-config
+  extracted and packaged (mapping [1,1,1,1]). Non-plate ZIP
+  and empty G-code refused with honest errors. No
+  backslashes in any entry name on any packaged plate.
+
+FILES CHANGED
+-------------
+- BambuPlatePackager.cs (NEW) — the packager.
+- FarmPoller.cs — call the packager after the tool gate, before
+  upload; use the packaged path for upload + start; clean up
+  both temp files; hold + error report on packaging failure.
+- Printers/BambuAdapter.cs — IsDualNozzle private -> public.
+- Program.cs — Version 2026.1116.1753-script-versions ->
+  2026.1117.1920-gcode3mf-package.

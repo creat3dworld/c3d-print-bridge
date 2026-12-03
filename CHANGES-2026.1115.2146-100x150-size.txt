@@ -178,3 +178,43 @@ What this build does NOT do:
   publish-output folder. The source tree for this build
   is staged in the source zip; the publish folder is
   only the verification artifact.
+
+## Installer fix (Nov 15, 09:33, after the first deploy attempt failed)
+BUG FOUND + FIXED: Install-C3DBridge.ps1 would not parse in Windows
+PowerShell 5.1 (deploy stopped at step 3, installer never ran, old
+bridge untouched). Root cause: two typos in the slicer-install section
+— lines 405 and 409 closed a $( subexpression with } instead of ):
+  $($_.Exception.Message}  ->  $($_.Exception.Message)
+The other four occurrences (lines 323, 361, 378, 422) already used the
+correct )) form. The unclosed $( at line 405 swallowed the rest of the
+file, which is why PowerShell also reported a missing } at the try on
+line 283 and a Try-missing-Catch at EOF. Fix verified in the VM with a
+structural brace/paren tracker (zero unmatched closers, clean depths).
+Fixed installer uploaded to Drive "source code 3d" (Install-C3DBridge.ps1,
+file ID 1zDccvU4rm20r8JdGmjl5LayEYrTD43LN) and deployed to 3d1PC in place
+of all three broken copies (Bridge-Update\, \2145\, \2146\).
+
+## Encoding root cause found (Nov 15, 10:09) — the two typos were NOT the whole story
+The retry-2 parse-check ran against the CORRECT hash-verified 445-line
+file and STILL failed (MissingEndCurlyBrace at 283, MissingCatchOrFinally
+at 445). Real-parser diagnosis in the VM (PowerShell 7.4.6 installed):
+- File parsed as UTF-8: 0 errors.
+- Same file decoded as Windows-1252 (what PowerShell 5.1 does with a
+  BOM-less file): EXACTLY the same 2 errors as 3d1PC.
+Root cause: the file contained 10 em dashes (U+2014) in comments and one
+message string. Under Windows-1252 the em dash bytes (E2 80 94) decode
+to a right double-quote character that PowerShell 5.1's tokenizer treats
+as a string delimiter, so the string at line 346 ended early and the
+brace tracking collapsed for the rest of the file. The two } typos were
+real but secondary — the encoding issue alone reproduces the failure.
+FIX: all em dashes replaced with ASCII hyphens, and the file saved WITH
+a UTF-8 BOM (so 5.1 reads it as UTF-8). Verified: 0 parse errors as
+UTF-8 AND as ANSI-decoded (no-BOM worst case). New SHA-256
+cec6aaa41bb67546acfb894b0c6dda81686bc4e04ab3c295ee9c0355af3a0cb0, 27,365
+bytes, 445 lines. Drive file updated (same ID 1zDccvU4rm20r8JdGmjl5LayEYrTD43LN).
+SAME LATENT BUG fixed preventively in 4 sibling scripts (same em-dash
+problem, would break under PS 5.1 the same way): Bootstrap-Install.ps1
+(2), Enable-C3DBridgeScripts.ps1 (2), Uninstall-C3DBridge.ps1 (3),
+Uninstall-Repair-Reinstall.ps1 (2) — all now parse 0 errors as UTF-8 and
+as ANSI-decoded. RULE going forward: no non-ASCII characters in any
+.ps1 that runs under Windows PowerShell 5.1; save with UTF-8 BOM.

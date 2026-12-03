@@ -1,0 +1,472 @@
+C3DBridge 2026.1123.1763-slice-quantity — SLICE QUANTITY, BRIDGE HALF
+=====================================================================
+Built: Nov 23–24, 2026 (evening Nov 23 EST / early Nov 24 UTC). Supersedes 2026.1123.1762-nozzle-sizes-live (rollback).
+Rollback = 1762.
+BUILD ONLY — NOT deployed. Parent deploys through the still-signed-in
+Action1 session on 3d1PC: verify zip SHA + known-good installer first;
+confirm ZERO C3DBridge processes before the install AND before the
+restart; install with -InstallDir 'D:\C3D-Tools\Bridge'
+-SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1123.1763-slice-quantity';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin.
+NO print. This build starts no print, buys nothing, and touches no
+printer state by itself — it only changes how a slice job with a
+quantity above 1 is sliced and verified. No live printer contact was
+made from this VM at any point in this build (all slice evidence
+below comes from real slices run on this VM with the real OrcaSlicer
+2.5.1 binary — the same version installed on 3d1PC).
+
+SPEC — DIAGNOSIS FIRST (read the actual code + the real slicer, do not guess)
+------------------------------------------------------------------------------
+BASELINE VERIFIED: the source tree matches the shipped 1762 source zip
+(C3DBridge-2026.1123.1762-nozzle-sizes-live-source.zip, SHA-256
+2050c366d140a44451ae89a1b129847c263f8b1bd9b6cdf58d216f8fdd7735dc)
+exactly — diff exit 0 — before any 1763 change was made. This tree
+IS 1762 plus the changes below, nothing else drifted.
+
+PROBLEM: the bridge slices quantity 1 regardless of the order
+quantity. Marlena's rule (Nov 21, 2026): slices carry a quantity
+from the order (2 collars ordered → slice 2); auto adjust/re-slice;
+reuse a slice matching file + quantity + printer/material. The
+DASHBOARD half was built in 0256; the BRIDGE half was missing.
+
+DASHBOARD HALF (0256) — what the bridge receives (read from the
+actual 0256 code, build/CHANGES-2026.1122.0256-full-sync-fixes.md):
+- The slice-job payload field is `quantity`, stored by
+  C3D_Watchtower::add_slice_job(..., $quantity = 1) as
+  'quantity' => max(1, (int)$quantity); rest_slice_jobs passes the
+  stored job array through, so it rides along automatically.
+  Dashboard matching/reuse is file + plate + model + quantity.
+  Legacy jobs/entries without quantity read as 1.
+- The bridge does NOT need to send quantity back: the dashboard's
+  slice-report handlers pass the job's stored quantity through to
+  set_sliced_file(). No new slice-report wire field is needed; the
+  bridge's done-reason text carries the verified copy count
+  human-readably. The 0268 tree (dashboard src for the contract
+  check) serves 'quantity' at class-c3d-watchtower.php line 2120.
+
+BRIDGE SLICE PATH (read from the actual code, SlicePoller.cs):
+- Poll GET farm/slice-jobs → resolve slicer exe from bridge-config
+  (orcaslicer / snapmaker-orca / bambu-studio) → resolve preset
+  JSONs by bare filename under the presets folder → download the
+  library file over the authenticated route (SHA-256 verified) →
+  detect 3MF (PK magic) vs STL → for Snapmaker Orca convert
+  3MF→STL via tools/3mf-to-stl.py (Python + trimesh) → invoke the
+  CLI `"input" --load-settings "printer;process" --load-filaments
+  "filament" --slice {plate} --outputdir {out}` (+ --export-
+  statistics --logfile for orcaslicer only; + --export-3mf
+  "plate{N}.gcode.3mf" filename-only for bambu-studio, per the
+  1757 lesson that an absolute path breaks Bambu with exit -13)
+  → verify output → POST farm/slice-report (done/failed, 100 MB
+  cap). Failed slices are retained under failed-slices\.
+- Models.cs SliceJob had NO Quantity field. DashboardClient
+  deserializes with PropertyNameCaseInsensitive = true, so adding
+  [JsonPropertyName("quantity")] with default 1 gives legacy
+  default 1 for free.
+
+HOW TO MAKE N COPIES — CLI INVESTIGATION (real binaries + docs,
+Nov 24, 2026; nothing invented):
+- Bambu Studio 2.9.1 and OrcaSlicer 2.5.1 --help (fetched via
+  printago.io CLI references; Orca 2.5.1 --help also run from the
+  REAL binary on this VM, see below) both list --repetitions,
+  --load-assemble-list, --arrange, --export-3mf; Orca 2.5.1 also
+  lists --export-statistics.
+- --repetitions (printago.io/slicer-cli/repetitions): duplicates
+  every object on the target plate to N copies, auto-arrange forced,
+  copies get _1, _2 suffixes; requires non-zero --slice N (else hard
+  error CLI_INVALID_PARAMS); plate index validated against the actual
+  plate count in the 3MF; mutually exclusive with --load-slicedata;
+  SILENTLY REDUCES the count if copies do not all fit (binary-search
+  arrange loop; sliced_count records the actual count); spiral_mode
+  silently resets duplicates to zero; values <= 1 are a no-op.
+- --load-assemble-list format: top-level {"plates": [{plate_index,
+  plate_name, need_arrange, objects: [{path, count, filaments
+  (1-based slot indices), assemble_index, pos_x/pos_y/pos_z,
+  print_params, plate_params}]}]}. count = copies of that object.
+  assemble_index merges objects sharing it into a single composed
+  model. Documented as identical between Bambu Studio and
+  OrcaSlicer.
+- Statistics JSON (Orca wiki + verified against the real file
+  slice-stats-p2s-petg.json in the workspace): top-level keys
+  version, generator, units, summary, layers, objects; objects =
+  one entry per object instance actually sliced on that plate
+  (name, instance number among the object's copies from 0, volume,
+  weight, support_volume, support_weight).
+- G-code object markers differ by slicer: OrcaSlicer emits
+  `; printing object <name> id:<id> copy <n>` (verified in Orca
+  output, including single-object cube). Bambu Studio 02.08.02.61
+  emits `; start printing object, unique label id: 128` / `; stop
+  printing object, unique label id: 128` (verified in the real
+  collar G-code Ryobi_Stick_Collar-X2D-PLA-Black.gcode; that file
+  has 1400 "printing object" lines, exclude_object = 1, model
+  label ids 128,145). No Snapmaker Orca G-code was found anywhere
+  in the workspace.
+
+REAL-SLICE EXPERIMENTS ON THIS VM (OrcaSlicer 2.5.1, Nov 24, 2026):
+- Setup: OrcaSlicer 2.5.1 Linux AppImage downloaded from GitHub
+  (201,116,152 bytes, exact size from the GitHub API) and extracted
+  to ~/workspace/scratch-orca-251/squashfs-root (262 MB). /tmp is a
+  512 MB tmpfs — it filled to 100% during download+extract, so the
+  work moved to ~/workspace/scratch-orca-251/ (AppImage deleted
+  after extraction). apt-get install of the missing system libs
+  FAILED twice (first "No space left on device" writing the log;
+  then APT_EXIT:100, "Unable to locate package" for
+  libwebkit2gtk-4.1-0, libjavascriptcoregtk-4.1-0, libgstreamer1.0-0,
+  libsoup-3.0-0, libsecret-1-0, libavcodec61, etc. — stale package
+  lists; apt is known broken/slow per AGENTS.md Nov 13, 2026).
+  Workaround that WORKED: stub .so files built with gcc
+  (gcc -shared -Wl,-soname,<lib>) in scratch-orca-251/stublibs,
+  iterated via stub-iterate.sh (EGL functions stubbed from
+  readelf --dyn-syms undefined symbols; webkit/gstreamer/ffmpeg/
+  soup/secret symbols stubbed one by one by prefix) until --help
+  ran. Real --help output from the 2.5.1 binary confirmed
+  --repetitions, --export-statistics, --export-3mf, --slice,
+  --arrange, --load-assemble-list.
+- Presets used (full dumps, 553 keys each): p2s-machine.json,
+  p2s-process.json, p2s-petg-filament.json (slice-reference/),
+  printer_model "Bambu Lab P2S", printable_area
+  ['0x0','256x0','256x256','0x256'], filament PETG, no inherits.
+  All slices run with --datadir slicetest/datadir,
+  LD_LIBRARY_PATH=<stublibs>. (Harmless warning in every run:
+  ensure_vertical_shell_thickness "enabled" substituted with
+  "ensure_all".)
+- Results (all in scratch-orca-251/slicetest/; the surviving
+  outputs are committed as harness fixtures, see Verification):
+  1. model-200.3mf (tiny tetrahedron fixture, 1 object, single
+     build item) — FAILS to parse in OrcaSlicer 2.5.1: exit -6
+     "The input model file to the slicer can not be parsed", with
+     and without presets. Do NOT use it as a slicer-input fixture.
+  2. House-letters 3MF (CW-HOUSE-NUMBER.3mf, 39 objects, 39 build
+     items, all overlapping at origin ~90x150 mm each) + presets,
+     plain slice, no repetitions: EXIT 0. Statistics objects = 2
+     (house-letter-W, house-letter-R) — only 2 of 39 fit the
+     256x256 bed; CLI auto-arranged. Exported plate model build
+     items = 39 (all objects in model, NOT just sliced).
+     Metadata/plate_1.json bbox_objects = 2. G-code markers
+     `; printing object <name> id:<id> copy <n>` — 80 occurrences
+     (40 layers x 2 objects), 2 distinct pairs.
+     LESSON: the sliced count is NOT the model count. A model
+     whose objects do not fit keeps them in the project file
+     while slicing only the ones that fit. Verification must
+     count what was ACTUALLY sliced (statistics / bbox_objects /
+     markers), never the model item count.
+  3. Generated 20 mm cube binary STL (cube20.stl, 684 bytes, 12
+     triangles) + --repetitions 2: exit -2 "Invalid parameters".
+     Same with --arrange 1 added. --repetitions 1: EXIT 0, 1
+     object (no-op as documented).
+  4. Real plate-carrying 3MF (out5/plate1.gcode.3mf, the letters
+     plate) + --repetitions 2: EXIT 0 — but statistics still 2
+     objects (W, R copy 0 only); the giant letters backed off to
+     1 copy each (copies do not fit). Confirms the silent
+     back-off.
+  5. Two-step repetitions (cube STL plain slice -> plate 3MF ->
+     --repetitions 2 on the plate): EXIT 0; statistics objects =
+     [('cube20.stl', 0), ('cube20.stl_1', 0)]; plate model items
+     = 2; plate_1.json bbox_objects = 2 (ids 58, 59); G-code
+     markers = 2 distinct pairs. --repetitions works, but ONLY
+     on plate-carrying 3MF inputs; it fails -2 on bare STL and
+     bare 3MF.
+  6. Assemble-list, cube STL, count: 2, WITH assemble_index: [1]:
+     EXIT 0 but only ONE cube printed (stats 1 object
+     assemble_1, volume 2814 = one cube, bbox 20x20).
+     assemble_index SWALLOWS the count — must be OMITTED for the
+     single-object case.
+  7. Assemble-list, cube STL, count: 2, WITHOUT assemble_index:
+     EXIT 0; stats objects = [('cube20_1', 0), ('cube20_2', 0)]
+     (each 2814 mm^3); plate model items = 2; bbox_objects = 2
+     (ids 91, 92); bbox_all [118.0, 107.0, 138.0, 149.0] (two
+     20 mm cubes arranged side by side, not overlapping);
+     G-code markers = 2 distinct pairs. Assemble-list mechanism
+     VERIFIED end-to-end for STL input.
+  8. Generated minimal cube20.3mf (Python-built: 8 verts, 12
+     tris, [Content_Types].xml, _rels/.rels, 3D/3dmodel.model):
+     direct input slices EXIT 0. Assemble-list with the 3MF
+     path, count: 2: exit -2. --load-assemble-list rejects 3MF
+     paths (empirically); it works for STL paths.
+
+DECISION — mechanism: --load-assemble-list for quantity > 1 on ALL
+THREE slicers. NOT --repetitions (fails -2 on bare library files,
+the farm's normal input) and NOT bridge-side 3MF duplication (more
+code, bed-size/bbox math, and STL-merge would be unverifiable by
+object count). Assemble-list defines its own plate, works with STL
+paths, single invocation, slicer arranges (backs off if copies do
+not fit → verification catches it).
+- Assemble-list rules: NO assemble_index on the single-object
+  entry; count = N; filaments: [1] (bridge loads one filament
+  preset → slot 1, matching existing single-filament job
+  semantics); need_arrange: true; plate_index = job.Plate;
+  plate_name = plate_<N>; NO input file argument when using
+  assemble-list. Other flags unchanged (--load-settings,
+  --load-filaments, --slice N, --outputdir; Bambu keeps
+  --export-3mf; Orca keeps --export-statistics --logfile).
+- 3MF inputs need STL conversion for qty>1, because assemble-list
+  rejects 3MF paths. Reuse the existing Convert3mfToStlAsync
+  (tools/3mf-to-stl.py, Python + trimesh) — already required for
+  the Snapmaker path. For Bambu/Orca this is a NEW use of that
+  conversion, qty>1 only. Consequence: after conversion the model
+  is ONE merged mesh, so expected instances = N x 1 (not N x 3MF
+  item count). Conversion missing/failing → fail honestly.
+- Verification (qty>1 only), expected = N (the input is always
+  one STL on this path):
+  - orcaslicer: plate_<N>.statistics.json top-level objects
+    array length == N.
+  - bambu-studio: Metadata/plate_<N>.json bbox_objects array
+    length == N (validated on Orca exports; Bambu's plate_N.json
+    is the same PlateBBoxData writer — Bambu deploy-time check
+    still owed).
+  - snapmaker-orca: count distinct Orca-style `; printing
+    object` (id, copy) pairs in plate_<N>.gcode; zero markers →
+    fail honestly. (Unverified on the Snapmaker binary; deploy-
+    time verification owed.)
+  - Any mismatch / missing verification artifact → fail honestly
+    with a clear reason naming expected vs actual (e.g. copies do
+    not fit the plate, or a profile reset the count). Never report
+    done on a mismatch.
+- Multi-plate inputs: assemble-list defines one plate, so qty>1
+  on a multi-plate file is not supported by this path → fail
+  honestly. Detect via Metadata/plate_*.json entry count +
+  <plate> blocks in Metadata/model_settings.config in the input
+  3MF (0 or 1 = single plate; >= 2 = multi-plate). STL input is
+  single-plate by definition.
+- Plate 0 + qty>1 → fail honestly ("quantity N needs a specific
+  plate; this job slices all plates (plate 0)").
+- Quantity 1: zero behavior change (no assemble-list, no extra
+  flags, no count check, no conversion change).
+
+WHAT CHANGED (vs 1762)
+----------------------
+1. SliceJob carries quantity — Models.cs: new
+   [JsonPropertyName("quantity")] public int Quantity { get; init; }
+   = 1; on the SliceJob record (XML doc: 1 = single copy; missing /
+   zero / negative reads as 1 — legacy jobs carry no quantity field).
+   DashboardClient's PropertyNameCaseInsensitive deserialization
+   gives the legacy default for free. No other record touched.
+2. NEW SliceQuantity.cs (internal static helpers, harness-pinned):
+   NormalizeQuantity (floor 1); RequiresSpecificPlate (qty>1 &&
+   plate<=0); BuildAssembleList (System.Text.Json; plate_index,
+   plate_name plate_<N>, need_arrange true, one object {path,
+   count N, filaments [1]}, NO assemble_index — the trap is
+   documented in the file header with the experiment numbers);
+   CountThreeMfPlates (max of Metadata/plate_<digits>.json sidecar
+   count and model_settings.config <plate> blocks; bare 3MF = 1;
+   plate_N.statistics.json is NOT a plate; -1 + error when the file
+   cannot be read); CountStatisticsObjects (statistics JSON
+   "objects" array length; -1 + error when unreadable / no array);
+   CountPlateBBoxObjects (Metadata/plate_N.json "bbox_objects"
+   length inside the exported plate; -1 + error when unreadable /
+   no entry / no array); CountGcodeObjectMarkers (distinct
+   (id, copy) pairs in Orca-style `; printing object` lines; 0
+   when the file carries no markers — unverifiable, not an error;
+   -1 + error when unreadable); CopyCountMismatch (null when actual
+   == expected, else the honest failure reason naming both numbers;
+   -1 → "could not count" reason).
+3. SlicePoller.cs — StartSliceAsync:
+   - Early qty>1 + plate<=0 fail, right after the existing
+     job.Plate < 0 check, before the download.
+   - Qty>1 + 3MF input: multi-plate guard (CountThreeMfPlates;
+     >1 → honest fail) then 3MF→STL conversion via the existing
+     Convert3mfToStlAsync (shared with the Snapmaker path).
+     Snapmaker qty 1 keeps its existing conversion, unchanged.
+   - Qty>1: assemble.json written to the work dir
+     (BuildAssembleList) and the slicer invoked with
+     --load-assemble-list instead of the input file argument.
+     Qty 1 args are the byte-identical 1762 invocation.
+   - Slice-start log line names the quantity when > 1.
+   - CheckRunningAsync, plain-G-code path (OrcaSlicer /
+     Snapmaker): after VerifyGcode passes, qty>1 verifies the
+     count — OrcaSlicer via plate_N.statistics.json, Snapmaker
+     via the G-code markers — and fails honestly (folder retained)
+     on any mismatch / unreadable count. Done reason carries
+     "(N copies)" when > 1; qty 1 reason is byte-identical.
+   - ReportBambuPlateAsync: after IsValidPlate, qty>1 verifies
+     the exported plate's Metadata/plate_N.json bbox_objects
+     count and fails honestly on any mismatch. Done reason
+     carries ", N copies" inside the plate note when > 1; qty 1
+     reason is byte-identical.
+   - File header + Convert3mfToStlAsync doc updated for the
+     quantity flow. No dialog, prompt, or blocking wait added
+     (headless rule).
+4. CONTRACT — bridge copy CONTRACT.md §E.1: quantity row added
+   (✓, "Number, copies of the model to arrange on the plate; 1 =
+   single copy (default); absent = 1"). build/CONTRACT.json:
+   "quantity" added to slice-jobs bridge_reads AND
+   dashboard_serves; bridge_version_audited bumped to this build.
+   The dashboard build copy of CONTRACT.md was NOT edited
+   (dashboard builder owns it) — its §E.1 still lacks the quantity
+   row; see "Deliberately left out". No other dashboard file was
+   changed.
+5. Program.cs: Version = "2026.1123.1763-slice-quantity".
+
+NOT CHANGED (scope guard)
+-------------------------
+- Quantity 1 slices exactly as in 1762: same CLI invocation, same
+  input handling, no assemble list, no conversion for Bambu/Orca,
+  no count check, byte-identical done reasons.
+- Slicing otherwise, AMS parsing/gates, bed check, MQTT
+  recovery/watchdog, job dispatch, print-start, controls,
+  thermals, files/history, camera keepalive, DebugCapture,
+  lithophane, thermal printing. No config change needed on the
+  shop PC (the 3MF→STL conversion's Python + trimesh dependency
+  is already required for the Snapmaker path).
+- No dashboard file changed except the shared build/CONTRACT.json
+  (quantity in the slice-jobs lists + bridge_version_audited).
+
+VERIFICATION
+------------
+- dotnet build -c Release (SDK 8.0.x via ~/.dotnet/dotnet):
+  0 warnings, 0 errors.
+- NEW harness harness/slice-quantity-harness/ (54 checks, ALL
+  PASS): NormalizeQuantity (0/-3→1, 1→1, 2→2, 3→3, 100→100);
+  RequiresSpecificPlate (2,0 / 3,0 true; 2,1 / 1,0 / 0,0 false);
+  BuildAssembleList (plate_index/plate_name/need_arrange/count/
+  filaments [1] exact; NO assemble_index anywhere — the trap
+  regression; Windows backslash path survives JSON round-trip);
+  CountThreeMfPlates (bare cube 3MF = 1; 39-letter 3MF = 1;
+  sliced 1-plate 3MF = 1, not 2 — the statistics file is not a
+  plate; 2-plate project = 2; unreadable → -1 + error);
+  CountStatisticsObjects on REAL OrcaSlicer 2.5.1 statistics
+  files from this VM (1-copy cube = 1; --repetitions-2 cube = 2;
+  assemble-list count-2 cube = 2; 39 letters = 2 — only what
+  fits; real P2S PETG stats = 1; synthetic 3-object JSON = 3;
+  missing objects key / malformed JSON → -1 + error);
+  CountPlateBBoxObjects on REAL exported plates from this VM
+  (1-copy cube = 1; 2-copy cube = 2; assemble-list 2-copy = 2;
+  plate 2 of a 1-plate export / missing file → -1 + error);
+  CountGcodeObjectMarkers on REAL G-code from this VM (1-copy
+  cube = 1 distinct pair; 2-copy cube = 2; assemble-list 2-copy
+  = 2; 39 letters = 2; real Bambu Studio collar G-code = 0 —
+  its format differs and is NOT counted; synthetic G-code = 4
+  distinct pairs, duplicates across layers collapse; no markers
+  = 0); CopyCountMismatch (equal → null; 1 vs 2 / 0 vs 3 →
+  reason naming both numbers; -1 → "could not count");
+  SliceJob deserialization (quantity 3 → 3; missing → 1;
+  quantity 0 → 0 then normalizes to 1; capitalized Quantity
+  → 2); BambuExport3mfArg(2) stays a bare filename (1757
+  regression). Fixtures under harness/slice-quantity-harness/
+  fixtures/ are the real slice outputs from the experiments
+  above (cube1/cube2/asm2 plates + statistics + G-code, letters
+  3MF/statistics/G-code, cube20.3mf, p2s-petg-statistics.json,
+  one-plate-sliced.3mf, two-plate.3mf) — 5.2 MB.
+  (One harness bug found and fixed during the run: the synthetic
+  marker test expected 3 pairs; the file actually carries 4 —
+  copy 0 and copy 1 of one id are two pairs. The code was right;
+  the expectation was corrected.)
+- REAL N-COPY SLICE, RUN ON THIS VM (not just the harness): the
+  OrcaSlicer 2.5.1 experiments above — assemble-list count 2 on
+  a 20 mm cube STL sliced 2 separate arranged copies, with
+  statistics, plate model, plate bbox and G-code markers ALL
+  agreeing on 2. The two-step --repetitions route also sliced 2
+  copies on a plate-carrying 3MF. Both mechanisms were run, not
+  assumed; the assemble-list route is the one shipped.
+- mqtt-recovery-harness: 98 passed, 0 failed.
+- plate-harness: 143 passed, 2 failed — BOTH PRE-EXISTING
+  STALENESS, not 1763 regressions (same two as 1759/1760/1761/
+  1762: hardcoded version assertion
+  "2026.1118.2137-auto-bed-check"; H15c "Snapmaker no URLs ->
+  LastSnapshotError no_snapshot_source", unreachable since the
+  0710 monitor.jpg fallback). Left as-is.
+- printer-controls-harness: 186 checks, ALL PASS.
+- Contract check: python3 build/tools/check-contract.py
+  --bridge-src <1763 tree> --dashboard-src <0268 tree> —
+  30 passed, 0 failed, RESULT: PASS. The slice-jobs endpoint
+  passes with quantity in bridge_reads and dashboard_serves;
+  the 0268 dashboard source serves it (add_slice_job line 2120:
+  'quantity' => max( 1, (int) $quantity )).
+- Zip: C3DBridge-2026.1123.1763-slice-quantity-source.zip,
+  624,578 bytes, SHA-256
+  d04338da9aed34105376d0fcd5647454f7eb8bb05d7cb9b6431d90403fcb33d2
+  (CONTRACT.md + src/C3DBridge/**, no bin/obj; file set identical
+  to the 1762 zip plus the new SliceQuantity.cs — 54 entries vs
+  1762's 53, nothing removed; zipped code verified to be the new
+  code: SlicePoller carries SliceQuantity, Program version is
+  1763, CONTRACT.md carries the quantity row). Drive: folder
+  "source code 3d" (id 1eI61RraAXf_f-aCm6trOwDWk45c8GVot, found by
+  name — never duplicated), file ID
+  18dkXaGoHdUCQX5GOSw971qRuqk_P4Buo, downloaded back and verified:
+  624,578 bytes, SHA-256 identical to local.
+- README: build/README.md updated (1763 entry at TOP, above the
+  0268 entry); uploaded as an update of the existing Drive README
+  file (id 1uf7w5dsxGXnn0dB5Wmg1hodSZiXw84HZ — verified: Drive
+  copy was 205,222 bytes, exactly the local size, before editing;
+  Drive now 206,777 bytes, SHA-256 matching local).
+
+FIRST-USE VERIFICATION OWED (live, after deploy — harness only
+from here; no printer access from this VM)
+---------------------------------------------------------------
+- REAL 2- OR 3-COPY SLICE (the point of this build): the collar
+  x3 job needs 3. Queue a slice with quantity 3 for a small model
+  that fits 3 copies on the plate (a collar, or the 20 mm cube
+  fixture if a throwaway is wanted). Then check, on the dashboard
+  and on the shop PC:
+  * The slice reports done with "(3 copies)" in the reason.
+  * The stored slice is a REAL plate carrying 3 copies — Bambu:
+    open the .gcode.3mf, Metadata/plate_1.json bbox_objects has
+    3 entries and the plate model has 3 build items; U1 (Orca):
+    plate_1.statistics.json objects has 3 entries and the G-code
+    has 3 distinct (id, copy) marker pairs. Never accept "done"
+    on a plate whose count is 1 — that is exactly what this
+    build refuses to do, so if it happens the verification step
+    failed, not the slice.
+  * Print the plate (Marlena's go-ahead — it costs filament):
+    the printed plate must yield 3 copies.
+- BAMBU STUDIO 2.9.1 DEPLOY CHECK (not run on this VM — no Bambu
+  binary here): --load-assemble-list acceptance on Bambu Studio
+  2.9.1 and the plate_N.json bbox_objects count on its export.
+  The flags are in Bambu's 2.9.1 --help table and the plate_N.json
+  writer is the same PlateBBoxData code Orca uses, but neither
+  was RUN on Bambu here. If Bambu rejects the assemble list, the
+  job fails honestly with the slicer's exit code — report the
+  exit code and the retained failed-slice folder; do NOT work
+  around it by slicing 1 and reporting 3.
+- SNAPMAKER ORCA 2.4.1 DEPLOY CHECK (not run on this VM): the
+  same two items on the U1 path — --load-assemble-list acceptance
+  on Snapmaker Orca 2.4.1, and Orca-style `; printing object`
+  markers in its G-code. Both are assumed from Orca lineage, not
+  proven. If Snapmaker emits no markers, every U1 qty>1 slice
+  fails honestly as unverifiable — report that; the fallback to
+  design then is the two-step --repetitions route (proven on
+  OrcaSlicer 2.5.1: plain slice → plate 3MF → --repetitions N),
+  or qty-1-only on the U1 until a verified path exists.
+- PYTHON + TRIMESH ON 3d1PC (3MF input, qty>1, Bambu/Orca):
+  the conversion reuses the Snapmaker path's dependency, already
+  installed for the U1 slices. If it is missing, the job fails
+  honestly with the conversion error — report it; do not slice
+  the 3MF directly with a quantity.
+- QUANTITY 1 REGRESSION SPOT-CHECK: one ordinary single-copy
+  slice per slicer after deploy, confirming the qty-1 invocation
+  is unchanged (the collar job itself is a good check if it
+  slices at quantity 1 first).
+- Pre-deploy evidence preservation (carried over): a deploy wipes
+  the old bridge.log and the failed-slices folders. Before ANY
+  deploy, copy off 3d1PC the current bridge.log and any
+  failed-slices folders/result.json files still needed. The slice
+  evidence for this build is already safe: the real-slice outputs
+  are committed as harness fixtures (above), and the OrcaSlicer
+  extraction + stub-lib setup is reproducible from the SPEC
+  (AppImage URL + version above; stub libs were gcc-built .so
+  stubs for the missing system libraries).
+
+DELIBERATELY LEFT OUT (with why)
+--------------------------------
+- --repetitions two-step as the shipped mechanism: it works (proven
+  on a plate-carrying 3MF) but doubles every multi-copy slice
+  (two slicer invocations, two failure surfaces) and needs a plate
+  input the farm's library files do not have. The assemble-list
+  route is one invocation on the library file itself. --repetitions
+  is not used anywhere in this build.
+- Bridge-side 3MF duplication (copying build items in the 3MF
+  before slicing): more code, bed-size/bbox math in the bridge,
+  and the copy count would be unverifiable by object count (the
+  letters lesson: model items ≠ sliced items). The slicer arranges
+  and the bridge verifies — the bridge never does geometry.
+- Multi-plate qty>1: fails honestly by design (assemble-list
+  defines one plate; the conversion would merge every plate's
+  objects onto one plate). Queue one slice job per plate instead.
+- Dashboard half: none needed — 0256 already sends quantity and
+  matches/reuses by file + quantity + printer/material.
+- The dashboard build copy of CONTRACT.md §E.1 still lacks the
+  quantity row (the two CONTRACT.md copies have already diverged
+  in capabilities/AMS wording, a pre-existing gap from 0256).
+  The dashboard builder owns that file; the bridge copy and
+  CONTRACT.json are updated here. Flagged, not silently fixed.
+- Bambu emergency stop: EXCLUDED (carried over). Power execution
+  path: none (carried over).

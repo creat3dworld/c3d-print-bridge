@@ -1,5 +1,5 @@
-# =====================================================================
-# C3D Print Bridge — public anonymous bootstrap.
+﻿# =====================================================================
+# C3D Print Bridge - public anonymous bootstrap.
 #
 # The bridge repo is PUBLIC (creat3dworld/C3d-print-bridge), so this
 # needs NO GitHub login, NO GitHub CLI, and NO token. It downloads
@@ -13,7 +13,7 @@
 # That command fetches a ONE-LINE compressed equivalent of this
 # script from creat3dworld.com/bridge (Code Snippets ID 12).
 # Piping curl.exe output to iex evaluates line by line, so the
-# /bridge version must stay on a single physical line — do NOT
+# /bridge version must stay on a single physical line - do NOT
 # expand it back into this multi-line form on the website.
 # This readable version and the /bridge one-liner do the same
 # steps in the same order; keep them in sync.

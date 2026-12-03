@@ -56,6 +56,22 @@ public sealed class MachineConfigSync
     /// dashboard answers.</summary>
     public bool HasOwnedList { get; private set; }
 
+    /// <summary>§F.4 PROACTIVE RE-SCAN (2026.1129.1775):
+    /// the dashboard-recorded address per printer serial,
+    /// from the last successfully fetched machine-config's
+    /// printers list (CONTRACT.md §Q.1) — the dashboard's
+    /// manual record, keyed by serial (case-insensitive).
+    /// Updated on EVERY successful fetch, even when
+    /// nothing is applied locally: the re-scan compares
+    /// this record against the address where the printer
+    /// actually verifies, so it needs the freshest
+    /// dashboard view, not the last applied one. Empty
+    /// until the first successful fetch; rows with no
+    /// serial or no IP are left out (no identity, nothing
+    /// to compare — never a guess).</summary>
+    public IReadOnlyDictionary<string, MachineConfigPrinter> RecordedPrinters { get; private set; }
+        = new Dictionary<string, MachineConfigPrinter>(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>BRIDGE PRIORITY (2026.1111.2142): does
     /// this bridge own the printer at this IP? Fails open
     /// before the first owned_printers list arrives
@@ -157,6 +173,43 @@ public sealed class MachineConfigSync
             }
         }
 
+        // IP AUTO-FIX (2026.1130.1780, CONTRACT.md §F.17): the
+        // dashboard serves the LIVE address in machine-config
+        // (dashboard 0312 serves the live/found IP as
+        // printer_ip) — a remote address that differs from a
+        // serial-matched local printer's primary is learned as
+        // that printer's SECOND address, never as a primary
+        // overwrite. The local primary stays authoritative
+        // until the re-scan (§F.4) verifies the printer by
+        // serial at the new address and promotes it; the
+        // second address only adds a fallback path, so the
+        // next MQTT fetch, command, and FTPS upload can already
+        // reach the moved printer. A remote address equal to
+        // the local primary, or already the second address, is
+        // no change. Serial match only — an IP-only match would
+        // be a guess, and a row with no serial is skipped.
+        foreach (var remotePrinter in remote.Printers ?? new List<MachineConfigPrinter>())
+        {
+            if (string.IsNullOrWhiteSpace(remotePrinter.Serial) ||
+                string.IsNullOrWhiteSpace(remotePrinter.PrinterIp))
+                continue;
+            var localIdx = cfg.Printers.FindIndex(p =>
+                !string.IsNullOrWhiteSpace(p.Serial) &&
+                string.Equals(p.Serial.Trim(), remotePrinter.Serial.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (localIdx < 0) continue;
+            var local = cfg.Printers[localIdx];
+            var remoteIp = remotePrinter.PrinterIp.Trim();
+            if (string.Equals(local.Ip.Trim(), remoteIp, StringComparison.OrdinalIgnoreCase)) continue;
+            var learned = PrinterAddressFallback.NormalizeSecondAddress(remoteIp, local.Ip);
+            if (learned is null) continue;
+            if (string.Equals(local.SecondAddress ?? "", learned, StringComparison.OrdinalIgnoreCase)) continue;
+            var updated = cfg.Printers.ToList();
+            updated[localIdx] = local with { SecondAddress = learned };
+            cfg = cfg with { Printers = updated };
+            changed = true;
+            Program.Log($"[machine-config] Printer '{local.Name}': dashboard reports it at {remoteIp} (local primary {local.Ip}) — recorded as second address; the re-scan promotes it after serial verification.");
+        }
+
         if (!string.IsNullOrWhiteSpace(remote.BridgeVersionLatest) &&
             !string.Equals(remote.BridgeVersionLatest.Trim(), Program.Version, StringComparison.Ordinal))
         {
@@ -180,6 +233,19 @@ public sealed class MachineConfigSync
         var ownershipChanged = !HasOwnedList || !owned.SetEquals(OwnedPrinterIps);
         OwnedPrinterIps = owned;
         HasOwnedList = true;
+
+        // §F.4 PROACTIVE RE-SCAN (2026.1129.1775): snapshot
+        // the dashboard-recorded address per serial from
+        // this fetch (see RecordedPrinters). A failed fetch
+        // never reaches here, so a stale fetch never wipes
+        // the last known record.
+        var recorded = new Dictionary<string, MachineConfigPrinter>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in remote.Printers ?? new List<MachineConfigPrinter>())
+        {
+            if (string.IsNullOrWhiteSpace(p.Serial) || string.IsNullOrWhiteSpace(p.PrinterIp)) continue;
+            recorded[p.Serial.Trim()] = p;
+        }
+        RecordedPrinters = recorded;
         Program.Log(ownershipChanged
             ? $"[machine-config] Owned printers: {(owned.Count == 0 ? "(none — this bridge owns no printer)" : string.Join(", ", owned))}."
             : "[machine-config] Owned printers unchanged.");

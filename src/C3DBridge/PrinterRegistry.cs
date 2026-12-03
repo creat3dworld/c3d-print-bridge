@@ -49,15 +49,51 @@ public sealed class PrinterRegistry
 
     /// <summary>AUTO-START BUILD — swap the whole adapter
     /// set for a reloaded config (IP-change auto-detection
-    /// only). Adapters are stateless except for one-shot
-    /// discovery flags, so a rebuild is safe mid-run; the
-    /// Worker keeps polling by printer NAME, and the
-    /// statuses dictionary is keyed by name, so a rebuild
+    /// only). The Worker keeps polling by printer NAME, and
+    /// the statuses dictionary is keyed by name, so a rebuild
     /// never orphans a live printer row. Never called for
-    /// any other reason.</summary>
+    /// any other reason.
+    ///
+    /// 2026.1129.1777-access-code-persist — CORRECTS the old
+    /// claim that adapters are stateless: a BambuAdapter DOES
+    /// hold runtime state, its adopted LAN access code (and
+    /// whether the printer last refused it). A rebuild that
+    /// dropped it threw the working code away on every move
+    /// detection and second-address sync (the Nov 29 P2S
+    /// outage). Reload therefore snapshots each Bambu
+    /// adapter's runtime code + denial flag by NAME before
+    /// the rebuild and re-applies it after, with one guard:
+    /// when the rebuilt adapter's disk code is a DIFFERENT
+    /// non-empty value than the one the old adapter was
+    /// built with, the disk changed deliberately (an owner
+    /// edit, or a proven code persisted since) and the new
+    /// disk value stands. A rebuilt disk code that is empty
+    /// or unchanged from the old build keeps the runtime
+    /// code. ReloadGeneration counts rebuilds so the Worker
+    /// can force a dashboard re-fetch on the tick after one.</summary>
+    public long ReloadGeneration { get; private set; }
+
     public void Reload(IEnumerable<PrinterConfig> printers)
     {
+        Dictionary<string, (string ConfigCode, string RuntimeCode, bool AuthDenied)> saved;
+        lock (_gate)
+        {
+            saved = _byName.Values.OfType<BambuAdapter>().ToDictionary(
+                a => a.Name,
+                a => (a.ConfigAccessCode, a.CurrentAccessCode, a.LastAuthDenied),
+                StringComparer.OrdinalIgnoreCase);
+        }
         var rebuilt = Build(printers);
-        lock (_gate) { _byName = rebuilt; }
+        foreach (var adapter in rebuilt.Values.OfType<BambuAdapter>())
+        {
+            if (!saved.TryGetValue(adapter.Name, out var prior)) continue;
+            if (string.IsNullOrEmpty(prior.RuntimeCode)) continue;
+            var diskCode = adapter.CurrentAccessCode;
+            if (string.IsNullOrEmpty(diskCode) || string.Equals(diskCode, prior.ConfigCode, StringComparison.Ordinal))
+                adapter.RestoreAdoptedCode(prior.RuntimeCode, prior.AuthDenied);
+            // Else the disk code changed since this adapter was built:
+            // the new disk value stands (see the doc comment).
+        }
+        lock (_gate) { _byName = rebuilt; ReloadGeneration++; }
     }
 }

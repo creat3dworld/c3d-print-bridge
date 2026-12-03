@@ -55,7 +55,7 @@ public static class MachineInfo
     /// nothing is sent). slice_status is the live slice
     /// state ("idle" / "busy"); anything else is sent as
     /// null and the dashboard keeps its stored value.</summary>
-    public static object? BuildSliceMachineBlock(string machineId, string? machineName, BridgeConfig cfg, string? sliceStatus)
+    public static object? BuildSliceMachineBlock(string machineId, string? machineName, BridgeConfig cfg, string? sliceStatus, int scriptsVersion)
     {
         var hw = Hardware.Value;
         var status = sliceStatus == "busy" ? "busy" : sliceStatus == "idle" ? "idle" : null;
@@ -88,6 +88,12 @@ public static class MachineInfo
             slicer_config = SlicerConfigEntries(cfg),
             local_printers = printers,
             thermal_printer_name = effective,
+            // SCRIPT VERSIONS (2026.1116.0211, contract
+            // §T.3): the helper-scripts version this bridge
+            // has applied (0 = not synced yet). The
+            // dashboard stores it per machine and shows
+            // Current / Behind on the Slicer tab.
+            scripts_version = scriptsVersion,
         };
     }
 

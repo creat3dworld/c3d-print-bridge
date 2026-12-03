@@ -16,14 +16,39 @@ public sealed class GenericAdapter : IPrinterAdapter
     public string Name { get; }
     public string Type { get; }
     public string Ip { get; }
+    /// <summary>IP AUTO-FIX (2026.1130.1780, §F.17): no live
+    /// adapter yet, so no live address is ever proven — null.</summary>
+    public string? LiveIp => null;
+    // AUTO BED CHECK (2026.1118.2137, B2): reason the last
+    // snapshot attempt returned null (SnapshotRules code), or
+    // null when the last attempt succeeded. Set on EVERY null
+    // return from TryGetSnapshotAsync.
+    private string? _lastSnapshotError;
+    /// <summary>Reason the last snapshot attempt returned null
+    /// (SnapshotRules code); null when the last attempt
+    /// succeeded or none has been attempted.</summary>
+    public string? LastSnapshotError => _lastSnapshotError;
+    /// <summary>True when an owner-set snapshot URL is known
+    /// for this printer (generic brands have no discovery).</summary>
+    public bool HasKnownSnapshotUrl => !string.IsNullOrWhiteSpace(_cfg.SnapshotUrl);
     // 2026.1030.1511-farm-dedupe: generic identity is the configured serial.
     public string SerialKey => _cfg.Serial ?? "";
     public Task<PrinterStatus> GetStatusAsync(CancellationToken ct)
         => Task.FromResult(new PrinterStatus { Name = Name, Type = Type, Ip = Ip, Serial = SerialKey, State = "offline", Detail = $"Generic brand '{_cfg.Type}' — no live adapter yet, config saved." });
     public Task<(bool Ok, string Reason)> UploadFileAsync(string localPath, string fileName, CancellationToken ct)
         => Task.FromResult((false, $"Generic brand '{_cfg.Type}' — upload not supported yet."));
-    public Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null)
+    public Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null)
         => Task.FromResult((false, $"Generic brand '{_cfg.Type}' — start not supported yet."));
+    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
+    /// no live adapter yet, so no live report clock, no light
+    /// to toggle, no bed to jog, and no latch to clear.</summary>
+    public DateTime LastLiveReportUtc => DateTime.MinValue;
+    public Task<(bool Ok, string Reason)> WakeLightAsync(CancellationToken ct)
+        => Task.FromResult((false, $"Generic brand '{_cfg.Type}' — wake light not supported yet."));
+    public Task<(bool Ok, string Reason)> JogBedAsync(CancellationToken ct)
+        => Task.FromResult((false, $"Generic brand '{_cfg.Type}' — bed jog not supported yet."));
+    public Task<(bool Ok, string Reason)> ClearLatchedErrorAsync(CancellationToken ct)
+        => Task.FromResult((false, $"Generic brand '{_cfg.Type}' — latch clear not supported yet."));
     public string SnapshotSource => "owner_snapshot_url";
     // Feed (2276): no feed discovery for generic brands —
     // no brand-local camera endpoint is defined for them.
@@ -43,15 +68,34 @@ public sealed class GenericAdapter : IPrinterAdapter
         // Same rule as every other adapter: a snapshot only
         // when the owner set a snapshot URL. No URL = no image,
         // never a guessed URL and never a placeholder.
-        if (string.IsNullOrWhiteSpace(_cfg.SnapshotUrl)) return null;
+        // AUTO BED CHECK (2026.1118.2137, B2): every null return
+        // sets LastSnapshotError so the Worker can report why.
+        if (string.IsNullOrWhiteSpace(_cfg.SnapshotUrl))
+        {
+            _lastSnapshotError = SnapshotRules.NoSnapshotSource;
+            return null;
+        }
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
             var bytes = await http.GetByteArrayAsync(_cfg.SnapshotUrl, ct);
-            if (bytes.Length < 100 || bytes.Length > 2_000_000) return null;
-            if (bytes[0] != 0xFF || bytes[1] != 0xD8) return null;
+            if (bytes.Length < 100 || bytes.Length > 2_000_000)
+            {
+                _lastSnapshotError = SnapshotRules.NonJpegOrBadSize;
+                return null;
+            }
+            if (bytes[0] != 0xFF || bytes[1] != 0xD8)
+            {
+                _lastSnapshotError = SnapshotRules.NonJpegOrBadSize;
+                return null;
+            }
+            _lastSnapshotError = null;
             return bytes;
         }
-        catch { return null; }
+        catch
+        {
+            _lastSnapshotError = SnapshotRules.HttpUnreachable;
+            return null;
+        }
     }
 }

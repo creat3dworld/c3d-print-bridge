@@ -1,0 +1,117 @@
+C3DBridge 2026.1119.1754-debug-mode — FULL DEBUG MODE (Marlena's ask)
+=====================================================================
+Built: Nov 19, 2026 ~22:30 EST. Supersedes 2026.1119.1753-payload-capture (rollback).
+Deploy: same Action1 window; verify zip SHA + known-good installer first;
+install with -InstallDir 'D:\C3D-Tools\Bridge' -SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1119.1754-debug-mode';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin. NO print.
+DO NOT DEPLOY until the 1753 watch has reported (1753's payload lines
+are the current evidence; 1754 captures the same and more, so it
+supersedes 1753 once that watch is in).
+
+WHY THIS BUILD EXISTS
+---------------------
+Marlena (Nov 19 ~22:21): "You should make a full debug Mode, that
+captures every message the bridge gets for the time you want. Also
+have a debug for the dashboard so you can tell what's truly going
+on" + "Should also capture inbound and outbound messages and
+traffic data for you."
+Three one-off diagnostics in one night (1749 DIAG, 1753 payload)
+each captured a slice of the traffic and each had to be built,
+deployed, and removed. This build makes the capture a permanent
+capability: turn it on for N minutes, read everything, it turns
+itself off. No more one-off diagnostic builds.
+
+WHAT IT CAPTURES
+----------------
+- INBOUND (printer -> bridge), every message, while a window runs:
+  - Bambu MQTT: every message received on device/<serial>/report
+    (the retained fragment AND the live pushall answer behind it),
+    logged as: [debug-in] <printer> (<ip>) <bytes>B <raw payload>
+  - Snapmaker Moonraker: every status-query reply, same format.
+- OUTBOUND (bridge -> dashboard), every HTTP call, while a window
+  runs, logged as: [debug-out] <METHOD> <path> req=<bytes>B
+  res=<status>/<bytes>B <request body, truncated>
+  This covers heartbeat, status push, machine-config, job polls,
+  farm/safety/slice/print/blender/lithophane reports, bed
+  snapshots, camera refresh — one hook (DashboardClient.SendAsync),
+  so no call can bypass it.
+- TRAFFIC DATA: when the window ends, one summary line:
+    [debug] capture window ended — inbound N msgs / X B
+    (per printer: n msgs / y B); outbound M calls / Y B
+    (per path: n calls / y B). Debug capture is now OFF.
+
+HOW TO TURN IT ON
+-----------------
+- bridge-config.json: "debug_capture_minutes": 5 (0 = off,
+  default; max 60). Read at bridge start; a window of that many
+  minutes starts, then ends itself.
+- Dashboard toggle (0221, not yet built): the dashboard will send
+  debug_capture_minutes in machine-config; the bridge will start
+  a window on sync. Until then, the local config field is the
+  switch (edit bridge-config.json on the PC, restart the bridge).
+- A running window is NEVER extended: starting while one is active
+  is a no-op, so a dashboard re-sending the same value on every
+  sync cannot keep capture on forever.
+
+SECRETS — WHAT IS NEVER LOGGED
+------------------------------
+- Response bodies are NEVER logged (dashboard replies can carry
+  printer LAN access codes). Outbound lines carry the response
+  status + byte count only.
+- The API key rides in the Authorization header, which is never
+  logged. Request bodies are logged truncated — the bridge never
+  sends a secret in a request body.
+- Every logged message is truncated at 8000 chars.
+
+WHAT CHANGED
+------------
+- NEW DebugCapture.cs: the engine (window, counters, truncation,
+  thread-safe, summary on expiry).
+- BambuAdapter.cs: MQTT handler logs every received payload via
+  DebugCapture.LogInbound. The 1753 first-3-polls payload logging
+  ([payload] lines + _payloadLogsLeft) is REMOVED — the debug
+  mode subsumes it.
+- SnapmakerAdapter.cs: GetStatusAsync logs the Moonraker status
+  reply via DebugCapture.LogInbound.
+- DashboardClient.cs: SendAsync logs every call via
+  LogDebugOutbound (success + timeout + unreachable paths).
+- Models.cs: BridgeConfig gains debug_capture_minutes.
+- Program.cs: version -> "2026.1119.1754-debug-mode"; a configured
+  window starts after Config.Load() at startup.
+- Harness: 9 new DebugCapture tests (off by default, Start(0)/(-3)
+  inert, Start(5) activates, inbound+outbound lines, no-extension,
+  truncation, expiry summary).
+- NO behavior, wire, or contract change: the liveness bar is
+  unchanged from 1752 (AMS data only); nothing new is sent to the
+  dashboard. The machine-config debug field is NOT read by this
+  build — it arrives with the 0221 dashboard toggle, so the
+  contract stays clean.
+
+VERIFICATION (my VM)
+--------------------
+- dotnet build (SDK 8.0.428): 0 warnings / 0 errors.
+  (Two fixes during the build: DebugCapture.cs needed
+  `namespace C3DBridge;` to see Program.Log; the tuple
+  fallbacks needed named elements (Msgs:/Bytes:, Calls:/Bytes:).)
+- Harness mqtt-recovery-harness: 55/55 (46 existing + 9 new).
+- Contract check vs dashboard 2026.1119.0220-camera-autoplay-auto-slice: 30/30 PASS.
+- Zip: C3DBridge-2026.1119.1754-debug-mode-source.zip,
+  568,600 bytes, SHA-256 c4370f53e8381538dac69cb07e5d5ee72ca3854e06db1a3b29d471485747c7ed,
+  54 entries, NO installer bundled (deploys use the known-good
+  installer already on 3d1PC).
+- Drive "source code 3d": ID 1q7Nj4LhttV-MXP7J91XrFnF6gP7hTrho (list-back verified, 568,600 B).
+
+STILL TO DO (dashboard debug mode — 0221)
+------------------------------------------
+- Settings toggle "Debug logging" (default OFF) + minutes
+  (default 5) + a debug-log viewer card.
+- When ON: the status-push handler logs the received payload
+  (truncated) + the stored live rows (per-printer state +
+  ams_slots) + the gate verdict per queued job; dispatch and
+  machine-config endpoints log outbound. Entries in a capped WP
+  option (last 200), auto-expire after the window. Access codes
+  never logged.
+- The toggle writes debug_capture_minutes into machine-config,
+  which this bridge build will then honour on sync (the field
+  will be added to the contract with that dashboard version).
+- Rollback = 1753 (Drive ID 12j1H_7i2O9KJ84BOR74C-EzKo8ZqRERe).

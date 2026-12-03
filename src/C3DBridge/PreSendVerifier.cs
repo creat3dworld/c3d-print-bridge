@@ -1,0 +1,494 @@
+// C3D Print Bridge — pre-send verification (2026.1117.2136-farm-rewrite, B2).
+//
+// ARTIFACT-INTEGRITY GATE, NOT A POLICY GATE. This runs in FarmPoller
+// after packaging and before UploadFileAsync, and it reads ONLY the
+// exact bytes the bridge is about to transmit — the packaged plate
+// file, the job's tray, and the printer's live status. It does NOT
+// override dashboard assignment or confirmation decisions: the
+// dashboard remains the authority for which job goes to which printer
+// and whether the bed/AMS confirmations stand. This gate refuses a
+// send only when the artifact itself is wrong (not a plate, nozzle
+// unfed, mapping length wrong, tray unverified) — the same way the
+// bridge already refuses a start when nozzle_mapping cannot be
+// derived. Any failure HOLDS the job (ReportHoldAsync with the
+// specific reason code) and files an error report; the job stays
+// queued, nothing is uploaded, nothing is started.
+//
+// THREE-WAY RULE (mirrors Safety / EvaluateAmsMatch): a material or
+// color comparison is a match, a proven contradiction, or
+// incomparable (e.g. a job color name "White" vs the printer's hex
+// "FFFFFF"). A contradiction refuses; incomparable passes with a
+// note — the dashboard's confirmation stands where the bridge cannot
+// compare. Refusing on incomparable would hold every job whose color
+// is a name, which is most of them.
+
+using System.IO.Compression;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace C3DBridge;
+
+/// <summary>One pre-send verdict. Ok false always carries a
+/// specific ReasonCode (the hold key FarmPoller reports) plus a
+/// human Reason. Never throws: a verifier failure refuses closed
+/// ("verifier-error"), never passes a job it could not read.</summary>
+public sealed record PreSendVerdict
+{
+    public bool Ok { get; init; }
+    /// <summary>Specific hold reason code, e.g.
+    /// "plate-not-zip", "nozzle-aux-unfed", "tray-missing".</summary>
+    public string ReasonCode { get; init; } = "";
+    /// <summary>Human-readable reason for the hold / pass detail.</summary>
+    public string Reason { get; init; } = "";
+    /// <summary>Pass detail for the log (plate summary).</summary>
+    public string Detail { get; init; } = "";
+    /// <summary>Project filament count read from the plate.</summary>
+    public int FilamentCount { get; init; }
+    /// <summary>Plate positions actually used (plate_1.json).</summary>
+    public int[] UsedPositions { get; init; } = new[] { 0 };
+}
+
+public static class PreSendVerifier
+{
+    /// <summary>Verify the exact plate bytes about to be sent.
+    /// platePath is the packaged .gcode.3mf (or an already-packaged
+    /// plate) on local disk. dualNozzle is the target printer's
+    /// kind (X2D true, P2S false). trayIndex is the job's AMS tray
+    /// (0-based, from GcodeFileParser.SlotToToolIndex) — null
+    /// refuses, never defaults to 0. live is the printer's fresh
+    /// status from dispatch (AMS slots + aux feed). enforceAms
+    /// (GATE TOGGLES, 2026.1126.1770-gate-toggles): false skips
+    /// the AMS checks only — the aux-feed checks in (2c) and
+    /// the mapped-tray checks in (4) — while the plate-integrity
+    /// checks (1), (2a), (2b), (3) still run. The caller logs
+    /// the bypass line; this method never logs it. Checks, in
+    /// order: (1) real ZIP plate with plate G-code + readable
+    /// config maps; (2) G-code header filament_map present, every
+    /// used filament's nozzle FED, and the plate single-filament
+    /// for a single-tray job; (3) mapping length == project
+    /// filament count (the 0x07008012 guard); (4) the mapped tray
+    /// exists in live AMS state with matching material + color.</summary>
+    public static PreSendVerdict Verify(string platePath, bool dualNozzle, int? trayIndex,
+        string? jobMaterial, string? jobColor, PrinterStatus live, bool enforceAms = true)
+    {
+        try
+        {
+            return VerifyCore(platePath, dualNozzle, trayIndex, jobMaterial, jobColor, live, enforceAms);
+        }
+        catch (Exception ex)
+        {
+            // Fail closed: a verifier that cannot read the plate
+            // refuses the send rather than passing it blind.
+            return new PreSendVerdict
+            {
+                Ok = false,
+                ReasonCode = "verifier-error",
+                Reason = $"Pre-send verification could not read the plate ({ex.GetType().Name}: {ex.Message}); the send is refused rather than made blind.",
+            };
+        }
+    }
+
+    private static PreSendVerdict VerifyCore(string platePath, bool dualNozzle, int? trayIndex,
+        string? jobMaterial, string? jobColor, PrinterStatus live, bool enforceAms)
+    {
+        // -- (1) Real ZIP plate -------------------------------------
+        if (string.IsNullOrWhiteSpace(platePath) || !File.Exists(platePath))
+            return Fail("plate-missing", "Plate file does not exist on the shop PC; nothing was uploaded.");
+        ZipArchive zip;
+        Stream? zipStream;
+        try
+        {
+            zipStream = File.OpenRead(platePath);
+            var magic = new byte[2];
+            if (zipStream.Read(magic, 0, 2) < 2 || magic[0] != (byte)'P' || magic[1] != (byte)'K')
+            {
+                zipStream.Dispose();
+                return Fail("plate-not-zip", "File is not a ZIP archive (no PK magic) — it is plain G-code wearing a .gcode.3mf name, not a packaged plate. Re-slice and retry.");
+            }
+            zipStream.Position = 0;
+            try
+            {
+                zip = new ZipArchive(zipStream, ZipArchiveMode.Read);
+            }
+            catch
+            {
+                zipStream.Dispose();
+                throw;
+            }
+        }
+        catch (Exception ex)
+        {
+            return Fail("plate-not-zip", $"Plate could not be opened as a ZIP archive ({ex.GetType().Name}: {ex.Message}).");
+        }
+        using (zip)
+        {
+            var gcodeEntry = zip.GetEntry("Metadata/plate_1.gcode");
+            if (gcodeEntry is null)
+                return Fail("plate-no-gcode", "Plate ZIP carries no Metadata/plate_1.gcode — not a sliced plate.");
+            var configEntry = zip.GetEntry("Metadata/project_settings.config")
+                ?? zip.GetEntry("project_settings.config");
+            if (configEntry is null)
+                return Fail("plate-no-config", "Plate carries no project_settings.config — the nozzle mapping cannot be read.");
+            var (configMap, physicalMap, mapError) = ReadConfigMaps(configEntry);
+            if (mapError is not null)
+                return Fail("plate-config-unreadable", mapError);
+            if (configMap.Length == 0 || physicalMap.Length == 0)
+                return Fail("plate-config-unreadable", "project_settings.config carries an empty filament_map or physical_extruder_map.");
+
+            // -- Plate's own records --------------------------------
+            var usedPositions = ReadUsedPositions(zip);
+            var sliceInfoCount = ReadSliceInfoFilamentMaps(zip);
+            var (headerMap, colourCount, distinctTools) = ReadEmbeddedGcode(gcodeEntry);
+            var filamentCount = Math.Max(Math.Max(colourCount, configMap.Length),
+                Math.Max(usedPositions.Length == 0 ? 0 : usedPositions.Max() + 1, 1));
+
+            // -- (2a) G-code header filament_map present ------------
+            // The packager defaults a missing header map to all-1
+            // — that default is an invention, not proof — so the
+            // verifier reads the header itself and refuses when
+            // the header carries no map.
+            if (headerMap.Count == 0)
+                return Fail("filament-map-missing",
+                    "The plate G-code header carries no filament_map, so the nozzles the plate was sliced for cannot be verified. (A packaged plate whose config map was defaulted to all-1 is unverified, not proof.) Re-slice in Bambu Studio and retry.");
+            if (headerMap.Count < filamentCount)
+                return Fail("filament-map-incomplete",
+                    $"The plate G-code header filament_map has {headerMap.Count} entries for a {filamentCount}-filament project — the plate's own records disagree. Re-slice and retry.");
+
+            // -- (2b) Single-filament plate for a single-tray job --
+            // (B1) A plate that uses two filaments cannot print
+            // from one AMS tray. Proven two ways: plate_1.json
+            // filament_ids, and the distinct bare-T tools in the
+            // embedded G-code. The project filament count alone
+            // does NOT prove it — a 4-filament project can slice
+            // a plate that uses only slot 0 (the router case).
+            var usedCount = Math.Max(usedPositions.Length, distinctTools);
+            if (usedCount > 1)
+                return Fail("multi-filament-single-slot",
+                    $"Plate uses {usedCount} filaments (positions [{string.Join(",", usedPositions)}], tools in G-code: {distinctTools}) but the job specifies one AMS slot. Multi-filament plates need one tray per filament; the farm sends single-tray jobs only.");
+
+            // -- (2c) Every used filament's nozzle is FED ----------
+            foreach (var pos in usedPositions)
+            {
+                if (pos < 0 || pos >= headerMap.Count)
+                    return Fail("nozzle-map-invalid",
+                        $"Plate uses filament position {pos}, which the G-code header filament_map does not cover. Re-slice and retry.");
+                var logical = headerMap[pos]; // 1-based: 1 = left/main, 2 = right/aux
+                if (logical < 1 || logical > 2 || logical - 1 >= physicalMap.Length)
+                    return Fail("nozzle-map-invalid",
+                        $"Plate filament position {pos} maps to logical extruder {logical}, which the physical_extruder_map does not cover. Re-slice and retry.");
+                var physical = physicalMap[logical - 1]; // 0-based physical nozzle id
+                if (physical < 0 || physical > 1)
+                    return Fail("nozzle-map-invalid",
+                        $"Plate filament position {pos} maps to physical nozzle {physical}, which is not a nozzle on this printer. Re-slice and retry.");
+                if (!dualNozzle)
+                    continue; // P2S: one nozzle — the tray check below covers the filament.
+                if (physical == 1)
+                    continue; // Nozzle 1 / main (left): fed by the AMS — the tray check below proves it.
+                // Physical 0 on a dual-nozzle printer is nozzle 2 /
+                // aux (right). The aux has no AMS by default, so a
+                // nozzle-2 filament without a verified aux feed is
+                // refused — Auto grouping at slice time can silently
+                // assign a job to the unfed aux nozzle. GATE TOGGLE
+                // (2026.1126.1770-gate-toggles): with enforceAms
+                // false the aux-feed checks are skipped — the
+                // operator bypassed the AMS gate, so an unverified
+                // aux feed does not refuse the send.
+                if (!enforceAms)
+                    continue;
+                if (!live.AuxFeedVerified)
+                    return Fail("nozzle-aux-unfed",
+                        $"Plate filament position {pos} was sliced for nozzle 2 (aux), but the printer reports no aux feed loaded (no external spool in vt_tray). The aux nozzle has no AMS by default. Load the aux feed or re-slice for the main nozzle.");
+                if (!string.IsNullOrWhiteSpace(jobMaterial) && !string.IsNullOrWhiteSpace(live.AuxFeedMaterial) &&
+                    !Safety.MaterialsMatch(jobMaterial, live.AuxFeedMaterial))
+                    return Fail("aux-material-mismatch",
+                        $"Plate filament position {pos} was sliced for nozzle 2 (aux), but the aux feed reports material '{live.AuxFeedMaterial}' and the job needs '{jobMaterial}'.");
+                if (!string.IsNullOrWhiteSpace(jobColor) && !string.IsNullOrWhiteSpace(live.AuxFeedColor) &&
+                    Safety.ColorsContradict(jobColor, live.AuxFeedColor))
+                    return Fail("aux-color-mismatch",
+                        $"Plate filament position {pos} was sliced for nozzle 2 (aux), but the aux feed reports color '{live.AuxFeedColor}' and the job needs '{jobColor}'.");
+            }
+
+            // -- (3) Mapping length == project filament count ------
+            // (the 0x07008012 guard: a mapping shorter than the
+            // project count makes the printer pause at 0% with
+            // "Failed to obtain the AMS mapping table"). The
+            // project count comes from the plate's own
+            // slice_info.config filament_maps; without it, the
+            // config filament_map length is the count.
+            var projectCount = sliceInfoCount > 0 ? sliceInfoCount : configMap.Length;
+            if (projectCount != filamentCount)
+                return Fail("mapping-length",
+                    $"Plate records disagree on the project filament count: slice_info/config says {projectCount}, the G-code header says {filamentCount}. The ams_mapping the bridge would send would be length {filamentCount} for a {projectCount}-filament project — the printer refuses that with print_error 0x07008012. Re-slice and retry.");
+
+            // -- (4) Mapped tray exists in live AMS state ----------
+            // GATE TOGGLE (2026.1126.1770-gate-toggles): with
+            // enforceAms false the whole tray block is skipped —
+            // a null tray, no live trays, a missing tray, or a
+            // material/color contradiction never refuses. The
+            // pass detail then says the tray checks were
+            // bypassed, never that a tray was verified.
+            // LIVE-COLOR RESLICE (2026.1126.1771-live-color-
+            // reslice): when the mapped tray contradicts the
+            // job (or is missing from the live report), say
+            // where the filament actually lives right now — the
+            // job's slot is stale, not the filament missing.
+            // The refusal stands (the plate is still sliced for
+            // the wrong tray); only the reason gains the live
+            // head, so the operator can see that a re-slice for
+            // that tray (or a slot correction) is the fix.
+            AmsSlot? slot = null;
+            if (enforceAms)
+            {
+                if (trayIndex is null)
+                    return Fail("ams-slot-unknown",
+                        "The job specifies no AMS slot that maps to a tray, so the mapped tray cannot be verified against live AMS state. Set the job's AMS slot; the bridge never defaults to tray 0.");
+                var slots = live.Ams?.Slots ?? new List<AmsSlot>();
+                if (slots.Count == 0)
+                    return Fail("ams-unknown",
+                        $"Live AMS state reports no populated trays, so tray {trayIndex.Value} cannot be verified. The printer may not be reporting AMS data right now — retry once it does.");
+                slot = slots.FirstOrDefault(s =>
+                    string.Equals((s.Slot ?? "").Trim(), trayIndex.Value.ToString(), StringComparison.Ordinal));
+                if (slot is null)
+                    return Fail("tray-missing",
+                        $"Tray {trayIndex.Value} is not among the printer's live AMS trays ({string.Join(",", slots.Select(s => s.Slot))}). The job's slot does not exist on the printer right now.{LiveHeadNote(jobMaterial, jobColor, live, trayIndex.Value)}");
+                if (!string.IsNullOrWhiteSpace(jobMaterial) && !string.IsNullOrWhiteSpace(slot.Material) &&
+                    !Safety.MaterialsMatch(jobMaterial, slot.Material))
+                    return Fail("tray-material-mismatch",
+                        $"Live AMS tray {trayIndex.Value} reports material '{slot.Material}', but the job needs '{jobMaterial}'.{LiveHeadNote(jobMaterial, jobColor, live, trayIndex.Value)}");
+                if (!string.IsNullOrWhiteSpace(jobColor) && !string.IsNullOrWhiteSpace(slot.Color) &&
+                    Safety.ColorsContradict(jobColor, slot.Color))
+                    return Fail("tray-color-mismatch",
+                        $"Live AMS tray {trayIndex.Value} reports color '{slot.Color}', but the job needs '{jobColor}'.{LiveHeadNote(jobMaterial, jobColor, live, trayIndex.Value)}");
+            }
+
+            var notes = new List<string>();
+            if (slot is not null)
+            {
+                if (!string.IsNullOrWhiteSpace(jobColor) && !string.IsNullOrWhiteSpace(slot.Color) &&
+                    !Safety.ColorsMatch(jobColor, slot.Color))
+                    notes.Add("tray color incomparable (name vs hex); dashboard confirmation stands");
+                if (!string.IsNullOrWhiteSpace(jobMaterial) && string.IsNullOrWhiteSpace(slot.Material))
+                    notes.Add("tray material unreported; dashboard confirmation stands");
+            }
+            return new PreSendVerdict
+            {
+                Ok = true,
+                ReasonCode = "ok",
+                Reason = "Plate verified.",
+                Detail = $"plate valid: {filamentCount} filament(s), used [{string.Join(",", usedPositions)}]"
+                    + (slot is not null
+                        ? $", tray {trayIndex!.Value} ({slot.Material} {slot.Color})"
+                        : ", tray checks bypassed by dashboard toggle")
+                    + (notes.Count > 0 ? " — " + string.Join("; ", notes) : ""),
+                FilamentCount = filamentCount,
+                UsedPositions = usedPositions,
+            };
+        }
+    }
+
+    private static PreSendVerdict Fail(string code, string reason) => new()
+    {
+        Ok = false,
+        ReasonCode = code,
+        Reason = reason,
+    };
+
+    /// <summary>LIVE-COLOR RESLICE (2026.1126.1771-live-color-
+    /// reslice): the live-head suffix for a tray refusal — ""
+    /// when the job's filament lives on no other tray (or the
+    /// material/color is unknown on the job side), otherwise
+    /// " Live AMS trays hold &lt;material&gt; &lt;color&gt; on tray
+    /// T&lt;n&gt; — re-slice for that tray or correct the slot."
+    /// The mapped tray itself is never the answer here: when
+    /// the live head IS the mapped tray the job would have
+    /// matched, so no refusal would be in flight.</summary>
+    private static string LiveHeadNote(string? jobMaterial, string? jobColor, PrinterStatus live, int trayIndex)
+    {
+        var liveHead = Safety.LiveHeadForJob(jobMaterial, jobColor, live);
+        if (liveHead is null || liveHead.Value == trayIndex)
+            return "";
+        return $" Live AMS trays hold {jobMaterial} {jobColor} on tray {liveHead.Value} — re-slice for that tray or correct the slot.";
+    }
+
+    // -- Plate reads (independent re-reads of the transmitted bytes) --
+
+    private static (int[] FilamentMap, int[] PhysicalMap, string? Error) ReadConfigMaps(ZipArchiveEntry configEntry)
+    {
+        try
+        {
+            using var reader = new StreamReader(configEntry.Open());
+            using var doc = JsonDocument.Parse(reader.ReadToEnd());
+            if (!doc.RootElement.TryGetProperty("filament_map", out var mapEl) || mapEl.ValueKind != JsonValueKind.Array)
+                return (Array.Empty<int>(), Array.Empty<int>(), "project_settings.config carries no readable filament_map.");
+            if (!doc.RootElement.TryGetProperty("physical_extruder_map", out var physEl) || physEl.ValueKind != JsonValueKind.Array)
+                return (Array.Empty<int>(), Array.Empty<int>(), "project_settings.config carries no readable physical_extruder_map.");
+            var filamentMap = ParseIntArray(mapEl);
+            var physicalMap = ParseIntArray(physEl);
+            if (filamentMap is null)
+                return (Array.Empty<int>(), Array.Empty<int>(), "project_settings.config filament_map has an entry that is neither an int nor an int-valued string.");
+            if (physicalMap is null)
+                return (Array.Empty<int>(), Array.Empty<int>(), "project_settings.config physical_extruder_map has an entry that is neither an int nor an int-valued string.");
+            return (filamentMap, physicalMap, null);
+        }
+        catch (Exception ex)
+        {
+            return (Array.Empty<int>(), Array.Empty<int>(), $"project_settings.config could not be parsed ({ex.GetType().Name}: {ex.Message}).");
+        }
+    }
+
+    private static int[]? ParseIntArray(JsonElement el)
+    {
+        var list = new List<int>();
+        foreach (var item in el.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out var n))
+            {
+                list.Add(n);
+                continue;
+            }
+            if (item.ValueKind == JsonValueKind.String &&
+                int.TryParse(item.GetString(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var s))
+            {
+                list.Add(s);
+                continue;
+            }
+            return null;
+        }
+        return list.ToArray();
+    }
+
+    // 2026.1129.1778-remap-before-verify: internal (not
+    // private) so BambuPlatePackager shares this one read —
+    // the remap's used-position list must be the verifier's,
+    // not a second copy that can drift.
+    internal static int[] ReadUsedPositions(ZipArchive zip)
+    {
+        try
+        {
+            var jsonEntry = zip.GetEntry("Metadata/plate_1.json");
+            if (jsonEntry is null) return new[] { 0 };
+            using var reader = new StreamReader(jsonEntry.Open());
+            using var doc = JsonDocument.Parse(reader.ReadToEnd());
+            if (!doc.RootElement.TryGetProperty("filament_ids", out var idsEl) || idsEl.ValueKind != JsonValueKind.Array)
+                return new[] { 0 };
+            var ids = idsEl.EnumerateArray()
+                .Where(e => e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out _))
+                .Select(e => e.GetInt32())
+                .Where(i => i >= 0)
+                .Distinct()
+                .ToArray();
+            return ids.Length > 0 ? ids : new[] { 0 };
+        }
+        catch
+        {
+            return new[] { 0 };
+        }
+    }
+
+    private static int ReadSliceInfoFilamentMaps(ZipArchive zip)
+    {
+        try
+        {
+            var entry = zip.GetEntry("Metadata/slice_info.config");
+            if (entry is null) return 0;
+            using var reader = new StreamReader(entry.Open());
+            var text = reader.ReadToEnd();
+            var m = Regex.Match(text, @"filament_maps""\s+value=""([^""]*)""", RegexOptions.IgnoreCase);
+            if (!m.Success) return 0;
+            return m.Groups[1].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>Read the embedded plate G-code: the header
+    /// filament_map + filament_colour count (header region only,
+    /// up to EXECUTABLE_BLOCK_START, capped at 512 KB like the
+    /// packager), and the distinct bare-T tools across the whole
+    /// file (streaming; stops once two distinct tools are seen).
+    /// A bare T command is a line whose first token is exactly
+    /// "T" + digits on a non-comment line — the same rule as
+    /// GcodeFileParser. Bambu end-G-code sentinels T65535 /
+    /// T65279 are not tools (GcodeFileParser.IsRealToolIndex)
+    /// and never count: every Bambu plate carries one in its
+    /// machine end G-code pull-back block, so counting it made
+    /// every single-filament Bambu plate read as two-tool
+    /// (2026.1124.1764).</summary>
+    private static (List<int> HeaderFilamentMap, int ColourCount, int DistinctTools) ReadEmbeddedGcode(ZipArchiveEntry gcodeEntry)
+    {
+        var headerMap = new List<int>();
+        var colourCount = 0;
+        var tools = new HashSet<int>();
+        var inHeader = true;
+        long headerBytes = 0;
+        var toolLine = new Regex(@"^T(\d+)$", RegexOptions.Compiled);
+        try
+        {
+            using var stream = gcodeEntry.Open();
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096);
+            string? line;
+            while ((line = reader.ReadLine()) is not null)
+            {
+                if (inHeader)
+                {
+                    headerBytes += line.Length + 1;
+                    if (line.Contains("EXECUTABLE_BLOCK_START", StringComparison.Ordinal) || headerBytes > 512 * 1024)
+                        inHeader = false;
+                    else if (line.Length >= 2 && line[0] == ';')
+                    {
+                        var text = line[1..].Trim();
+                        var sep = text.IndexOf('=');
+                        var colon = text.IndexOf(':');
+                        var splitAt = sep >= 0 && (colon < 0 || sep < colon) ? sep : colon;
+                        if (splitAt >= 0)
+                        {
+                            var key = text[..splitAt].Trim().ToLowerInvariant();
+                            var value = text[(splitAt + 1)..].Trim();
+                            if (key == "filament_map")
+                            {
+                                foreach (var part in value.Split(',', ';'))
+                                {
+                                    if (int.TryParse(part.Trim(), System.Globalization.NumberStyles.Integer,
+                                            System.Globalization.CultureInfo.InvariantCulture, out var n)
+                                        && n >= 1 && n <= 2)
+                                        headerMap.Add(n);
+                                }
+                            }
+                            else if (key == "filament_colour")
+                            {
+                                colourCount = value.Split(';').Count(s => !string.IsNullOrWhiteSpace(s));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                // Header done and two distinct tools seen: the
+                // multi-filament verdict is already proven, and
+                // nothing else in this scan needs the rest of the
+                // file.
+                if (!inHeader && tools.Count >= 2)
+                    break;
+                var t = line.Trim();
+                if (t.Length == 0 || t[0] == ';')
+                    continue;
+                var firstToken = t.Split(new[] { ' ', '\t' }, 2, StringSplitOptions.RemoveEmptyEntries);
+                if (firstToken.Length == 0)
+                    continue;
+                var tm = toolLine.Match(firstToken[0]);
+                if (tm.Success && int.TryParse(tm.Groups[1].Value, out var tool)
+                    && GcodeFileParser.IsRealToolIndex(tool))
+                    tools.Add(tool);
+            }
+        }
+        catch
+        {
+            // An unreadable G-code entry fails closed upstream:
+            // the header map stays empty and the caller refuses
+            // on filament-map-missing.
+        }
+        return (headerMap, colourCount, tools.Count);
+    }
+}

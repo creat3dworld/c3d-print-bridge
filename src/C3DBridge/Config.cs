@@ -9,12 +9,30 @@
 // - Printer LAN access codes live in the DASHBOARD with the
 //   printer (2026.1112.2143-printer-access-codes, Marlena Nov 12,
 //   2026: "The bridges should always get the code from the
-//   dashboard"). A code in this file is only a transitional
-//   fallback: the bridge fetches the dashboard code whenever it
-//   cannot connect (missing code, or login denied on a stale
-//   one) and keeps a fetched code in memory only — a fetched
-//   code is never written back to this file, an installer, or
-//   a script. Steady state: this file carries no codes at all.
+//   dashboard"). The dashboard remains the authority for
+//   CHANGES: a fetched code that differs still wins. Since
+//   2026.1129.1777-access-code-persist, a code that wins is
+//   persisted to this file AFTER it first authenticates (a
+//   live MQTT report arrives with it — the printer accepted
+//   the login). The disk always holds the last PROVEN code,
+//   so a restart or an adapter rebuild never throws a working
+//   code away. A fetched code that has never authenticated is
+//   kept in memory only and is never written here. The old
+//   rule ("a fetched code is never written back") was the
+//   root cause of the Nov 29 farm outage (the diagnosis
+//   §7 item 1: every move detection rebuilt the adapters
+//   from disk and threw the in-memory code away) and is
+//   reversed by this build. A code in this file is therefore
+//   a proven fallback, not a competing authority: on
+//   startup the bridge still fetches the dashboard code,
+//   and a fetched code that differs still wins and is then
+//   persisted after it proves itself.
+// - A dashboard code the printer REFUSED is recorded in
+//   rejected_dashboard_codes (serial -> code) and is never
+//   re-adopted across restarts; a CHANGED dashboard value is
+//   adopted normally. Blocklisted values are DPAPI-protected
+//   on save like any other code — a rejected code is still
+//   a code and is never stored in plain text on disk.
 // - The example config shipped in the repo contains placeholders
 //   only and must never be copied over a real config.
 
@@ -52,6 +70,10 @@ public static class Config
             var cfg = JsonSerializer.Deserialize<BridgeConfig>(json, JsonOptions);
             if (cfg is null) return (null, "Config file parsed to nothing; it is empty or invalid JSON.");
             cfg = cfg with { Printers = cfg.Printers.Select(pr => pr with { AccessCode = SecureStore.Unprotect(pr.AccessCode), PaxxPassword = SecureStore.Unprotect(pr.PaxxPassword), LoginPassword = SecureStore.Unprotect(pr.LoginPassword) }).ToList() };
+            // 2026.1129.1777-access-code-persist — the rejected-dashboard-code
+            // blocklist is unprotected on load like any other code (see Save).
+            if (cfg.RejectedDashboardCodes is not null && cfg.RejectedDashboardCodes.Count > 0)
+                cfg = cfg with { RejectedDashboardCodes = cfg.RejectedDashboardCodes.ToDictionary(kv => kv.Key, kv => SecureStore.Unprotect(kv.Value) ?? "", StringComparer.OrdinalIgnoreCase) };
             if (string.IsNullOrWhiteSpace(cfg.DashboardBaseUrl)) return (null, "Config is missing dashboard_base_url.");
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var p in cfg.Printers)
@@ -76,7 +98,16 @@ public static class Config
     /// the separate bridge-key file.</summary>
     public static void Save(BridgeConfig cfg)
     {
-        var safe = cfg with { Printers = cfg.Printers.Select(pr => pr with { AccessCode = string.IsNullOrWhiteSpace(pr.AccessCode) || pr.AccessCode.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.AccessCode : SecureStore.Protect(pr.AccessCode), PaxxPassword = string.IsNullOrWhiteSpace(pr.PaxxPassword) || pr.PaxxPassword.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.PaxxPassword : SecureStore.Protect(pr.PaxxPassword), LoginPassword = string.IsNullOrWhiteSpace(pr.LoginPassword) || pr.LoginPassword.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.LoginPassword : SecureStore.Protect(pr.LoginPassword) }).ToList() };
+        // 2026.1129.1777-access-code-persist — the rejected-dashboard-code
+        // blocklist is DPAPI-protected on save like a printer's AccessCode:
+        // a rejected code is still a code and is never stored in plain
+        // text on disk. (On non-Windows, Protect is the identity, the
+        // same as for AccessCode — see SecureStore.)
+        var blocklist = cfg.RejectedDashboardCodes is null ? null
+            : cfg.RejectedDashboardCodes.ToDictionary(kv => kv.Key,
+                kv => string.IsNullOrWhiteSpace(kv.Value) || kv.Value.StartsWith("dpapi:", StringComparison.Ordinal) ? kv.Value : SecureStore.Protect(kv.Value),
+                StringComparer.OrdinalIgnoreCase);
+        var safe = cfg with { RejectedDashboardCodes = blocklist!, Printers = cfg.Printers.Select(pr => pr with { AccessCode = string.IsNullOrWhiteSpace(pr.AccessCode) || pr.AccessCode.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.AccessCode : SecureStore.Protect(pr.AccessCode), PaxxPassword = string.IsNullOrWhiteSpace(pr.PaxxPassword) || pr.PaxxPassword.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.PaxxPassword : SecureStore.Protect(pr.PaxxPassword), LoginPassword = string.IsNullOrWhiteSpace(pr.LoginPassword) || pr.LoginPassword.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.LoginPassword : SecureStore.Protect(pr.LoginPassword) }).ToList() };
         File.WriteAllText(ConfigPath, JsonSerializer.Serialize(safe, JsonOptions));
         RestrictFile(ConfigPath);
     }

@@ -1,0 +1,144 @@
+CHANGES — C3D Bridge 2026.1119.1751-ams-live-feed
+====================================================
+Date: 2026-11-19 (evening)
+Base: 2026.1119.1750-live-feed-fix (src/C3DBridge tree at 1750)
+Version bump: Program.cs 2026.1119.1750-live-feed-fix -> 2026.1119.1751-ams-live-feed
+Deploy: corrected fix for the P2S MQTT fault — deploys under Marlena's
+blanket build/deploy permission (Nov 19 ~07:19). No print started.
+No printer touched. No dashboard contacted.
+Hard constraints honoured: the 1748, 1749, and 1750 zips were NOT
+rebuilt, overwritten, or touched. Rollback = 1750 (Drive ID
+1BFCfiSpH2QsD9BgJMwJGLe1fUnvQP_lY) if 1751 behaves worse; 1748
+(Drive ID 1rTfglDnFffWFWbNPbDQnLEGkBet_E_KG) if the whole live-bar
+approach must go. Do not roll back without reporting first.
+
+WHY 1750 DID NOT RESTORE THE FEED (deploy 20:17–20:45)
+------------------------------------------------------
+1750 deployed cleanly: zip SHA verified, known-good installer used,
+install 20:17–20:21, restart via schtasks /End + /Run as Admin,
+new PID 10276 started 20:28:48, self-test 10/10, machine-config
+shows 2026.1119.1750-live-feed-fix. 15-minute watch: 0 DIAG lines
+(logging removed, as intended), 0 mqtt-watchdog lines, 0
+mqtt_push_silent lines, NO new "[Bambu] Push" lines after the
+startup polls, NO "no report" lines. The last P2S push is still
+the bare retained FINISH fragment (20:28:51). Dashboard: P2S
+"Filament / AMS: Not reported", "Live gates: AMS: Not reported |
+Bed: Not reported"; collar job farm_1795095485_8379 still QUEUED,
+BED CONFIRMED, AMS NOT CONFIRMED, bed check PASS 0.377. No print
+started. No rollback done — reported first, per instruction.
+
+THE DEDUCTION — 1750'S BAR STILL PASSES THE FRAGMENT
+-----------------------------------------------------
+The watch proves the poll returns something every tick (a null
+poll would log a "no report" Push line once, and there is none),
+while ParseAms finds nothing (dashboard AMS "Not reported").
+The 1750 bar was ams / nozzle_temper / bed_temper. The fragment
+carries no ams data — so it must carry temperatures. The bridge
+does not even send temperatures to the dashboard (PrinterStatus
+has no temp fields; "Not reported" for temps is permanent, by
+design) — so the fragment's temperatures are invisible
+everywhere except the live clock, which they keep fresh. The
+poll returns the fragment immediately (first live message
+wins) and disconnects before the pushall answer behind it;
+the watchdog stays quiet for the right-looking, wrong reason.
+The temperatures in the fragment are DEDUCED, not directly
+observed — the log summary never prints them. The fix below
+is correct under either variant of the deduction (temps, or
+an empty ams key): it requires a POPULATED tray, so an empty
+ams section fails the bar too.
+
+THE FIX (this build)
+--------------------
+The live bar is now FILAMENT STATE, not telemetry in general
+(BambuAdapter.cs HasLiveTelemetry): a report is live only when
+it carries AMS data (at least one populated tray — the same
+"a type or a color" rule ParseAms uses) or a verified external
+spool (vt_tray with a type or color — the same rule
+ParseAuxFeed uses). Temperatures, progress, HMS entries, and
+an empty ams section alone do NOT count: none of them lets
+the dashboard show filament state. One bar, one fetch: the
+routine poll (6 s, fragment-skipping) and the recovery fetch
+(20 s) both use it via IsLiveReport, and the watchdog's live
+clock is stamped only by it. A feed delivering only fragments
+now counts as silent — the watchdog will fire at 10 min idle
+and the 20 s recovery will run, instead of the feed looking
+healthy while the dashboard starves.
+
+PACKAGING — STILL NO INSTALLER BUNDLED
+---------------------------------------
+Same as 1750: this zip bundles NO Install-C3DBridge.ps1. The
+deploy uses the known-good installer already on 3d1PC
+(D:\C3D-Tools\Bridge-Update\Install-C3DBridge.ps1), verified
+first: 27,365 bytes, 445 lines, SHA-256
+cec6aaa41bb67546acfb894b0c6dda81686bc4e04ab3c295ee9c0355af3a0cb0.
+
+VERIFICATION (my VM, before deploy)
+------------------------------------
+- dotnet build (SDK 8.0.428, ~/.dotnet/dotnet): 0 warnings / 0 errors.
+- Harness mqtt-recovery-harness: 44/44 PASS (40 in 1750 + 4 new:
+  temps-only report NOT live (the payload that fooled 1750);
+  empty-ams-section NOT live; populated-AMS-tray LIVE; verified
+  external spool (vt_tray with type + color) LIVE. The P2S
+  fragment fixture now carries nozzle_temper/bed_temper — the
+  deduced real shape — and is NOT live. The 1750 assertions
+  "nozzle_temper-only LIVE" and "bed_temper-only LIVE" were
+  WRONG and are corrected.)
+- Contract check vs dashboard 2026.1119.0220-camera-autoplay-auto-slice:
+  30/30 PASS. No new wire name, no new error code.
+- Zip: C3DBridge-2026.1119.1751-ams-live-feed-source.zip,
+  53 entries (same file set as 1750, no installer).
+  CONTRACT.md byte-identical to the 1749/1750 zip.
+
+WHAT THE LIVE WATCH MUST SHOW (deploy verification)
+---------------------------------------------------
+- Zip SHA-256 matches on 3d1PC before installing.
+- Known-good installer verified (27,365 B / 445 lines / cec6aaa4...)
+  BEFORE running; the zip contains no installer to run by mistake.
+- Install with -InstallDir 'D:\C3D-Tools\Bridge' -SourceDir
+  'D:\C3D-Tools\Bridge-Update\2026.1119.1751-ams-live-feed'.
+  bridge-config.json preserved.
+- Restart ONLY via schtasks /End then /Run "C3D Print Bridge"
+  as Admin. Self-test 10/10. Machine-config shows version
+  2026.1119.1751-ams-live-feed.
+- Watch bridge.log ~10–15 min and report EXACTLY:
+  * The dashboard Farm page: P2S live AMS (A1/A2 black PETG)
+    must show as REPORTED, not "Not reported". This is the
+    proof the fix works — it means the poll waited for and
+    received the pushall answer carrying AMS data.
+  * The collar job farm_1795095485_8379: AMS must flip to
+    CONFIRMED (bed already CONFIRMED, bed check PASS 0.377).
+  * EITHER the gate clears (pushall yields AMS data within
+    6 s) OR the watchdog fires LOUDLY: "[mqtt-watchdog]"
+    lines, a mqtt_push_silent report, and recovery attempts
+    in the log — that outcome proves pushall does NOT yield
+    AMS data in this state, and the next step is a persistent
+    MQTT subscription (like Bambu Studio's), not another
+    bar change. Report it either way; do NOT roll back
+    silently. A silent watch (no gate clear AND no watchdog
+    lines) would mean this build is not running — check the
+    machine-config version lines first.
+  * No "[mqtt-watchdog] DIAG" lines anywhere (logging removed
+    in 1750 and still absent).
+- If the AMS gate still has not cleared after ~15 min AND the
+  watchdog fired, REPORT the failure first with the exact log
+  lines. Rollback = 1750 (Drive ID
+  1BFCfiSpH2QsD9BgJMwJGLe1fUnvQP_lY).
+
+KNOWN LIMITS (stated, not hidden)
+---------------------------------
+- A Bambu printer with NO AMS and NO external spool will
+  never count as live under the filament-state bar: its
+  reports carry no filament state, so the watchdog will
+  report mqtt_push_silent. The shop has no such printer
+  (P2S + X2D both have AMS). If one ever appears, it needs
+  a config flag — flagged here, not silently handled.
+- The open empirical question the watch answers: does a
+  pushall get an AMS-carrying answer within 6 s (poll) or
+  20 s (recovery) from an idle/finished printer? If the
+  answer is no, the bridge needs a persistent subscription.
+- The fragment's temperatures are deduced from the log
+  (see above), not read from a raw payload. A raw-payload
+  capture would confirm them directly; the fix does not
+  depend on the deduction.
+- P2S serial discrepancy unresolved (config …6C09… vs log
+  …5C09…); the log adopts the code for 22E8AJ5C0900458.

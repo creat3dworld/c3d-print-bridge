@@ -1,4 +1,4 @@
-# C3D Print Bridge v1.1.0 - installer for the shop PC (Windows).
+﻿# C3D Print Bridge v1.1.0 - installer for the shop PC (Windows).
 # If PowerShell says running scripts is disabled, first run:
 #   Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
 # (or double-click Enable-Scripts.bat, which does that for you).
@@ -23,7 +23,7 @@
 #      OrcaSlicer) from the official source into the dashboard
 #      default location (bridge-setup.json slicer_default_locations)
 #      or the C:\Program Files fallback, and writes its path into
-#      bridge-config.json — a bridge must never land with slicer
+#      bridge-config.json - a bridge must never land with slicer
 #      paths unconfigured. A slicer whose download URL cannot be
 #      verified fails honestly for that slicer only (logged).
 #   4. Registers a Scheduled Task that starts the bridge at logon.
@@ -122,6 +122,79 @@ if (-not (Test-Path $projCheck)) {
     }
 }
 New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+# --- 1b. BACK UP THE BRIDGE LOG + FAILED SLICES -----------------------
+# 2026.1127.1773-optimizations (Marlena, Nov 26 2026): a deploy
+# truncates bridge.log and removes the failed-slices folders, and
+# copying the evidence off the PC first was a MANUAL step — the
+# step that gets skipped under pressure. The backup is now part of
+# the install, BEFORE the bridge is stopped or any file is
+# replaced, and a failed backup FAILS THE INSTALL LOUDLY: nothing
+# is replaced without a verified backup. Runs AFTER the project
+# check above (a failed check leaves the install intact and needs
+# no backup) and BEFORE the stop/clear below. Backup root is the
+# "Bridge-Backup" sibling of the install dir (D:\C3D-Tools\
+# Bridge-Backup on the shop PC), never inside the app dir the
+# deploy clears; each backup is pre-<new-version>-<stamp>\.
+# Two routes, in order: (1) the OLD bridge's own --backup-log
+# command — the same verified C# code the harness tests, and it
+# copies a locked log with ReadWrite sharing while the bridge
+# still runs; (2) a PowerShell copy+verify fallback, for an old
+# bridge too broken to run --backup-log. If BOTH fail, throw.
+function Backup-BridgeEvidencePs {
+    param([string]$AppDir, [string]$BackupRoot, [string]$Version)
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $dest = Join-Path $BackupRoot "pre-$Version-$stamp"
+    try {
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        $copied = @()
+        $log = Join-Path $AppDir 'bridge.log'
+        if (Test-Path $log) {
+            Copy-Item $log (Join-Path $dest 'bridge.log') -Force
+            $copied += @{ Src = $log; Dst = (Join-Path $dest 'bridge.log') }
+        }
+        $failed = Join-Path $AppDir 'failed-slices'
+        if (Test-Path $failed) {
+            Copy-Item $failed (Join-Path $dest 'failed-slices') -Recurse -Force
+            foreach ($f in Get-ChildItem $failed -Recurse -File) {
+                $rel = [System.IO.Path]::GetRelativePath($failed, $f.FullName)
+                $copied += @{ Src = $f.FullName; Dst = (Join-Path (Join-Path $dest 'failed-slices') $rel) }
+            }
+        }
+        foreach ($c in $copied) {
+            if (-not (Test-Path $c.Dst)) { throw "backup is missing $($c.Dst)" }
+            if ((Get-Item $c.Src).Length -ne (Get-Item $c.Dst).Length) { throw "backup size mismatch for $($c.Dst)" }
+        }
+        return $dest
+    } catch {
+        if (Test-Path $dest) { Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+$backupRoot = Join-Path (Split-Path $InstallDir -Parent) 'Bridge-Backup'
+$oldExe = Join-Path $appDir 'C3DBridge.exe'
+if (Test-Path $oldExe) {
+    $backedUp = $null
+    try {
+        # The old bridge's own backup command. Its exit code is
+        # the verdict: 0 = every file copied and verified.
+        & $oldExe --backup-log --backup-root $backupRoot
+        if ($LASTEXITCODE -eq 0) { $backedUp = 'old bridge --backup-log' }
+        else { Write-Host "Old bridge --backup-log exited $LASTEXITCODE; trying the PowerShell fallback..." -ForegroundColor Yellow }
+    } catch {
+        Write-Host "Old bridge --backup-log could not run ($($_.Exception.Message)); trying the PowerShell fallback..." -ForegroundColor Yellow
+    }
+    if (-not $backedUp) {
+        try {
+            $fallbackDir = Backup-BridgeEvidencePs -AppDir $appDir -BackupRoot $backupRoot -Version '2026.1129.1775-slice-service-no-elevation'
+            $backedUp = "PowerShell fallback ($fallbackDir)"
+        } catch {
+            throw "BRIDGE LOG BACKUP FAILED ($($_.Exception.Message)). Install aborted — NOTHING was replaced, the old bridge is untouched. Copy bridge.log and failed-slices out of $appDir by hand, then re-run this installer."
+        }
+    }
+    Write-Host "Bridge log + failed-slices backed up ($backedUp)." -ForegroundColor Green
+} else {
+    Write-Host 'No previous bridge installed — nothing to back up (fresh install).' -ForegroundColor Green
+}
 # Stop a running bridge first (v1.0.0 console or v1.1.0 tray),
 # otherwise Windows locks the exe and publish cannot replace it.
 # Best effort only: a missing task/process is not a failure.
@@ -219,6 +292,31 @@ Copy-Item (Join-Path $SourceDir 'README.md') $InstallDir -Force -ErrorAction Sil
 Copy-Item (Join-Path $SourceDir 'Uninstall-C3DBridge.ps1') $InstallDir -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $SourceDir 'Uninstall-Repair-Reinstall.ps1') $InstallDir -Force -ErrorAction SilentlyContinue
 
+# --- 2b. Helper scripts (tools) ----------------------------------------
+# QUICK FIX (2026.1116.0210): the bridge's helper scripts
+# (tools\3mf-to-stl.py, tools\lithophane-mesh.py,
+# tools\blender\*.py) live in the source tree under tools/
+# and must be copied into the app folder after publish.
+# The publish above clears the app folder (stale files are
+# removed so they never linger), so without this step the
+# tools folder is wiped on EVERY deploy and U1 3MF slicing
+# breaks ("3MF-to-STL script is missing"). The long-term
+# fix is the dashboard scripts endpoint (contract §T):
+# the bridge re-fetches scripts from the dashboard on
+# startup, so even a wiped tools folder heals itself.
+# This installer step is the belt: the tools land with
+# the install, and the dashboard pull is the braces.
+$toolsSrc = Join-Path $SourceDir 'tools'
+$toolsDst = Join-Path $appDir 'tools'
+if (Test-Path $toolsSrc) {
+    New-Item -ItemType Directory -Force -Path $toolsDst | Out-Null
+    Copy-Item (Join-Path $toolsSrc '*') $toolsDst -Recurse -Force
+    $copied = @(Get-ChildItem $toolsDst -Recurse -File).Count
+    Write-Host "Helper scripts copied to $toolsDst ($copied file(s))." -ForegroundColor Green
+} else {
+    Write-Host 'WARNING: no tools folder found in the source — helper scripts were NOT installed. U1 3MF slicing will fail until tools/ is restored (the dashboard scripts endpoint heals this on the next bridge start).' -ForegroundColor Yellow
+}
+
 # --- 3. Config (example only - never overwrites a real config) ------
 # Migration to C:\C3D_Bridge: if this install has no config/key yet,
 # pull them from a previous install location instead of starting blank.
@@ -244,14 +342,14 @@ if (-not (Test-Path $configPath)) {
 
 # --- 3b. Slicers: install any missing slicer -------------------------
 # BRIDGE-CONFIG HEALTH (2026.1109.2139): a bridge must never land
-# with slicer paths unconfigured (Marlena, Nov 10, 2026 — the Nov 2-6
+# with slicer paths unconfigured (Marlena, Nov 10, 2026 - the Nov 2-6
 # slice failures, 22 jobs, "not configured (no executable path)").
 # For each of the three slicers, when no exe is found at the dashboard
 # default location (bridge-setup.json slicer_default_locations, when
 # the prepackaged installer dropped one) or the C:\Program Files
 # fallback, download the slicer from the official source and
 # silent-install it to the default location, then write its path into
-# bridge-config.json. A slicer already present is left alone — its
+# bridge-config.json. A slicer already present is left alone - its
 # working path is never overwritten.
 #
 # Download URLs are NOT hardcoded: release file names change with
@@ -260,20 +358,20 @@ if (-not (Test-Path $configPath)) {
 # at install time (api.github.com .../releases/latest) and takes the
 # Windows installer asset by name pattern. Only a URL on github.com
 # is ever downloaded; anything else fails honestly for that slicer
-# (logged, install continues — the bridge's own SlicerSetup +
+# (logged, install continues - the bridge's own SlicerSetup +
 # self-test surface the missing slicer instead of a silent gap).
 # Verified Nov 10, 2026 against the official release pages:
-#   Bambu Studio  — bambulab/BambuStudio, asset Bambu_Studio_win-*.exe
+#   Bambu Studio  - bambulab/BambuStudio, asset Bambu_Studio_win-*.exe
 #                   (latest stable 2.9.1.70, Nov 3, 2026)
-#   OrcaSlicer    — OrcaSlicer/OrcaSlicer, asset
+#   OrcaSlicer    - OrcaSlicer/OrcaSlicer, asset
 #                   OrcaSlicer_Windows_Installer_V*_x64.exe
 #                   (latest stable 2.5.0, Nov 7, 2026; exact asset
 #                   OrcaSlicer_Windows_Installer_V2.5.0_x64.exe)
-#   Snapmaker Orca — Snapmaker/OrcaSlicer, asset
+#   Snapmaker Orca - Snapmaker/OrcaSlicer, asset
 #                   Snapmaker_Orca_Windows_Installer_*.exe
 #                   (latest stable 2.4.1, Oct 28, 2026; the pattern
 #                   comes from the 2.4.0 installer name on the
-#                   official forum — the exact 2.4.1 asset file name
+#                   official forum - the exact 2.4.1 asset file name
 #                   was NOT visible on the releases-page crawl, so
 #                   this one resolves by pattern and fails honestly
 #                   if the pattern matches nothing)
@@ -343,7 +441,7 @@ try {
         if ($found) {
             Write-Host "Slicer $($slicer.Key): found at $found" -ForegroundColor Green
         } else {
-            Write-Host "Slicer $($slicer.Key): not found at the default location or C:\Program Files — downloading the latest release from $($slicer.Repo)..." -ForegroundColor Yellow
+            Write-Host "Slicer $($slicer.Key): not found at the default location or C:\Program Files - downloading the latest release from $($slicer.Repo)..." -ForegroundColor Yellow
             $url = Get-GitHubLatestInstallerUrl -Repo $slicer.Repo -AssetPattern $slicer.Pattern
             if (-not $url) {
                 # Honest failure for this slicer only: no verified
@@ -390,7 +488,7 @@ try {
             }
         }
         # Record the path in bridge-config.json (only when the
-        # configured path is blank or points at a missing exe —
+        # configured path is blank or points at a missing exe -
         # a working local path is never overwritten).
         try {
             $cfgJson = Get-Content $configPath -Raw | ConvertFrom-Json
@@ -402,11 +500,44 @@ try {
                 Write-Host "Slicer $($slicer.Key): path written to bridge-config.json." -ForegroundColor Green
             }
         } catch {
-            Write-Host "WARNING: slicer $($slicer.Key) is at $found but its path could not be written to bridge-config.json ($($_.Exception.Message}). The bridge's SlicerSetup will discover it on first start." -ForegroundColor Yellow
+            Write-Host "WARNING: slicer $($slicer.Key) is at $found but its path could not be written to bridge-config.json ($($_.Exception.Message)). The bridge's SlicerSetup will discover it on first start." -ForegroundColor Yellow
         }
     }
 } catch {
-    Write-Host "WARNING: the slicer install step failed ($($_.Exception.Message}). The bridge install continues; the bridge's SlicerSetup and self-test will surface any missing slicer on first start." -ForegroundColor Yellow
+    Write-Host "WARNING: the slicer install step failed ($($_.Exception.Message)). The bridge install continues; the bridge's SlicerSetup and self-test will surface any missing slicer on first start." -ForegroundColor Yellow
+}
+
+# --- 3c. Firewall: slice service port (Private profile) -------------
+# BRIDGE SLICE SERVICE (2026.1128.1774): the LAN slice-service
+# listener binds the configured slice port (default 8092) on
+# the LAN interfaces, so the Windows Firewall must allow
+# inbound TCP to the bridge exe on that port — Private
+# profile only (the shop LAN), never Public. The rule is
+# per-exe, so a stale rule for a moved exe is replaced.
+# Warn-and-continue: a failed rule never blocks the
+# install — the service still answers on loopback, and the
+# self-test's slice_service check will say so.
+try {
+    $sliceEnabled = $true
+    $slicePort = 8092
+    try {
+        $cfgJson = Get-Content $configPath -Raw | ConvertFrom-Json
+        if ($null -ne $cfgJson.slice_service_enabled) { $sliceEnabled = [bool]$cfgJson.slice_service_enabled }
+        if ($null -ne $cfgJson.slice_service_port -and $cfgJson.slice_service_port -is [int] -and $cfgJson.slice_service_port -ge 1 -and $cfgJson.slice_service_port -le 65535) { $slicePort = $cfgJson.slice_service_port }
+    } catch {
+        Write-Host "WARNING: could not read slice service settings from bridge-config.json ($($_.Exception.Message)); using port 8092." -ForegroundColor Yellow
+    }
+    if (-not $sliceEnabled) {
+        Write-Host 'Slice service is disabled in bridge-config; no firewall rule added.' -ForegroundColor Green
+    } else {
+        $exePath = Join-Path $appDir 'C3DBridge.exe'
+        $ruleName = 'C3D Bridge Slice Service'
+        Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Program $exePath -Protocol TCP -LocalPort $slicePort -Profile Private -Action Allow | Out-Null
+        Write-Host "Firewall rule '$ruleName' added: inbound TCP $slicePort to $exePath (Private profile)." -ForegroundColor Green
+    }
+} catch {
+    Write-Host "WARNING: could not add the slice-service firewall rule ($($_.Exception.Message)). The slice service still answers on loopback; add the rule by hand in Windows Defender Firewall if LAN callers cannot reach it." -ForegroundColor Yellow
 }
 
 # --- 4. Start at logon (Scheduled Task, current user) ------------------

@@ -1,0 +1,254 @@
+CHANGES — C3D Bridge 2026.1119.0710-resume-filament
+====================================================
+Date: 2026-11-19
+Base: 2026.1118.2137-auto-bed-check (src/C3DBridge tree at 2137)
+Version bump: Program.cs 2026.1118.2137-auto-bed-check -> 2026.1119.0710-resume-filament
+Deploy: NOT deployed by this build. No print started. No printer touched.
+No dashboard contacted. Build + verify only, offline. Deploy is
+PRE-APPROVED (Marlena, Nov 19 ~06:55) and runs on 3d1PC via Action1
+with: Install-C3DBridge.ps1 -InstallDir 'D:\C3D-Tools\Bridge'
+-SourceDir 'D:\C3D-Tools\Bridge-Update\0710' (see pre-deploy
+checklist at the end of this file).
+Hard constraint honoured: C3DBridge-2026.1118.2137-auto-bed-check-
+source.zip was NOT rebuilt, overwritten, or touched.
+
+What was ALREADY in source (verified, not re-built)
+---------------------------------------------------
+- Resume dispatch: FarmPoller.TryResumeFarmJobAsync (job must be
+  paused AND live state paused; refused resume leaves the dispatch
+  pending for a later poll / the monitor — it reports
+  control_failed only when the printer call itself fails);
+  BambuAdapter.ResumePrintAsync (MQTT print command "resume");
+  SnapmakerAdapter.ResumePrintAsync (POST /printer/print/resume).
+- File totals (CONTRACT.md §C.1): GcodeParse reads the slicer
+  header first ("total filament weight [g]", basis "header") and
+  falls back to an E-sum over G1 moves only when the header has
+  no grams (basis "e_sum", M83 relative / M82 absolute, G92 E0
+  resets; no mode seen means no E-sum). E-sum converts with the
+  header's own first filament_density / filament_diameter; if
+  either is absent grams are null — no invented 1.24 / 1.75 mm
+  defaults. Minutes come only from the header ("total estimated
+  time", basis "header"); Bambu plates read weight + prediction
+  from Metadata/slice_info.config. FarmPoller reports them on the
+  file_parsed report (DashboardClient.ReportFileParseAsync);
+  DashboardClient sends file_total_g / file_total_g_basis /
+  file_total_minutes / file_total_minutes_basis.
+- Load / unload (CONTRACT.md §F.1): FarmControl gains
+  tray_index / material / color / spool_label (Models.cs);
+  FarmPoller executes load_filament / unload_filament only on an
+  IDLE printer (live state re-read at execution time; a load also
+  needs material + color). Bambu via MQTT ams_change_filament
+  (target = tray index for a load, 255 for an unload — 255 is
+  community-documented, FIRST-USE verification on P2S/X2D; the
+  bridge reports the printer's answer honestly either way).
+  Snapmaker via Moonraker POST /printer/gcode/script with
+  LOAD_FILAMENT / UNLOAD_FILAMENT — UNVERIFIED: the Paxx firmware
+  may not define those macros, and a non-2xx answer is reported
+  as a failure, never claimed as a load.
+
+What this build ADDS — U1 camera fix (the missing piece)
+--------------------------------------------------------
+BUG FOUND (the fix this build exists for): U1 camera discovery
+gave up whenever the Moonraker webcam list ANSWERED. The U1's
+list answers with a 'case' webcam whose snapshot_url
+(/webcam/snapshot.jpg) 502s, and DiscoverCameraAsync returned
+right after the list answered — "no still-path fallback, even on
+a miss" — so the still-path fallback (and any monitor.jpg
+candidate) was dead code on the one printer that needed it. The
+old doc comment even said the list had to be "empty or
+unavailable" for the fallback to run, while the code returned
+unconditionally. FIX: the list answering with no usable snapshot
+now falls through to the still-path fallback (SnapmakerAdapter
+DiscoverCameraAsync); a discovered snapshot, or an owner-set
+snapshot URL, still returns early.
+
+1. /server/files/camera/monitor.jpg as a snapshot candidate
+   (SnapmakerAdapter.cs):
+   - Discovery fallback list is now, in order:
+     /server/files/camera/monitor.jpg, /webcam/?action=snapshot,
+     /webcam/snapshot. Proven Nov 19 07:09–07:11: after
+     camera.start_monitor over the Moonraker WebSocket,
+     monitor.jpg went 404 -> 200 with live changing frames
+     (121,746 + 121,705 bytes, different hashes).
+   - TryGetSnapshotAsync also tries Base +
+     "/server/files/camera/monitor.jpg" as the LAST candidate,
+     after every configured / discovered URL — so a monitor.jpg
+     that 404'd at discovery time (camera still asleep) can
+     answer by snapshot time once the keepalive has woken it.
+   - Validated as a real JPEG like every other candidate
+     (FetchJpegAsync: 100 B–2 MB, SOI marker, printer auth).
+     The winning candidate is logged by static path only, never
+     a full URL.
+2. U1 stock-camera keepalive (SnapmakerAdapter.cs, Worker.cs):
+   - The stock firmware `unisrv` camera is IDLE-GATED — it
+     sleeps when nothing requests a picture (the wake-test
+     WebSocket dropped after ~50 s) and serves a stale frame
+     indefinitely. SnapmakerAdapter.StartCameraKeepalive()
+     holds one Moonraker WebSocket per Snapmaker printer
+     (ws://ip:port/websocket, ?token= when this run already
+     holds a Moonraker token) and re-sends JSON-RPC
+     camera.start_monitor {"domain":"lan","interval":0} every
+     10 s, the SimplyPrint-documented form the wake test
+     proved. Started idempotently from the Worker status tick
+     (first Snapmaker overlay loop); process-lifetime.
+   - Never on the critical path: the loop reconnects with
+     backoff (5 s, doubling to 30 s), drains replies so the
+     socket buffer never fills, logs at most once per 10
+     minutes, never throws, and a camera failure cannot crash
+     or stall the bridge (timeouts: 10 s connect, 5 s send,
+     200 ms drain reads).
+   - Doc comments that said the monitor session was
+     "deliberately NOT implemented" are corrected — it now is.
+
+BUG FOUND — contract checker blind to assignment-stored keys
+------------------------------------------------------------
+tools/check-contract.py (dashboard build dir) FAILED the 0710
+set: "bridge model FarmControl reads 'color'/'material'/
+'spool_label'/'tray_index' but dashboard handler record_control
+never serves it". FALSE POSITIVE, proven by reading the
+dashboard source: record_control DOES store all four on the
+record — conditionally, by assignment ($record['tray_index'] =
+...) for load/unload commands (class-c3d-watchtower.php, 0219
+tree) — and rest_controls serves the whole stored record
+verbatim (array_values(pending_controls())). The checker's
+php_array_keys() only matched 'key' => literals, so assignment-
+stored keys were invisible to it. FIX: php_array_keys() now
+also matches $var['key'] = assignments (with = not followed by
+=, so a comparison never counts as a stored key). This
+strengthens the extractor; no assertion was weakened.
+Re-run after the fix: 30 passed, 0 failed — RESULT: PASS.
+
+CONTRACT.md sync
+----------------
+The bridge copy was STALE (missing the 0218 auto-shift §A.1,
+the 0219 auto-deduct §A.2, resume, file totals §C.1 and
+load/unload §F.1 that the dashboard build copy already
+defined). The dashboard copy is authoritative (dashboard owns
+all names), so the bridge copy was replaced with it and
+re-diffed: IDENTICAL. No name was invented by the bridge.
+
+Config preservation — VERIFIED by reading Install-C3DBridge.ps1
+end to end (470 lines)
+----------------------------------------------------------------
+- The live config is read from the app dir only: Config.cs
+  ConfigPath = <AppDir>/bridge-config.json, KeyPath =
+  <AppDir>/bridge-key.txt, where AppDir =
+  AppContext.BaseDirectory (the deployed app folder, i.e.
+  D:\C3D-Tools\Bridge\app on 3d1PC). The API key itself lives
+  in bridge-key.txt (DPAPI-encrypted), never in the repo.
+- Installer mechanism (exact): before clearing the app dir it
+  copies the WHOLE app folder to $env:TEMP\C3DBridge-preserve-app
+  AND copies bridge-config.json + bridge-key.txt to
+  $env:TEMP\C3DBridge-preserve. Non-expected files are moved to
+  "Outdated or Unknown Files" first (nothing silently deleted),
+  then the app dir is cleared, the new build is published, and
+  config + key are copied back from the preserve dir and
+  VERIFIED (hadKey/hadCfg -> keyRestored/cfgRestored); only then
+  is the preserve dir removed. If the restore does not verify,
+  the preserved copies are left in place with a warning. If the
+  publish fails, the whole preserved app is restored. Section 3
+  writes the example config ONLY when no config exists
+  ("Existing bridge-config.json kept (not overwritten)"). The
+  script header says the same: existing bridge-config.json and
+  bridge-key.txt are never touched.
+- The installer ALSO migrates config/key from old locations
+  (%USERPROFILE%\C3DBridge\app, %LOCALAPPDATA%\C3DBridge\app)
+  when the install dir has none, and its slicer step (3b) only
+  writes a slicer path into bridge-config.json when the
+  configured path is blank or points at a missing exe — a
+  working local path is never overwritten.
+- SnapmakerSnapshotUrl (Models.cs: snapmaker_snapshot_url) is
+  the intended config path for a monitor.jpg URL if Marlena
+  ever sets one explicitly. The live config's value CANNOT be
+  read from this VM — the parent MUST check it on 3d1PC before
+  deploy (checklist below). If it is set to a stale/wrong URL it
+  still wins over discovery for that printer, so a wrong value
+  would keep the U1 on a dead snapshot URL even with this fix.
+  If it is unset, this build's discovery + keepalive finds
+  monitor.jpg on its own and no config change is needed.
+
+Verification (this build)
+-------------------------
+- dotnet build -c Release (SDK 8.0.428, ~/.dotnet): SUCCEEDED,
+  0 warnings, 0 errors.
+- check-contract.py --bridge-src src/C3DBridge --dashboard-src
+  c3d-shipping-dashboard-2026.1119.0219-resume-filament:
+  30 passed, 0 failed — RESULT: PASS (after the checker fix
+  above; 29/1 before it, the 1 being the checker false positive).
+- Duplicate-definition scan: each new method defined exactly
+  once (StartCameraKeepalive, CameraKeepaliveLoopAsync,
+  CameraKeepaliveSessionAsync, DrainWebSocketAsync,
+  LogKeepaliveThrottled). Placeholder scan on the changed code:
+  none.
+- SELF-TEST NOT RUN IN THIS VM — BLOCKER, STATED PLAINLY: the
+  bridge targets Microsoft.WindowsDesktop.App 8.0.0 (WinForms
+  tray app); no WindowsDesktop runtime exists on this Linux VM,
+  so `dotnet C3DBridge.dll --self-test` refuses to start ("No
+  frameworks were found"). The build compiles but cannot
+  execute here. The installer itself runs C3DBridge.exe
+  --self-test as step 5 on 3d1PC — the parent MUST read that
+  output on the machine and confirm 10/10 (or the current check
+  count) before calling the deploy done. Do NOT claim the
+  self-test passed: it has not run anywhere yet.
+
+Package
+-------
+- C3DBridge-2026.1119.0710-resume-filament-source.zip — same
+  shape as the 2137 zip (CONTRACT.md + Install-C3DBridge.ps1 +
+  src/C3DBridge/**, no bin/obj; 51 files, file list identical
+  to the 2137 zip). SHA-256:
+  02dcd9252763b9a938496ccf7210e58dc3c9546f5c4c0a20b16956ea4b8c2f3d
+  (572,708 bytes).
+- Uploaded to Drive folder "source code 3d" (Marlena's rule:
+  every new dashboard/bridge build's version zip goes up
+  there when the build is made). Drive file ID:
+  1YxPdZOfmhOWBAGQGMgZixZuID4nd3oxZ — verified present by a
+  Drive search after upload.
+- The 2137 zip was NOT touched (sha256 still
+  7365caab306ad00ed21de17ec60d9bacbae93e7ce4f28e5a71386de4123da4f5
+  before and after this build).
+
+PRE-DEPLOY CHECKLIST (parent — run on 3d1PC, in the live
+Action1 window; do NOT start a new window)
+------------------------------------------------------------
+[ ] 1. Source dir: extract the zip to
+    D:\C3D-Tools\Bridge-Update\0710 so that
+    D:\C3D-Tools\Bridge-Update\0710\src\C3DBridge\C3DBridge.csproj
+    exists. (Expected source dir name: 0710. If the folder lands
+    with a different name, pass that name as -SourceDir instead —
+    the installer searches recursively for the .csproj as a
+    fallback, but the exact path above is the verified form.)
+[ ] 2. SnapmakerSnapshotUrl: open
+    D:\c3d-tools\bridge\app\bridge-config.json and check the U1
+    printer entry's snapmaker_snapshot_url. If it is UNSET or
+    already http://10.0.0.231/server/files/camera/monitor.jpg
+    (U1 IP + monitor path), proceed — discovery + keepalive
+    handle the rest. If it is set to ANY OTHER value
+    (e.g. an old /webcam/snapshot.jpg URL), clear it (or set it
+    to the monitor.jpg URL) BEFORE deploy — an owner-set value
+    wins over discovery and a stale one would keep the U1 on a
+    dead snapshot URL. Do not guess: read the file.
+[ ] 3. Confirm the live bridge is the 2137 build (header/version)
+    so 0710 is the rollback target if the deploy misbehaves.
+    0217/0218 dashboard versions stay as rollback as before.
+[ ] 4. Run the installer from the extracted folder:
+    powershell -ExecutionPolicy Bypass -File .\Install-C3DBridge.ps1 -InstallDir 'D:\C3D-Tools\Bridge' -SourceDir 'D:\C3D-Tools\Bridge-Update\0710'
+    (Admin; the script self-elevates. Do NOT run it bare: bare
+    defaults build the older source in
+    D:\C3D-Tools\Bridge-Update\src and install to C:\C3D_Bridge
+    with a fresh example config — the Nov 15 lesson.)
+[ ] 5. Watch the installer output: confirm "Existing
+    bridge-config.json kept (not overwritten)", confirm the
+    config/key restore verified, and READ the step-5 self-test
+    output — it must pass before the deploy is called done.
+    (Self-test could not run in the build VM; this is its first
+    run for 0710.)
+[ ] 6. Restart the bridge via its scheduled task, NEVER as
+    SYSTEM: stop it first (schtasks /End /TN "C3D Print Bridge")
+    then schtasks /Run /TN "C3D Print Bridge" — the DPAPI key
+    only unwraps under the Admin user. Then confirm the bridge
+    reports 2026.1119.0710-resume-filament, and watch the first
+    U1 snapshot: the log should show the keepalive connecting
+    and the snapshot coming from the stock-camera monitor file.
+[ ] 7. Leave the Action1 session signed in (Marlena's rule).
+    Do NOT start or cancel any print as part of the deploy.

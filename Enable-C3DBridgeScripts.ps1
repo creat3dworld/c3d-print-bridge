@@ -1,8 +1,8 @@
-# C3D Print Bridge — enable PowerShell scripts on this PC.
+﻿# C3D Print Bridge - enable PowerShell scripts on this PC.
 #
 # Use this ONLY if PowerShell says "running scripts is disabled on this
 # system". It sets the execution policy to RemoteSigned (local scripts
-# run; downloaded scripts must be signed) — not Unrestricted.
+# run; downloaded scripts must be signed) - not Unrestricted.
 # Run it by double-clicking Enable-Scripts.bat, which already passes
 # -ExecutionPolicy Bypass for this one run, so it works even while
 # scripts are currently disabled. Or, in PowerShell:

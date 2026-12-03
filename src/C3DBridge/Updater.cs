@@ -24,6 +24,14 @@
 // new version by running the new exe with --version and reports
 // the result itself, because the tray app has already closed by
 // then (its exe would otherwise be locked on Windows).
+//
+// INSTALL LOCATION (owner rule, Dec 3, 2026): the update installs
+// IN PLACE — wherever this bridge is currently installed, derived
+// from the running exe's own folder (StartUpdate passes the parent
+// of Config.AppDir as installRoot). No install path is hardcoded
+// in the updater. The only default is C:\C3D_Bridge, used when no
+// location can be determined (fresh install / location not set) —
+// never as an override for an existing install.
 
 using System.Diagnostics;
 using System.Text;
@@ -50,6 +58,12 @@ public static class Updater
     public const string RepoOwner = "creat3dworld";
     public const string RepoName = "C3d-print-bridge";
     public const string Branch = "main";
+
+    // Default install root, used ONLY when the running bridge's own
+    // location cannot be determined (fresh install / location not
+    // set). Owner rule, Dec 3, 2026. Never used to override an
+    // existing install's location — the update installs in place.
+    public const string DefaultInstallRoot = @"C:\C3D_Bridge";
 
     // Cache-buster: GitHub's raw file cache can serve the previous
     // version for minutes after a push, so Get updates wrongly
@@ -202,8 +216,11 @@ public static class Updater
         try
         {
             var appDir = Config.AppDir;
-            var parent = Directory.GetParent(appDir)?.FullName;
-            if (parent is null) { reason = "Could not find the install folder."; return false; }
+            // Install in place: derive the install root from where
+            // this bridge is actually installed (parent of the
+            // running exe's folder). Fall back to the default only
+            // when that cannot be determined. Owner rule, Dec 3, 2026.
+            var parent = Directory.GetParent(appDir)?.FullName ?? DefaultInstallRoot;
             var sourceDir = Path.Combine(parent, "source");
             var installer = Path.Combine(sourceDir, "Install-C3DBridge.ps1");
             if (!File.Exists(installer))
@@ -283,10 +300,9 @@ if (-not (Test-Path '{sourceDir}\src\C3DBridge\C3DBridge.csproj')) {{
         exit 1
     }}
 }}
-Write-Host 'Running the installer (your config and key are preserved)...'
-if ('{appDir}' -ne 'C:\C3D_Bridge\app') {{ New-Item -ItemType Directory -Force -Path 'C:\C3D_Bridge\app' | Out-Null; Copy-Item '{appDir}\bridge-config.json' 'C:\C3D_Bridge\app' -Force -ErrorAction SilentlyContinue; Copy-Item '{appDir}\bridge-key.txt' 'C:\C3D_Bridge\app' -Force -ErrorAction SilentlyContinue }}
-powershell -NoProfile -ExecutionPolicy Bypass -File '{installer}' -InstallDir 'C:\C3D_Bridge' -SourceDir '{sourceDir}' -FromUpdate
-$ver = & 'C:\C3D_Bridge\app\C3DBridge.exe' --version 2>$null
+Write-Host 'Running the installer in place ({installRoot}) — your config and key are preserved...'
+powershell -NoProfile -ExecutionPolicy Bypass -File '{installer}' -InstallDir '{installRoot}' -SourceDir '{sourceDir}' -FromUpdate
+$ver = & '{installRoot}\app\C3DBridge.exe' --version 2>$null
 Add-Type -AssemblyName System.Windows.Forms
 if ($ver -match '{Regex.Escape(latestVersion)}') {{
     Start-ScheduledTask -TaskName 'C3D Print Bridge' -ErrorAction SilentlyContinue

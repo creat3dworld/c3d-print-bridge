@@ -1,0 +1,191 @@
+// BRIDGE LOG + FAILED-SLICES BACKUP (2026.1127.1773-optimizations,
+// Marlena Nov 26 2026): a bridge deploy truncates bridge.log and
+// removes the failed-slices folders, and until now copying the
+// diagnostic evidence off the PC first was a MANUAL step — the
+// step that gets skipped under pressure. The backup is now part of
+// the flow, in two places:
+//   - DEPLOY: the installer runs the OLD bridge's own
+//     `--backup-log` command (Program.RunBackupLogCommand, below)
+//     BEFORE stopping the bridge or replacing any file, with a
+//     PowerShell copy+verify fallback; either way a failed backup
+//     FAILS THE INSTALL LOUDLY and nothing is replaced.
+//   - RESTART: the bridge never truncates its own log (the only
+//     log writes in this codebase are File.AppendAllText), so a
+//     plain schtasks /End + /Run restart loses nothing — and on
+//     startup an oversized log is rotated into the backup dir
+//     (RotateLogIfOversized) instead of growing unboundedly.
+// Backup root: D:\C3D-Tools\Bridge-Backup\ on the shop PC (a
+// sibling of the install dir, never inside the app dir the deploy
+// clears). Layout: pre-&lt;version&gt;-&lt;yyyyMMdd-HHmmss&gt;\
+// (deploy backup) and startup-&lt;version&gt;-&lt;stamp&gt;\
+// (oversized-log rotation). Every copied file is verified — it
+// must exist in the backup with the same byte length — and a
+// failed backup removes its partial dir, so a failed backup never
+// looks complete. Nothing here throws: every method returns
+// (ok, message) and the caller logs / fails loudly.
+
+namespace C3DBridge;
+
+public static class BridgeLogBackup
+{
+    /// <summary>Rotate the log once it passes this size (10 MB):
+    /// large enough that a normal week never rotates, small
+    /// enough that a runaway log cannot fill the disk.</summary>
+    public const long DefaultMaxLogBytes = 10L * 1024 * 1024;
+
+    /// <summary>The backup root for an app dir: the
+    /// "Bridge-Backup" sibling of the install dir, i.e. the
+    /// parent of &lt;InstallDir&gt;\app is &lt;InstallDir&gt;, and
+    /// its parent holds Bridge-Backup. On the shop PC the app
+    /// dir is D:\C3D-Tools\Bridge\app, so this is
+    /// D:\C3D-Tools\Bridge-Backup.</summary>
+    public static string BackupRootForAppDir(string appDir)
+    {
+        var installDir = Directory.GetParent(appDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))?.FullName;
+        var parent = installDir is null ? null : Directory.GetParent(installDir)?.FullName;
+        return parent is null
+            ? Path.Combine(appDir, "Bridge-Backup")
+            : Path.Combine(parent, "Bridge-Backup");
+    }
+
+    private static string Stamp() => DateTime.Now.ToString("yyyyMMdd-HHmmss");
+
+    /// <summary>A backup dir name that never collides with an
+    /// existing one: two backups in the same second (or a retry
+    /// after a failure) must never share — or delete — each
+    /// other's dir. Appends -2, -3, ... until the name is free.</summary>
+    private static string UniqueDir(string backupRoot, string baseName)
+    {
+        var dir = Path.Combine(backupRoot, baseName);
+        var n = 2;
+        while (Directory.Exists(dir))
+        {
+            dir = Path.Combine(backupRoot, $"{baseName}-{n}");
+            n++;
+        }
+        return dir;
+    }
+
+    /// <summary>Copy one file so a lock held by a running bridge
+    /// does not fail the backup: the reader opens with
+    /// ReadWrite sharing (the bridge only ever appends).</summary>
+    private static void CopyTolerant(string source, string dest)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+        using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var output = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None);
+        input.CopyTo(output);
+    }
+
+    private static bool VerifyFile(string source, string dest, out string error)
+    {
+        error = "";
+        if (!File.Exists(dest))
+        {
+            error = $"backup is missing {dest}";
+            return false;
+        }
+        if (new FileInfo(source).Length != new FileInfo(dest).Length)
+        {
+            error = $"backup size mismatch for {dest} (source {new FileInfo(source).Length} bytes, backup {new FileInfo(dest).Length} bytes)";
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>Back up bridge.log + the failed-slices folders
+    /// under appDir into backupRoot\pre-&lt;version&gt;-&lt;stamp&gt;\,
+    /// verifying every copied file (present, same byte length).
+    /// Returns false with an error — and removes the partial
+    /// backup dir — when anything fails. A missing log or a
+    /// missing failed-slices dir is not a failure: there is
+    /// simply nothing of that kind to back up (a fresh install
+    /// has neither); the backup still succeeds with what exists.
+    /// The sources are never modified or deleted.</summary>
+    public static bool Backup(string appDir, string backupRoot, string version,
+        out string backupDir, out string error)
+    {
+        backupDir = UniqueDir(backupRoot, $"pre-{version}-{Stamp()}");
+        error = "";
+        var copied = new List<(string Source, string Dest)>();
+        try
+        {
+            Directory.CreateDirectory(backupDir);
+            var log = Path.Combine(appDir, "bridge.log");
+            if (File.Exists(log))
+            {
+                var dest = Path.Combine(backupDir, "bridge.log");
+                CopyTolerant(log, dest);
+                copied.Add((log, dest));
+            }
+            var failedSlices = Path.Combine(appDir, "failed-slices");
+            if (Directory.Exists(failedSlices))
+            {
+                var destRoot = Path.Combine(backupDir, "failed-slices");
+                foreach (var file in Directory.EnumerateFiles(failedSlices, "*", SearchOption.AllDirectories))
+                {
+                    var rel = Path.GetRelativePath(failedSlices, file);
+                    var dest = Path.Combine(destRoot, rel);
+                    CopyTolerant(file, dest);
+                    copied.Add((file, dest));
+                }
+            }
+            foreach (var (source, dest) in copied)
+            {
+                if (!VerifyFile(source, dest, out error))
+                {
+                    RemovePartial(backupDir);
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"bridge log backup failed: {ex.Message}";
+            RemovePartial(backupDir);
+            return false;
+        }
+    }
+
+    /// <summary>Startup rotation: when bridge.log is larger than
+    /// maxBytes, copy it (verified) into
+    /// backupRoot\startup-&lt;version&gt;-&lt;stamp&gt;\ and start a
+    /// fresh empty log. Returns (true, message) when no rotation
+    /// was needed, when it succeeded, and — deliberately — when
+    /// it failed: a rotation failure must never block the bridge
+    /// from starting; the message names the failure and the old
+    /// log is left untouched (appending continues).</summary>
+    public static (bool Ok, string Message) RotateLogIfOversized(string appDir, string backupRoot, string version, long maxBytes)
+    {
+        var log = Path.Combine(appDir, "bridge.log");
+        try
+        {
+            if (!File.Exists(log))
+                return (true, "no bridge.log yet; nothing to rotate");
+            var length = new FileInfo(log).Length;
+            if (length <= maxBytes)
+                return (true, $"bridge.log is {length} bytes (under {maxBytes}); no rotation");
+            var dir = UniqueDir(backupRoot, $"startup-{version}-{Stamp()}");
+            Directory.CreateDirectory(dir);
+            var dest = Path.Combine(dir, "bridge.log");
+            CopyTolerant(log, dest);
+            if (!VerifyFile(log, dest, out var error))
+            {
+                RemovePartial(dir);
+                return (true, $"log rotation skipped: {error}; appending to the existing log instead");
+            }
+            File.WriteAllText(log, "");
+            return (true, $"bridge.log rotated at {length} bytes; previous log kept in {dir}");
+        }
+        catch (Exception ex)
+        {
+            return (true, $"log rotation skipped ({ex.Message}); appending to the existing log instead");
+        }
+    }
+
+    private static void RemovePartial(string dir)
+    {
+        try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
+    }
+}

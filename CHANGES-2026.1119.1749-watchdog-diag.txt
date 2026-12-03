@@ -1,0 +1,106 @@
+CHANGES — C3D Bridge 2026.1119.1749-watchdog-diag
+====================================================
+Date: 2026-11-19
+Base: 2026.1119.1748-p2s-mqtt-recovery (src/C3DBridge tree at 1748)
+Version bump: Program.cs 2026.1119.1748-p2s-mqtt-recovery -> 2026.1119.1749-watchdog-diag
+Deploy: diagnostic build — deploys under Marlena's blanket build/deploy
+permission (Nov 19 ~07:19). No print started. No printer touched.
+No dashboard contacted. Purpose: find why the 1748 watchdog never
+fired live. REMOVE the DIAG logging in the fix build that follows.
+Hard constraint honoured: C3DBridge-2026.1119.1748-p2s-mqtt-recovery-
+source.zip was NOT rebuilt, overwritten, or touched.
+
+THE MYSTERY (Nov 19, 2026, 18:34–19:29)
+----------------------------------------
+The 1748 fix deployed 18:34 and self-tested 10/10, but its watchdog
+logged NOTHING in 50+ minutes of P2S silence (last live report
+never arrived; last push a bare FINISH fragment at 18:34:53), and
+the collar job's AMS gate never cleared. Three diagnostic rounds
+(all read-only, Action1 window a4ea7719) ruled out every static
+cause:
+- Deployed source matches the build source EXACTLY (all 3 hashes:
+  MqttPushWatchdog.cs ad67e5f7..., BambuAdapter.cs f55a6f9f...,
+  Worker.cs 05f1225d...).
+- The running DLL contains the watchdog strings (UTF-16, as .NET
+  stores them): "mqtt-watchdog", "mqtt_push_silent", "Silence on",
+  "LastLivePushUtc" all present; DLL 1,504,768 B, 18:27:20.
+- Scheduled task runs D:\C3D-Tools\Bridge\app\C3DBridge.exe (no
+  args = tray mode); running process PID 2644 matches that path,
+  started 18:34:51, Admin.
+- CheckAsync is called unconditionally every worker-loop tick
+  (Worker.cs:780); the loop ticks (machine-config every ~2 min,
+  camera discovery every ~10 min — both AFTER the watchdog call
+  in the same tick); zero "Worker loop error" lines.
+- Grace (10 min from _startedUtc, set once at Worker
+  construction) expired ~18:44:51. P2S is owned, not deferred
+  (config Type "bambu", names are IPs, display names come from
+  the dashboard). LastLivePushUtc starts MinValue and has only
+  two setters, both gated on real telemetry (HasLiveTelemetry).
+- The status poll IS running: LogPushSummary logs once per
+  change (deduped), so the printers answering every 30 s poll
+  with the same bare fragments produce no repeated log lines.
+  The poll's "silence" was a logging artifact, not a dead feed.
+- No duplicate Worker/MqttPushWatchdog files; one CheckAsync
+  caller; .csproj globs all .cs files. TrayApp runs a Worker
+  (StartWorker); RestartWorker fires only on a Configure save,
+  so the Worker is not being reconstructed.
+Every input says the watchdog must fire; the log says it never
+did. The fault is confined to runtime state the log and source
+cannot show: the adapter list CheckAsync iterates at runtime,
+or state inside the watchdog's per-printer episodes.
+
+WHAT THIS BUILD CHANGES
+-----------------------
+Diagnostic logging ONLY. No behavior change, no wire change, no
+new error code, no CONTRACT.md change.
+- MqttPushWatchdog.CheckAsync logs once a minute (throttled):
+  a DIAG tick line with the adapter count and each adapter's
+  runtime type name (answers: does the loop see BambuAdapters?),
+  the bridge start time, and whether the grace has expired;
+  and a per-Bambu-adapter DIAG line with Deferred, LastLivePushUtc,
+  LastPushUtc, computed silenceAge, recoveryAfter, LastKnownState,
+  SilenceReported, and NextRecoveryAttemptUtc.
+- Program.cs version bump only.
+The DIAG lines start with "[mqtt-watchdog] DIAG" — they are
+intentional in this build and MUST be removed in the fix build.
+
+VERIFICATION (this build, Linux VM)
+-----------------------------------
+- dotnet build -c Release: 0 warnings, 0 errors (SDK 8.0.428,
+  ~/.dotnet/dotnet; system dotnet cannot build, MSB4019).
+- Harness harness/mqtt-recovery-harness/: 32 passed, 1 failed.
+  The 1 failure is the intentional DIAG output: the harness
+  asserts a healthy printer produces no "[mqtt-watchdog]" lines,
+  and the DIAG tick line now writes one once a minute. Behavior
+  is unchanged — no false silence report, no false recovery
+  (the "no mqtt_push_silent report" assertion still passes).
+- Contract check: 30 passed, 0 failed. RESULT: PASS.
+
+NOT VERIFIED (needs the deploy, on 3d1PC)
+-----------------------------------------
+- Whether the DIAG lines appear in bridge.log after deploy (if
+  they do NOT appear, the deploy did not take — stale DLL or
+  wrong path — which is itself the answer).
+- The DIAG content: adapter count/types and the computed
+  silenceAge per printer. That names the cause.
+
+PRE-DEPLOY CHECKLIST (for the deploy run)
+-----------------------------------------
+1. Upload this source zip to Drive "source code 3d" (done by the
+   build — see the build report for the Drive ID).
+2. On 3d1PC, download the zip (Drive web download in Edge) to
+   D:\C3D-Tools\Bridge-Update\2026.1119.1749-watchdog-diag.
+3. Install with the KNOWN-GOOD installer at
+   D:\C3D-Tools\Bridge-Update\Install-C3DBridge.ps1 (27,365 B /
+   445 lines / SHA-256 cec6aaa4...) — NOT the installer bundled
+   in this zip (28,819 B / 470 lines, unverified, same as 1748):
+   Install-C3DBridge.ps1 -InstallDir 'D:\C3D-Tools\Bridge'
+   -SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1119.1749-watchdog-diag'
+4. Restart ONLY via: schtasks /End /TN "C3D Print Bridge" then
+   schtasks /Run /TN "C3D Print Bridge" (as Admin).
+5. Verify: bridge self-test 10/10; machine-config shows version
+   2026.1119.1749-watchdog-diag; then watch bridge.log ~10-15
+   min for the DIAG lines and report them.
+Rollback: 2026.1119.1748-p2s-mqtt-recovery (Drive ID
+1rTfglDnFffWFWbNPbDQnLEGkBet_E_KG); 0710 (Drive ID
+1YxPdZOfmhOWBAGQGMgZixZuID4nd3oxZ).

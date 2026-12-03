@@ -1,0 +1,337 @@
+CHANGES — C3D Bridge 2026.1117.2136-farm-rewrite
+=================================================
+Date: 2026-11-17
+Base: 2026.1117.1920-gcode3mf-package (BambuPlatePackager reused, not rebuilt)
+Design: ~/workspace/farm-rewrite/DESIGN.md, items B1–B6
+Version bump: Program.cs 2026.1117.1920-gcode3mf-package -> 2026.1117.2136-farm-rewrite
+Deploy: NOT deployed. No print started. P2S untouched. First live print from a
+packaged plate still owed; deploy needs Marlena's go-ahead (bridge deploy rule).
+
+B1 — AMS tray wired through to the start payload
+------------------------------------------------
+- IPrinterAdapter.StartPrintAsync gains `int? trayIndex = null` (job's AMS tray,
+  0-based; null = Bambu REFUSES, never defaults to 0; non-Bambu adapters ignore
+  it). All implementers updated: BambuAdapter, SnapmakerAdapter, GenericAdapter.
+- BambuAdapter.BuildH2Mapping is now public static
+  `(bool Ok, int[] Mapping, object[] Mapping2, string? Error)
+  BuildH2Mapping(int filamentCount, int[] usedPositions, int? tray,
+  bool dualNozzle = false)`. Used positions map to the tray, everything else
+  -1, length stays filamentCount. Null tray refuses ("No AMS tray was
+  supplied..."); tray outside 0-255 refuses. The hardcoded `= 0` is deleted
+  (this was the "separate follow-up" comment in BuildH2Mapping).
+- FarmPoller computes `trayIdx = GcodeFileParser.SlotToToolIndex(job.AmsSlot)`
+  once and reuses it for the per-slot gate, the file-tool gate, the verifier,
+  and `StartPrintAsync(..., trayIdx)`. A Bambu job with a null tray holds early
+  with `ams-slot-unknown` before any download.
+- Worker (legacy bridge/jobs path) passes `trayIndex: null` because
+  DashboardJob carries no slot; a Bambu start refuses that rather than
+  defaulting to tray 0. The dashboard forces the bridge/jobs mirror's
+  safety_verdict to 'held', so this path should never start a farm job; the
+  refusal is the safe behaviour if a ready non-farm job ever arrives
+  without a slot.
+
+B2 — PreSendVerifier (new file: src/C3DBridge/PreSendVerifier.cs)
+------------------------------------------------------------------
+- `PreSendVerifier.Verify(platePath, dualNozzle, trayIndex, jobMaterial,
+  jobColor, live PrinterStatus)` -> `PreSendVerdict { Ok, ReasonCode, Reason,
+  Detail, FilamentCount, UsedPositions }`. Never throws (fail-closed
+  `verifier-error`).
+- Run in FarmPoller after packaging and BEFORE UploadFileAsync, Bambu only.
+  Any failure -> cleanup, ReportHoldAsync with the specific reason code,
+  error report `pre_send_verification_failed` (source `farm`); job stays
+  queued, nothing uploaded.
+- Checks in order: (1) real ZIP plate + readable config maps
+  (Metadata/plate_1.gcode + project_settings.config with readable
+  filament_map + physical_extruder_map); (2) G-code header `filament_map`
+  present (the packager's all-1 default is treated as unverified),
+  single-filament for a single-tray job, every used filament's nozzle FED
+  on this printer (X2D physical 1 = main/AMS; physical 0 = aux needs a
+  verified vt_tray feed + material/color match; P2S skips the nozzle check);
+  (3) derived mapping length == project filament count from
+  slice_info.config `filament_maps` (else config map length) — the
+  0x07008012 guard; (4) every mapped tray exists in live AMS state with
+  matching material + color.
+- Reason codes: plate-missing, plate-not-zip, plate-no-gcode,
+  plate-no-config, plate-config-unreadable, filament-map-missing,
+  filament-map-incomplete, multi-filament-single-slot, nozzle-map-invalid,
+  nozzle-aux-unfed, aux-material-mismatch, aux-color-mismatch,
+  mapping-length, ams-slot-unknown, ams-unknown, tray-missing,
+  tray-material-mismatch, tray-color-mismatch.
+- Material/color comparison is three-way (mirrors Safety /
+  EvaluateAmsMatch): match, proven contradiction, or incomparable (e.g. job
+  color name "White" vs printer hex "FFFFFF"). Contradiction refuses;
+  incomparable PASSES WITH A NOTE — the dashboard's confirmation stands
+  where the bridge cannot compare. Refusing on incomparable would hold
+  nearly every job whose color is a name.
+- Multi-filament detection uses `plate_1.json` filament_ids count > 1 OR
+  distinct bare-T tools in the embedded G-code > 1. The project filament
+  count alone does NOT prove multi-filament use (the router case: a
+  4-filament project whose plate uses only slot 0).
+- Aux feed verification reads `print.vt_tray` (external spool, tray 254)
+  from the live MQTT report; verified only when vt_tray carries a tray_type
+  or tray_color. DEPLOY CHECK: confirm vt_tray semantics on the live X2D
+  report (field is documented in OpenBambuAPI / P2S PROTOCOL.md, but no live
+  X2D vt_tray has been captured yet).
+- This is an ARTIFACT-INTEGRITY gate on bytes the bridge transmits, NOT a
+  policy gate — the dashboard remains the authority for
+  assignment/confirmations (stated in the PreSendVerifier.cs header).
+
+B3 — HMS fix + structured fault fields
+---------------------------------------
+- BambuAdapter: the HMS loop now canonicalizes the ATTR half
+  (CanonicalHmsCodeAttr) for HmsCodes and attr+code
+  (CanonicalHmsFullCode) for HmsFullCodes. The old CanonicalHmsCode (code
+  half) is deleted. The full 16-digit code is attr (8 hex) + code (8 hex);
+  the bed watch matches 0300-8017 which lives in the attr half.
+- The canonicalizer is QUOTE-AWARE: pass the JSON raw text (GetRawText);
+  quoted strings are hex, bare all-digit strings are decimal JSON numbers,
+  `0x` prefix is hex, separators imply hex. (The old code Trim('"')-ed
+  first and destroyed that distinction, so bare "03008017" parsed as
+  decimal 3008017.)
+- New public static helpers: CanonicalHmsCodeAttr, CanonicalHmsFullCode,
+  BuildFaultSummary(uint, IEnumerable<string>) — e.g.
+  "print_error=0x0502402D; HMS 0300-8017-0001-0001", "" when no fault.
+  Private TryParsePrintError (decimal or 0x hex string) and ParseAuxFeed
+  (vt_tray).
+- PrinterStatus (Models.cs) gains: HmsFullCodes (hms_full_codes),
+  PrintError uint (print_error), FaultSummary (fault_summary),
+  AuxFeedVerified (aux_feed_verified), AuxFeedMaterial
+  (aux_feed_material), AuxFeedColor (aux_feed_color).
+- GetStatusAsync parses print_error (number or string) and sets the new
+  status fields. FAILED Detail now reads "Printer reports a failed print.
+  Fault: ..." or "Printer reports a failed print. (No print_error or HMS
+  code was reported.)" — never the bare sentence.
+- FarmPoller monitor `error` branch appends `Fault: {live.FaultSummary}`
+  when non-empty and not already in Detail.
+- FOLLOW-UP (Nov 17, dashboard half): the fault is now ALSO sent as
+  STRUCTURED fields on failed farm-job reports. DashboardClient.
+  ReportFarmJobAsync gains optional
+  `IReadOnlyList<string>? hmsFullCodes = null, uint? printError = null`;
+  the payload carries `hms_full_codes` + `print_error` (null on non-failed
+  reports). FarmPoller.FaultFields (private static helper) maps a live
+  PrinterStatus to (Codes, Error) — nulls when no fault — and the
+  bed-watch, error, and no-start monitor paths pass it. The offline-10-min
+  path carries no fault data (printer unreachable) and is unchanged.
+- WIRE FORMAT CORRECTION found while landing the structured fields: the
+  dashboard's parse_fault_print_error (0213, D4) accepts print_error ONLY
+  as a hex string with a 0x prefix (e.g. "0x0502402D"); a bare decimal is
+  refused ("the base must never be guessed"), so sending the uint as a JSON
+  number would have been silently dropped from the structured fields — and
+  the reason fallback would NOT have run when hms_full_codes parsed fine.
+  The bridge therefore formats the uint at the send boundary:
+  DashboardClient.FormatPrintError(uint?) -> "0x" + value.ToString("X8")
+  (null stays null). The FaultSummary in `reason` is retained as the
+  dashboard's parse_fault_from_reason() fallback.
+- Never diagnose from an 8-digit prefix (the Nov 17 misdiagnosis).
+
+B4 — X2D slicing via Bambu Studio CLI
+--------------------------------------
+- SlicePoller: for `bambu-studio`, args gain
+  `--export-3mf "<outDir>/plate{plate}.gcode.3mf"` (plate =
+  job.Plate <= 0 ? 1 : job.Plate). CheckRunningAsync branches to new
+  ReportBambuPlateAsync for bambu-studio: missing export or failed
+  IsValidPlate -> fail honestly, retain folder; valid plate -> report
+  `done` with `plateBase64` + file name `plate{plate}.gcode.3mf`,
+  gcode_base64 null.
+- DashboardClient.ReportSliceAsync gains optional
+  `string? plateBase64 = null` (after ct); payload includes
+  ["plate_base64"] = plateBase64 (null for G-code reports). All existing
+  callers still compile (optional param).
+- Bambu Studio plates go up as `plate_base64` (verified against the
+  contract; see "Contract" below). The 0212 dashboard does NOT read it and
+  will refuse the report (slice job stays pending — safe, retried). The
+  0213 dashboard (D1) accepts it. DEPLOY: dashboard 0213 must be live
+  before Bambu Studio plate slice reports are accepted.
+- For orcaslicer, current behaviour is unchanged except the `done` reason
+  appends the Orca #13807 X2D temp-drop caveat when the slicer is
+  orcaslicer and the target is X2D (new helpers OrcaCaveat, IsX2DTarget).
+- Config key verified in code: BridgeConfig.SlicerBambuStudioPath = JSON
+  `slicer_bambu_studio_path` (Models.cs). DEPLOY CHECK: the actual
+  installed Bambu Studio path on 3d1PC and whether the key is set in
+  bridge-config are not verifiable offline.
+- FOLLOW-UP CORRECTION (Nov 17, dashboard half): P2S STAYS bambu-studio.
+  The design's "P2S stays on orcaslicer" was wrong about the current state:
+  P2S is already assigned bambu-studio since Nov 10 by Marlena's
+  owner-directed mapping (Nov 10/12 daily logs; the Nov 16 Tree Dragon P2S
+  slice succeeded via Bambu Studio). NO BRIDGE CHANGE was needed: the
+  bridge never assigns a slicer per model — SlicePoller resolves the exe
+  purely from job.Slicer — so P2S keeps slicing via Bambu Studio and the
+  Orca caveat never fires for it. Only the X2D assignment changes
+  (X2D -> bambu-studio, dashboard side). Marlena will be asked to confirm.
+
+B5 — Underscore rule (Marlena's requirement)
+---------------------------------------------
+- New file: src/C3DBridge/FileNames.cs — Hyphenate(string?),
+  DispatchTempName(jobId, fileName) (`farm_12` + `Pumpkin_Dragon.3mf` ->
+  `farm-12-Pumpkin-Dragon.3mf`), WorkDirName(prefix, jobId).
+- Every filename the bridge produces or accepts is hyphenated at the
+  boundary where a name enters the bridge: FarmPoller (file name
+  hyphenated after sanitize; `originalFileName` kept pre-hyphenation for
+  the Drive fallback; temp path via DispatchTempName; SanitizeFileName now
+  also hyphenates), Worker (SanitizeFileName replaces invalid chars with
+  '-' + Hyphenate — the old '_' replacement could itself introduce
+  underscores; temp path via DispatchTempName), SlicePoller (workdir via
+  WorkDirName("slice", jobId); retained-folder name
+  `slice-{safeId}-FAILED-{stamp}`), BlenderPoller / LithophanePoller /
+  OcrPoller / ThermalPrintPoller (WorkDirName + '-' + Hyphenate in their
+  Sanitize methods). Snapmaker upload already used
+  BambuAdapter.SanitizePrinterFileName (verified, no change needed).
+- Preserves the verified Nov 16 dashboard behaviour on the bridge side:
+  never let an underscore break a slice, plate, library entry, or dispatch.
+
+B6 — Tests (harness recreated durably + extended)
+--------------------------------------------------
+- The 1920 replica harness was GONE (/tmp/plate-test was wiped with /tmp).
+  Recreated durably at harness/plate-harness/ (csproj + Program.cs) with
+  the 1920 tests reconstructed from the 1920 CHANGES file's verification
+  section, using synthetic fixture G-code (the original real router G-code
+  was in /tmp too). Extended with B1/B2/B3/B5 tests and the B3 follow-up
+  tests below. Run (from ~/workspace/bridge-machine-update, after building
+  bridge Release):
+    ~/.dotnet/dotnet run -c Release --project harness/plate-harness/plate-harness.csproj
+  Exit 0 = all pass. No printer, no dashboard, no network: every test runs
+  on local fixture bytes (see the listener note below).
+- 90 tests, sections A–G:
+  A. 1920 regression (A1–A19): package Blink-like G-code (count 1, used
+     [0], nozzle [1], md5 entry matches embedded G-code, no backslash
+     entries); 4-colour router G-code (count 4, used [0], nozzle
+     [1,1,1,1], config maps [1,1,1,1]/[1,0]); P2S plate physical map [0];
+     already-packaged plate used as-is; ZIP-with-G-code-but-no-config
+     extracted + packaged; non-plate ZIP refused; tiny G-code refused;
+     renamed plain G-code fails metadata/nozzle/validity.
+  B. B1 tray wiring (B1–B14): SlotToToolIndex A3->2, "AMS A2"->1, "1"->0,
+     "T1"->1, blank/free-text->null; BuildH2Mapping [2], [2,-1,-1,-1]
+     length 4, [-1,-1,-1,2], null tray refuses, tray 300 refuses, virtual
+     tray 254 dual-nozzle flat [-1] / mapping2 {254,0}, multi-position
+     [2,2]; StartPrintAsync with null tray refuses before any network
+     (probe adapter: X2D, serial 20PTEST, IP 10.0.0.99, fake access code).
+  C. B2 plate validity (C1–C6): IsValidPlate pass/fail cases;
+     TryReadPlateMaps.
+  D. B2 verifier (D1–D20): happy path X2D A3 PETG/FFFFFF; name-vs-hex
+     color passes with "incomparable" note; 4-filament project
+     single-slot plate passes; tray material/color mismatch, tray-missing,
+     ams-unknown, ams-slot-unknown, plate-not-zip; no-map G-code packaged
+     but verifier refuses filament-map-missing; filament_map=2 X2D refuses
+     nozzle-aux-unfed without aux feed, passes with verified aux feed
+     (PETG/FFFFFF), refuses aux-material-mismatch; P2S passes;
+     filament_ids [0,1] refuses multi-filament-single-slot; two bare-T
+     tools refuses same; slice_info 4 vs header 1 refuses mapping-length.
+  E. B3 HMS (E1–E13): attr 50364439 -> 0300-8017; quoted "03008017" ->
+     0300-8017; "0300-8017" -> same; 0x03008017 -> same; full codes ->
+     0300-8017-0001-0001; code-only 65537 -> 0001-0001 (never the bed
+     code); unparseable -> null; BuildFaultSummary variants. E2b
+     expectation corrected in this build: bare "03008017" is decimal
+     3008017 = 0x2DE611, so the expected value is "002D-E611", not the
+     "002D-E311" first written (the CODE was right; the hand-computed hex
+     in the test was wrong — verified with a tool before editing).
+  F. B5 underscore (F1–F8): Pumpkin_Dragon.3mf -> Pumpkin-Dragon.3mf;
+     dispatch temp name farm-12-Pumpkin-Dragon.3mf with no underscore;
+     workdir naming; RepairPlateFileName hyphenates and still repairs
+     .gcode_.3mf; SanitizePrinterFileName; idempotence.
+  G. B3 follow-up structured fault fields (G1–G8): FaultFields via
+     reflection (private FarmPoller helper) — fault status -> codes +
+     print_error carried; clean status -> nulls (no fault invented);
+     codes-only; print_error-only; empty code list -> codes null;
+     FormatPrintError(0x0502402D) == "0x0502402D", null -> null,
+     0 -> "0x00000000".
+- LISTENER TEST NOTE: the first version of section G captured the real
+  POST body with a loopback HttpListener. That run hung in this VM —
+  binding a listener needs an approval that timed out, so the hung run
+  was killed and the listener test was REMOVED, not retried. The wire
+  shape (hms_full_codes + print_error actually in the ReportFarmJobAsync
+  payload, read by the dashboard handler) is instead verified by
+  build/tools/check-contract.py, which extracts the payload keys from the
+  method and checks them against CONTRACT.json and the dashboard handler
+  (see "Contract" below). Re-running the listener test needs that approval
+  to be granted first.
+
+Contract (new bridge field names)
+----------------------------------
+- farm/job-report (bridge_sends, now also in dashboard_reads):
+  hms_full_codes, print_error — moved from dashboard_reads-only to
+  bridge_sends in build/CONTRACT.json by this build (per the Nov 17
+  follow-up); CONTRACT.md §C rows updated from "bridge-not-yet-built" to
+  "sent as a structured field by bridge 2026.1117.2136-farm-rewrite
+  (B3 follow-up)".
+- farm/slice-report (bridge_sends): plate_base64 — moved to bridge_sends
+  by the dashboard implementer; this build's send matches (Bambu Studio
+  plates go up as plate_base64, gcode_base64 null).
+- Status push (PrinterStatus): hms_full_codes, print_error, fault_summary,
+  aux_feed_verified, aux_feed_material, aux_feed_color.
+- Bridge copy synced byte-identical at build time:
+  ~/workspace/bridge-machine-update/CONTRACT.md == 
+  ~/workspace/goals/shipping-dashboard-with-auto-rate-shopping/build/CONTRACT.md
+  (verified with cmp).
+- Pre-existing note, not touched: the bridge-copy CONTRACT.md lists
+  hms_codes as "Bridge-internal only. Never sent" even though the code
+  serializes it.
+
+Verification
+------------
+- Bridge build (from ~/workspace/bridge-machine-update):
+    ~/.dotnet/dotnet build -c Release src/C3DBridge/C3DBridge.csproj --nologo -v q
+  -> Build succeeded. 0 Warning(s) 0 Error(s).
+- Harness build:
+    ~/.dotnet/dotnet build -c Release harness/plate-harness/plate-harness.csproj --nologo -v q
+  -> Build succeeded. 0 Warning(s) 0 Error(s).
+- Harness run:
+    ~/.dotnet/dotnet run -c Release --project harness/plate-harness/plate-harness.csproj --no-build
+  -> 90 passed, 0 failed. (First run after the B1–B6 code: 78 passed,
+  3 failed (A12, E2, E6 — quote-aware canonicalizer fixes); second run:
+  81 passed, 1 failed (E2b — wrong expected hex in the TEST, fixed);
+  final run after the B3 follow-up: 90 passed, 0 failed.)
+- Contract check:
+    python3 ~/workspace/goals/shipping-dashboard-with-auto-rate-shopping/build/tools/check-contract.py \
+      --dashboard-src ~/workspace/goals/shipping-dashboard-with-auto-rate-shopping/build/c3d-shipping-dashboard-2026.1117.0213-farm-rewrite \
+      --bridge-src ~/workspace/bridge-machine-update/src/C3DBridge
+  -> 30 passed, 0 failed. RESULT: PASS — bridge and dashboard agree with
+  CONTRACT.json. (Includes PASS sends POST .../farm/job-report and
+  PASS sends POST .../farm/slice-report.)
+- Plate round-trip evidence from harness: slice -> plate -> verifier ->
+  mapping chain exercised via fixtures (D1/D3/D14/D16 pass; B6/B8/B9
+  mapping shapes pass).
+
+Files changed
+-------------
+New:
+- src/C3DBridge/FileNames.cs (B5 helper)
+- src/C3DBridge/PreSendVerifier.cs (B2 gate)
+- harness/plate-harness/plate-harness.csproj
+- harness/plate-harness/Program.cs (90 tests)
+Modified:
+- src/C3DBridge/Program.cs (version bump)
+- src/C3DBridge/Models.cs (PrinterStatus: HmsFullCodes, PrintError,
+  FaultSummary, AuxFeedVerified, AuxFeedMaterial, AuxFeedColor)
+- src/C3DBridge/Printers/IPrinterAdapter.cs (StartPrintAsync trayIndex)
+- src/C3DBridge/Printers/BambuAdapter.cs (B1 mapping, B3 HMS/fault)
+- src/C3DBridge/Printers/SnapmakerAdapter.cs (trayIndex, ignored)
+- src/C3DBridge/Printers/GenericAdapter.cs (trayIndex, ignored)
+- src/C3DBridge/BambuPlatePackager.cs (IsValidPlate, TryReadPlateMaps,
+  BuildPlateJson comment corrected: filament_ids are project filament
+  slots used on the plate, NOT AMS tray indices)
+- src/C3DBridge/FarmPoller.cs (B1 tray pass-through, B2 verifier gate,
+  B3 fault detail + structured fault fields, B5 hyphenation)
+- src/C3DBridge/Worker.cs (B5 hyphenation, trayIndex: null)
+- src/C3DBridge/SlicePoller.cs (B4 --export-3mf + plate report, Orca
+  #13807 caveat for X2D, B5 workdir naming)
+- src/C3DBridge/DashboardClient.cs (ReportSliceAsync plateBase64,
+  ReportFarmJobAsync structured fault fields + FormatPrintError)
+- src/C3DBridge/BlenderPoller.cs, LithophanePoller.cs, OcrPoller.cs,
+  ThermalPrintPoller.cs (B5 temp-name hyphenation)
+- build/CONTRACT.json (dashboard copy: hms_full_codes + print_error added
+  to bridge_sends for farm/job-report; notes updated)
+- build/CONTRACT.md (dashboard copy: §C hms_full_codes / print_error rows
+  updated to "sent as a structured field")
+- CONTRACT.md (bridge copy: synced byte-identical from the dashboard copy)
+
+Deploy-check items (open, need the live machine / Marlena)
+-----------------------------------------------------------
+- Bambu Studio installed path on 3d1PC + whether slicer_bambu_studio_path
+  is set in bridge-config (config key verified in code only).
+- Confirm vt_tray semantics on the live X2D report.
+- Dashboard 0213 must be live before Bambu Studio plate slice reports
+  (plate_base64) and structured fault fields are accepted; until then
+  plate reports are refused (slice job stays pending — safe) and failed
+  reports fall back to reason parsing.
+- First live print from a packaged plate is still owed.
+- Marlena to confirm P2S stays bambu-studio (dashboard side asks her).

@@ -1,0 +1,532 @@
+// C3D Print Bridge — 3MF inspection before slicing
+// (2026.1128.1774-bridge-slice-service).
+//
+// Our own code, written from the behavior described in
+// ~/workspace/allmyprinters-research/code-analysis-2026-11-29.md
+// §2.5 — NOT copied from the AllMyPrinters slicer (AGPL-3.0)
+// or any other source. What it does: open a 3MF zip and read
+// only what slicing needs — the chosen plate's objects and
+// extruders, painted supports/colors, off-plate objects —
+// so a bad file fails validation with a reason instead of
+// queuing blind.
+//
+// HARD RULES:
+//  - Size guard: a config entry whose declared size is over
+//    8 MB is never read (the zip's stated size is
+//    attacker-controlled and the read loads it into memory).
+//  - Painted flags are found by STREAMING the .model XML in
+//    1 MB chunks — never loading a 100 MB XML into memory.
+//  - Only the chosen plate is counted. A project whose
+//    plate 1 is PLA and plate 2 is PETG is single-color per
+//    plate; counting the whole project would wrongly call
+//    it multi-color.
+//  - A bare model 3MF (no project configs, like most
+//    downloaded models) is NOT a failure: it inspects as
+//    one plate, extruder 1. Only "not a zip" and "no objects
+//    on the chosen plate" fail. A malformed config falls
+//    back to the bare-model read with a note, never a
+//    refusal — the slicer is tolerant of the same files.
+//  - Never throws. Every failure comes back as Error.
+
+using System.IO.Compression;
+using System.Text;
+using System.Text.Json;
+using System.Xml;
+using System.Xml.Linq;
+
+namespace C3DBridge;
+
+public static class Inspect3mf
+{
+    /// <summary>Max bytes read from any one config entry.</summary>
+    public const long MaxConfigBytes = 8L * 1024 * 1024;
+
+    public sealed record Inspection(
+        int PlateCount,
+        int SelectedPlate,
+        bool IsBareModel,
+        string PrinterModel,
+        bool? SupportsEnabled,
+        IReadOnlyList<string> FilamentTypes,
+        IReadOnlyList<string> FilamentColours,
+        IReadOnlyList<int> ExtrudersOnPlate,
+        IReadOnlyList<int> AllPlateExtruders,
+        IReadOnlyList<string> ObjectsOnPlate,
+        IReadOnlyList<string> OffPlateObjects,
+        bool PaintedSupports,
+        bool PaintedColors,
+        bool LayerToolchanges,
+        int SkippedObjects,
+        string ConfigParseNote);
+
+    /// <summary>Inspect a 3MF file. Plate is 1-based; plate
+    /// 0 (slice all) inspects plate 1, the plate the poller
+    /// reports. Returns (Ok, Record, Error).</summary>
+    public static (bool Ok, Inspection? Record, string? Error) Inspect(string path, int plate = 1)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            return (false, null, "3MF file does not exist.");
+        ZipArchive zip;
+        try
+        {
+            zip = ZipFile.OpenRead(path);
+        }
+        catch (Exception ex)
+        {
+            return (false, null, $"File is not a 3MF/ZIP archive ({ex.Message}).");
+        }
+        using (zip)
+        {
+            try
+            {
+                return InspectZip(zip, plate);
+            }
+            catch (Exception ex)
+            {
+                return (false, null, $"3MF inspection failed ({ex.Message}).");
+            }
+        }
+    }
+
+    private static (bool Ok, Inspection? Record, string? Error) InspectZip(ZipArchive zip, int plate)
+    {
+        var modelSettings = FindEntry(zip, "Metadata/model_settings.config");
+        var projectSettings = FindEntry(zip, "Metadata/project_settings.config");
+        var modelEntries = zip.Entries
+            .Where(e => e.FullName.EndsWith(".model", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        string? modelSettingsText = null;
+        string? projectSettingsText = null;
+        var note = "";
+        if (modelSettings is not null)
+        {
+            if (modelSettings.Length > MaxConfigBytes)
+                note = "model_settings.config over the 8 MB read cap; treated as absent.";
+            else
+                modelSettingsText = ReadEntryText(modelSettings);
+        }
+        if (projectSettings is not null)
+        {
+            if (projectSettings.Length > MaxConfigBytes)
+                note = AppendNote(note, "project_settings.config over the 8 MB read cap; treated as absent.");
+            else
+                projectSettingsText = ReadEntryText(projectSettings);
+        }
+
+        // Project settings: any element carrying key+value
+        // attributes (covers <setting> and <metadata>
+        // spellings). Keys are case-insensitive.
+        var settings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var text in new[] { projectSettingsText, modelSettingsText })
+        {
+            if (text is null) continue;
+            try
+            {
+                var doc = XDocument.Parse(text);
+                foreach (var el in doc.Descendants())
+                {
+                    var key = el.Attribute("key")?.Value;
+                    var value = el.Attribute("value")?.Value;
+                    if (!string.IsNullOrWhiteSpace(key) && value is not null)
+                        settings.TryAdd(key.Trim(), value.Trim());
+                }
+            }
+            catch
+            {
+                // Malformed config XML: fall through to the
+                // bare-model read below, with a note.
+                note = AppendNote(note, "project config XML did not parse; treated as a bare model.");
+            }
+        }
+
+        var printerModel = settings.TryGetValue("printer_model", out var pm) ? pm
+            : settings.TryGetValue("printer_model_id", out var pmi) ? pmi : "";
+        bool? supports = null;
+        if (settings.TryGetValue("support_enable", out var se) && bool.TryParse(se, out var seb)) supports = seb;
+        else if (settings.TryGetValue("enable_support", out var es) && bool.TryParse(es, out var esb)) supports = esb;
+        var filamentTypes = SplitList(settings.TryGetValue("filament_type", out var ft) ? ft : "");
+        var filamentColours = SplitList(settings.TryGetValue("filament_colour", out var fc) ? fc : "");
+
+        // Model resources: object ids + names (streamed,
+        // never loaded whole) for the off-plate check, and
+        // the painted flags from a chunked text scan.
+        // TWO-FILAMENT SLICE (2026.1203.1788): the declared
+        // base materials (<basematerials> in the root
+        // 3dmodel.model) are collected on the same pass —
+        // a 3MF whose configs carry no filament_type /
+        // filament_colour still declares its filaments
+        // there (name = material + colour, displaycolor =
+        // hex). First entry with bases wins.
+        var resourceObjects = new List<(string Id, string Name)>();
+        var baseMaterials = new List<(string Name, string Color)>();
+        var paintedSupports = false;
+        var paintedColors = false;
+        var layerToolchanges = false;
+        foreach (var entry in modelEntries)
+        {
+            try
+            {
+                using var stream = entry.Open();
+                ScanPaintedFlags(stream, ref paintedSupports, ref paintedColors, ref layerToolchanges);
+            }
+            catch
+            {
+                // An unreadable mesh entry does not fail the
+                // inspection; the slicer is the arbiter.
+            }
+            try
+            {
+                using var stream = entry.Open();
+                ReadResourceObjects(stream, resourceObjects, baseMaterials);
+            }
+            catch
+            {
+                // Same tolerance as above.
+            }
+        }
+
+        // TWO-FILAMENT SLICE (2026.1203.1788): fill the
+        // filament type / colour lists from <basematerials>
+        // when the configs gave nothing — the config list,
+        // when present, stays authoritative and is never
+        // overwritten by the bases.
+        if (filamentTypes.Count == 0 && baseMaterials.Count > 0)
+            filamentTypes = baseMaterials
+                .Select(b => FilamentMapper.MaterialFamily(b.Name))
+                .Where(m => m.Length > 0)
+                .ToList();
+        if (filamentColours.Count == 0 && baseMaterials.Count > 0)
+            filamentColours = baseMaterials.Select(b => b.Color).ToList();
+
+        // Plates from model_settings.config. Absent config =
+        // a bare model: one plate, every resource object on
+        // it, extruder 1.
+        var plates = new List<List<(string Id, string Name, int Extruder)>>();
+        var skipped = 0;
+        if (modelSettingsText is not null)
+        {
+            try
+            {
+                var doc = XDocument.Parse(modelSettingsText);
+                // Root-level <object> elements carry each
+                // object's name and extruder (the real Bambu
+                // format); the plate lists them by object_id
+                // in <model_instance> elements.
+                var rootObjects = new Dictionary<string, XElement>(StringComparer.Ordinal);
+                if (doc.Root is not null)
+                {
+                    foreach (var objEl in doc.Root.Elements("object"))
+                    {
+                        var oid = objEl.Attribute("id")?.Value ?? "";
+                        if (oid.Length > 0 && !rootObjects.ContainsKey(oid))
+                            rootObjects[oid] = objEl;
+                    }
+                }
+                foreach (var plateEl in doc.Descendants("plate"))
+                {
+                    var objects = new List<(string Id, string Name, int Extruder)>();
+                    foreach (var objEl in plateEl.Descendants("object"))
+                    {
+                        var id = objEl.Attribute("identify_id")?.Value
+                            ?? objEl.Attribute("id")?.Value ?? "";
+                        var name = objEl.Attribute("name")?.Value
+                            ?? MetadataValue(objEl, "name") ?? id;
+                        var extruder = ObjectExtruder(objEl);
+                        objects.Add((id, name, extruder));
+                        if (HasSkipMetadata(objEl))
+                            skipped++;
+                    }
+                    // Real Bambu format (Book of Mormon v3,
+                    // Dec 3, 2026): the plate lists
+                    // <model_instance> elements carrying
+                    // object_id (+ identify_id); the object's
+                    // name and extruder live on the
+                    // root-level <object> of that id. Without
+                    // this the plate reads empty and the whole
+                    // inspection fails "plate carries no
+                    // objects", even though the plate is fully
+                    // described. Only used when the older
+                    // <object>-under-<plate> form gave nothing.
+                    if (objects.Count == 0)
+                    {
+                        foreach (var instEl in plateEl.Descendants("model_instance"))
+                        {
+                            var objectId = MetadataValue(instEl, "object_id")
+                                ?? instEl.Attribute("object_id")?.Value ?? "";
+                            if (objectId.Length == 0) continue;
+                            string name;
+                            int extruder;
+                            if (rootObjects.TryGetValue(objectId, out var rootEl))
+                            {
+                                name = MetadataValue(rootEl, "name")
+                                    ?? rootEl.Attribute("name")?.Value ?? objectId;
+                                extruder = ObjectExtruder(rootEl);
+                            }
+                            else
+                            {
+                                name = objectId;
+                                extruder = 1;
+                            }
+                            objects.Add((objectId, name, extruder));
+                            if (HasSkipMetadata(instEl)
+                                || (rootObjects.TryGetValue(objectId, out var r2) && HasSkipMetadata(r2)))
+                                skipped++;
+                        }
+                    }
+                    plates.Add(objects);
+                }
+            }
+            catch
+            {
+                note = AppendNote(note, "model_settings.config did not parse; treated as a bare model.");
+                plates.Clear();
+            }
+        }
+
+        // Real Orca/Bambu 3MFs do not always list plate objects
+        // in model_settings.config — the two-plate fixture's
+        // plates carry metadata only (plater_id, plate_name).
+        // The membership then lives in Metadata/plate_N.json
+        // under bbox_objects. Fill any empty plate from its
+        // plate_N.json before deciding the plate is empty;
+        // extruder defaults to 1 there (the config carries no
+        // per-object extruder for these files).
+        for (var i = 0; i < plates.Count; i++)
+        {
+            if (plates[i].Count > 0) continue;
+            var plateJson = FindEntry(zip, $"Metadata/plate_{i + 1}.json");
+            if (plateJson is null) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(ReadEntryText(plateJson));
+                if (doc.RootElement.TryGetProperty("bbox_objects", out var objs)
+                    && objs.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var o in objs.EnumerateArray())
+                    {
+                        var id = o.TryGetProperty("id", out var idEl) ? idEl.ToString() : "";
+                        var name = o.TryGetProperty("name", out var nameEl)
+                            && nameEl.ValueKind == JsonValueKind.String
+                            ? nameEl.GetString()! : id;
+                        if (string.IsNullOrWhiteSpace(id)) continue;
+                        plates[i].Add((id, name, 1));
+                    }
+                }
+            }
+            catch { /* a bad plate json leaves the plate empty */ }
+        }
+
+        var isBareModel = plates.Count == 0;
+        var plateCount = isBareModel ? 1 : plates.Count;
+        var selected = plate <= 0 ? 1 : plate;
+        if (selected > plateCount)
+            return (false, null, $"3MF has {plateCount} plate(s); plate {selected} does not exist.");
+
+        List<(string Id, string Name, int Extruder)> onPlate;
+        if (isBareModel)
+        {
+            onPlate = resourceObjects.Select(o => (o.Id, o.Name, 1)).ToList();
+        }
+        else
+        {
+            onPlate = plates[selected - 1];
+        }
+        if (onPlate.Count == 0)
+            return (false, null, $"3MF plate {selected} carries no objects.");
+
+        var extruders = onPlate.Select(o => o.Extruder).Distinct().OrderBy(v => v).ToList();
+        var objectNames = onPlate.Select(o => o.Name).Distinct().ToList();
+
+        // TWO-FILAMENT SLICE (2026.1203.1788): the distinct
+        // extruders across ALL plates — a plate-0 (slice
+        // all) job needs presets for the union, not just
+        // plate 1's. A bare model uses extruder 1 only.
+        var allPlateExtruders = isBareModel
+            ? new List<int> { 1 }
+            : plates.SelectMany(p => p).Select(o => o.Extruder).Distinct().OrderBy(v => v).ToList();
+
+        // Off-plate objects: resource objects assigned to no
+        // plate. The match is identify_id <-> resource id;
+        // when NO plate id matches any resource id the two
+        // numberings do not align, and the list is skipped
+        // rather than reported wrong.
+        var offPlate = new List<string>();
+        if (!isBareModel && resourceObjects.Count > 0)
+        {
+            var assigned = plates.SelectMany(p => p).Select(o => o.Id).ToHashSet(StringComparer.Ordinal);
+            if (assigned.Any(id => resourceObjects.Any(r => r.Id == id)))
+            {
+                offPlate = resourceObjects
+                    .Where(r => !assigned.Contains(r.Id))
+                    .Select(r => r.Name)
+                    .Distinct()
+                    .ToList();
+            }
+            else
+            {
+                note = AppendNote(note, "plate object ids do not match the model resource ids; off-plate list skipped.");
+            }
+        }
+
+        // Layer toolchanges: mmu_segmentation in the model,
+        // or any toolchange marker in the configs.
+        if (!layerToolchanges)
+        {
+            var hay = (modelSettingsText ?? "") + "\n" + (projectSettingsText ?? "");
+            layerToolchanges = hay.Contains("toolchange", StringComparison.OrdinalIgnoreCase);
+        }
+
+        var record = new Inspection(
+            PlateCount: plateCount,
+            SelectedPlate: selected,
+            IsBareModel: isBareModel,
+            PrinterModel: printerModel,
+            SupportsEnabled: supports,
+            FilamentTypes: filamentTypes,
+            FilamentColours: filamentColours,
+            ExtrudersOnPlate: extruders,
+            AllPlateExtruders: allPlateExtruders,
+            ObjectsOnPlate: objectNames,
+            OffPlateObjects: offPlate,
+            PaintedSupports: paintedSupports,
+            PaintedColors: paintedColors,
+            LayerToolchanges: layerToolchanges,
+            SkippedObjects: skipped,
+            ConfigParseNote: note);
+        return (true, record, null);
+    }
+
+    private static string AppendNote(string note, string extra)
+        => string.IsNullOrWhiteSpace(note) ? extra : note + " " + extra;
+
+    private static ZipArchiveEntry? FindEntry(ZipArchive zip, string name)
+        => zip.Entries.FirstOrDefault(e => string.Equals(e.FullName, name, StringComparison.OrdinalIgnoreCase));
+
+    private static string ReadEntryText(ZipArchiveEntry entry)
+    {
+        using var stream = entry.Open();
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
+    }
+
+    private static List<string> SplitList(string value)
+    {
+        var list = new List<string>();
+        foreach (var part in value.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var s = part.Trim().Trim('"');
+            if (s.Length > 0)
+                list.Add(s);
+        }
+        return list;
+    }
+
+    private static string? MetadataValue(XElement objEl, string key)
+    {
+        foreach (var meta in objEl.Elements("metadata"))
+        {
+            if (string.Equals(meta.Attribute("key")?.Value, key, StringComparison.OrdinalIgnoreCase))
+                return meta.Attribute("value")?.Value;
+        }
+        return null;
+    }
+
+    private static bool HasSkipMetadata(XElement objEl)
+    {
+        foreach (var meta in objEl.Descendants("metadata"))
+        {
+            var key = meta.Attribute("key")?.Value ?? "";
+            if (!key.Contains("skip", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var value = (meta.Attribute("value")?.Value ?? "").Trim().ToLowerInvariant();
+            if (value is "1" or "true" or "yes")
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>An object's extruder: a part with its own
+    /// extruder wins, else the object's, default 1. A part
+    /// list is the parts' extruders when any part names one;
+    /// an object with no parts counts its own.</summary>
+    private static int ObjectExtruder(XElement objEl)
+    {
+        var partExtruders = new List<int>();
+        foreach (var part in objEl.Descendants("part"))
+        {
+            var v = MetadataValue(part, "extruder") ?? part.Attribute("extruder")?.Value;
+            if (v is not null && int.TryParse(v, out var n) && n >= 1)
+                partExtruders.Add(n);
+        }
+        if (partExtruders.Count > 0)
+            return partExtruders.Min();
+        var own = MetadataValue(objEl, "extruder") ?? objEl.Attribute("extruder")?.Value;
+        if (own is not null && int.TryParse(own, out var o) && o >= 1)
+            return o;
+        return 1;
+    }
+
+    /// <summary>Stream one .model entry's raw text in 1 MB
+    /// chunks looking for the painted flags
+    /// (paint_supports= / paint_color= /
+    /// mmu_segmentation=). The scan keeps a 64-char tail so
+    /// a flag split across a chunk boundary is still found.
+    /// Never loads the entry whole.</summary>
+    private static void ScanPaintedFlags(Stream stream, ref bool paintedSupports, ref bool paintedColors, ref bool layerToolchanges)
+    {
+        var buffer = new char[1024 * 1024];
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 8192, leaveOpen: true);
+        var tail = "";
+        int read;
+        while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            var chunk = tail + new string(buffer, 0, read);
+            if (chunk.Contains("paint_supports=", StringComparison.Ordinal)) paintedSupports = true;
+            if (chunk.Contains("paint_color=", StringComparison.Ordinal)) paintedColors = true;
+            if (chunk.Contains("mmu_segmentation=", StringComparison.Ordinal)) layerToolchanges = true;
+            tail = chunk.Length > 64 ? chunk[^64..] : chunk;
+        }
+    }
+
+    /// <summary>Stream one .model entry with a forward-only
+    /// XmlReader and collect its resource object ids and
+    /// names. `<item>` elements (build references) are not
+    /// objects and are skipped. TWO-FILAMENT SLICE
+    /// (2026.1203.1788): `<base>` elements under
+    /// `<basematerials>` are collected too (name +
+    /// displaycolor) — but only while the shared list is
+    /// still empty, so the first entry carrying bases
+    /// (the root 3dmodel.model) wins and object sub-models
+    /// never overwrite it.</summary>
+    private static void ReadResourceObjects(Stream stream, List<(string Id, string Name)> resourceObjects, List<(string Name, string Color)> baseMaterials)
+    {
+        var settings = new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            IgnoreComments = true,
+            IgnoreWhitespace = true,
+        };
+        using var reader = XmlReader.Create(stream, settings);
+        var collectBases = baseMaterials.Count == 0;
+        while (reader.Read())
+        {
+            if (reader.NodeType != XmlNodeType.Element)
+                continue;
+            if (collectBases && reader.Name == "base")
+            {
+                var bname = reader.GetAttribute("name") ?? "";
+                var bcolor = reader.GetAttribute("displaycolor") ?? "";
+                if (bname.Length > 0)
+                    baseMaterials.Add((bname, bcolor));
+                continue;
+            }
+            if (reader.Name != "object")
+                continue;
+            var id = reader.GetAttribute("id") ?? "";
+            var name = reader.GetAttribute("name") ?? id;
+            if (id.Length > 0)
+                resourceObjects.Add((id, name));
+        }
+    }
+}

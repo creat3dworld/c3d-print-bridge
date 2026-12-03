@@ -1,0 +1,373 @@
+C3DBridge 2026.1122.1760-heater-real-state — HEATER REAL-STATE + CONTROL BACKEND COMPLETION (bridge half of dashboard 2026.1122.0258-heater-real-state)
+================================================================================================================================================
+Built: Nov 22, 2026 ~21:10 EST. Supersedes 2026.1122.1759-printer-controls (rollback).
+Rollback = 1759.
+BUILD ONLY — NOT deployed. Deploy goes through the still-signed-in
+Action1 session on 3d1PC afterwards: verify zip SHA + known-good
+installer first; confirm ZERO C3DBridge processes before the install
+AND before the restart; install with -InstallDir 'D:\C3D-Tools\Bridge'
+-SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1122.1760-heater-real-state';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin.
+NO print. This build starts no print, buys nothing, and touches no
+printer state by itself — it only adds status fields the dashboard
+reads and tightens two control paths. No heater is started by this
+build: the first real heater start/stop is first-use verification
+and needs the owner's separate go-ahead (see below).
+
+VERIFIED FACTS BUILT FROM (not re-derived)
+-------------------------------------------
+- Nov 20 a dryer start was attempted via Bambu Studio and NEVER
+  started. Owner confirmed Nov 22 20:50 it never started and isn't
+  running. (A live `dry_sf_reason` may explain it after deploy: code
+  8 = the external AMS power adapter is not plugged in — the AMS 2
+  Pro cannot dry from printer power alone. The bridge now reports
+  `dry_refusals`, so a refused start names its reason instead of
+  silently doing nothing.)
+- Bridge 1758+ sends live `dry_status` in the status push
+  (`ams.dry_status`, verbatim from `ams.ams[n].info`) but the
+  dashboard handler didn't read it. The dashboard builder adds the
+  read side in 0258; this build owns the push shape — and the
+  verbatim field is UNCHANGED, so the dashboard parses the existing
+  shape.
+- The control pipeline (dashboard intent -> bridge poll -> execute
+  -> control-report confirmation via ReportControlAsync -> POST
+  /wp-json/c3d-shipping/v1/farm/control-report) was wired in 0257.
+  The dashboard owns all names; the bridge never invents one.
+
+WHAT CHANGED (vs 1759)
+----------------------
+1. BAMBU SPEED READBACK — WIRED (was: "sent, unconfirmed").
+   The 0257 design left unverified whether the push report carries
+   the active speed preset. It does — verified in THREE independent
+   protocol sources, all carrying `spd_lvl` / `spd_mag` in the
+   `print` object: (a) the Home Assistant X1/X1C MQTT thread's
+   verbatim printer traffic (`"spd_lvl": 2, "spd_mag": 100`);
+   (b) the Bambu-Lab-Cloud-API MQTT protocol doc (`spd_mag` =
+   speed multiplier percent, `spd_lvl` = preset 1 silent / 2
+   normal / 3 sport / 4 ludicrous); (c) desktop-bambulab's live
+   consumer (reads `spd_lvl` 1–4 + `spd_mag` from live MQTT).
+   BambuAdapter.ParseTelemetry now returns SpeedPreset (1–4 only)
+   and SpeedPercent (spd_mag, >= 0); out-of-range values read as
+   absent, never clamped into a preset; a partial fragment that
+   omits the keys reads as absent (no carry-forward). New
+   PrinterStatus fields `speed_preset` / `speed_percent`, sent on
+   the status push; the dashboard reads them in 0258 and confirms
+   a set_speed when the reported preset matches the requested one.
+   ExecBambuSpeedAsync no longer says "sent, unconfirmed" — it
+   reports the set as sent and names the next-push confirmation.
+   The 0257 "no verified speed readback" claim is superseded in
+   code, contract, and this doc. HONEST LIMIT: the readback is
+   protocol-verified, not yet live-verified on Marlena's P2S/X2D
+   (no live report carrying spd_lvl/spd_mag has been captured from
+   THESE printers) — first set_speed after deploy confirms it.
+2. DRY_STATUS, DECODED — six new `ams` fields, verbatim untouched.
+   `dry_status` alone cannot render the heater card: `info` is a
+   32-bit bitfield (hex string), not a state word, and temp /
+   humidity / remaining time live in SIBLING fields of the same
+   `ams.ams[n]` block. Decoded per BambuStudio
+   `DevFilaSystem.cpp ParseAmsInfo()` and the bambu-printer-manager
+   data dictionary (`AMSDryerState`), which agree:
+   - `dry_state`: `info` bits 4–7 — off / checking / drying /
+     cooling / stopping / error / heat_ooc / product_test; ""
+     when no info or an unmapped value.
+   - `dry_sub_status`: `info` bits 22–25 — off / heating /
+     dehumidify; "" likewise.
+   - `dry_temp`: `temp`, measured °C.
+   - `dry_humidity`: `humidity_raw`, percent (the `humidity` 1–5
+     index is NEVER sent as a percent).
+   - `dry_remaining_minutes`: `dry_time`, minutes left.
+   - `dry_refusals`: `dry_sf_reason` — why a dry cannot start
+     (0 task occupied, 1 insufficient power, 2 AMS busy,
+     3 filament at outlet, 4 initiating, 5 not supported in 2D
+     mode, 6 drying in progress, 7 upgrading, 8 plug in the
+     external AMS power adapter, 10 filament at outlet — manual
+     unload). [] = a dry can start; [6] = one is running;
+     null = the unit reported no refusal list.
+   All six come from the first unit reporting ANY drying datum
+   (info / temp / humidity / dry_time / refusal list); null/""
+   = the printer reported nothing for that field, never a guess.
+   New BambuAdapter.ParseDryBlock (+ TryParseInfoBits: hex string
+   with/without 0x, decimal string, or JSON number), wired into
+   ParseAms; new AmsState fields; sent in the status push's `ams`
+   object. The dashboard reads all six in 0258.
+3. CAPABILITY — top-level `capabilities` on every status push.
+   The push already carried `version` (and the dashboard already
+   stores it), so a 1758+ bridge was detectable by parsing the
+   version string — but a capability list is explicit and robust.
+   `capabilities` is the 22 executable control commands
+   (lights, lights_off, home, reboot, load/unload_filament,
+   ams_dry_start/stop, set_temp, set_fan, set_speed, set_flow,
+   skip_object, exclude_object, clear_error, calibrate,
+   emergency_stop, restart, firmware_restart, set_z_offset,
+   motors_off, set_filament_record). Bridge-build level, not
+   per-printer (per-brand gates stay in FarmPoller). `power` is
+   deliberately ABSENT: no verified power path exists on any
+   brand, so it is never claimed as a capability. The dashboard
+   reads it in 0258 and detects drying support from it.
+4. LEGACY `lights` FARM-LIST CHECK — the known one-liner, fixed.
+   The shared control resolution fell back to an IP match, so a
+   `lights` intent naming a printer NOT in the farm list would
+   still fire when its IP matched a configured printer. New
+   internal static FarmPoller.ResolveControlAdapter (name first,
+   IP fallback, returns whether the match came from the name);
+   the `lights` branch now refuses an IP-only match with a reason
+   ("not in this bridge's farm list — the IP alone does not
+   identify a farm printer") and reports failed, never executes.
+   Every other command keeps the name-first, IP-fallback
+   resolution — no other behavior change. Normal operation is
+   unaffected: the dashboard always sends the farm printer's
+   current name, so name resolution succeeds.
+5. DRY TRAY RESOLUTION — skip, don't refuse, a code-less match.
+   ResolveDryTray returned null on the FIRST matching tray with
+   no `tray_info_idx`, refusing the start even when a later tray
+   carried the same material WITH a code. A matching tray with no
+   code is now skipped and scanning continues; null only when no
+   matching tray reports a code. Refusal paths unchanged otherwise
+   (no tray matches / no code anywhere / idle gate — see audit).
+6. U1 LIGHTS-ON HONESTY — ExecLightsAsync (U1 ON) now reports
+   "(sent — Moonraker reports no LED state, so the next snapshot
+   shows whether the chamber is lit)", matching the lights-OFF
+   wording. It previously claimed "turned on" with no qualifier.
+7. Program.Version = "2026.1122.1760-heater-real-state".
+
+AUDIT — EVERY 0257 CONTROL EXECUTOR, END TO END
+------------------------------------------------
+(All in FarmPoller.cs dispatch + Exec helpers + the adapter
+method each calls. Gates read LIVE state at execution time via
+RequireStateAsync / the adapter's own GetStatusAsync; every
+outcome is reported via ReportControlAsync — success only on
+printer confirmation, "sent" where the printer gives no
+readback, refusal with reason where it can't run.)
+
+- lights — FIXED (see 4 above) + U1-ON wording (see 6). Bambu:
+  ledctrl + lights_report verification (claimed only when the
+  printer confirms mode "on"). U1: SET_LED, "sent" honestly.
+  Any state. Otherwise already correct.
+- lights_off — ALREADY CORRECT. Bambu: ledctrl off +
+  lights_report verification (mirror of ON). U1: SET_LED off,
+  "sent" (Moonraker reports no LED state). Any state.
+- reboot — ALREADY CORRECT. Idle/error only (printing/paused/
+  offline refused). Bambu MQTT system reboot; U1 Moonraker POST
+  /machine/reboot. "Sent" — the printer restarts, the bridge
+  reports its state on the next poll.
+- load_filament / unload_filament — ALREADY CORRECT. Idle only
+  (an errored printer is refused too — a jammed nozzle must not
+  be loaded into). Bambu ams_change_filament; U1 native
+  AUTO_FEEDING EXTRUDER=<n> LOAD=1 / UNLOAD=1. Load needs
+  material + color; unload does not. U1 tray_index null/out of
+  0–3 refused (must name toolhead T0–T3).
+- ams_dry_start — ALREADY CORRECT (+ the tray-skip fix, see 5).
+  Idle ONLY (verified in StartAmsDryingAsync: offline refused,
+  non-idle refused with the reason). Material required; duration
+  clamped 1–24 h (12 default); temp from the bridge's own map
+  (PLA 45, PETG 65, PP 60, PE 45, else 65); tray resolved live
+  from the populated trays (see 5); no match / no code = honest
+  refusal, never guessed. First real start is first-use
+  verification (payload shape verified from three sources; no
+  drying command has ever run from this bridge).
+- ams_dry_stop — ALREADY CORRECT. Any live state (turning the
+  heater OFF can never hurt a print); offline refused; refuses
+  honestly when no populated tray with a filament code is
+  reported ("stop it from Bambu Studio instead"). Same
+  ams_filament_drying command, mode 0.
+- set_temp — ALREADY CORRECT. Idle or printing, both brands.
+  Bambu: M104/M140/M141 via gcode_line, refused above max
+  (nozzle 300, bed 120, chamber 65) / below 0 / unknown heater —
+  never clamped silently. U1: SET_HEATER_TEMPERATURE clamped to
+  the heater's configfile max_temp, refused when unknown/above;
+  chamber refused (config name unknown — HELD, see below).
+- set_fan — ALREADY CORRECT. Idle or printing, both brands.
+  Percent 0–100 -> 0–255 (M106 S / M107). Bambu detail says
+  "sent, unconfirmed: the next status push shows the fan speed"
+  — honest, the readback exists on the next push
+  (cooling_fan_speed). Primary fan only.
+- set_speed — FIXED (see 1). Was "sent, unconfirmed"; now the
+  readback exists (spd_lvl/spd_mag) and the card confirms on the
+  next push. Printing only. Bambu preset 1–4 (anything else
+  refused); U1 M220 S clamped 50–150, verified against
+  gcode_move.speed_factor on the next tick.
+- set_flow — ALREADY CORRECT. U1 only, printing only, M221 S
+  clamped 50–150, readback gcode_move.extrude_factor. Bambu
+  reports not supported (no verified Bambu flow command).
+- skip_object — ALREADY CORRECT. Bambu only, printing only.
+  Empty/absent obj_list refused in the adapter. MQTT
+  skip_objects with the plate's ids.
+- exclude_object — ALREADY CORRECT. U1 only, printing only.
+  Name validated (IsSafeObjectName rejects whitespace/control/
+  ;/quotes/=/ #); runs only when [exclude_object] is configured
+  (gcode-help probe; definitive absence = refused, probe
+  failure = fail-open proceed).
+- clear_error — ALREADY CORRECT. Bambu only, error state only.
+  clean_print_error. Clears the printer's error latch only —
+  not the job's failed state, does not restart a print.
+- calibrate — ALREADY CORRECT. Bambu only, idle only. Bitmask
+  2/4/8 OR'd; any other bit refused, never masked away.
+- emergency_stop — ALREADY CORRECT. U1 only, NO state gate by
+  design (a hung controller is exactly when it is needed). POST
+  /printer/emergency_stop, never M112. Bambu reports not
+  supported (Cancel/stop is the abort). Kills the print; the
+  dashboard marks the job failed from the control report.
+- restart / firmware_restart — ALREADY CORRECT. U1 only,
+  idle/error only. POST /printer/restart (Klippy) /
+  /printer/firmware_restart (Klippy + MCUs). Bridge reports
+  unreachable until Klippy is back.
+- set_z_offset — ALREADY CORRECT. U1 only, printing only.
+  SET_GCODE_OFFSET Z_ADJUST, clamped ±0.2 mm per click.
+- motors_off — ALREADY CORRECT. U1 only, idle only (M84 —
+  turning steppers off under a print drops the toolhead).
+- set_filament_record — ALREADY CORRECT. U1 only, idle only,
+  owner-approved. Material + color required upfront; color must
+  be hex (names refused, never mapped); tray 0–3; sub-type and
+  vendor NOT written.
+- home / power — ALREADY CORRECT. home_power_allowed flag gate
+  (A7 approved Nov 22 19:58 EST, default ON from 1759 — a stored
+  config carrying false still wins on that machine; the deploy
+  must flip it). Home executes on Bambu + U1 behind the flag.
+  Power has NO verified execution path on any brand and reports
+  "not supported", never executes.
+
+CONTRACT
+--------
+- Bridge copy (~/workspace/bridge-machine-update/CONTRACT.md):
+  §D.1 `capabilities` row; §D.2 `ams` row + six dry_* rows +
+  `speed_preset` / `speed_percent` rows + corrected
+  `speed_factor` row; §F.1 `speed_preset` row (readback now
+  exists), drying execution paragraph (tray skip + decoded
+  fields), printer-controls paragraph (lights name check).
+- Machine-readable twin (build/CONTRACT.json, status endpoint —
+  the dashboard builder owns this file; the additions below are
+  the minimum the checker needs for the new wire fields, and the
+  dashboard 0258 handler already reads every one of them):
+  bridge_sends += `capabilities`; printer_fields_sent +=
+  `speed_preset`, `speed_percent`; ams_fields += `dry_state`,
+  `dry_sub_status`, `dry_temp`, `dry_humidity`,
+  `dry_remaining_minutes`, `dry_refusals`; values += `dry_state`
+  / `dry_sub_status` enumerations; notes extended. NO new
+  sent_but_ignored entries — the 0258 handler reads all nine
+  new fields (verified in its source: $body['capabilities'],
+  $ams_in['dry_*'], $p['speed_preset'/'speed_percent']).
+- NOTE FOR THE COORDINATOR: the two CONTRACT.md copies already
+  differed in wording before this build (the dashboard copy
+  carries the 0257 rewording — e.g. §D.2 temp rows, §F.1 command
+  list order, a separate §F.3 U1-filament section — while the
+  bridge copy kept the 1759 wording). Same wire names, different
+  prose. This build updated the BRIDGE copy only for its own
+  changes; it did not rewrite the bridge copy to byte-match the
+  dashboard copy, because the dashboard copy is mid-0258-build.
+  The checker verifies wire names, not prose — it passes 30/30.
+  Byte-identical copies are a coordinator/dashboard-builder call.
+- Also note: CONTRACT.json's sent_but_ignored still lists
+  `dry_status` although the 0258 handler now reads it (notes say
+  "READ since 2026.1122.0258"). Harmless for the check; left for
+  the dashboard builder to clean up.
+
+VERIFICATION
+------------
+- dotnet build -c Release: 0 warnings, 0 errors.
+- NEW harness harness/printer-controls-harness/ (109 checks, ALL
+  PASS — 81 carried over from 1759 + 28 new): Bambu speed
+  readback (spd_lvl 3 / spd_mag "124" string, ludicrous 166,
+  out-of-range preset 9 / magnitude -5 -> null, absent -> null);
+  dry decode (info 0x20 -> drying/off, temp 45.5, humidity 22%,
+  180 min, refusals [6]; info 0x400020 -> drying/heating, temp
+  65, 0 min, refusals []; info 0x0 -> off/off; bare hex "20";
+  numeric info 32; unmapped state 15 -> ""; temp alone IS a
+  datum; no datum -> null; unparsable info -> null; info-bits
+  helper 0x20 / bare / absent); ParseAms carries decoded fields
+  with dry_status verbatim, none -> empty/null, first unit with
+  data wins; ResolveDryTray skips a code-less match, refuses
+  with only a code-less match / no match, stop picks the first
+  tray WITH a code; lights resolution (known name wins over a
+  stale IP, unknown name + known IP -> byName=false, unknown +
+  unknown -> null, case-insensitive name); capabilities lists
+  the 22 executable commands and never `power`; PrinterStatus
+  serializes speed_preset/speed_percent + all six dry fields.
+- mqtt-recovery-harness: 98 passed, 0 failed.
+- plate-harness: 143 passed, 2 failed — BOTH PRE-EXISTING
+  STALENESS, not 1760 regressions (same two as 1759: hardcoded
+  version assertion "2026.1118.2137-auto-bed-check"; H15c
+  "Snapmaker no URLs -> LastSnapshotError no_snapshot_source",
+  unreachable since the 0710 monitor.jpg fallback). Left as-is.
+- Contract check: python3 build/tools/check-contract.py
+  --dashboard-src <0258 tree> — 30 passed, 0 failed, RESULT:
+  PASS. The 0258 dashboard tree exists and its handler already
+  reads all nine new wire fields.
+- Zip: C3DBridge-2026.1122.1760-heater-real-state-source.zip,
+  607,504 bytes, SHA-256
+  126e18f55ba926c17141d6b9ca166a3402aa3e70fc8713309fe2270ae33c638c,
+  53 entries (CONTRACT.md + src/C3DBridge/**, no bin/obj; file
+  set identical to the 1759 zip). Drive: folder "source code 3d"
+  (id 1eI61RraAXf_f-aCm6trOwDWk45c8GVot, found by name — never
+  duplicated), file ID 1pWyGOjIT1ARf7Dl7au0KMNBdIlPZ9FKE, listed
+  back, size matches (607504).
+- README: build/README.md updated (1760 entry at TOP — no 0258
+  dashboard entry was in it yet; the dashboard builder's 0258
+  entry, when it lands, goes above or merges, never overwrites);
+  uploaded as an update of the existing Drive README file
+  (id 1uf7w5dsxGXnn0dB5Wmg1hodSZiXw84HZ — verified: local copy
+  was 172,769 bytes, exactly the Drive size, before editing).
+
+FIRST-USE VERIFICATION OWED (live, after deploy — harness only
+from here; no printer access from this VM)
+---------------------------------------------------------------
+- FIRST REAL HEATER START/STOP — needs the owner's separate
+  go-ahead. The Nov 20 Bambu Studio attempt never started and
+  the payload shape, while verified from three sources, has
+  never run from this bridge. First start on an idle printer
+  (P2S/X2D, AMS 2 Pro): confirm the AMS heats, `dry_state`
+  reads `drying` (not `off`), `dry_temp` climbs toward the
+  preset, `dry_remaining_minutes` counts down, and a stop
+  returns it to `off`. If a start silently does nothing, read
+  `dry_refusals` first (8 = plug in the external AMS power
+  adapter; 3/10 = filament at the outlet, unload first).
+- Bambu speed readback: first set_speed on a printing Bambu —
+  confirm the next push reports the requested preset in
+  `speed_preset` / `speed_percent`.
+- Dry decode: first push from a heated AMS — confirm the six
+  decoded fields match what Bambu Studio / the AMS screen shows
+  (state, temp, humidity %, minutes left).
+- Lights name check: a `lights` intent with a stale/unknown
+  printer name is refused (reported failed, nothing executes)
+  even when the IP matches — confirm on the dashboard that the
+  refusal surfaces with its reason.
+- Every other executor, per command, on its printer (carried
+  over from 1759 — none of their code paths changed except the
+  two fixes above): lights_off, set_temp, set_fan, set_flow,
+  skip_object, exclude_object, clear_error, calibrate,
+  emergency_stop (U1), restart / firmware_restart, set_z_offset,
+  motors_off, set_filament_record, load/unload, reboot, home.
+- Deploy-time config step (carried over from 1759):
+  home_power_allowed defaults to TRUE in this build, but a
+  stored bridge-config.json on 3d1PC carrying
+  home_power_allowed:false still wins over the code default.
+  After the install, check D:\C3D-Tools\Bridge\bridge-config.json
+  and flip home_power_allowed to true if it is false, or home
+  stays gated off on that machine.
+- Pre-deploy evidence preservation (carried over from 1759): a
+  deploy wipes the old bridge.log and the failed-slices folders.
+  Before ANY deploy, copy off 3d1PC the current bridge.log and
+  any failed-slices folders/result.json files still needed.
+
+DELIBERATELY LEFT OUT (with why + the exact live probe needed)
+---------------------------------------------------------------
+- U1 chamber-temp set: HELD — the chamber heater's config name
+  is unknown. PROBE NEEDED (live, read-only): GET
+  http://10.0.0.231:7125/printer/objects/list (or
+  /printer/objects/query?configfile) from 3d1PC and find the
+  heater object whose name contains "chamber" or "cavity"
+  (e.g. `heater_generic chamber` / `temperature_sensor ...`);
+  the SET_HEATER_TEMPERATURE heater name is that object's name.
+  Until the probe names it, the bridge refuses a chamber
+  set_temp on the U1 rather than guessing.
+- U1 named fans: HELD — only the primary fan (exact `fan`,
+  else first `fan_generic`) is read/controlled. PROBE NEEDED
+  (live, read-only): the same objects-list/configfile query —
+  list every `fan_generic <name>` object (names + which is the
+  part-cooling fan vs chamber/aux) so each named fan can be
+  addressed as `SET_FAN_SPEED FAN=<name> SPEED=<0-1>`.
+- Raw G-code console: not built. No control starts a print.
+- Bambu emergency stop: not built — Cancel / stop is the abort;
+  no emergency-stop command exists on Bambu.
+- Power execution path: none. No verified power path exists on
+  any brand; the bridge reports "not supported" and never claims
+  `power` as a capability.

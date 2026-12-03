@@ -1,0 +1,132 @@
+C3D Print Bridge - version 2026.1116.1538-timeout-fix
+Nov 16, 2026. Slice-report HTTP timeout fix (approved by
+Marlena Nov 16 14:58).
+
+ROOT CAUSE (diagnosed Nov 16 ~14:57): the bridge's single
+shared HttpClient timed out at 30 SECONDS for ALL dashboard
+requests (DashboardClient.cs, `Timeout =
+TimeSpan.FromSeconds(30)`). The Articulated Christmas Tree
+Dragon slice report is a ~75.5 MB JSON body (56 MB G-code
+base64-encoded) — uploading + WordPress parsing +
+base64-decoding + saving cannot finish in 30 s, so the
+report timed out identically on every retry and the bridge
+re-sliced the Dragon from scratch in a loop (job
+slice_1794856585_8277, stuck in SLICING ~79 min; log:
+"G-code verified but the report did not reach the
+dashboard; the slice job stays pending and will be
+retried"). Secondary possibility (not the leading cause):
+Hostinger PHP post_max_size below ~75 MB — still
+unverified; if reports still fail after this fix, the
+logged failure detail (below) will say 413 vs timeout.
+
+WHAT THIS BUILD DOES
+- A second HttpClient (_httpLarge) with a 10-minute
+  timeout, used ONLY by ReportSliceAsync. Every other
+  dashboard request keeps the shared 30 s client — the
+  timeout is raised for the large-upload path only, not
+  indiscriminately.
+- ReportSliceAsync now returns (bool Ok, string Reason)
+  instead of a bare bool: on failure the reason carries
+  the HTTP status code + response body (or "Request timed
+  out."), following the ReportOcrAsync pattern. The old
+  bool-only return discarded status/body, so the bridge
+  log COULD NOT contain the exact error by design.
+- All four ReportSliceAsync call sites in SlicePoller.cs
+  now capture and log the failure detail: the "done"
+  report (the retry-loop site), the "started" claim, the
+  "failed" report in ReportSliceFailedAsync, and the
+  direct "failed" report for an unconfigured slicer.
+  A failed report now logs e.g. "[slice] Job ...: G-code
+  verified but the report did not reach the dashboard
+  (Slice report answered 0: Request timed out.); ...".
+- Version banner bumped to 2026.1116.1538-timeout-fix
+  (Program.cs). The previous deploy (2026.1116.1224)
+  did NOT bump the banner, so the log still reported
+  2026.1115.2147-printer-detection; that is fixed here.
+  SortableVersion strips the "-timeout-fix" suffix, so
+  2026.1116.1538 sorts newer than the running 1224 and
+  newest-wins single-instance takeover works.
+
+Files changed (3):
+- src/C3DBridge/DashboardClient.cs — _httpLarge client
+  (10 min), SendAsync gains longTimeout flag (picks the
+  client), ReportSliceAsync returns (Ok, Reason) and
+  rides the long client, Dispose disposes both clients.
+- src/C3DBridge/SlicePoller.cs — all four
+  ReportSliceAsync call sites destructure the tuple and
+  log the failure detail on a failed report.
+- src/C3DBridge/Program.cs — Version
+  2026.1116.1538-timeout-fix.
+No wire names changed: the slice-report payload is
+byte-identical (slice_job_id, status, reason,
+gcode_base64, file_name, sliced_for, machine_id).
+The contract check passes 29/29.
+
+Verification:
+- Contract check (python3 tools/check-contract.py
+  --dashboard-src <staged 0209 tree>): 29 passed,
+  0 failed, PASS.
+- dotnet build Release (SDK 8.0.428, this VM):
+  0 warnings, 0 errors. The built DLL contains the new
+  version string and the "Slice report answered"
+  failure-detail string. The bridge binary cannot RUN
+  in this VM (needs the Microsoft.WindowsDesktop.App
+  8.0 runtime, not installed on Linux); the installer
+  rebuilds from source on 3d1PC and the self-test runs
+  there as part of the deploy.
+- No live end-to-end test is possible without the
+  deployed bridge: proof is the Dragon P2S job
+  reporting "done" on its next retry after deploy.
+
+What this build does NOT do:
+- NOT deployed, NOT installed on 3d1PC, installer NOT
+  run, nothing pushed to GitHub. The source zip for
+  this build is staged alongside this file.
+- Does NOT change the OrcaSlicer path in bridge-config
+  (the exe is at C:\Program Files\OrcaSlicer\, the
+  config still points at the missing D: path) — the
+  self-test slicer_orcaslicer check will still fail;
+  that is a separate known issue needing Marlena's call.
+- Does NOT cancel or re-queue any slice job. The Dragon
+  P2S job stays pending and retries on its own; the fix
+  takes effect on the next report attempt.
+- Does NOT fix the installer tools-copy gap: the
+  installer still does not copy the tools folder, so
+  this redeploy WILL wipe
+  D:\C3D-Tools\Bridge\app\tools\3mf-to-stl.py. The
+  source zip now ALSO carries tools/ (new this build),
+  so the post-install restore can copy it from the
+  extracted update folder on 3d1PC; the VM copy at
+  bridge-machine-update/tools/3mf-to-stl.py remains the
+  canonical source (3,293 bytes, SHA-256
+  3E7B2EE7FF8BABD98FB01EDEB06B1564E51747E7F58E83A1F84E3BDDDEEDC920).
+
+DEPLOY-TIME CHECKS (for the install task):
+(1) Verify the installer before running it:
+    Install-C3DBridge.ps1, 27,365 bytes, 445 lines,
+    SHA-256 cec6aaa41bb67546acfb894b0c6dda81686bc4e04ab3c295ee9c0355af3a0cb0.
+(2) Install ONLY with -InstallDir 'D:\C3D-Tools\Bridge'
+    -SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1116.1538-timeout-fix'
+    (never bare — bare uses the older source and a fresh
+    example config with no API key).
+(3) Config + bridge-key.txt must be preserved; the API
+    key must still be accepted after install.
+(4) Restart ONLY via schtasks /End + /Run /TN "C3D Print
+    Bridge" as Admin (never SYSTEM — a SYSTEM-started
+    bridge cannot unwrap the DPAPI-encrypted API key).
+    /Run alone does NOTHING while the task is already
+    running; stop it first with /End, then /Run.
+(5) AFTER install, restore tools\3mf-to-stl.py to
+    D:\C3D-Tools\Bridge\app\tools\3mf-to-stl.py and
+    verify 3,293 bytes + the SHA-256 above. Do NOT let
+    the bridge run without it — U1 slicing depends on it.
+(6) After restart, confirm the log banner reads
+    2026.1116.1538-timeout-fix, polling resumes every
+    ~2 min, and the self-test runs (expect 9/10 with
+    only slicer_orcaslicer failing — known, separate).
+(7) Watch the Dragon P2S slice job: on its next retry
+    the report should now reach the dashboard (log line
+    "G-code verified and reported") instead of timing
+    out. If it still fails, the log now carries the
+    exact HTTP status/body — check for 413 (then
+    Hostinger post_max_size is the cause) vs timeout.

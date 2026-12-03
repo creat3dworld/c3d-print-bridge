@@ -237,7 +237,7 @@ public sealed class ThermalPrintPoller
             Program.Log($"[thermal] Job {job.PrintJobId}: the 'started' claim did not reach the dashboard; not printing this tick — the job will be re-served on the next poll.");
             return;
         }
-        var pngPath = Path.Combine(Config.TempDir, "print_" + Sanitize(job.PrintJobId) + ".png");
+        var pngPath = Path.Combine(Config.TempDir, "print-" + Sanitize(job.PrintJobId) + ".png");
         try
         {
             var (dlOk, dlReason) = await _dashboard.DownloadFileAsync(job.DocumentUrl, pngPath, job.DocumentSha256, ct);
@@ -412,8 +412,12 @@ public sealed class ThermalPrintPoller
 
     private static string Sanitize(string name)
     {
+        // FARM REWRITE (2026.1117.2136, B5): invalid filename
+        // characters become hyphens, never underscores, and
+        // underscores already in the name are hyphenated too.
         foreach (var c in Path.GetInvalidFileNameChars())
-            name = name.Replace(c, '_');
+            name = name.Replace(c, '-');
+        name = FileNames.Hyphenate(name);
         return string.IsNullOrWhiteSpace(name) ? "print-job" : name;
     }
 }

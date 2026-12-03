@@ -1,0 +1,157 @@
+CHANGES — C3D Bridge 2026.1119.1752-ams-only-live
+====================================================
+Date: 2026-11-19 (evening)
+Base: 2026.1119.1751-ams-live-feed (src/C3DBridge tree at 1751)
+Version bump: Program.cs 2026.1119.1751-ams-live-feed -> 2026.1119.1752-ams-only-live
+Deploy: narrowed fix for the P2S MQTT fault — deploys under Marlena's
+blanket build/deploy permission (Nov 19 ~07:19). No print started.
+No printer touched. No dashboard contacted.
+Hard constraints honoured: the 1748, 1749, 1750, and 1751 zips were
+NOT rebuilt, overwritten, or touched. Rollback = 1751 (Drive ID
+14jkXP78AAkSqf67bd7N4g8jctjpIG00j) if 1752 behaves worse; 1748
+(Drive ID 1rTfglDnFffWFWbNPbDQnLEGkBet_E_KG) if the whole live-bar
+approach must go. Do not roll back without reporting first.
+
+WHY 1751 DID NOT RESTORE THE FEED (deploy 20:55–21:19)
+------------------------------------------------------
+1751 deployed cleanly: zip SHA verified, known-good installer used,
+install 20:55–20:58, restart via schtasks /End + /Run as Admin,
+new PID 24264 started 21:01:03, self-test 10/10 at 21:01:26 +
+21:01:46, machine-config shows 2026.1119.1751-ams-live-feed.
+~18-minute watch (restart 21:01:03 → final checks 21:18–21:19):
+NEITHER acceptable outcome happened. The P2S live AMS did NOT
+return (dashboard still "Filament / AMS: Not reported", collar
+job farm_1795095485_8379 still QUEUED, BED CONFIRMED, AMS NOT
+CONFIRMED, bed check PASS 0.377) AND the watchdog did NOT fire
+(0 "[mqtt-watchdog]" lines, 0 mqtt_push_silent, no recovery
+attempts). It was a SILENT watch — but the build IS running
+(version lines repeat every ~2 min through 21:18:02, PID 24264
+confirmed running at 21:14 and 21:19). No print started. No
+rollback done — reported first, per instruction.
+Side note: the installer instance had one transient self-test
+failure at 20:59:09 — "FAIL printer_reachable (10.0.0.125): TCP
+connect to 10.0.0.125:8883 failed (The operation was canceled.)"
+— recovered at 20:59:29. It reached the dashboard as a bridge
+error (self_test_failed, count 15 → 16 unacknowledged). Transient,
+recovered on its own; not the feed fault.
+
+THE DEDUCTION — 1751'S BAR STILL PASSES THE FRAGMENT, VIA VT_TRAY
+-----------------------------------------------------------------
+Three independent pieces of evidence, all from the 1751 watch:
+1. The self-test at 21:01:26 passed mqtt_push with 0 SKIPS.
+   CheckMqttPush only reads LastLivePushUtc; at 23 s old, a
+   MinValue clock would SKIP (bridge under 10 min). A pass
+   means the first poll (21:01:06) STAMPED the live clock —
+   the fragment passes the 1751 bar.
+2. The dashboard proves the fragment carries NO AMS data:
+   its gate reads the status's AMS via
+   auto_confirm_ams_from_live_slots (class-c3d-bridge.php:626)
+   — populated trays would have confirmed the gate. The gate
+   is still held, so the status carries no populated trays.
+3. The log proves the poll returns something every tick: a
+   null poll would log a "no report" Push line once, and
+   there is none (last P2S push still the 21:01:06 fragment).
+The 1751 bar was: populated AMS tray OR verified vt_tray.
+Evidence (2) rules out the AMS branch. The only branch left
+is vt_tray — the P2S's virtual tray carries a STALE type/color
+from a past external-spool use (Bambu does not clear it when
+the spool is removed), so "vt_tray has a type" is not
+evidence of a loaded spool. ParseAuxFeed's "verified" rule
+was the wrong signal for liveness.
+
+THE FIX (this build)
+--------------------
+The live bar is now AMS DATA ONLY (BambuAdapter.cs
+HasLiveTelemetry): a report is live only when it carries at
+least one populated AMS tray (the same rule ParseAms uses).
+vt_tray — verified or not — no longer counts: the AMS gate
+and the AMS display consume ONLY AMS data, and the aux feed
+serves no dashboard consumer (a job maps to AMS trays, never
+to the virtual tray). One bar, one fetch: the routine poll
+(6 s, fragment-skipping) and the recovery fetch (20 s) both
+use it via IsLiveReport, and the watchdog's live clock is
+stamped only by it. The fragment CANNOT pass this bar — the
+dashboard proves it carries no AMS data — so this watch
+cannot be silent the way 1751's was: either the pushall
+answer arrives with AMS data (gate clears) or the poll
+returns null and the watchdog fires (loud, specific).
+
+PACKAGING — STILL NO INSTALLER BUNDLED
+---------------------------------------
+Same as 1750/1751: this zip bundles NO Install-C3DBridge.ps1.
+The deploy uses the known-good installer already on 3d1PC
+(D:\C3D-Tools\Bridge-Update\Install-C3DBridge.ps1), verified
+first: 27,365 bytes, 445 lines, SHA-256
+cec6aaa41bb67546acfb894b0c6dda81686bc4e04ab3c295ee9c0355af3a0cb0.
+
+VERIFICATION (my VM, before deploy)
+------------------------------------
+- dotnet build (SDK 8.0.428, ~/.dotnet/dotnet): 0 warnings / 0 errors.
+- Harness mqtt-recovery-harness: 46/46 PASS (44 in 1751 + 2 new:
+  a vt_tray with type + color is NOT live; a FINISH fragment
+  with temps + a stale vt_tray is NOT live — the exact payload
+  that fooled 1751. The 1751 assertion "verified external
+  spool (vt_tray with type + color) is LIVE" was WRONG and is
+  corrected.)
+- Contract check vs dashboard 2026.1119.0220-camera-autoplay-auto-slice:
+  30/30 PASS. No new wire name, no new error code.
+- Zip: C3DBridge-2026.1119.1752-ams-only-live-source.zip,
+  53 entries (same file set as 1751, no installer).
+  CONTRACT.md byte-identical to the 1749/1750/1751 zip.
+
+WHAT THE LIVE WATCH MUST SHOW (deploy verification)
+---------------------------------------------------
+- Zip SHA-256 matches on 3d1PC before installing.
+- Known-good installer verified (27,365 B / 445 lines / cec6aaa4...)
+  BEFORE running; the zip contains no installer to run by mistake.
+- Install with -InstallDir 'D:\C3D-Tools\Bridge' -SourceDir
+  'D:\C3D-Tools\Bridge-Update\2026.1119.1752-ams-only-live'.
+  bridge-config.json preserved.
+- Restart ONLY via schtasks /End then /Run "C3D Print Bridge"
+  as Admin. Self-test 10/10. Machine-config shows version
+  2026.1119.1752-ams-only-live.
+- Watch bridge.log ~10–15 min and report EXACTLY. This watch
+  CANNOT be silent — the fragment cannot pass the AMS-only
+  bar, so one of these MUST appear:
+  * (A) The dashboard Farm page: P2S live AMS REPORTED
+    (A1/A2 black PETG) and the collar job
+    farm_1795095485_8379 flips AMS to CONFIRMED — the fix
+    worked, the poll waited for and received the pushall
+    answer carrying AMS data.
+  * (B) "[mqtt-watchdog]" lines + a mqtt_push_silent report
+    + recovery attempts — pushall does NOT yield AMS data
+    in this state; the next step is a persistent MQTT
+    subscription (like Bambu Studio's), not another bar
+    change. Report it; do NOT roll back silently.
+  * The log MUST also show at least one of: a new "[Bambu]
+    Push" line carrying AMS data, OR a "no report (printer
+    did not answer the push request)" line (the first null
+    poll logs it once). If the log shows NONE of (A), (B),
+    or a "no report" line, the poll is not running at all —
+    a different bug: report that exactly, with the machine-
+    config version lines as proof the build is running.
+  * No "[mqtt-watchdog] DIAG" lines anywhere (logging removed
+    in 1750 and still absent).
+- If the AMS gate still has not cleared after ~15 min AND the
+  watchdog fired, REPORT the failure first with the exact log
+  lines. Rollback = 1751 (Drive ID
+  14jkXP78AAkSqf67bd7N4g8jctjpIG00j).
+
+KNOWN LIMITS (stated, not hidden)
+---------------------------------
+- A Bambu printer with NO AMS will never count as live under
+  the AMS-only bar — including an external-spool-only printer,
+  whose vt_tray no longer counts. The shop has no such printer
+  (P2S + X2D both have AMS). If one ever appears, it needs a
+  config flag — flagged here, not silently handled.
+- The open empirical question the watch answers: does a
+  pushall get an AMS-carrying answer within 6 s (poll) or
+  20 s (recovery) from an idle/finished printer? If the
+  answer is no, the bridge needs a persistent subscription.
+- The fragment's vt_tray contents are deduced (self-test
+  0-skip + dashboard gate + no "no report" lines), not read
+  from a raw payload. A raw-payload capture would confirm
+  them directly; the fix does not depend on the deduction —
+  the ONLY thing that passes the AMS-only bar is AMS data.
+- P2S serial discrepancy unresolved (config …6C09… vs log
+  …5C09…); the log adopts the code for 22E8AJ5C0900458.

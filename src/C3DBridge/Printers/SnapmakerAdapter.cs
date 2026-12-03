@@ -25,22 +25,53 @@
 //        manual entry instead — never guessed.
 //
 // HONEST LIMITS:
-// - Filament material/color: Moonraker does not expose the U1's
-//   RFID filament data through any endpoint verified for this
-//   build, so AMS is always reported as unknown for the U1. The
-//   dashboard then treats material/color as unverifiable — the
-//   same as its no-bridge behavior — rather than the bridge
-//   inventing a filament. If Paxx later documents a filament
-//   endpoint, it plugs in here and nowhere else.
+// - Filament material/color (2026.1122.1759-printer-controls):
+//   READABLE via Moonraker on stock U1 firmware — the earlier
+//   claim that no endpoint exposes it was wrong (the bridge
+//   had simply never queried the U1-specific objects).
+//   `print_task_config` is the authority (per-slot
+//   filament_type / filament_sub_type / filament_color_rgba
+//   "RRGGBBAA" / filament_vendor / filament_exist /
+//   filament_official), `filament_detect` is the RFID
+//   cross-check. Proven live Nov 22, 2026 (print_task_config
+//   returned PLA in all four slots: blue/black/red/white;
+//   filament_detect returned blank NONE placeholders, so
+//   print_task_config is the source on this printer).
+//   Empty ⟺ filament_type "NONE" or filament_exist false —
+//   NEVER the color string ("FFFFFFFF" is both empty and
+//   white). The bridge reports hex only, never a color
+//   name (the dashboard owns the hex→name table). An
+//   unfamiliar shape reports Known=false, honestly.
+// - The U1 is a 4-toolhead parallel toolchanger
+//   (`extruder`, `extruder1`–`extruder3`), NOT a
+//   single-extruder machine: tool N sources slot N 1:1, so
+//   tray_index 0–3 names the toolhead (T0–T3 ↔ slots 1–4)
+//   on load/unload and on the filament record write.
+//   Earlier "single-toolhead / single extruder" comments
+//   in this file were wrong and are corrected here.
+// - Load/unload (2026.1122.1759): the native path is
+//   `AUTO_FEEDING EXTRUDER=<n> LOAD=1` / `UNLOAD=1`
+//   (helixscreen U1 backend doc, code-verified against the
+//   U1's filament_feed.py; AUTO_FEEDING load/unload
+//   recorded as verified live on a physical U1, firmware
+//   20260608 — first use on THIS printer is still a
+//   first-use verification). The old LOAD_FILAMENT /
+//   UNLOAD_FILAMENT macros are deleted, not kept as a
+//   fallback. `INNER_FILAMENT_UNLOAD` is only a fallback
+//   when no slot can be resolved — this bridge always
+//   resolves the slot, so it is never sent.
 // - Camera: Paxx streams video (RTSP / webcam pages), not stills.
 //   Decoding video would need heavy dependencies this thin relay
 //   avoids. Snapshots come from an owner-set snapshot_url, or
 //   (2275) from auto-discovery: the printer's own Moonraker
 //   webcam list (GET /server/webcams/list) and, only if that
-//   is empty/unavailable, the common Fluidd/Moonraker still
-//   paths /webcam/?action=snapshot and /webcam/snapshot —
-//   authenticated with the printer's existing key/login,
-//   validated as a real JPEG, and saved to the LOCAL config
+//   yields no usable snapshot, the common Fluidd/Moonraker still
+//   paths — plus, first among them (2026.1119.0710-resume-
+//   filament), the stock camera's own file
+//   /server/files/camera/monitor.jpg, proven live Nov 19
+//   07:09-07:11 once the camera is woken. All candidates are
+//   authenticated with the printer's existing key/login and
+//   validated as a real JPEG, and are saved to the LOCAL config
 //   only. (2276) The same webcam-list fetch also captures
 //   the first webcam's stream_url and service: an HTTP
 //   MJPEG/WebRTC/HLS feed is reported to the dashboard as a
@@ -51,10 +82,23 @@
 //   never decodes video, and never fakes a feed. Without an
 //   owner-set or discovered URL, no snapshot is reported —
 //   never a fake image.
+// - U1 stock-camera keepalive (2026.1119.0710-resume-
+//   filament): the stock firmware `unisrv` camera is
+//   IDLE-GATED — it sleeps when nothing requests a picture
+//   and serves a stale frame indefinitely. The bridge holds
+//   a Moonraker WebSocket open per Snapmaker printer and
+//   re-sends camera.start_monitor every 10 s while running
+//   (StartCameraKeepalive, started from the Worker status
+//   tick), so monitor.jpg stays live. The keepalive is
+//   best-effort and off the critical path: reconnects with
+//   backoff, logs at most once per 10 minutes, and a camera
+//   failure never crashes or stalls the bridge.
 // - Any unexpected response (unknown JSON shape, non-2xx) is
 //   reported as offline/error with the reason, never papered over.
 
+using System.Globalization;
 using System.Net.Http.Headers;
+using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 
@@ -66,12 +110,53 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     private readonly int _port;
     private readonly HttpClient _http;
     private string? _moonrakerToken;
-    // Camera auto-discovery (2275): at most one attempt per
-    // adapter instance. A discovered URL is kept here so this
+    // Camera auto-discovery (2275, retry 2026.1118.2137 B3):
+    // last attempt time — a re-run is allowed at most once per
+    // 10 minutes per printer (SnapshotRules.DiscoveryDue), never
+    // on every snapshot tick. A discovered URL is kept here so this
     // run can snapshot immediately, and the Worker persists it
     // to the local config (with SnapshotAutoDiscovered=true).
     private string? _discoveredSnapshotUrl;
     private string? _discoveredStreamUrl; // HTTP(S) only; RTSP/other feeds keep a null URL here
+    private DateTime _lastCameraDiscoveryUtc = DateTime.MinValue;
+    // AUTO BED CHECK (2026.1118.2137, B1): U1 cavity-light
+    // ensure throttle — mirrors the Bambu ensure (at most once
+    // per 10 minutes while not verified on; a failed ensure is
+    // not retried inside the window). See EnsureCavityLightOnAsync.
+    private DateTime _lastLightEnsureUtc = DateTime.MinValue;
+    private bool _lastLightEnsureOk;
+    // WAKE (2026.1126.1768-wake-stale-recovery): when the last
+    // Moonraker status query succeeded (a live report), and the
+    // last light value the wake sent (null = never). Moonraker
+    // reports no light state to read back, so the wake toggles
+    // from the last-sent value.
+    private DateTime _lastLiveQueryUtc = DateTime.MinValue;
+    private bool? _wakeLightOn;
+    // AUTO BED CHECK (2026.1118.2137, B2): reason the last
+    // snapshot attempt returned null (SnapshotRules code), or
+    // null when the last attempt succeeded. Set on EVERY null
+    // return from TryGetSnapshotAsync.
+    private string? _lastSnapshotError;
+    // U1 STOCK-CAMERA KEEPALIVE (2026.1119.0710-resume-
+    // filament): the stock `unisrv` camera sleeps when idle,
+    // so the bridge holds one Moonraker WebSocket per
+    // Snapmaker printer and re-sends camera.start_monitor
+    // every 10 s. Started once from the Worker status tick;
+    // process-lifetime, never on the snapshot/status path.
+    // Logs are throttled to at most one per 10 minutes so a
+    // dead camera cannot flood the log.
+    private readonly object _keepaliveLock = new();
+    private CancellationTokenSource? _keepaliveCts;
+    private Task? _keepaliveTask;
+    private DateTime _lastKeepaliveLogUtc = DateTime.MinValue;
+    /// <summary>Reason the last snapshot attempt returned null
+    /// (SnapshotRules code); null when the last attempt
+    /// succeeded or none has been attempted.</summary>
+    public string? LastSnapshotError => _lastSnapshotError;
+    /// <summary>True when a snapshot URL is known for this
+    /// printer: a verified Moonraker endpoint, an owner-set
+    /// snapmaker/generic snapshot URL, or a discovered URL.</summary>
+    public bool HasKnownSnapshotUrl => EffectiveSnapshotUrl is not null;
     // 0.9.6: a Moonraker webcam snapshot URL that has
     // actually returned a valid JPEG in this run. A verified
     // Klipper/Moonraker endpoint is preferred over an
@@ -80,7 +165,6 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     // endpoint is verified on Marlena's U1 until a live probe
     // from the shop PC via Action1 confirms it.
     private string _discoveredFeedType = "none";
-    private bool _cameraDiscoveryAttempted;
     public string SnapshotSource => _discoveredSnapshotUrl is not null || _cfg.SnapshotAutoDiscovered
         ? "auto_discovered_moonraker" : "owner_snapshot_url";
     /// <summary>Feed type (2276). Owner-set stream URL wins
@@ -121,7 +205,289 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
     }
 
+    /// <summary>2026.1202.0319-watchtower-phase2 (gap #10):
+    /// extruded mm → measured grams, for a Moonraker
+    /// print_stats.filament_used reading (CONTRACT.md
+    /// §C.2). Grams = mm × 1.75 mm cross-section
+    /// (2.40528 mm² — the fleet rule: all printers take
+    /// 1.75 mm filament) × the material's density, rounded
+    /// to 0.1 g. Densities are the same table the
+    /// dashboard's own E-sum grams use
+    /// (C3D_Watchtower::parse_sliced_figures) — PLA 1.24,
+    /// PETG 1.27, ABS 1.04, ASA 1.07, TPU 1.21, TPE 1.12,
+    /// PA/nylon 1.14, PC 1.20, PVA 1.19, HIPS 1.04, PET
+    /// 1.38 g/cm³ — matched by substring in the dashboard's
+    /// order (petg before pla before pet, so "PETG" never
+    /// reads as PET). Null when the length is negative or
+    /// the material is unknown: never a converted guess.
+    /// PUBLIC so FarmPoller (the only caller) can convert
+    /// the live reading at a terminal report.</summary>
+    public static double? FilamentGramsFromMm(double mm, string? material)
+    {
+        if (mm < 0) return null;
+        var mat = (material ?? "").Trim().ToLowerInvariant();
+        double? density = null;
+        if (mat.Contains("petg")) density = 1.27;
+        else if (mat.Contains("pla")) density = 1.24;
+        else if (mat.Contains("abs")) density = 1.04;
+        else if (mat.Contains("asa")) density = 1.07;
+        else if (mat.Contains("tpu")) density = 1.21;
+        else if (mat.Contains("tpe")) density = 1.12;
+        else if (mat.Contains("nylon") || mat.Contains("pa")) density = 1.14;
+        else if (mat.Contains("pc")) density = 1.20;
+        else if (mat.Contains("pva")) density = 1.19;
+        else if (mat.Contains("hips")) density = 1.04;
+        else if (mat.Contains("pet")) density = 1.38;
+        if (density is null) return null;
+        return Math.Round(mm * 2.40528 * density.Value / 1000.0, 1);
+    }
+
+    /// <summary>U1 STOCK-CAMERA KEEPALIVE (2026.1119.0710-
+    /// resume-filament): start the background monitor session
+    /// for this printer, if it is not already running. Idempotent
+    /// — safe to call on every Worker status tick. The loop sends
+    /// camera.start_monitor over the Moonraker WebSocket every
+    /// 10 s (params {"domain":"lan","interval":0}, the
+    /// SimplyPrint-documented form proven by the Nov 19 wake
+    /// test: monitor.jpg went 404 -&gt; 200 with live changing
+    /// frames). Best-effort only: reconnects with backoff, never
+    /// throws, never touches the snapshot/status path.</summary>
+    public void StartCameraKeepalive()
+    {
+        lock (_keepaliveLock)
+        {
+            if (_keepaliveTask is { IsCompleted: false }) return;
+            _keepaliveCts?.Dispose();
+            _keepaliveCts = new CancellationTokenSource();
+            _keepaliveTask = Task.Run(() => CameraKeepaliveLoopAsync(_keepaliveCts.Token));
+        }
+    }
+
+    private async Task CameraKeepaliveLoopAsync(CancellationToken ct)
+    {
+        // Reconnect with backoff (5 s, doubling to 30 s); a
+        // clean session end (printer reboot, socket closed)
+        // resets the backoff so the next attempt is prompt.
+        var backoff = TimeSpan.FromSeconds(5);
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await CameraKeepaliveSessionAsync(ct);
+                backoff = TimeSpan.FromSeconds(5);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                LogKeepaliveThrottled($"Camera keepalive for '{Name}' dropped ({ex.Message}); retrying in {backoff.TotalSeconds:0} s.");
+            }
+            try { await Task.Delay(backoff, ct); }
+            catch (OperationCanceledException) { return; }
+            backoff = TimeSpan.FromSeconds(Math.Min(backoff.TotalSeconds * 2, 30));
+        }
+    }
+
+    private async Task CameraKeepaliveSessionAsync(CancellationToken ct)
+    {
+        // Moonraker WebSocket: ws://ip:port/websocket. The
+        // wake test connected with no auth on the trusted LAN;
+        // when this run already holds a Moonraker token (from
+        // an HTTP login), send it as ?token= the same way
+        // Moonraker's own clients do.
+        var wsBase = Base.Replace("http://", "ws://", StringComparison.OrdinalIgnoreCase)
+            .Replace("https://", "wss://", StringComparison.OrdinalIgnoreCase);
+        var wsUri = string.IsNullOrWhiteSpace(_moonrakerToken)
+            ? new Uri(wsBase + "/websocket")
+            : new Uri(wsBase + "/websocket?token=" + Uri.EscapeDataString(_moonrakerToken));
+        using var ws = new ClientWebSocket();
+        ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+        using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        connectCts.CancelAfter(TimeSpan.FromSeconds(10));
+        await ws.ConnectAsync(wsUri, connectCts.Token);
+        LogKeepaliveThrottled($"Camera keepalive connected for '{Name}' (stock-camera monitor session).");
+        var id = 0;
+        var buffer = new byte[8192];
+        while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
+        {
+            // JSON-RPC camera.start_monitor; "params" needs
+            // the @ escape because params is a C# keyword.
+            var payload = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                method = "camera.start_monitor",
+                @params = new { domain = "lan", interval = 0 },
+                id = ++id,
+            });
+            var bytes = Encoding.UTF8.GetBytes(payload);
+            using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            sendCts.CancelAfter(TimeSpan.FromSeconds(5));
+            await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, sendCts.Token);
+            // Drain replies/notifications so unread data never
+            // fills the socket buffer over a long session.
+            await DrainWebSocketAsync(ws, buffer, ct);
+            await Task.Delay(TimeSpan.FromSeconds(10), ct);
+        }
+    }
+
+    private static async Task DrainWebSocketAsync(ClientWebSocket ws, byte[] buffer, CancellationToken ct)
+    {
+        // Read at most a few pending frames, each with a
+        // short timeout; a timeout just means nothing arrived,
+        // not an error. A close frame ends the drain.
+        for (var i = 0; i < 5; i++)
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMilliseconds(200));
+            try
+            {
+                var res = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), timeout.Token);
+                if (res.MessageType == WebSocketMessageType.Close) return;
+                if (res.EndOfMessage) continue;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return;
+            }
+        }
+    }
+
+    private void LogKeepaliveThrottled(string message)
+    {
+        var now = DateTime.UtcNow;
+        lock (_keepaliveLock)
+        {
+            if (now - _lastKeepaliveLogUtc < TimeSpan.FromMinutes(10)) return;
+            _lastKeepaliveLogUtc = now;
+        }
+        Program.Log($"[Snapmaker] {message}");
+    }
+
     private string Base => $"http://{_cfg.Ip}:{_port}";
+
+    /// <summary>The Moonraker base URLs to try, in order — the
+    /// live-verified host first (2026.1130.1780, §F.17), then
+    /// the configured primary, then the recorded second address
+    /// when it is a real second address
+    /// (PrinterAddressFallback). A second address never creates
+    /// a second printer: every attempt is the SAME printer, and
+    /// a status query still has to answer as this printer's
+    /// Moonraker — an open port alone is never an identity.</summary>
+    private IReadOnlyList<string> AttemptBases => PrinterAddressFallback
+        .AttemptAddresses(_cfg.Ip, _port, _cfg.SecondAddress, LiveIp)
+        .Select(a => $"http://{a.Host}:{a.Port}")
+        .ToList();
+
+    /// <summary>The addresses tried, for offline / failure
+    /// details ("10.0.0.125:7125" or "10.0.0.125:7125,
+    /// 100.83.247.71:7125"). Hosts + ports only, no scheme,
+    /// no credentials.</summary>
+    private string AttemptHostsDescription => string.Join(", ",
+        PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _port, _cfg.SecondAddress, LiveIp)
+            .Select(a => a.Host + ":" + a.Port));
+
+    /// <summary>The Moonraker base URL live calls last came
+    /// from, so a switch to (or back from) the second address
+    /// is logged once per change instead of once per call.</summary>
+    private string? _lastMoonrakerBase;
+
+    /// <summary>IP AUTO-FIX (2026.1130.1780, §F.17): the host
+    /// live Moonraker calls last answered from — the address
+    /// the printer verified by hostname at. Null until the
+    /// first live call this run.</summary>
+    public string? LiveIp
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(_lastMoonrakerBase)) return null;
+            if (!Uri.TryCreate(_lastMoonrakerBase, UriKind.Absolute, out var uri)) return null;
+            var host = uri.Host;
+            return string.IsNullOrWhiteSpace(host) ? null : host;
+        }
+    }
+
+    /// <summary>Log the Moonraker address in use only when it
+    /// changes: a switch to the second address, and the switch
+    /// back to the primary. The first call of a run (no previous
+    /// address) logs nothing on the primary — a normal start is
+    /// not an event.</summary>
+    private void NoteMoonrakerBase(AttemptAddress attempt, string baseUrl)
+    {
+        if (string.Equals(baseUrl, _lastMoonrakerBase, StringComparison.OrdinalIgnoreCase)) return;
+        var was = _lastMoonrakerBase;
+        _lastMoonrakerBase = baseUrl;
+        if (attempt.IsSecond)
+            Program.Log($"[Snapmaker] Moonraker for '{Name}': primary {_cfg.Ip}:{_port} did not answer; calls are going via second address {attempt.Host}:{attempt.Port}.");
+        else if (was is not null)
+            Program.Log($"[Snapmaker] Moonraker for '{Name}': calls are back on the primary address {_cfg.Ip}:{_port}.");
+    }
+
+    /// <summary>SECOND-ADDRESS FALLBACK (2026.1129.1775): send
+    /// one Moonraker request, trying each address in order
+    /// (primary, then the recorded second address). The request
+    /// is built fresh per address — an HttpRequestMessage cannot
+    /// be sent twice — and auth is established per address (a
+    /// cached Moonraker token is per-printer, so it carries
+    /// across addresses; a login that fails on one address is
+    /// retried on the next). The first 2xx response wins; when
+    /// no address answers 2xx, the PRIMARY's non-2xx answer is
+    /// returned (its error is the meaningful one). Response is
+    /// null only when no address answered at all — Failure then
+    /// says why: "auth" = the Paxx login was refused on every
+    /// address (bad credentials, not a dead printer),
+    /// "unreachable" = nothing answered. The caller owns the
+    /// returned response and disposes it; a null response needs
+    /// no dispose. Never throws for a transport failure — a
+    /// failed address just falls through to the next. The
+    /// camera keepalive WebSocket and camera discovery do NOT
+    /// use this helper: they are background / best-effort, not
+    /// the offline path.</summary>
+    private async Task<(HttpResponseMessage? Response, string? Failure)> SendMoonrakerAsync(
+        Func<string, HttpRequestMessage> build, CancellationToken ct, HttpClient? clientOverride = null)
+    {
+        var client = clientOverride ?? _http;
+        HttpResponseMessage? firstFailure = null;
+        var anyAuthOk = false;
+        var anyLoginRefused = false;
+        foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _port, _cfg.SecondAddress, LiveIp))
+        {
+            var baseUrl = $"http://{attempt.Host}:{attempt.Port}";
+            using var req = build(baseUrl);
+            var (authOk, loginRefused) = await AddAuthAsync(req, baseUrl, ct);
+            if (!authOk)
+            {
+                if (loginRefused) anyLoginRefused = true;
+                continue;
+            }
+            anyAuthOk = true;
+            try
+            {
+                var res = await client.SendAsync(req, ct);
+                if (res.IsSuccessStatusCode)
+                {
+                    NoteMoonrakerBase(attempt, baseUrl);
+                    firstFailure?.Dispose();
+                    return (res, null);
+                }
+                if (firstFailure is null) firstFailure = res;
+                else res.Dispose();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // Shutdown, not a dead address: stop trying addresses.
+                firstFailure?.Dispose();
+                throw;
+            }
+            catch
+            {
+                // Unreachable on this address: try the next.
+            }
+        }
+        if (firstFailure is not null) return (firstFailure, null);
+        return (null, anyAuthOk || !anyLoginRefused ? "unreachable" : "auth");
+    }
 
     /// <summary>Try to pull a Moonraker API key from a printer that
     /// answers /access/api_key without a login (trusted LAN client).
@@ -149,7 +515,17 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         catch { return null; }
     }
 
-    private async Task<bool> AddAuthAsync(HttpRequestMessage req, CancellationToken ct)
+    /// <summary>Establish Moonraker auth for one request on
+    /// one address (baseUrl). Returns (ok, loginRefused):
+    /// ok=false with loginRefused=true means the Paxx login
+    /// was REFUSED (non-2xx or no token) — bad credentials,
+    /// not a dead printer; ok=false with loginRefused=false
+    /// means the address did not answer the login at all.
+    /// No credentials configured is ok=true (the trusted-LAN
+    /// path: the request goes out unauthenticated, or with
+    /// the API key when one is set). A cached token is
+    /// per-printer, so it carries across addresses.</summary>
+    private async Task<(bool Ok, bool LoginRefused)> AddAuthAsync(HttpRequestMessage req, string baseUrl, CancellationToken ct)
     {
         if (!string.IsNullOrWhiteSpace(_cfg.PaxxUser) && !string.IsNullOrWhiteSpace(_cfg.PaxxPassword))
         {
@@ -158,38 +534,45 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                 try
                 {
                     var body = JsonSerializer.Serialize(new { username = _cfg.PaxxUser, password = _cfg.PaxxPassword });
-                    using var login = new HttpRequestMessage(HttpMethod.Post, Base + "/access/login") { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+                    using var login = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/access/login") { Content = new StringContent(body, Encoding.UTF8, "application/json") };
                     using var res = await _http.SendAsync(login, ct);
-                    if (!res.IsSuccessStatusCode) return false;
+                    if (!res.IsSuccessStatusCode) return (false, true);
                     using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
                     string? token = null;
                     if (doc.RootElement.TryGetProperty("result", out var r) && r.TryGetProperty("token", out var tk)) token = tk.GetString();
                     else if (doc.RootElement.TryGetProperty("token", out var tk2)) token = tk2.GetString();
-                    if (string.IsNullOrWhiteSpace(token)) return false;
+                    if (string.IsNullOrWhiteSpace(token)) return (false, true);
                     _moonrakerToken = token;
                 }
-                catch { return false; }
+                catch { return (false, false); }
             }
             req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _moonrakerToken);
-            return true;
+            return (true, false);
         }
         if (!string.IsNullOrWhiteSpace(_cfg.AccessCode))
             req.Headers.Add("X-Api-Key", _cfg.AccessCode);
-        return true;
+        return (true, false);
     }
 
     public async Task<PrinterStatus> GetStatusAsync(CancellationToken ct)
     {
         try
         {
-            var req = new HttpRequestMessage(HttpMethod.Get,
-                Base + "/printer/objects/query?print_stats&virtual_sdcard&display_status");
-            if (!await AddAuthAsync(req, ct))
-                return Offline($"Paxx login failed for '{Name}': check the Paxx username/password in Configure.");
-            using var res = await _http.SendAsync(req, ct);
-            if (!res.IsSuccessStatusCode)
-                return Offline($"Moonraker on '{Name}' answered {(int)res.StatusCode}; check the IP and port.");
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
+            var (res, failure) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get,
+                    b + "/printer/objects/query?print_stats&virtual_sdcard&display_status"), ct);
+            if (res is null)
+                return Offline(failure == "auth"
+                    ? $"Paxx login failed for '{Name}': check the Paxx username/password in Configure."
+                    : $"Could not reach Moonraker on '{Name}' at {AttemptHostsDescription}.");
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return Offline($"Moonraker on '{Name}' answered {(int)response.StatusCode}; check the IP and port.");
+            var statusBody = await response.Content.ReadAsStringAsync(ct);
+            // DEBUG MODE (2026.1119.1754): every message the
+            // printer sends is captured while a window runs.
+            DebugCapture.LogInbound(Name, Ip, statusBody);
+            using var doc = JsonDocument.Parse(statusBody);
             if (!doc.RootElement.TryGetProperty("result", out var result) ||
                 !result.TryGetProperty("status", out var status))
                 return Offline($"Moonraker on '{Name}' returned a status reply without a status object.");
@@ -222,6 +605,34 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                      ds.TryGetProperty("progress", out var dp) && dp.ValueKind == JsonValueKind.Number)
                 percent = dp.GetDouble() * 100.0;
 
+            // 2026.1202.0319-watchtower-phase2 (gap #10):
+            // measured extrusion for this print, in mm
+            // (Klipper print_stats.filament_used — it
+            // accumulates during the print and still holds
+            // the finished print's total when the bridge
+            // observes the terminal state; it resets only
+            // when the next print starts). Null when the
+            // printer reports none: never a guess, never a
+            // stale carry-over — FarmPoller only reads it
+            // for a print confirmed started (see
+            // MeasuredGrams). Not sent on the status
+            // projection; it rides the terminal job-report
+            // as grams (CONTRACT.md §C.2).
+            double? filamentUsedMm = null;
+            if (ps is not null &&
+                ps.Value.TryGetProperty("filament_used", out var fu) &&
+                fu.ValueKind == JsonValueKind.Number)
+            {
+                var mm = fu.GetDouble();
+                if (mm >= 0) filamentUsedMm = mm;
+            }
+
+            // WAKE (2026.1126.1768-wake-stale-recovery): a
+            // successful Moonraker status query IS a live
+            // report — stamp the clock so the wake can say how
+            // stale a non-idle state is. (A failed query
+            // returns Offline below and never stamps.)
+            _lastLiveQueryUtc = DateTime.UtcNow;
             return new PrinterStatus
             {
                 Name = Name,
@@ -235,12 +646,14 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                 // flat "idle".
                 NativeState = stateRaw,
                 ProgressPercent = percent,
+                FilamentUsedMm = filamentUsedMm,
                 Detail = detail,
-                Ams = new AmsState
-                {
-                    Known = false,
-                    Detail = "U1 filament data is not exposed by a verified Moonraker endpoint; AMS is unverifiable.",
-                },
+                // 2026.1122.1759-printer-controls: U1 filament
+                // from print_task_config (+ filament_detect
+                // cross-check), cached 60 s inside
+                // QueryFilamentAsync — never the old hardcoded
+                // Known=false.
+                Ams = await QueryFilamentAsync(ct),
                 CameraAvailable = _cfg.Camera, // camera_available means the printer HAS a camera, not that a still URL is configured; snapshot fetching still needs SnapshotUrl separately
             };
         }
@@ -250,21 +663,55 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         }
     }
 
-    // BRIDGE-READS BUILD — per-toolhead nozzle query. UNCONFIRMED on
-    // the Paxx-modified U1 until a live probe proves it: the query
-    // is GET /printer/objects/query?configfile, and diameters are
-    // read from result.status.configfile.config.<section>.nozzle_diameter
-    // (falling back to result.status.configfile.<section>.nozzle_diameter
-    // for Moonraker shape variants). Klipper convention: "extruder"
-    // is toolhead 0, "extruder1" toolhead 1, and so on. Any failure,
-    // missing section, or non-numeric value yields an EMPTY map
-    // (unknown) — never an invented diameter. Results are cached
-    // 10 minutes: nozzle hardware changes are rare and manual.
-    // FILAMENT PROBE (same response): configfile section names are
-    // scanned for filament-related names. Moonraker exposes no
-    // verified U1 RFID filament endpoint, so the expected result is
-    // nothing found and AMS stays unknown. If a filament section
-    // ever appears it is logged once for a human to verify — it is
+    // 2026.1123.1762-nozzle-sizes-live — per-toolhead
+    // nozzle query. LIVE extruder objects first: GET
+    // /printer/objects/query?extruder&extruder1&
+    // extruder2&extruder3, diameters read from
+    // result.status.<section>.nozzle_diameter (a JSON
+    // number on this firmware). PROVEN by the Nov 23
+    // probe (Drive "source code 3d",
+    // u1-nozzle-probe-2026-11-23, copies in
+    // probe-evidence-u1-nozzle-2026-11-23/): T0 0.2,
+    // T1–T3 0.4 — the live objects carry the diameters
+    // the 1761 note claimed they did not ("extruder
+    // objects carry no nozzle field" was WRONG; the
+    // probe's extruders-toolhead-ptc.json shows
+    // nozzle_diameter on all four extruder objects).
+    // FALLBACK, per toolhead only: the configfile query
+    // (result.status.configfile.config.<section>.
+    // nozzle_diameter, falling back to
+    // result.status.configfile.<section>.nozzle_diameter
+    // for Moonraker shape variants) fills toolheads the
+    // live objects did not report. Klipper configfile
+    // values are STRINGS ("0.400"), so the configfile
+    // parser accepts numeric strings — the 1761
+    // number-only check is what made the bridge report
+    // "unknown" for every toolhead. KNOWN STALENESS in
+    // the fallback: the probe's configfile says 0.400
+    // for ALL four toolheads, including T0, whose live
+    // value is 0.2 — the stored config was never updated
+    // when the T0 nozzle was swapped. The fallback can
+    // therefore only misreport a toolhead the live
+    // objects stay silent on; when the live query works
+    // (the normal case) the configfile never contributes
+    // and T0 reads 0.2. If the dashboard ever shows T0
+    // 0.4, the live path failed and the stale fallback
+    // answered — fix the printer's stored config (the
+    // touchscreen nozzle setting), not the bridge.
+    // Klipper convention: "extruder" is toolhead 0,
+    // "extruder1" toolhead 1, and so on. Any failure,
+    // missing section, or non-numeric value yields an
+    // EMPTY map (unknown) — never an invented diameter.
+    // Results are cached 10 minutes: nozzle hardware
+    // changes are rare and manual.
+    // FILAMENT PROBE (same configfile response):
+    // configfile section names are scanned for
+    // filament-related names. The U1's filament data
+    // lives in the print_task_config / filament_detect
+    // objects (see QueryFilamentAsync), NOT in
+    // configfile — so the expected result here is still
+    // nothing found. If a filament section ever appears
+    // it is logged once for a human to verify — it is
     // NOT treated as filament state here.
     private Dictionary<string, double> _nozzleCache = new();
     private DateTime _nozzleCacheAt = DateTime.MinValue;
@@ -274,17 +721,84 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     {
         if (_nozzleCache.Count > 0 && DateTime.UtcNow - _nozzleCacheAt < TimeSpan.FromMinutes(10))
             return new Dictionary<string, double>(_nozzleCache);
+        // Live extruder objects first; the configfile
+        // fills ONLY toolheads the live objects did not
+        // report (per-toolhead fallback, never a
+        // wholesale override — a live value always wins
+        // its toolhead). A toolhead neither source
+        // reports stays out of the map (unknown).
+        var found = await QueryLiveNozzleDiametersAsync(ct);
+        if (found.Count < 4)
+        {
+            var cfg = await QueryConfigfileNozzleDiametersAsync(ct);
+            foreach (var (key, mm) in cfg)
+                if (!found.ContainsKey(key))
+                    found[key] = mm;
+        }
+        if (found.Count > 0)
+        {
+            _nozzleCache = new Dictionary<string, double>(found);
+            _nozzleCacheAt = DateTime.UtcNow;
+        }
+        return found;
+    }
+
+    /// <summary>2026.1123.1762-nozzle-sizes-live: the
+    /// LIVE half of QueryNozzleDiametersAsync. GET
+    /// /printer/objects/query?extruder&extruder1&
+    /// extruder2&extruder3 and read
+    /// result.status.&lt;section&gt;.nozzle_diameter per
+    /// toolhead. Proven by the Nov 23 probe
+    /// (extruders-toolhead-ptc.json): the objects carry
+    /// JSON numbers (T0 0.2, T1–T3 0.4). Any failure or
+    /// missing value yields an empty (partial) map —
+    /// never an invented diameter.</summary>
+    private async Task<Dictionary<string, double>> QueryLiveNozzleDiametersAsync(CancellationToken ct)
+    {
         var found = new Dictionary<string, double>();
         try
         {
-            var req = new HttpRequestMessage(HttpMethod.Get,
-                Base + "/printer/objects/query?configfile");
-            if (!await AddAuthAsync(req, ct))
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get,
+                    b + "/printer/objects/query?extruder&extruder1&extruder2&extruder3"), ct);
+            if (res is null)
                 return found;
-            using var res = await _http.SendAsync(req, ct);
-            if (!res.IsSuccessStatusCode)
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
                 return found;
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("result", out var result) ||
+                !result.TryGetProperty("status", out var status))
+                return found;
+            found = ParseLiveNozzleDiameters(status);
+        }
+        catch
+        {
+            return found;
+        }
+        return found;
+    }
+
+    /// <summary>2026.1123.1762-nozzle-sizes-live: the
+    /// configfile half of QueryNozzleDiametersAsync —
+    /// the 1761 query, unchanged except that it is now
+    /// only a per-toolhead fallback for toolheads the
+    /// live extruder objects did not report. Same
+    /// filament-section probe logging as before.</summary>
+    private async Task<Dictionary<string, double>> QueryConfigfileNozzleDiametersAsync(CancellationToken ct)
+    {
+        var found = new Dictionary<string, double>();
+        try
+        {
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get,
+                    b + "/printer/objects/query?configfile"), ct);
+            if (res is null)
+                return found;
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return found;
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
             if (!doc.RootElement.TryGetProperty("result", out var result) ||
                 !result.TryGetProperty("status", out var status) ||
                 !status.TryGetProperty("configfile", out var configfile))
@@ -292,13 +806,6 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             JsonElement sections = configfile;
             if (configfile.TryGetProperty("config", out var cfg) && cfg.ValueKind == JsonValueKind.Object)
                 sections = cfg;
-            var sectionIndex = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["extruder"] = "0",
-                ["extruder1"] = "1",
-                ["extruder2"] = "2",
-                ["extruder3"] = "3",
-            };
             foreach (var section in sections.EnumerateObject())
             {
                 if (!_filamentProbeLogged && section.Name.Contains("filament", StringComparison.OrdinalIgnoreCase))
@@ -306,14 +813,581 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                     _filamentProbeLogged = true;
                     Program.Log($"[nozzle] Configfile on '{Name}' has a filament-related section '{section.Name}': not treated as filament state — needs a human to verify what it means before any AMS use.");
                 }
-                if (!sectionIndex.TryGetValue(section.Name, out var toolIndex))
+            }
+            found = ParseNozzleDiameters(configfile);
+        }
+        catch
+        {
+            return found;
+        }
+        return found;
+    }
+
+    /// <summary>2026.1123.1761-u1-raw-gcode-nozzle-detect,
+    /// 2026.1123.1762-nozzle-sizes-live: the configfile
+    /// nozzle-diameter scan, factored out of
+    /// QueryNozzleDiametersAsync so the harness pins it
+    /// without a printer. Reads
+    /// `result.status.configfile.config.&lt;section&gt;.nozzle_diameter`
+    /// (falling back to `result.status.configfile.&lt;section&gt;`
+    /// for Moonraker shape variants), one entry per
+    /// toolhead: `extruder` → "0", `extruder1` → "1",
+    /// `extruder2` → "2", `extruder3` → "3". Only
+    /// positive numbers are kept; a missing section or a
+    /// non-numeric value leaves that toolhead out — an
+    /// empty map means "unknown", never a guessed
+    /// diameter. 1762 CORRECTION: Klipper configfile
+    /// values are STRINGS ("0.400" on this printer —
+    /// proven by the Nov 23 probe's configfile.json),
+    /// so a numeric string parses as a diameter; the
+    /// 1761 number-only check rejected every value and
+    /// is what made the bridge report "unknown" for all
+    /// four toolheads. A genuinely non-numeric string
+    /// is still skipped. Ground truth to check a live
+    /// result against (Marlena, Nov 23 — NOT constants
+    /// to hardcode): T0 0.2 mm, T1–T3 0.4 mm. 1762
+    /// CORRECTION: the live extruder objects DO carry
+    /// nozzle_diameter (see ParseLiveNozzleDiameters) —
+    /// the 1761 claim that they do not was disproven by
+    /// the probe. The configfile is now only a
+    /// per-toolhead fallback, and it is KNOWN STALE for
+    /// T0 (0.400 in config vs 0.2 live) — see
+    /// QueryNozzleDiametersAsync.</summary>
+    internal static Dictionary<string, double> ParseNozzleDiameters(JsonElement configfile)
+    {
+        var found = new Dictionary<string, double>();
+        JsonElement sections = configfile;
+        if (configfile.TryGetProperty("config", out var cfg) && cfg.ValueKind == JsonValueKind.Object)
+            sections = cfg;
+        var sectionIndex = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["extruder"] = "0",
+            ["extruder1"] = "1",
+            ["extruder2"] = "2",
+            ["extruder3"] = "3",
+        };
+        foreach (var section in sections.EnumerateObject())
+        {
+            if (!sectionIndex.TryGetValue(section.Name, out var toolIndex))
+                continue;
+            if (section.Value.ValueKind != JsonValueKind.Object)
+                continue;
+            if (section.Value.TryGetProperty("nozzle_diameter", out var dia) &&
+                TryParseDiameter(dia, out var mm))
+                found[toolIndex] = mm;
+        }
+        return found;
+    }
+
+    /// <summary>2026.1123.1762-nozzle-sizes-live: the
+    /// LIVE extruder-object nozzle-diameter scan, the
+    /// primary source for the U1. Reads
+    /// `result.status.&lt;section&gt;.nozzle_diameter`
+    /// from the GET
+    /// /printer/objects/query?extruder&extruder1&
+    /// extruder2&extruder3 response: `extruder` → "0",
+    /// `extruder1` → "1", `extruder2` → "2",
+    /// `extruder3` → "3". Proven by the Nov 23 probe
+    /// (extruders-toolhead-ptc.json): the live objects
+    /// carry JSON numbers — T0 0.2, T1–T3 0.4 — which is
+    /// the ground truth Marlena gave (NOT constants to
+    /// hardcode; the probe file is the harness fixture).
+    /// Only positive numbers are kept; a missing object
+    /// or a non-numeric value leaves that toolhead out —
+    /// the configfile fallback (ParseNozzleDiameters)
+    /// then fills it, or it stays unknown. Never throws:
+    /// an unreadable element is absent.</summary>
+    internal static Dictionary<string, double> ParseLiveNozzleDiameters(JsonElement status)
+    {
+        var found = new Dictionary<string, double>();
+        try
+        {
+            var sectionIndex = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["extruder"] = "0",
+                ["extruder1"] = "1",
+                ["extruder2"] = "2",
+                ["extruder3"] = "3",
+            };
+            foreach (var (sectionName, toolIndex) in sectionIndex)
+            {
+                if (!status.TryGetProperty(sectionName, out var section) ||
+                    section.ValueKind != JsonValueKind.Object)
                     continue;
-                if (section.Value.ValueKind != JsonValueKind.Object)
-                    continue;
-                if (section.Value.TryGetProperty("nozzle_diameter", out var dia) &&
-                    dia.ValueKind == JsonValueKind.Number &&
-                    dia.TryGetDouble(out var mm) && mm > 0)
+                if (section.TryGetProperty("nozzle_diameter", out var dia) &&
+                    TryParseDiameter(dia, out var mm))
                     found[toolIndex] = mm;
+            }
+        }
+        catch
+        {
+            // An unreadable element is absent, never a
+            // reason to fail the status push.
+        }
+        return found;
+    }
+
+    /// <summary>2026.1123.1762-nozzle-sizes-live: one
+    /// diameter value, either wire form. A JSON number
+    /// parses directly; a string parses when it is a
+    /// plain number (Klipper configfile values are
+    /// strings — "0.400" — and Bambu MQTT diameters are
+    /// strings too). Only a POSITIVE value counts; zero,
+    /// negative, non-numeric, and any other kind read as
+    /// absent. Never throws.</summary>
+    internal static bool TryParseDiameter(JsonElement value, out double mm)
+    {
+        mm = 0;
+        try
+        {
+            if (value.ValueKind == JsonValueKind.Number &&
+                value.TryGetDouble(out var d) && d > 0)
+            {
+                mm = d;
+                return true;
+            }
+            if (value.ValueKind == JsonValueKind.String &&
+                double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var sd) && sd > 0)
+            {
+                mm = sd;
+                return true;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        return false;
+    }
+
+    // 2026.1122.1759-printer-controls — U1 FILAMENT READ.
+    // `print_task_config` is the authority (per-slot arrays,
+    // index = physical head 0–3 = touchscreen slots 1–4),
+    // `filament_detect` is the RFID cross-check. Proven live
+    // Nov 22, 2026: filament_type ["PLA"×4],
+    // filament_color_rgba ["1E88E5FF","000000FF","E72F1DFF",
+    // "E2DEDBFF"] (blue/black/red/white), filament_exist
+    // [true×4]; filament_detect returned blank NONE
+    // placeholders, so print_task_config is the source on
+    // this printer. One combined query, cached 60 s; a
+    // transient failure keeps the last good reading (like
+    // files/history), and a first failure reports unknown
+    // honestly. Rules (design §1c, coded exactly):
+    // material = filament_type[i] (+ filament_sub_type[i]
+    // appended, e.g. "PLA Basic"); color =
+    // filament_color_rgba[i] → RRGGBB (trailing alpha
+    // stripped; bare 6-hex uppercase, the same wire form
+    // as Bambu slots — the bridge NEVER invents a color
+    // name); vendor = filament_vendor[i]; presence =
+    // filament_exist[i]. Empty ⟺ filament_type[i]=="NONE"
+    // or filament_exist[i]==false — NEVER the color string
+    // ("FFFFFFFF" is both empty and white). Unfamiliar
+    // shape → Known=false, honestly, never guessed.
+    private AmsState? _filamentCache;
+    private DateTime _filamentCacheAt = DateTime.MinValue;
+    private string? _lastFilamentDisagreement;
+
+    public async Task<AmsState> QueryFilamentAsync(CancellationToken ct)
+    {
+        if (_filamentCache is not null && DateTime.UtcNow - _filamentCacheAt < TimeSpan.FromSeconds(60))
+            return _filamentCache;
+        try
+        {
+            var (res, failure) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get,
+                    b + "/printer/objects/query?print_task_config&filament_detect"), ct);
+            if (res is null)
+                return _filamentCache ?? new AmsState { Known = false, Detail = failure == "auth"
+                    ? "U1 filament query failed: Paxx login failed — check the Paxx username/password in Configure."
+                    : $"U1 filament query failed: Moonraker did not answer at {AttemptHostsDescription}." };
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return _filamentCache ?? new AmsState { Known = false, Detail = $"U1 filament query failed: Moonraker answered {(int)response.StatusCode}." };
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("result", out var result) ||
+                !result.TryGetProperty("status", out var status))
+                return KeepFilament(new AmsState { Known = false, Detail = "Moonraker on the U1 returned a filament reply without a status object; filament is unverifiable." });
+            JsonElement? ptc = status.TryGetProperty("print_task_config", out var p) ? p : null;
+            JsonElement? fd = status.TryGetProperty("filament_detect", out var f) ? f : null;
+            if (ptc is null)
+                return KeepFilament(new AmsState { Known = false, Detail = "Moonraker on the U1 did not report print_task_config (object absent); filament is unverifiable." });
+            var (ams, disagreement) = ParseU1Filament(ptc.Value, fd);
+            if (disagreement is not null && !string.Equals(disagreement, _lastFilamentDisagreement, StringComparison.Ordinal))
+            {
+                _lastFilamentDisagreement = disagreement;
+                Program.Log($"[Snapmaker] U1 filament cross-check disagreement on '{Name}': {disagreement} (print_task_config wins).");
+            }
+            else if (disagreement is null)
+                _lastFilamentDisagreement = null;
+            return KeepFilament(ams);
+        }
+        catch (Exception ex)
+        {
+            return _filamentCache ?? new AmsState { Known = false, Detail = $"U1 filament query failed: {ex.Message}" };
+        }
+    }
+
+    private AmsState KeepFilament(AmsState next)
+    {
+        _filamentCache = next;
+        _filamentCacheAt = DateTime.UtcNow;
+        return next;
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: pure parse of
+    /// a `print_task_config` object (+ optional
+    /// `filament_detect` cross-check) into the existing
+    /// `AmsState` wire shape. Same Known semantics as the
+    /// Bambu parse: Known=true only with exactly one
+    /// populated slot; several populated slots list every
+    /// slot but report Known=false (no single loaded
+    /// filament can be picked from this data alone). Slot
+    /// ids are the 0-based tool indices ("0".."3") on every
+    /// printer (contract §F.3) — the Bambu adapter already
+    /// reports 0-based tray ids, and the dashboard's
+    /// ams_slot_a_form assumes 0-based input. The
+    /// touchscreen slot number (1-4) is a display rule only
+    /// (index + 1), never the wire value. The cross-check
+    /// only speaks when the tag carries real data
+    /// (MAIN_TYPE != "NONE"): a blank NONE placeholder is
+    /// "no tag", not a disagreement, and never overrides
+    /// print_task_config. Returns the state plus the first
+    /// disagreement found, or null. Never throws.</summary>
+    internal static (AmsState State, string? Disagreement) ParseU1Filament(JsonElement ptc, JsonElement? fd)
+    {
+        var observed = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        AmsState Unknown(string detail) => new() { Known = false, Detail = detail, AmsObservedUnix = observed };
+        try
+        {
+            if (ptc.ValueKind != JsonValueKind.Object)
+                return (Unknown("print_task_config on the U1 has an unfamiliar shape (not an object); filament is unverifiable."), null);
+            var types = StringArray(ptc, "filament_type");
+            var colors = StringArray(ptc, "filament_color_rgba");
+            var exists = BoolArray(ptc, "filament_exist");
+            if (types is null || colors is null || exists is null)
+                return (Unknown("print_task_config on the U1 is missing filament_type, filament_color_rgba, or filament_exist arrays; filament is unverifiable."), null);
+            if (types.Count == 0 || types.Count > 4 || types.Count != colors.Count || types.Count != exists.Count)
+                return (Unknown($"print_task_config filament arrays have mismatched lengths (type {types.Count}, color {colors.Count}, exist {exists.Count}); filament is unverifiable."), null);
+            if (types.Any(t => string.IsNullOrWhiteSpace(t)))
+                return (Unknown("print_task_config on the U1 carries an empty filament_type entry; filament is unverifiable."), null);
+            var subs = StringArray(ptc, "filament_sub_type");
+            var vendors = StringArray(ptc, "filament_vendor");
+            if ((subs is not null && subs.Count != types.Count) || (vendors is not null && vendors.Count != types.Count))
+                return (Unknown("print_task_config filament arrays have mismatched lengths; filament is unverifiable."), null);
+
+            var slots = new List<AmsSlot>();
+            var detailParts = new List<string>();
+            for (var i = 0; i < types.Count; i++)
+            {
+                var type = types[i].Trim();
+                var sub = subs is not null ? subs[i].Trim() : "";
+                if (string.Equals(sub, "NONE", StringComparison.OrdinalIgnoreCase)) sub = "";
+                var vendor = vendors is not null ? vendors[i].Trim() : "";
+                if (string.Equals(vendor, "NONE", StringComparison.OrdinalIgnoreCase)) vendor = "";
+                var empty = string.Equals(type, "NONE", StringComparison.OrdinalIgnoreCase) || !exists[i];
+                if (empty) continue;
+                var material = sub.Length > 0 ? type + " " + sub : type;
+                var color = RgbaToRgb(colors[i].Trim());
+                slots.Add(new AmsSlot
+                {
+                    // U1 TOOL ASSIGNMENT (2026.1125.1765,
+                    // contract §F.3): the wire slot id is the
+                    // 0-based TOOL INDEX, not the touchscreen
+                    // slot number. Reporting (i + 1) here made
+                    // a live T1 tray read as "2", which the
+                    // dashboard wrote as "A3" and the bridge
+                    // mapped to tool T2 — the off-by-one that
+                    // held the Bench-Car and 6-hangers jobs.
+                    // The touchscreen number (i + 1) is a
+                    // display rule only, applied by the
+                    // dashboard when it renders the tray.
+                    Slot = i.ToString(CultureInfo.InvariantCulture),
+                    Material = material,
+                    Color = color,
+                });
+                detailParts.Add($"slot {i + 1} {material}{(vendor.Length > 0 ? $" ({vendor})" : "")}");
+            }
+
+            string? disagreement = null;
+            if (fd is not null && fd.Value.ValueKind == JsonValueKind.Object &&
+                fd.Value.TryGetProperty("info", out var info) && info.ValueKind == JsonValueKind.Array)
+            {
+                var n = Math.Min(info.GetArrayLength(), types.Count);
+                for (var i = 0; i < n && disagreement is null; i++)
+                {
+                    var entry = info[i];
+                    if (entry.ValueKind != JsonValueKind.Object) continue;
+                    var mainType = entry.TryGetProperty("MAIN_TYPE", out var mt) && mt.ValueKind == JsonValueKind.String
+                        ? mt.GetString() ?? "" : "";
+                    if (string.IsNullOrWhiteSpace(mainType) ||
+                        string.Equals(mainType, "NONE", StringComparison.OrdinalIgnoreCase))
+                        continue; // no tag on this channel: nothing to check
+                    if (!string.Equals(mainType.Trim(), types[i].Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        disagreement = $"slot {i + 1}: print_task_config says '{types[i].Trim()}', filament_detect tag says '{mainType.Trim()}'";
+                        break;
+                    }
+                    if (entry.TryGetProperty("RGB_1", out var rgb) && rgb.ValueKind == JsonValueKind.Number &&
+                        rgb.TryGetInt32(out var rgbInt))
+                    {
+                        var tagHex = (rgbInt & 0xFFFFFF).ToString("X6", CultureInfo.InvariantCulture);
+                        var ptcHex = RgbaToRgb(colors[i].Trim());
+                        if (ptcHex.Length == 6 && !string.Equals(tagHex, ptcHex, StringComparison.OrdinalIgnoreCase))
+                        {
+                            disagreement = $"slot {i + 1}: print_task_config color #{ptcHex}, filament_detect tag color #{tagHex}";
+                            break;
+                        }
+                    }
+                }
+            }
+
+            AmsState state;
+            if (slots.Count == 0)
+                state = new() { Known = false, Detail = "U1 print_task_config: no filament reported loaded on any toolhead.", AmsObservedUnix = observed };
+            else if (slots.Count == 1)
+                state = new() { Known = true, Material = slots[0].Material, Color = slots[0].Color, Detail = $"U1 print_task_config: {detailParts[0]}.", Slots = slots, AmsObservedUnix = observed };
+            else
+                state = new() { Known = false, Detail = $"U1 print_task_config: {slots.Count} toolheads loaded ({string.Join(", ", detailParts)}). No single loaded filament can be picked, so AMS is reported as unknown rather than guessed.", Slots = slots, AmsObservedUnix = observed };
+            return (state, disagreement);
+        }
+        catch
+        {
+            return (Unknown("print_task_config on the U1 could not be read; filament is unverifiable."), null);
+        }
+    }
+
+    private static List<string>? StringArray(JsonElement obj, string field)
+    {
+        if (!obj.TryGetProperty(field, out var v) || v.ValueKind != JsonValueKind.Array) return null;
+        var list = new List<string>();
+        foreach (var e in v.EnumerateArray())
+        {
+            if (e.ValueKind != JsonValueKind.String) return null;
+            list.Add(e.GetString() ?? "");
+        }
+        return list;
+    }
+
+    private static List<bool>? BoolArray(JsonElement obj, string field)
+    {
+        if (!obj.TryGetProperty(field, out var v) || v.ValueKind != JsonValueKind.Array) return null;
+        var list = new List<bool>();
+        foreach (var e in v.EnumerateArray())
+        {
+            if (e.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return null;
+            list.Add(e.GetBoolean());
+        }
+        return list;
+    }
+
+    /// <summary>"RRGGBBAA" → "RRGGBB" (trailing alpha
+    /// stripped), "RRGGBB" → itself, both upper-cased.
+    /// Anything else (wrong length, non-hex) → "" — the
+    /// slot stays populated with an unknown color rather
+    /// than poisoning the whole read.</summary>
+    internal static string RgbaToRgb(string rgba)
+    {
+        var v = (rgba ?? "").Trim().TrimStart('#');
+        if (v.Length == 8 && v.All(Uri.IsHexDigit)) return v[..6].ToUpperInvariant();
+        if (v.Length == 6 && v.All(Uri.IsHexDigit)) return v.ToUpperInvariant();
+        return "";
+    }
+
+    // 2026.1122.1759-printer-controls — HEATER MAX TEMPS.
+    // `set_temp` on the U1 clamps to the heater's own
+    // `max_temp` from configfile (never hardcoded). Same
+    // configfile query as the nozzle diameters, same
+    // 10-minute cache. A heater with no max_temp is
+    // refused at execution time, never guessed.
+    private Dictionary<string, double> _heaterMaxCache = new();
+    private DateTime _heaterMaxCacheAt = DateTime.MinValue;
+
+    public async Task<Dictionary<string, double>> QueryHeaterMaxTempsAsync(CancellationToken ct)
+    {
+        if (_heaterMaxCache.Count > 0 && DateTime.UtcNow - _heaterMaxCacheAt < TimeSpan.FromMinutes(10))
+            return new Dictionary<string, double>(_heaterMaxCache);
+        var found = new Dictionary<string, double>();
+        try
+        {
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get,
+                    b + "/printer/objects/query?configfile"), ct);
+            if (res is null)
+                return found;
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return found;
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("result", out var result) ||
+                !result.TryGetProperty("status", out var status) ||
+                !status.TryGetProperty("configfile", out var configfile))
+                return found;
+            found = ParseHeaterMaxTemps(configfile);
+        }
+        catch
+        {
+            return found;
+        }
+        if (found.Count > 0)
+        {
+            _heaterMaxCache = new Dictionary<string, double>(found);
+            _heaterMaxCacheAt = DateTime.UtcNow;
+        }
+        return found;
+    }
+
+    internal static Dictionary<string, double> ParseHeaterMaxTemps(JsonElement configfile)
+    {
+        var found = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            JsonElement sections = configfile;
+            if (configfile.TryGetProperty("config", out var cfg) && cfg.ValueKind == JsonValueKind.Object)
+                sections = cfg;
+            foreach (var name in new[] { "extruder", "extruder1", "extruder2", "extruder3", "heater_bed" })
+            {
+                if (!sections.TryGetProperty(name, out var sec) || sec.ValueKind != JsonValueKind.Object)
+                    continue;
+                if (sec.TryGetProperty("max_temp", out var mt) && mt.ValueKind == JsonValueKind.Number &&
+                    mt.TryGetDouble(out var max) && max > 0)
+                    found[name] = max;
+            }
+        }
+        catch
+        {
+            // A malformed section never takes the whole map down.
+        }
+        return found;
+    }
+
+    // 2026.1122.1759-printer-controls — G-CODE HELP PROBE.
+    // GET /printer/gcode/help lists the commands this
+    // firmware defines. `exclude_object` runs only when
+    // [exclude_object] is configured (the command is listed
+    // only then), and the AUTO_FEEDING load/unload runs only
+    // when the native command is listed. A probe failure
+    // returns null = unknown: the caller proceeds and the
+    // printer's own answer decides (fail-open on probe
+    // error, fail-closed on a definitive absence).
+    private HashSet<string>? _gcodeHelpCache;
+    private DateTime _gcodeHelpCacheAt = DateTime.MinValue;
+
+    public async Task<HashSet<string>?> QueryGcodeHelpAsync(CancellationToken ct)
+    {
+        if (_gcodeHelpCache is not null && DateTime.UtcNow - _gcodeHelpCacheAt < TimeSpan.FromMinutes(10))
+            return _gcodeHelpCache;
+        try
+        {
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/printer/gcode/help"), ct);
+            if (res is null)
+                return null;
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return null;
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            var parsed = ParseGcodeHelp(doc.RootElement);
+            if (parsed is not null)
+            {
+                _gcodeHelpCache = parsed;
+                _gcodeHelpCacheAt = DateTime.UtcNow;
+            }
+            return parsed;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static HashSet<string>? ParseGcodeHelp(JsonElement root)
+    {
+        try
+        {
+            if (!root.TryGetProperty("result", out var result)) return null;
+            if (result.ValueKind != JsonValueKind.Object) return null;
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var prop in result.EnumerateObject())
+                set.Add(prop.Name.Trim().ToUpperInvariant());
+            return set;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // 2026.1122.1759-printer-controls — MOTION READBACK.
+    // `gcode_move` (speed_factor / extrude_factor) + the
+    // active toolhead + the part fan, so a speed/flow/fan
+    // set verifies on the next status tick. Fan objects are
+    // DISCOVERED (objects/list, 10-minute cached): the
+    // stock `fan` object first, then any `fan_generic *`
+    // (the U1's part fans may live there — named fans are
+    /// HELD for the set side until probed, but a discovered
+    /// fan still reports its speed here). Moonraker silently
+    /// omits unknown objects, so a missing fan reads as
+    /// unknown, never guessed. Fresh on every call (the
+    /// values move during a print); only the discovery is
+    /// cached.
+    public sealed record U1Motion(double? SpeedFactor, double? ExtrudeFactor, double? FanPercent, string ActiveExtruder);
+
+    private List<string> _fanObjectCache = new();
+    private DateTime _fanObjectCacheAt = DateTime.MinValue;
+
+    public async Task<U1Motion> QueryMotionAsync(CancellationToken ct)
+    {
+        try
+        {
+            var fanNames = await QueryFanObjectNamesAsync(ct);
+            var wanted = new List<string> { "gcode_move", "toolhead", "fan" };
+            foreach (var f in fanNames)
+                if (!wanted.Contains(f, StringComparer.OrdinalIgnoreCase))
+                    wanted.Add(f);
+            var query = string.Join("&", wanted.Select(w => Uri.EscapeDataString(w)));
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/printer/objects/query?" + query), ct);
+            if (res is null)
+                return new U1Motion(null, null, null, "");
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return new U1Motion(null, null, null, "");
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("result", out var result) ||
+                !result.TryGetProperty("status", out var status))
+                return new U1Motion(null, null, null, "");
+            return ParseMotion(status);
+        }
+        catch
+        {
+            return new U1Motion(null, null, null, "");
+        }
+    }
+
+    private async Task<List<string>> QueryFanObjectNamesAsync(CancellationToken ct)
+    {
+        if (_fanObjectCache.Count > 0 && DateTime.UtcNow - _fanObjectCacheAt < TimeSpan.FromMinutes(10))
+            return new List<string>(_fanObjectCache);
+        var found = new List<string>();
+        try
+        {
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/printer/objects/list"), ct);
+            if (res is null)
+                return found;
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return found;
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("result", out var result) ||
+                !result.TryGetProperty("objects", out var objects) ||
+                objects.ValueKind != JsonValueKind.Array)
+                return found;
+            foreach (var o in objects.EnumerateArray())
+            {
+                var name = o.GetString() ?? "";
+                if (name == "fan" || name.StartsWith("fan_generic ", StringComparison.Ordinal))
+                    found.Add(name);
             }
         }
         catch
@@ -322,10 +1396,60 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         }
         if (found.Count > 0)
         {
-            _nozzleCache = new Dictionary<string, double>(found);
-            _nozzleCacheAt = DateTime.UtcNow;
+            _fanObjectCache = new List<string>(found);
+            _fanObjectCacheAt = DateTime.UtcNow;
         }
         return found;
+    }
+
+    internal static U1Motion ParseMotion(JsonElement status)
+    {
+        try
+        {
+            double? Num(JsonElement obj, string field)
+            {
+                if (!obj.TryGetProperty(field, out var v)) return null;
+                if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d)) return d;
+                return null;
+            }
+            double? speed = null, extrude = null, fan = null;
+            var active = "";
+            if (status.TryGetProperty("gcode_move", out var gm) && gm.ValueKind == JsonValueKind.Object)
+            {
+                speed = Num(gm, "speed_factor");
+                extrude = Num(gm, "extrude_factor");
+            }
+            if (status.TryGetProperty("toolhead", out var th) && th.ValueKind == JsonValueKind.Object &&
+                th.TryGetProperty("extruder", out var ex) && ex.ValueKind == JsonValueKind.String)
+                active = ex.GetString() ?? "";
+            if (status.TryGetProperty("fan", out var fanObj) && fanObj.ValueKind == JsonValueKind.Object)
+                fan = FanSpeed(fanObj);
+            if (fan is null)
+            {
+                foreach (var prop in status.EnumerateObject())
+                {
+                    if (prop.Name.StartsWith("fan_generic", StringComparison.OrdinalIgnoreCase) &&
+                        prop.Value.ValueKind == JsonValueKind.Object)
+                    {
+                        fan = FanSpeed(prop.Value);
+                        if (fan is not null) break;
+                    }
+                }
+            }
+            return new U1Motion(speed, extrude, fan, active);
+        }
+        catch
+        {
+            return new U1Motion(null, null, null, "");
+        }
+    }
+
+    private static double? FanSpeed(JsonElement fanObj)
+    {
+        if (fanObj.TryGetProperty("speed", out var s) && s.ValueKind == JsonValueKind.Number &&
+            s.TryGetDouble(out var d))
+            return Math.Clamp(d * 100.0, 0, 100);
+        return null;
     }
 
     // FLUIDD SLICE 1 — Moonraker thermals / files / history.
@@ -363,13 +1487,14 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         var found = new List<ThermalReading>();
         try
         {
-            var listReq = new HttpRequestMessage(HttpMethod.Get, Base + "/printer/objects/list");
-            if (!await AddAuthAsync(listReq, ct))
+            var (listRes, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/printer/objects/list"), ct);
+            if (listRes is null)
                 return found;
-            using var listRes = await _http.SendAsync(listReq, ct);
-            if (!listRes.IsSuccessStatusCode)
+            using var listResponse = listRes;
+            if (!listResponse.IsSuccessStatusCode)
                 return found;
-            using var listDoc = JsonDocument.Parse(await listRes.Content.ReadAsStringAsync(ct));
+            using var listDoc = JsonDocument.Parse(await listResponse.Content.ReadAsStringAsync(ct));
             if (!listDoc.RootElement.TryGetProperty("result", out var listResult) ||
                 !listResult.TryGetProperty("objects", out var objects) ||
                 objects.ValueKind != JsonValueKind.Array)
@@ -385,13 +1510,14 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             if (wanted.Count == 0)
                 return found;
             var query = string.Join("&", wanted.Select(w => Uri.EscapeDataString(w)));
-            var req = new HttpRequestMessage(HttpMethod.Get, Base + "/printer/objects/query?" + query);
-            if (!await AddAuthAsync(req, ct))
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/printer/objects/query?" + query), ct);
+            if (res is null)
                 return found;
-            using var res = await _http.SendAsync(req, ct);
-            if (!res.IsSuccessStatusCode)
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
                 return found;
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
             if (!doc.RootElement.TryGetProperty("result", out var result) ||
                 !result.TryGetProperty("status", out var status))
                 return found;
@@ -414,22 +1540,29 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         return found;
     }
 
-    public async Task<List<PrinterFile>?> QueryPrinterFilesAsync(CancellationToken ct)
+    /// <summary>U1 file list from Moonraker server/files/list
+    /// (5-minute cache; forceRefresh re-lists immediately for
+    /// the G1 start-time check). A FORCED refresh that fails
+    /// returns null — the G1 check must never skip an upload
+    /// on a stale list. An unforced call keeps the last good
+    /// list on failure.</summary>
+    public async Task<List<PrinterFile>?> QueryPrinterFilesAsync(CancellationToken ct, bool forceRefresh = false)
     {
-        if (_filesCache is not null && DateTime.UtcNow - _filesCacheAt < TimeSpan.FromMinutes(5))
+        if (!forceRefresh && _filesCache is not null && DateTime.UtcNow - _filesCacheAt < TimeSpan.FromMinutes(5))
             return _filesCache;
         try
         {
-            var req = new HttpRequestMessage(HttpMethod.Get, Base + "/server/files/list?root=gcodes");
-            if (!await AddAuthAsync(req, ct))
-                return _filesCache;
-            using var res = await _http.SendAsync(req, ct);
-            if (!res.IsSuccessStatusCode)
-                return _filesCache;
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/server/files/list?root=gcodes"), ct);
+            if (res is null)
+                return forceRefresh ? null : _filesCache;
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return forceRefresh ? null : _filesCache;
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
             if (!doc.RootElement.TryGetProperty("result", out var result) ||
                 result.ValueKind != JsonValueKind.Array)
-                return _filesCache;
+                return forceRefresh ? null : _filesCache;
             var files = new List<PrinterFile>();
             foreach (var f in result.EnumerateArray())
             {
@@ -456,7 +1589,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         }
         catch
         {
-            return _filesCache;
+            return forceRefresh ? null : _filesCache;
         }
     }
 
@@ -466,13 +1599,14 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             return _historyCache;
         try
         {
-            var req = new HttpRequestMessage(HttpMethod.Get, Base + "/server/history/list?limit=20");
-            if (!await AddAuthAsync(req, ct))
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/server/history/list?limit=20"), ct);
+            if (res is null)
                 return _historyCache;
-            using var res = await _http.SendAsync(req, ct);
-            if (!res.IsSuccessStatusCode)
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
                 return _historyCache;
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
             if (!doc.RootElement.TryGetProperty("result", out var result) ||
                 !result.TryGetProperty("jobs", out var jobs) ||
                 jobs.ValueKind != JsonValueKind.Array)
@@ -517,25 +1651,46 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             Program.Log($"[Snapmaker] Sanitized printer filename '{fileName}' -> '{uploadFileName}' for upload");
         try
         {
-            using var form = new MultipartFormDataContent();
             var bytes = await File.ReadAllBytesAsync(localPath, ct);
-            var content = new ByteArrayContent(bytes);
-            content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-            form.Add(content, "file", uploadFileName);
-            form.Add(new StringContent("false"), "print");
-
-            var req = new HttpRequestMessage(HttpMethod.Post, Base + "/server/files/upload") { Content = form };
-            if (!await AddAuthAsync(req, ct))
-                return (false, $"Paxx login failed for '{Name}': check the Paxx username/password in Configure.");
             // Upload timeout scales with file size (Oct 30, 2026:
             // the shared 15s client timed out uploading the 41MB
             // collar G-code, failing the first live print). Floor
             // 180s, +5s per MB, cap 600s; status polls keep 15s.
             var uploadSeconds = Math.Min(600.0, Math.Max(180.0, 60.0 + bytes.Length / 1024.0 / 1024.0 * 5.0));
             using var uploadHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(uploadSeconds) };
-            using var res = await uploadHttp.SendAsync(req, ct);
-            if (!res.IsSuccessStatusCode)
-                return (false, $"Moonraker upload to '{Name}' answered {(int)res.StatusCode}: {Trim(await res.Content.ReadAsStringAsync(ct))}");
+            // SECOND-ADDRESS FALLBACK (2026.1129.1775): the form
+            // is built fresh per address inside the builder — a
+            // request (and its content) cannot be sent twice.
+            var (res, failure) = await SendMoonrakerAsync(b =>
+            {
+                var uploadForm = new MultipartFormDataContent();
+                var uploadContent = new ByteArrayContent(bytes);
+                uploadContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                uploadForm.Add(uploadContent, "file", uploadFileName);
+                uploadForm.Add(new StringContent("false"), "print");
+                return new HttpRequestMessage(HttpMethod.Post, b + "/server/files/upload") { Content = uploadForm };
+            }, ct, uploadHttp);
+            if (res is null)
+                return (false, failure == "auth"
+                    ? $"Paxx login failed for '{Name}': check the Paxx username/password in Configure."
+                    : $"Upload to '{Name}' failed: Moonraker did not answer at {AttemptHostsDescription}.");
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return (false, $"Moonraker upload to '{Name}' answered {(int)response.StatusCode}: {Trim(await response.Content.ReadAsStringAsync(ct))}");
+            // G1 UPLOAD JOURNAL (2026.1202.1785-fleet-hub-
+            // parity): record the exact bytes uploaded, so a
+            // later identical print can skip its upload (see
+            // CachedFileReprint). Best-effort, never throws.
+            try
+            {
+                var fullMd5 = CachedFileReprint.ComputeFileMd5(localPath);
+                if (!string.IsNullOrEmpty(fullMd5))
+                    CachedFileReprint.RecordUpload(SerialKey, uploadFileName, bytes.Length, fullMd5, plateMd5: null);
+            }
+            catch
+            {
+                // Journal is an optimization record, never a gate.
+            }
             return (true, "");
         }
         catch (Exception ex)
@@ -544,26 +1699,36 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         }
     }
 
-    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null)
+    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null)
     {
         // No-underscore rule (Nov 7, 2026): same sanitization as
         // the upload, so the start command names exactly the file
-        // that was uploaded.
+        // that was uploaded. FARM REWRITE (2026.1117.2136, B1):
+        // trayIndex is ignored here — a Moonraker start names a
+        // file, not a tray; the file's own tool commands pick the
+        // toolhead. (The U1 IS a 4-toolhead machine — the old
+        // "single-toolhead U1" wording here was wrong; the tray
+        // has no meaning for a START, not because the machine
+        // has one extruder.) The parameter exists only so the
+        // adapter honours the shared interface.
         var startFileName = BambuAdapter.SanitizePrinterFileName(fileName);
         if (!string.Equals(startFileName, fileName, StringComparison.Ordinal))
             Program.Log($"[Snapmaker] Sanitized printer filename '{fileName}' -> '{startFileName}' for start");
         try
         {
             var body = JsonSerializer.Serialize(new { filename = startFileName });
-            var req = new HttpRequestMessage(HttpMethod.Post, Base + "/printer/print/start")
-            {
-                Content = new StringContent(body, Encoding.UTF8, "application/json"),
-            };
-            if (!await AddAuthAsync(req, ct))
-                return (false, $"Paxx login failed for '{Name}': check the Paxx username/password in Configure.");
-            using var res = await _http.SendAsync(req, ct);
-            if (!res.IsSuccessStatusCode)
-                return (false, $"Moonraker start on '{Name}' answered {(int)res.StatusCode}: {Trim(await res.Content.ReadAsStringAsync(ct))}");
+            var (res, failure) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Post, b + "/printer/print/start")
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json"),
+                }, ct);
+            if (res is null)
+                return (false, failure == "auth"
+                    ? $"Paxx login failed for '{Name}': check the Paxx username/password in Configure."
+                    : $"Start command to '{Name}' failed: Moonraker did not answer at {AttemptHostsDescription}.");
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return (false, $"Moonraker start on '{Name}' answered {(int)response.StatusCode}: {Trim(await response.Content.ReadAsStringAsync(ct))}");
             return (true, "");
         }
         catch (Exception ex)
@@ -589,15 +1754,18 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                 ? "SET_LED LED=cavity_led WHITE=1"
                 : "SET_LED LED=cavity_led WHITE=0";
             var body = JsonSerializer.Serialize(new { script });
-            var req = new HttpRequestMessage(HttpMethod.Post, Base + "/printer/gcode/script")
-            {
-                Content = new StringContent(body, Encoding.UTF8, "application/json"),
-            };
-            if (!await AddAuthAsync(req, ct))
-                return (false, $"Paxx login failed for '{Name}': check the Paxx username/password in Configure.");
-            using var res = await _http.SendAsync(req, ct);
-            if (!res.IsSuccessStatusCode)
-                return (false, $"Moonraker light command on '{Name}' answered {(int)res.StatusCode}: {Trim(await res.Content.ReadAsStringAsync(ct))}");
+            var (res, failure) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Post, b + "/printer/gcode/script")
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json"),
+                }, ct);
+            if (res is null)
+                return (false, failure == "auth"
+                    ? $"Paxx login failed for '{Name}': check the Paxx username/password in Configure."
+                    : $"Light command to '{Name}' failed: Moonraker did not answer at {AttemptHostsDescription}.");
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return (false, $"Moonraker light command on '{Name}' answered {(int)response.StatusCode}: {Trim(await response.Content.ReadAsStringAsync(ct))}");
             return (true, "");
         }
         catch (Exception ex)
@@ -606,18 +1774,102 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         }
     }
 
-    /// <summary>AUTO-START BUILD — pause / cancel / home,
-    /// all via documented Moonraker endpoints (Moonraker
-    /// docs: POST /printer/print/pause, /printer/print/
-    /// cancel; home via the same /printer/gcode/script
-    /// endpoint the verified SET_LED call already uses,
-    /// with script "G28"). Home is executed ONLY behind
-    /// the bridge's home_power_allowed gate in FarmPoller
-    /// (owner A7 decision) — calling HomeAsync directly
-    /// bypasses that gate, so only FarmPoller may call it.
-    /// A failure never claims the printer changed state.</summary>
+    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
+    /// the adapter's last live report, for the wake
+    /// orchestrator — the last successful Moonraker status
+    /// query.</summary>
+    public DateTime LastLiveReportUtc => _lastLiveQueryUtc;
+
+    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
+    /// toggle the cavity light from the last-sent wake value
+    /// (ON first — Moonraker reports no light state to read
+    /// back, so the toggle tracks what the wake itself sent).
+    /// No motion. Only the wake orchestrator (PrinterWake)
+    /// calls this.</summary>
+    public async Task<(bool Ok, string Reason)> WakeLightAsync(CancellationToken ct)
+    {
+        var turnOn = _wakeLightOn != true;
+        var (ok, reason) = await SetCavityLedAsync(turnOn, ct);
+        if (ok) _wakeLightOn = turnOn;
+        return (ok, reason);
+    }
+
+    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
+    /// jog the bed 1 mm down and back up (PrinterWake.
+    /// BedJogLines, down first) as one multi-line Moonraker
+    /// script. ONLY the wake orchestrator may call this, after
+    /// it confirmed the printer idle with no print on the bed
+    /// and no active job.</summary>
+    public Task<(bool Ok, string Reason)> JogBedAsync(CancellationToken ct)
+        => SendRawGcodeAsync(string.Join("\n", PrinterWake.BedJogLines), ct);
+
+    /// <summary>WAKE / AUTO-RECOVERY (2026.1126.1768-wake-
+    /// stale-recovery): the U1 has no error latch to clear —
+    /// a Moonraker "error" state is cleared on the
+    /// touchscreen, not by a command — so this always
+    /// returns not-supported and the wake holds the job.</summary>
+    public Task<(bool Ok, string Reason)> ClearLatchedErrorAsync(CancellationToken ct)
+        => Task.FromResult((false, "The U1 has no error-latch clear command — clear the error on the printer's touchscreen."));
+
+    /// <summary>AUTO BED CHECK (2026.1118.2137, B1): throttled
+    /// U1 cavity-light ensure for bed-view snapshots — the U1
+    /// mirror of BambuAdapter.EnsureChamberLightOnAsync, same
+    /// throttling semantics (SnapshotRules.LightEnsureAction):
+    /// at most once per 10 minutes while not verified on; a
+    /// failed ensure is not retried inside the window; the
+    /// caller still grabs the frame so a dark frame is visible
+    /// instead of no frame at all. ONE REAL DIFFERENCE, stated
+    /// plainly: Moonraker reports no light state to read back,
+    /// so "verified on" here means the last SET_LED command
+    /// was acknowledged (Moonraker 2xx) within 10 minutes —
+    /// a command acknowledgement, not the independent
+    /// lights_report verification the Bambu ensure gets. This
+    /// is a light switch only — it never passes a bed check.</summary>
+    public async Task<bool> EnsureCavityLightOnAsync(CancellationToken ct)
+    {
+        // No independent light state exists to verify against
+        // on the U1, so the last acknowledged SET_LED doubles
+        // as the verification (see the doc comment above).
+        var action = SnapshotRules.LightEnsureAction(_lastLightEnsureOk, _lastLightEnsureUtc,
+            _lastLightEnsureOk, _lastLightEnsureUtc, DateTime.UtcNow);
+        if (action == "verified") return true;
+        if (action == "blocked") return false;
+        _lastLightEnsureUtc = DateTime.UtcNow;
+        var (ok, reason) = await SetCavityLedAsync(true, ct);
+        _lastLightEnsureOk = ok;
+        if (!ok)
+            Program.Log($"[Snapmaker] Cavity light ensure on '{Name}' failed ({reason}); grabbing the snapshot anyway (frame may be dark).");
+        return ok;
+    }
+
+    /// <summary>AUTO-START BUILD — pause / cancel / home /
+    /// resume / load / unload, all via documented Moonraker
+    /// endpoints (Moonraker docs: POST /printer/print/pause,
+    /// /printer/print/cancel, /printer/print/resume; home
+    /// via the same /printer/gcode/script endpoint the
+    /// verified SET_LED call already uses, with script
+    /// "G28"). Load/unload (2026.1119.0710-resume-filament,
+    /// corrected 2026.1122.1759-printer-controls, CONTRACT.md
+    /// §F.1) use the same script endpoint with the NATIVE
+    /// `AUTO_FEEDING EXTRUDER=&lt;n&gt; LOAD=1` / `UNLOAD=1`
+    /// — first-use verification on this printer; a non-2xx
+    /// answer is a failure, never claimed success. Home is
+    /// executed ONLY behind the bridge's home_power_allowed
+    /// gate in FarmPoller (owner A7 decision, APPROVED Nov
+    /// 22, 2026) — calling HomeAsync directly bypasses that
+    /// gate, so only FarmPoller may call it. Load/unload are
+    /// likewise FarmPoller-only (idle gate). A failure never
+    /// claims the printer changed state.</summary>
     public async Task<(bool Ok, string Reason)> PausePrintAsync(CancellationToken ct)
         => await PostMoonrakerAsync("/printer/print/pause", null, ct);
+
+    /// <summary>2026.1119.0710-resume-filament: resume a
+    /// paused print (CONTRACT.md §D.1). Moonraker docs:
+    /// POST /printer/print/resume. Only FarmPoller may
+    /// call this — it checks the job is paused AND the
+    /// live state is paused first.</summary>
+    public async Task<(bool Ok, string Reason)> ResumePrintAsync(CancellationToken ct)
+        => await PostMoonrakerAsync("/printer/print/resume", null, ct);
 
     public async Task<(bool Ok, string Reason)> CancelPrintAsync(CancellationToken ct)
         => await PostMoonrakerAsync("/printer/print/cancel", null, ct);
@@ -625,6 +1877,337 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     public async Task<(bool Ok, string Reason)> HomeAsync(CancellationToken ct)
         => await PostMoonrakerAsync("/printer/gcode/script",
             JsonSerializer.Serialize(new { script = "G28" }), ct);
+
+    /// <summary>2026.1122.1759-printer-controls: load a
+    /// filament on the U1 (CONTRACT.md §F.1) via the NATIVE
+    /// path — Moonraker POST /printer/gcode/script with
+    /// `AUTO_FEEDING EXTRUDER=&lt;n&gt; LOAD=1` (helixscreen
+    /// U1 backend doc, code-verified against the U1's
+    /// filament_feed.py; AUTO_FEEDING load/unload recorded
+    /// there as verified live on a physical U1, firmware
+    /// 20260608 — first use on THIS printer is still a
+    /// first-use verification). trayIndex 0–3 NAMES THE
+    /// TOOLHEAD (T0–T3 ↔ slots 1–4); a missing tray is
+    /// refused, never defaulted. The old LOAD_FILAMENT macro
+    /// call is DELETED, not kept as a fallback (it was
+    /// unverified on the Paxx firmware). AUTO_FEEDING owns
+    /// its own heating sequence — no M109 is sent ahead of
+    /// it. The gcode-help probe refuses when the firmware
+    /// definitively lacks AUTO_FEEDING; a probe failure
+    /// proceeds and the printer's own answer decides. Only
+    /// FarmPoller may call this (idle gate, as HomeAsync).
+    /// material / color are logged only.</summary>
+    public async Task<(bool Ok, string Reason)> LoadFilamentAsync(int? trayIndex, string? material, string? color, CancellationToken ct)
+    {
+        if (trayIndex is null or < 0 or > 3)
+        {
+            Program.Log($"[Snapmaker] Load filament refused: no toolhead named (tray_index 0–3 required, got '{trayIndex?.ToString() ?? "null"}').");
+            return (false, "Load refused: no toolhead was named (tray_index 0–3 names the U1 toolhead T0–T3).");
+        }
+        Program.Log($"[Snapmaker] Load filament requested (toolhead T{trayIndex.Value}, material {material ?? ""}, color {color ?? ""})");
+        var help = await QueryGcodeHelpAsync(ct);
+        if (help is not null && !help.Contains("AUTO_FEEDING"))
+            return (false, "Load refused: Moonraker's command list on this U1 does not include AUTO_FEEDING — the native load path is absent on this firmware.");
+        return await PostGcodeScriptAsync(BuildAutoFeedingScript(trayIndex.Value, isLoad: true), ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: unload the
+    /// filament on the U1 (CONTRACT.md §F.1) via the NATIVE
+    /// path — `AUTO_FEEDING EXTRUDER=&lt;n&gt; UNLOAD=1`
+    /// (same source as LoadFilamentAsync).
+    /// `INNER_FILAMENT_UNLOAD` is only a fallback when no
+    /// slot can be resolved — this bridge always resolves
+    /// the slot, so it is never sent. The old
+    /// UNLOAD_FILAMENT macro call is DELETED, not kept as a
+    /// fallback. Only FarmPoller may call this (idle gate).</summary>
+    public async Task<(bool Ok, string Reason)> UnloadFilamentAsync(int? trayIndex, string? material, CancellationToken ct)
+    {
+        if (trayIndex is null or < 0 or > 3)
+        {
+            Program.Log($"[Snapmaker] Unload filament refused: no toolhead named (tray_index 0–3 required, got '{trayIndex?.ToString() ?? "null"}').");
+            return (false, "Unload refused: no toolhead was named (tray_index 0–3 names the U1 toolhead T0–T3).");
+        }
+        Program.Log($"[Snapmaker] Unload filament requested (toolhead T{trayIndex.Value})");
+        var help = await QueryGcodeHelpAsync(ct);
+        if (help is not null && !help.Contains("AUTO_FEEDING"))
+            return (false, "Unload refused: Moonraker's command list on this U1 does not include AUTO_FEEDING — the native unload path is absent on this firmware.");
+        return await PostGcodeScriptAsync(BuildAutoFeedingScript(trayIndex.Value, isLoad: false), ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: the exact
+    /// G-code / endpoint strings the U1 receives, as
+    /// internal statics so the harness pins them without a
+    /// printer. Load/unload are the native AUTO_FEEDING
+    /// path (EXTRUDER=<n> LOAD=1 / UNLOAD=1); the old
+    /// LOAD_FILAMENT / UNLOAD_FILAMENT macros are gone.
+    /// Emergency stop / restart / firmware restart are
+    /// dedicated Moonraker POST endpoints — never M112,
+    /// never a script.</summary>
+    internal const string EmergencyStopPath = "/printer/emergency_stop";
+    internal const string RestartPath = "/printer/restart";
+    internal const string FirmwareRestartPath = "/printer/firmware_restart";
+
+    internal static string BuildAutoFeedingScript(int trayIndex, bool isLoad)
+        => $"AUTO_FEEDING EXTRUDER={trayIndex} {(isLoad ? "LOAD=1" : "UNLOAD=1")}";
+
+    internal static string BuildTempScript(string heater, int target)
+        => $"SET_HEATER_TEMPERATURE HEATER={heater} TARGET={target}";
+
+    internal static string BuildSpeedScript(int percent)
+        => $"M220 S{Math.Clamp(percent, 50, 150)}";
+
+    internal static string BuildFlowScript(int percent)
+        => $"M221 S{Math.Clamp(percent, 50, 150)}";
+
+    internal static string BuildZOffsetScript(double adjust)
+        => $"SET_GCODE_OFFSET Z_ADJUST={Math.Clamp(adjust, -0.2, 0.2).ToString("0.###", CultureInfo.InvariantCulture)} MOVE=1";
+
+    internal static string BuildFilamentRecordScript(int trayIndex, string materialUpper, string rgba8)
+        => $"SET_PRINT_FILAMENT_CONFIG CONFIG_EXTRUDER={trayIndex} FILAMENT_TYPE={materialUpper} FILAMENT_COLOR_RGBA={rgba8}";
+
+    /// <summary>2026.1122.1759-printer-controls: set a U1
+    /// heater temperature via `SET_HEATER_TEMPERATURE
+    /// HEATER=&lt;name&gt; TARGET=&lt;temp&gt;` (Klipper
+    /// G-Codes doc). Heater names are explicit (never
+    /// M104's implicit tool index): `extruder` /
+    /// `extruder1`–`extruder3` / `heater_bed`. The target
+    /// is clamped to the heater's own `max_temp` from the
+    /// printer's configfile — a heater with no max_temp,
+    /// or a target above it, is REFUSED, never guessed.
+    /// The U1 chamber heater is HELD (its config name is
+    /// unknown until probed — a `chamber` heater is refused
+    /// here). No-wait form only. Only FarmPoller may call
+    /// this (idle or printing gate). VERIFY first use.</summary>
+    public async Task<(bool Ok, string Reason)> SetTempAsync(string? heater, int? target, CancellationToken ct)
+    {
+        var name = (heater ?? "").Trim().ToLowerInvariant();
+        if (name is not ("extruder" or "extruder1" or "extruder2" or "extruder3" or "heater_bed"))
+            return (false, $"Unknown U1 heater '{heater ?? ""}' — expected extruder, extruder1–extruder3, or heater_bed. The chamber heater is not offered: its config name is unknown until probed.");
+        if (target is null)
+            return (false, $"No target temperature was supplied for heater '{name}'.");
+        var maxTemps = await QueryHeaterMaxTempsAsync(ct);
+        if (!maxTemps.TryGetValue(name, out var max))
+            return (false, $"Temperature refused: the U1 reports no max_temp for heater '{name}', so no safe limit is known — refused, never guessed.");
+        if (target.Value < 0 || target.Value > max)
+            return (false, $"Temperature {target.Value}°C for heater '{name}' is outside 0–{max:0}°C (the printer's own max_temp) — refused, not clamped.");
+        return await PostGcodeScriptAsync(BuildTempScript(name, target.Value), ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: set the
+    /// part-cooling fan via `M106 S&lt;0-255&gt;` / `M107`
+    /// (primary fan only; named fans are HELD until
+    /// `objects/list` names them). Percent is clamped
+    /// 0–100 and converted here (BambuAdapter.BuildFanGcode
+    /// — one conversion for both brands); the dashboard
+    /// never sends a raw S value. Only FarmPoller may call
+    /// this (printing, or idle for a test). VERIFY first
+    /// use. Readback: the `fan` speed on the next status
+    /// tick (QueryMotionAsync).</summary>
+    public Task<(bool Ok, string Reason)> SetFanAsync(int? percent, CancellationToken ct)
+    {
+        if (percent is null)
+            return Task.FromResult((false, "No fan percent was supplied with the fan request."));
+        return PostGcodeScriptAsync(BambuAdapter.BuildFanGcode(percent.Value), ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: set the
+    /// speed factor via `M220 S&lt;percent&gt;` (Klipper
+    /// G-Codes doc). Percent is clamped 50–150 by the
+    /// bridge (owner-approved clamp). Only FarmPoller may
+    /// call this (printing gate). VERIFY first use.
+    /// Readback: `gcode_move.speed_factor` on the next
+    /// status tick.</summary>
+    public Task<(bool Ok, string Reason)> SetSpeedFactorAsync(int? percent, CancellationToken ct)
+    {
+        if (percent is null)
+            return Task.FromResult((false, "No speed percent was supplied with the speed request."));
+        return PostGcodeScriptAsync(BuildSpeedScript(percent.Value), ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: set the
+    /// flow factor via `M221 S&lt;percent&gt;` (Klipper
+    /// G-Codes doc). Same 50–150 clamp as the speed
+    /// factor. Only FarmPoller may call this (printing
+    /// gate). VERIFY first use. Readback:
+    /// `gcode_move.extrude_factor` on the next status
+    /// tick.</summary>
+    public Task<(bool Ok, string Reason)> SetFlowAsync(int? percent, CancellationToken ct)
+    {
+        if (percent is null)
+            return Task.FromResult((false, "No flow percent was supplied with the flow request."));
+        return PostGcodeScriptAsync(BuildFlowScript(percent.Value), ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: EMERGENCY
+    /// STOP via Moonraker `POST /printer/emergency_stop`
+    /// (Moonraker docs). Immediate — NEVER `M112` through
+    /// `/printer/gcode/script`: Moonraker's own docs warn a
+    /// queued M112 sits behind the G-code queue and will
+    /// not fire immediately. Any state, no gate: a hung or
+    /// unreachable controller is exactly when it is needed.
+    /// It kills the print; the dashboard marks the job
+    /// failed from the control report. There is NO Bambu
+    /// equivalent — Bambu's abort is `stop` (Cancel).
+    /// Only FarmPoller may call this.</summary>
+    public Task<(bool Ok, string Reason)> EmergencyStopAsync(CancellationToken ct)
+        => PostMoonrakerAsync(EmergencyStopPath, null, ct);
+
+    /// <summary>2026.1122.1759-printer-controls: restart
+    /// Klippy via Moonraker `POST /printer/restart`
+    /// (Moonraker docs). Restarts Klippy only, not the
+    /// host. Only FarmPoller may call this (idle/error
+    /// gate). The bridge reports unreachable until Klippy
+    /// is back.</summary>
+    public Task<(bool Ok, string Reason)> RestartAsync(CancellationToken ct)
+        => PostMoonrakerAsync(RestartPath, null, ct);
+
+    /// <summary>2026.1122.1759-printer-controls: reset
+    /// Klippy AND the MCUs via Moonraker `POST
+    /// /printer/firmware_restart` (Moonraker docs). Only
+    /// FarmPoller may call this (idle/error gate).</summary>
+    public Task<(bool Ok, string Reason)> FirmwareRestartAsync(CancellationToken ct)
+        => PostMoonrakerAsync(FirmwareRestartPath, null, ct);
+
+    /// <summary>2026.1122.1759-printer-controls: exclude a
+    /// plate object via `EXCLUDE_OBJECT NAME=&lt;name&gt;`
+    /// (Klipper G-Codes doc, `[exclude_object]` section).
+    /// Runs ONLY when the U1's config has
+    /// `[exclude_object]` — the gcode-help probe refuses
+    /// when the command is definitively absent (a probe
+    /// failure proceeds and the printer's answer decides).
+    /// Object names come from the plate, never typed; a
+    /// name carrying whitespace, control characters, `;`,
+    /// quotes, `=` or `#` is refused (it would break
+    /// Klipper's parameter parse and could inject a second
+    /// command). Only FarmPoller may call this (printing
+    /// gate). VERIFY first use.</summary>
+    public async Task<(bool Ok, string Reason)> ExcludeObjectAsync(string? name, CancellationToken ct)
+    {
+        if (!IsSafeObjectName(name, out var cleanName))
+            return (false, "Exclude refused: the object name is missing or carries characters the printer cannot take in a command (whitespace, ;, quotes, =, #). Object names come from the plate, never typed.");
+        var help = await QueryGcodeHelpAsync(ct);
+        if (help is not null && !help.Contains("EXCLUDE_OBJECT"))
+            return (false, "Exclude refused: Moonraker's command list on this U1 does not include EXCLUDE_OBJECT — [exclude_object] is not configured on this printer.");
+        return await PostGcodeScriptAsync($"EXCLUDE_OBJECT NAME={cleanName}", ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: is this
+    /// object name safe to embed in one G-code line?
+    /// Non-empty, no whitespace, no control characters, no
+    /// `;` (comment/inject), no quotes, no `=` (would split
+    /// the parameter), no `#`. Internal static so the
+    /// harness pins the boundary.</summary>
+    internal static bool IsSafeObjectName(string? name, out string cleanName)
+    {
+        cleanName = "";
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        var v = name.Trim();
+        foreach (var c in v)
+        {
+            if (char.IsWhiteSpace(c) || char.IsControl(c) || c is ';' or '"' or '\'' or '=' or '#')
+                return false;
+        }
+        cleanName = v;
+        return true;
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: adjust the
+    /// Z offset via `SET_GCODE_OFFSET Z_ADJUST=&lt;adjust&gt;
+    /// MOVE=1` (Klipper G-Codes doc). Clamped to ±0.2 mm
+    /// per click by the bridge — a small-step control only,
+    /// no free entry. Only FarmPoller may call this
+    /// (printing gate). VERIFY first use.</summary>
+    public Task<(bool Ok, string Reason)> SetZOffsetAsync(double? adjust, CancellationToken ct)
+    {
+        if (adjust is null)
+            return Task.FromResult((false, "No Z adjust was supplied with the Z-offset request."));
+return PostGcodeScriptAsync(BuildZOffsetScript(adjust.Value), ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: turn the
+    /// steppers off via `M84` (Klipper G-Codes doc). Idle
+    /// only — turning the steppers off under a print drops
+    /// the toolhead. Only FarmPoller may call this (idle
+    /// gate). VERIFY first use.</summary>
+    public Task<(bool Ok, string Reason)> MotorsOffAsync(CancellationToken ct)
+        => PostGcodeScriptAsync("M84", ct);
+
+    /// <summary>2026.1122.1759-printer-controls: write the
+    /// operator-confirmed filament record for one toolhead
+    /// via `SET_PRINT_FILAMENT_CONFIG` — the stock screen's
+    /// own native command for the same object the bridge
+    /// reads (`print_task_config`):
+    /// `SET_PRINT_FILAMENT_CONFIG CONFIG_EXTRUDER=&lt;0-3&gt;
+    /// FILAMENT_TYPE=&lt;MATERIAL&gt;
+    /// FILAMENT_COLOR_RGBA=&lt;RRGGBBAA&gt;` (helixscreen
+    /// U1 native-API doc; CONFIG_EXTRUDER is physical
+    /// 0–3). Writes what the operator says is loaded, so
+    /// the touchscreen and the dashboard agree after a
+    /// manual (non-RFID) spool change. The color MUST be
+    /// hex (RRGGBB or RRGGBBAA, optional leading #) — a
+    /// color NAME is refused, never mapped: the dashboard
+    /// owns the hex→name table, and the bridge must not
+    /// invent a hex for a name. Sub-type and vendor are NOT
+    /// written (the dashboard sends neither; a stale
+    /// sub-type is left alone rather than overwritten with
+    /// a guess). Only FarmPoller may call this (idle gate,
+    /// owner-approved Nov 22). VERIFY first use.</summary>
+    public Task<(bool Ok, string Reason)> SetFilamentRecordAsync(int? trayIndex, string? material, string? color, CancellationToken ct)
+    {
+        if (trayIndex is null or < 0 or > 3)
+            return Task.FromResult((false, "Filament record refused: no toolhead was named (tray_index 0–3 names the U1 toolhead T0–T3)."));
+        if (string.IsNullOrWhiteSpace(material))
+            return Task.FromResult((false, "Filament record refused: no material was supplied."));
+        if (!TryColorToRgba(color, out var rgba))
+            return Task.FromResult((false, "Filament record refused: the color must be hex (RRGGBB or RRGGBBAA) — a color name cannot be written to the printer's record."));
+        var type = material.Trim().ToUpperInvariant();
+        if (type.Contains(' ') || type.Contains(';') || type.Contains('='))
+            return Task.FromResult((false, $"Filament record refused: material '{material}' carries characters the printer cannot take in a command."));
+return PostGcodeScriptAsync(BuildFilamentRecordScript(trayIndex.Value, type, rgba), ct);
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: a dashboard
+    /// color (hex, optional leading #) → the 8-hex RRGGBBAA
+    /// string the printer's record takes (alpha FF when the
+    /// dashboard sent 6 digits). Anything else (a name, a
+    /// short hex, non-hex) → false. Internal static so the
+    /// harness pins it.</summary>
+    internal static bool TryColorToRgba(string? color, out string rgba)
+    {
+        rgba = "";
+        var v = (color ?? "").Trim().TrimStart('#');
+        if (v.Length == 6 && v.All(Uri.IsHexDigit))
+        {
+            rgba = v.ToUpperInvariant() + "FF";
+            return true;
+        }
+        if (v.Length == 8 && v.All(Uri.IsHexDigit))
+        {
+            rgba = v.ToUpperInvariant();
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: one G-code
+    /// line through Moonraker POST /printer/gcode/script,
+    /// the transport the verified SET_LED call already
+    /// uses.</summary>
+    private Task<(bool Ok, string Reason)> PostGcodeScriptAsync(string script, CancellationToken ct)
+        => PostMoonrakerAsync("/printer/gcode/script",
+            JsonSerializer.Serialize(new { script }), ct);
+
+    /// <summary>2026.1123.1761-u1-raw-gcode-nozzle-detect:
+    /// one raw G-code line via Moonraker POST
+    /// /printer/gcode/script. The line is NOT validated
+    /// here: only FarmPoller may call this, after
+    /// ValidateRawGcode refused every print-starting /
+    /// over-max-temp / M112 / M999 form. Moonraker's 2xx
+    /// only proves the script was accepted — it gives no
+    /// execution readback, so the caller reports "sent,
+    /// unconfirmed" honestly.</summary>
+    public Task<(bool Ok, string Reason)> SendRawGcodeAsync(string script, CancellationToken ct)
+        => PostGcodeScriptAsync(script, ct);
 
     /// <summary>Reboot the printer's host via Moonraker
     /// POST /machine/reboot (Moonraker docs: reboots the
@@ -647,14 +2230,21 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     {
         try
         {
-            var req = new HttpRequestMessage(HttpMethod.Post, Base + path);
-            if (jsonBody is not null)
-                req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
-            if (!await AddAuthAsync(req, ct))
-                return (false, $"Paxx login failed for '{Name}': check the Paxx username/password in Configure.");
-            using var res = await _http.SendAsync(req, ct);
-            if (!res.IsSuccessStatusCode)
-                return (false, $"Moonraker {path} on '{Name}' answered {(int)res.StatusCode}: {Trim(await res.Content.ReadAsStringAsync(ct))}");
+            var (res, failure) = await SendMoonrakerAsync(
+                b =>
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Post, b + path);
+                    if (jsonBody is not null)
+                        req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+                    return req;
+                }, ct);
+            if (res is null)
+                return (false, failure == "auth"
+                    ? $"Paxx login failed for '{Name}': check the Paxx username/password in Configure."
+                    : $"Moonraker {path} on '{Name}' failed: no address answered ({AttemptHostsDescription}).");
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return (false, $"Moonraker {path} on '{Name}' answered {(int)response.StatusCode}: {Trim(await response.Content.ReadAsStringAsync(ct))}");
             return (true, "");
         }
         catch (Exception ex)
@@ -794,18 +2384,51 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         if (!string.IsNullOrWhiteSpace(_cfg.SnapmakerSnapshotUrl) && !candidates.Contains(_cfg.SnapmakerSnapshotUrl)) candidates.Add(_cfg.SnapmakerSnapshotUrl);
         if (!string.IsNullOrWhiteSpace(_cfg.SnapshotUrl) && !candidates.Contains(_cfg.SnapshotUrl)) candidates.Add(_cfg.SnapshotUrl);
         if (!string.IsNullOrWhiteSpace(_discoveredSnapshotUrl) && !candidates.Contains(_discoveredSnapshotUrl)) candidates.Add(_discoveredSnapshotUrl);
+        // 2026.1119.0710-resume-filament: the stock camera's
+        // own file, as the last resort — the keepalive wakes
+        // the idle-gated camera, so a monitor.jpg that 404'd
+        // at discovery time can answer by snapshot time.
+        // Validated as a real JPEG like every other candidate.
+        var monitorUrl = Base + "/server/files/camera/monitor.jpg";
+        if (!candidates.Contains(monitorUrl)) candidates.Add(monitorUrl);
+        // AUTO BED CHECK (2026.1118.2137, B2): every null
+        // return sets LastSnapshotError — no_snapshot_source
+        // when no candidate URL exists at all, else the
+        // mapped reason for the failed fetches (a candidate
+        // that answered with non-JPEG bytes wins over one
+        // that did not answer; see SnapshotRules).
+        if (candidates.Count == 0)
+        {
+            _lastSnapshotError = SnapshotRules.NoSnapshotSource;
+            return null;
+        }
+        string? lastError = null;
+        var anyBadPayload = false;
         foreach (var url in candidates)
         {
-            var bytes = await FetchJpegAsync(url!, ct);
+            var (bytes, error) = await FetchJpegAsync(url!, ct);
             if (bytes is not null)
             {
                 // A Moonraker-origin URL that answered is now
                 // the verified endpoint for the rest of this run.
+                // Log which candidate won when it is the stock
+                // monitor file (path only, never a full URL).
                 if (url!.StartsWith(Base, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.Equals(_verifiedMoonrakerSnapshotUrl, url, StringComparison.Ordinal) &&
+                        url.EndsWith("/server/files/camera/monitor.jpg", StringComparison.OrdinalIgnoreCase))
+                        Program.Log($"[Snapmaker] Snapshot for '{Name}' came from the stock-camera monitor file (/server/files/camera/monitor.jpg).");
                     _verifiedMoonrakerSnapshotUrl = url;
+                }
+                _lastSnapshotError = null;
                 return bytes;
             }
+            if (string.Equals(error, SnapshotRules.NonJpegOrBadSize, StringComparison.Ordinal))
+                anyBadPayload = true;
+            lastError = error;
         }
+        _lastSnapshotError = SnapshotRules.ForSnapmakerCandidates(
+            anyCandidate: true, anyBadPayload, lastError);
         return null;
     }
 
@@ -814,8 +2437,12 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     /// URL (returns null when one is set). Tries, in
     /// order: Moonraker GET /server/webcams/list — first
     /// webcam's snapshot_url, resolved against the printer
-    /// base URL — then, only when the list is empty or
-    /// unavailable, /webcam/?action=snapshot and
+    /// base URL — then, only when the list yields no usable
+    /// snapshot (empty, unavailable, or its snapshot_url
+    /// fails JPEG validation — the U1's 502s), the still
+    /// paths, stock-camera monitor file first
+    /// (/server/files/camera/monitor.jpg, 2026.1119.0710-
+    /// resume-filament), then /webcam/?action=snapshot and
     /// /webcam/snapshot. Every snapshot candidate is fetched
     /// with the printer's existing auth and must validate
     /// as a JPEG (100 bytes – 2 MB, SOI marker) before it
@@ -823,8 +2450,8 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     /// also captures the first webcam's stream_url and
     /// service for feed discovery — see
     /// TryAutoDiscoverFeedAsync. Each miss is logged once
-    /// (this method runs at most once per adapter
-    /// instance); no URL is logged.</summary>
+    /// per attempt (a re-run is allowed at most once per 10
+    /// minutes per printer, 2026.1118.2137 B3); no URL is logged.</summary>
     public async Task<string?> TryAutoDiscoverSnapshotUrlAsync(CancellationToken ct)
     {
         if (!string.IsNullOrWhiteSpace(_cfg.SnapshotUrl)) return null;
@@ -835,8 +2462,8 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
 
     /// <summary>Feed discovery (2276). Shares the single
     /// webcam-list fetch with snapshot discovery, so it
-    /// runs at most once per adapter instance and never
-    /// re-probes on every status tick. Returns the
+    /// re-probes at most once per 10 minutes per printer
+    /// (2026.1118.2137 B3) and never on every status tick. Returns the
     /// discovered HTTP feed URL, or null when the printer
     /// already has a feed URL set, when no feed was found,
     /// or when the feed is RTSP/other (FeedType still
@@ -856,34 +2483,51 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     }
 
     /// <summary>One shared camera discovery pass (2276).
-    /// Fetches Moonraker GET /server/webcams/list once,
+    /// Fetches Moonraker GET /server/webcams/list (at most once
+    /// per 10 minutes per printer, 2026.1118.2137 B3),
     /// parses the FIRST webcam's snapshot_url, stream_url
     /// and service fields (Moonraker's own webcam API:
     /// name, location, service, target_fps, stream_url,
     /// snapshot_url, flip/rotation), resolves relative
     /// URLs against the printer base URL, validates only
     /// the snapshot as a real JPEG, and classifies the
-    /// feed without fetching it. Only if the list is empty
-    /// or unavailable does it fall back to the common
-    /// still paths, for the snapshot only — there is no
-    /// defined stream fallback. Paxx's stock-camera monitor
-    /// session (a local MQTT camera.start_monitor request
-    /// in third-party Fluidd bridges) is deliberately NOT
-    /// implemented here: it is not a Moonraker HTTP call,
-    /// and copying that session logic is out of scope for
-    /// this thin relay. If Moonraker reports no webcam,
-    /// Bed View keeps showing snapshots only — never a
-    /// fake feed.</summary>
+    /// feed without fetching it. Only if the list yields no
+    /// usable snapshot does it fall back to the still paths,
+    /// for the snapshot only — there is no defined stream
+    /// fallback. 2026.1119.0710-resume-filament: the list
+    /// answering is NOT a stop — the U1's list answers with a
+    /// snapshot_url (/webcam/snapshot.jpg) that 502s, so a
+    /// list miss now falls through to the still paths, whose
+    /// first entry is the stock camera's own file
+    /// /server/files/camera/monitor.jpg (proven live Nov 19
+    /// once the keepalive wakes the idle-gated camera), then
+    /// the common still paths. The stock-camera monitor
+    /// session itself lives in StartCameraKeepalive (a
+    /// camera.start_monitor WebSocket session every 10 s);
+    /// discovery only finds the file it keeps alive. If
+    /// Moonraker reports no webcam, Bed View keeps showing
+    /// snapshots only — never a fake feed. Each miss is
+    /// logged once per attempt; no URL is logged, only the
+    /// static still path that won or missed.</summary>
     private async Task DiscoverCameraAsync(CancellationToken ct)
     {
-        if (_cameraDiscoveryAttempted) return;
-        _cameraDiscoveryAttempted = true;
+        // AUTO BED CHECK (2026.1118.2137, B3): the once-per-run
+        // latch is now a 10-minute throttle — a miss at startup
+        // no longer sticks for the whole run; a snapshot request
+        // with no known URL re-runs discovery at most once per
+        // 10 minutes per printer (SnapshotRules.DiscoveryDue).
+        if (!SnapshotRules.DiscoveryDue(_lastCameraDiscoveryUtc, DateTime.UtcNow)) return;
+        _lastCameraDiscoveryUtc = DateTime.UtcNow;
 
         // 1. Moonraker webcam list.
         try
         {
             var req = new HttpRequestMessage(HttpMethod.Get, Base + "/server/webcams/list");
-            if (!await AddAuthAsync(req, ct))
+            // Camera discovery stays on the primary address (it is
+            // best-effort discovery, not the offline path — the
+            // second-address fallback lives in SendMoonrakerAsync).
+            var (authOk, _) = await AddAuthAsync(req, Base, ct);
+            if (!authOk)
             {
                 Program.Log($"Camera auto-discovery for '{Name}': Moonraker login failed; no camera URL discovered.");
             }
@@ -920,10 +2564,14 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                             if (!string.IsNullOrWhiteSpace(raw))
                             {
                                 var resolved = ResolveCameraUrl(raw);
-                                if (resolved is not null && await FetchJpegAsync(resolved, ct) is not null)
+                                if (resolved is not null)
                                 {
-                                    _discoveredSnapshotUrl = resolved;
-                                    Program.Log($"Camera auto-discovery for '{Name}': snapshot URL auto-discovered from the Moonraker webcam list.");
+                                    var (snapBytes, _) = await FetchJpegAsync(resolved, ct);
+                                    if (snapBytes is not null)
+                                    {
+                                        _discoveredSnapshotUrl = resolved;
+                                        Program.Log($"Camera auto-discovery for '{Name}': snapshot URL auto-discovered from the Moonraker webcam list.");
+                                    }
                                 }
                             }
                         }
@@ -931,9 +2579,17 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                     }
                     if (!foundAny)
                         Program.Log($"Camera auto-discovery for '{Name}': Moonraker webcam list had no webcams.");
-                    else if (string.IsNullOrWhiteSpace(_cfg.SnapshotUrl) && _discoveredSnapshotUrl is null)
-                        Program.Log($"Camera auto-discovery for '{Name}': Moonraker webcam list had no usable snapshot URL.");
-                    return; // list answered: no still-path fallback, even on a miss
+                    else if (_discoveredSnapshotUrl is not null)
+                        return; // list gave us a snapshot: no still-path fallback needed
+                    else if (string.IsNullOrWhiteSpace(_cfg.SnapshotUrl))
+                        // 2026.1119.0710-resume-filament: the list
+                        // answered but its snapshot_url did not
+                        // validate (the U1's /webcam/snapshot.jpg
+                        // 502s) — fall through to the still-path
+                        // fallback below instead of giving up.
+                        Program.Log($"Camera auto-discovery for '{Name}': Moonraker webcam list had no usable snapshot URL; trying the still-path fallback.");
+                    else
+                        return; // owner snapshot URL set: nothing more to discover
                 }
                 Program.Log($"Camera auto-discovery for '{Name}': Moonraker webcam list unavailable (HTTP {(int)res.StatusCode}).");
             }
@@ -943,19 +2599,25 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             Program.Log($"Camera auto-discovery for '{Name}': Moonraker webcam list failed ({ex.Message}).");
         }
 
-        // 2. Common Fluidd/Moonraker still paths, snapshot only, only as fallback.
+        // 2. Still paths, snapshot only, as fallback.
+        // 2026.1119.0710-resume-filament: the stock camera's
+        // own file FIRST — proven live Nov 19 once the
+        // keepalive wakes the idle-gated camera (the U1's
+        // webcam-list snapshot_url 502s, so the common still
+        // paths alone never found it).
         if (string.IsNullOrWhiteSpace(_cfg.SnapshotUrl))
         {
-            foreach (var path in new[] { "/webcam/?action=snapshot", "/webcam/snapshot" })
+            foreach (var path in new[] { "/server/files/camera/monitor.jpg", "/webcam/?action=snapshot", "/webcam/snapshot" })
             {
                 var url = Base + path;
-                if (await FetchJpegAsync(url, ct) is not null)
+                var (stillBytes, _) = await FetchJpegAsync(url, ct);
+                if (stillBytes is not null)
                 {
                     _discoveredSnapshotUrl = url;
-                    Program.Log($"Camera auto-discovery for '{Name}': snapshot URL auto-discovered from a common Moonraker still path.");
+                    Program.Log($"Camera auto-discovery for '{Name}': snapshot URL auto-discovered from {path}.");
                     return;
                 }
-                Program.Log($"Camera auto-discovery for '{Name}': fallback still path missed.");
+                Program.Log($"Camera auto-discovery for '{Name}': fallback still path {path} missed.");
             }
         }
 
@@ -1056,7 +2718,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         return Base + "/" + v;
     }
 
-    private async Task<byte[]?> FetchJpegAsync(string url, CancellationToken ct)
+    private async Task<(byte[]? Bytes, string? Error)> FetchJpegAsync(string url, CancellationToken ct)
     {
         try
         {
@@ -1064,9 +2726,14 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             if (url.StartsWith(Base, StringComparison.OrdinalIgnoreCase))
             {
                 var req = new HttpRequestMessage(HttpMethod.Get, url);
-                if (!await AddAuthAsync(req, ct)) return null;
+                // Snapshot fetches stay on the primary address (a
+                // still URL is an absolute URL, not the offline
+                // path — the second-address fallback lives in
+                // SendMoonrakerAsync).
+                var (authOk, _) = await AddAuthAsync(req, Base, ct);
+                if (!authOk) return (null, SnapshotRules.HttpUnreachable);
                 using var res = await _http.SendAsync(req, ct);
-                if (!res.IsSuccessStatusCode) return null;
+                if (!res.IsSuccessStatusCode) return (null, SnapshotRules.HttpUnreachable);
                 bytes = await res.Content.ReadAsByteArrayAsync(ct);
             }
             else
@@ -1074,13 +2741,13 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                 using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
                 bytes = await http.GetByteArrayAsync(url, ct);
             }
-            if (bytes.Length < 100 || bytes.Length > 2_000_000) return null;
-            if (bytes[0] != 0xFF || bytes[1] != 0xD8) return null;
-            return bytes;
+            if (bytes.Length < 100 || bytes.Length > 2_000_000) return (null, SnapshotRules.NonJpegOrBadSize);
+            if (bytes[0] != 0xFF || bytes[1] != 0xD8) return (null, SnapshotRules.NonJpegOrBadSize);
+            return (bytes, null);
         }
         catch
         {
-            return null;
+            return (null, SnapshotRules.HttpUnreachable);
         }
     }
 

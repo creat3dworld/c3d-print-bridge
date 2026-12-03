@@ -96,7 +96,7 @@ public sealed class OcrPoller
 
     private async Task ProcessJobAsync(OcrJob job, CancellationToken ct)
     {
-        var pdfPath = Path.Combine(Config.TempDir, "ocr_" + Sanitize(job.JobId) + ".pdf");
+        var pdfPath = Path.Combine(Config.TempDir, "ocr-" + Sanitize(job.JobId) + ".pdf");
         var pngPath = Path.ChangeExtension(pdfPath, ".png");
         try
         {
@@ -309,8 +309,12 @@ public sealed class OcrPoller
 
     private static string Sanitize(string name)
     {
+        // FARM REWRITE (2026.1117.2136, B5): invalid filename
+        // characters become hyphens, never underscores, and
+        // underscores already in the name are hyphenated too.
         foreach (var c in Path.GetInvalidFileNameChars())
-            name = name.Replace(c, '_');
+            name = name.Replace(c, '-');
+        name = FileNames.Hyphenate(name);
         return string.IsNullOrWhiteSpace(name) ? "ocr-job" : name;
     }
 }

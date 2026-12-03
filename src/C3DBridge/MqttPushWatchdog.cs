@@ -16,8 +16,8 @@
 // the missing half: it ACTIVELY RECOVERS the feed.
 //
 // What it does, per loop tick (after the status poll):
-//   - Tracks the last push time per Bambu printer
-//     (BambuAdapter.LastPushUtc) and the printer's last
+//   - Tracks the last live report per Bambu printer
+//     (BambuAdapter.LastLivePushUtc) and the printer's last
 //     known non-offline state (printing / idle / ...).
 //   - Printing: a printing printer pushes progress every
 //     poll (30 s), so 5 minutes of silence = 10
@@ -53,6 +53,24 @@
 //     attempts the watchdog logs that reconciliation is
 //     the escalation path.
 //
+//   - LIVE vs TRANSPORT (2026.1119.1748): silence is
+//     measured on the last LIVE report
+//     (BambuAdapter.LastLivePushUtc), not the last raw
+//     message. The P2S proved the difference on Nov 19,
+//     2026: its broker answered every poll with a bare
+//     FINISH fragment (gcode_state + subtask_id, no
+//     telemetry), so LastPushUtc stayed fresh, this
+//     watchdog stayed quiet for 17 minutes, and the
+//     dashboard starved with no live AMS — while the
+//     X2D, whose broker answers nothing, was watched
+//     and recovered normally. A feed delivering messages
+//     but no usable state counts as silent, and the
+//     recovery fetch waits for a live report instead of
+//     taking the first message. When the transport is
+//     still pushing but no live report arrives, the
+//     silence log line says so — that split is the
+//     diagnostic the P2S incident was missing.
+//
 // What it NEVER does: it never restarts the bridge, never
 // touches a running print, never substitutes a printer,
 // never changes config, never sends a start command. It
@@ -68,10 +86,11 @@ using C3DBridge.Printers;
 
 namespace C3DBridge;
 
-/// <summary>MQTT push watchdog (2026.1109.2140): detects a
-/// silent Bambu push feed and actively recovers it, on top
-/// of the existing fresh-connect status polling. Owned by
-/// Worker; runs once per loop tick, after the status poll.
+/// <summary>MQTT push watchdog (2026.1109.2140, live
+/// bar 2026.1119.1748): detects a silent Bambu push feed
+/// and actively recovers it, on top of the existing
+/// fresh-connect status polling. Owned by Worker; runs
+/// once per loop tick, after the status poll.
 /// Single-threaded (the worker loop is sequential), so no
 /// locking: the per-printer episode state below is only
 /// ever touched from CheckAsync.</summary>
@@ -79,7 +98,7 @@ public sealed class MqttPushWatchdog
 {
     // No silence is declared until the bridge has been up
     // this long: a fresh bridge needs its first poll cycle
-    // to establish LastPushUtc. Matches the 2139 watch and
+    // to establish LastLivePushUtc. Matches the 2139 watch and
     // the self-test skip window.
     private static readonly TimeSpan StartupGrace = TimeSpan.FromMinutes(10);
     // CONTRACT.md §Q.4: mqtt_push_silent means "no Bambu
@@ -111,6 +130,11 @@ public sealed class MqttPushWatchdog
         public DateTime SilenceSinceUtc = DateTime.MinValue;
         public bool SilenceReported;
         public bool IdentitySkipLogged;
+        // MQTT-PUSH RECOVERY (2026.1119.1748): the
+        // deferred-stale line was logged once for this
+        // episode, so a dark deferred printer is visible
+        // in the log without spamming every tick.
+        public bool DeferredStaleLogged;
         public int FailedRecoveryAttempts;
         public DateTime NextRecoveryAttemptUtc = DateTime.MinValue;
     }
@@ -141,13 +165,27 @@ public sealed class MqttPushWatchdog
             // its silence is not silence — never report
             // mqtt_push_silent for it and never attempt
             // recovery. Any episode left open from before
-            // the printer became deferred is closed quietly
-            // (no report, no log spam on every tick).
+            // the printer became deferred is closed (one
+            // log line, so a printer with queued jobs that
+            // stops being watched is visible in the log
+            // instead of vanishing silently). A deferred
+            // printer whose live feed is stale is also
+            // logged once: standing aside is normal, but a
+            // dark deferred printer is worth one line.
             if (bambu.Deferred)
             {
                 var openEpisode = GetEpisode(bambu.Name);
                 if (openEpisode.SilenceSinceUtc != DateTime.MinValue)
+                {
+                    Program.Log($"[mqtt-watchdog] Printer '{bambu.Name}' is deferred to the dashboard-assigned owner — closing its silence episode without recovery; the owning bridge watches it.");
                     ResetEpisode(openEpisode);
+                }
+                var deferredLiveLast = bambu.LastLivePushUtc == DateTime.MinValue ? bridgeStartedUtc : bambu.LastLivePushUtc;
+                if (!openEpisode.DeferredStaleLogged && now - deferredLiveLast >= SilenceReportAfter)
+                {
+                    openEpisode.DeferredStaleLogged = true;
+                    Program.Log($"[mqtt-watchdog] Printer '{bambu.Name}' is deferred to the dashboard-assigned owner and its live feed is stale ({(int)(now - deferredLiveLast).TotalMinutes} min) — standing aside; the owning bridge watches it.");
+                }
                 continue;
             }
             var episode = GetEpisode(bambu.Name);
@@ -163,7 +201,13 @@ public sealed class MqttPushWatchdog
 
             if (now - bridgeStartedUtc < StartupGrace) continue;
 
-            var lastPush = bambu.LastPushUtc == DateTime.MinValue ? bridgeStartedUtc : bambu.LastPushUtc;
+            // MQTT-PUSH RECOVERY (2026.1119.1748): silence is
+            // measured on the last LIVE report, not the last
+            // raw message — a feed delivering only bare
+            // fragments keeps LastPushUtc fresh while the
+            // dashboard starves (P2S, Nov 19, 2026), and
+            // must count as silent.
+            var lastPush = bambu.LastLivePushUtc == DateTime.MinValue ? bridgeStartedUtc : bambu.LastLivePushUtc;
             var silenceAge = now - lastPush;
             var printing = string.Equals(episode.LastKnownState, "printing", StringComparison.OrdinalIgnoreCase);
             var recoveryAfter = printing ? RecoveryAfterPrinting : RecoveryAfterIdle;
@@ -215,7 +259,15 @@ public sealed class MqttPushWatchdog
             if (now < episode.NextRecoveryAttemptUtc) continue;
 
             var attemptNo = episode.FailedRecoveryAttempts + 1;
-            Program.Log($"[mqtt-watchdog] Silence on '{bambu.Name}' ({(int)silenceAge.TotalMinutes} min old, last known {episode.LastKnownState}): recovery attempt #{attemptNo} (20s pushall).");
+            // MQTT-PUSH RECOVERY (2026.1119.1748): when the
+            // transport is still delivering messages but no
+            // live report has arrived, say so — that split
+            // is the diagnostic the P2S incident was missing.
+            var transportAge = bambu.LastPushUtc == DateTime.MinValue ? silenceAge : now - bambu.LastPushUtc;
+            var divergence = transportAge < silenceAge - TimeSpan.FromMinutes(1)
+                ? $" Transport still pushing {(int)transportAge.TotalMinutes} min ago — messages arrive but carry no live state."
+                : "";
+            Program.Log($"[mqtt-watchdog] Silence on '{bambu.Name}' ({(int)silenceAge.TotalMinutes} min old, last known {episode.LastKnownState}): recovery attempt #{attemptNo} (20s pushall).{divergence}");
             var recovered = await bambu.AttemptPushRecoveryAsync(ct);
             if (recovered)
             {
@@ -251,6 +303,7 @@ public sealed class MqttPushWatchdog
         episode.SilenceSinceUtc = DateTime.MinValue;
         episode.SilenceReported = false;
         episode.IdentitySkipLogged = false;
+        episode.DeferredStaleLogged = false;
         episode.FailedRecoveryAttempts = 0;
         episode.NextRecoveryAttemptUtc = DateTime.MinValue;
     }

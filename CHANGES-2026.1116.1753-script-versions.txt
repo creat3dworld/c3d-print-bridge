@@ -1,0 +1,62 @@
+C3D Bridge 2026.1116.1753-script-versions — CHANGES
+====================================================
+Nov 16, 2026. Supersedes 2026.1116.1740-bridge-script-pull (built, never deployed).
+
+Marlena, Nov 16, 2026: "If scripts had their own version number all it would need to do is check the version is current before a print, if not then it updates then prints" — and "The version control would increment anytime there is a script change on the dashboard."
+
+WHAT'S NEW — SCRIPT VERSIONS (contract §T.3)
+----------------------------------------------
+The helper scripts have their OWN version number (scripts_version, integer, starts at 1),
+served by the dashboard in the bridge/scripts envelope, machine-config, and every
+heartbeat/status response. The dashboard increments it only when a script actually
+changes (activation hash compare); a dashboard update with unchanged scripts bumps nothing.
+
+Bridge behavior (all in this build):
+- Heartbeat watch (Worker.CheckScriptsVersionAsync): when a heartbeat/status response
+  carries a scripts_version higher than the version last applied, sync the scripts at
+  once — within about a minute of the dashboard change, no restart, no job needed.
+  Scripts-only sync: never a config apply, never a self-test. 2-minute machine-config
+  recheck is the backstop.
+- Before-print gate (BridgeScriptsSync.EnsureCurrentAsync, called at the top of
+  SlicePoller.StartSliceAsync, BlenderPoller.StartBlenderAsync, and
+  LithophanePoller.StartGenerationAsync): a missing script is fetched; otherwise the
+  dashboard's CURRENT scripts version is read fresh (machine-config) and when it is
+  newer, the scripts sync first and the job then runs on the update. Fail-open: a
+  failed version read logs the reason and the job proceeds on the local scripts —
+  a version check never stops a print by itself.
+- Reporting: the applied version rides in the heartbeat slice_machine block
+  (scripts_version, 0 = not synced yet); the dashboard shows Current / Behind per
+  machine on the Slicer tab. DashboardClient tracks ScriptsVersionSeen (heartbeat,
+  status, machine-config, scripts envelope); BridgeScriptsSync tracks
+  LastAppliedScriptsVersion (moves only on a successful fetch).
+- Models.MachineConfig gains ScriptsVersion (contract checker: machine-config
+  bridge_reads/dashboard_serves). CONTRACT.json slice_machine_fields gains
+  scripts_version. Contract check PASS 30/30.
+
+ALSO IN THIS BUILD (from superseded 1740, unchanged)
+------------------------------------------------------
+- Bridge script pull (§T): GetBridgeScriptsAsync + BridgeScriptsSync (SHA-256 verify,
+  atomic write, fetch failure keeps last-known-good), startup sync in
+  ApplyConfigChangeAsync, missing-script re-fetch at slice/blender/lithophane use time.
+- Installer quick fix: Install-C3DBridge.ps1 copies $SourceDir\tools to $appDir\tools
+  after "Build OK." (470 lines, 28,819 B, SHA-256 26bc138fa9a59d35e4d647dab5367f683e23525ce14a51184137cc66abc894b8).
+
+BUILD
+-----
+- VM build: dotnet 8.0.428, Release, 0 warnings, 0 errors.
+- Source zip: C3DBridge-2026.1116.1753-script-versions-source.zip (540,227 B, SHA-256
+  6c7513acd6ea8531b8938b1227677eeba2756f8193cce9843722ac1ef19cfb24), 58 files: src/ +
+  Install-C3DBridge.ps1 + CONTRACT.md + tools/. Contents verified (new version,
+  installer tools step, script hash 3E7B2EE7..., EnsureCurrentAsync, CheckScriptsVersionAsync).
+
+DEPLOY (via live Action1 session — do NOT start a new window)
+--------------------------------------------------------------
+- Verify installer first (470 lines, 28,819 B, SHA-256 26bc138f…, PowerShell 5.1 parse 0 errors).
+- Extract zip to D:\C3D-Tools\Bridge-Update\2026.1116.1753-script-versions.
+- Install with -InstallDir 'D:\C3D-Tools\Bridge' -SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1116.1753-script-versions' (powershell -ep Bypass; NEVER bare).
+- Restart ONLY via schtasks /End + /Run /TN "C3D Print Bridge" as Admin (never SYSTEM).
+- Verify: banner reads 2026.1116.1753-script-versions; self-test; bridge log shows a
+  [bridge-scripts] fetch line; tools/ survived the deploy (installer logs
+  "Helper scripts copied"); heartbeat reports scripts_version 1 (dashboard v1).
+- Companion dashboard 2026.1116.0211-script-versions deploys FIRST (zip on Drive,
+  file ID 1ny2Ppfc1CGJEzcaSYUQl7u1Wx-WcMErK).

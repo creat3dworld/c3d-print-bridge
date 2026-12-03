@@ -1,0 +1,212 @@
+C3DBridge 2026.1120.1758-ams-drying — AMS DRYING SUPPORT (ams_dry_start / ams_dry_stop)
+============================================================================
+Built: Nov 20, 2026 ~19:40 EST. Supersedes 2026.1120.1757-bambu-export-3mf-filename (rollback).
+Rollback = 1757 (Drive ID 1Xu5wha-SjUSwWqBc7OhvJsRXieLEKpeb).
+BUILD ONLY — NOT deployed. Deploy goes through the still-signed-in
+Action1 session on 3d1PC afterwards: verify zip SHA + known-good
+installer first; confirm ZERO C3DBridge processes before the install
+AND before the restart; install with -InstallDir 'D:\C3D-Tools\Bridge'
+-SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1120.1758-ams-drying';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin.
+NO print. NO drying session is started by this build or by the deploy
+— starting the heater needs a separate go-ahead from Marlena (the P2S
+is parked for maintenance and idle, but the heater stays off until she
+says so; the X2D is about to start a 17-hour print — the deploy itself
+touches no printer and no print, it only restarts the bridge, which
+briefly pauses dashboard polling).
+
+WHY THIS BUILD EXISTS
+---------------------
+Dashboard 2026.1120.0242-farm-maintenance-ams-heater added the Farm tab
+"Start AMS heater" / "End AMS heater" controls and the dispatch names
+ams_dry_start / ams_dry_stop (dry_material, dry_duration_hours,
+dry_rotate) to CONTRACT.json dashboard_serves — deliberately NOT to
+bridge_reads yet. The bridge reported both commands as unknown, and
+the dashboard card said so ("Needs a bridge update before the heater
+actually runs"). This build is the bridge half: it executes both
+commands on Bambu printers with a heated AMS (AMS 2 Pro / AMS HT).
+
+WHAT CHANGED (vs 1757)
+----------------------
+- Models.cs, FarmControl: dry_material (string), dry_duration_hours
+  (int), dry_rotate (bool) added; doc comment updated. The dashboard
+  never sends a temperature or a filament code — the bridge resolves
+  both (see below).
+- Models.cs, AmsSlot: TrayInfoIdx (the Bambu filament profile code
+  from the live tray's tray_info_idx, e.g. "GFA01" / "GFG99") and
+  AmsId (the AMS unit the tray belongs to) added. INTERNAL: the
+  status push does NOT send them (no dashboard consumer; the
+  projection still lists only slot/material/color).
+- Models.cs, AmsState: DryStatus added — the live drying state the
+  printer itself reports, verbatim from ams.ams[n].info, "" when it
+  reports none. Verbatim passthrough: the bridge does NOT decode it.
+- Printers/BambuAdapter.cs, ParseAms: each tray now also captures
+  tray_info_idx + its AMS unit id; each unit's `info` is captured
+  verbatim as DryStatus (first non-empty unit wins; strings as-is,
+  numbers/booleans as raw text, objects/arrays as raw JSON capped at
+  256 chars). New helpers AmsUnitId (number or string id, else the
+  element index) and ReadAmsInfo.
+- Printers/BambuAdapter.cs, NEW DryTempForMaterial(material): Bambu's
+  drying presets — PLA 45, PETG 65, PP 60, PE 45, everything else 65.
+  EXACT match on the trimmed upper-cased material, the same rule as
+  the dashboard's ams_dry_temp_for_material, so bridge and dashboard
+  never disagree ("PLA-CF" dries at 65, not at PLA's 45).
+- Printers/BambuAdapter.cs, NEW BuildAmsDryingCommand(amsId, mode,
+  filament, temp, durationHours, rotateTray): the exact
+  ams_filament_drying payload published to device/{serial}/request —
+  {"print":{"command":"ams_filament_drying","ams_id":<id>,"mode":1/0,
+  "filament":"<live tray_info_idx>","temp":<preset>,"duration":<hours>,
+  "humidity":0,"rotate_tray":<bool>,"cooling_temp":45,
+  "close_power_conflict":true}} (+ sequence_id "1", like every other
+  bridge command). Stop is the same command with mode 0.
+- Printers/BambuAdapter.cs, NEW ResolveDryTray(ams, material): picks
+  the tray from the LIVE AMS state — first populated tray in slot
+  order whose tray_type matches the material (exact first, else
+  substring either way); with no material (a stop) the first
+  populated tray. Returns null when no tray matches OR the matching
+  tray reports no tray_info_idx — the filament field is load-bearing,
+  so the caller refuses honestly instead of sending a command the
+  printer will silently ignore.
+- Printers/BambuAdapter.cs, NEW StartAmsDryingAsync(material, hours,
+  rotate, ct): live-state gate — IDLE ONLY (heating the whole AMS
+  chamber to 65 C while another tray feeds a print risks softening
+  that filament, so the bridge is the final gate, same shape as
+  load/unload; the dashboard shows Start whenever the bridge is
+  connected, but the page can be stale). Resolves the tray live,
+  clamps duration to 1-24 h (12 when out of range), publishes.
+- Printers/BambuAdapter.cs, NEW StopAmsDryingAsync(ct): same command
+  with mode 0. NO idle gate — turning the heater OFF can never hurt
+  a print, so a stop runs in any live state. Filament code from the
+  first populated tray live; refused honestly when no tray is
+  populated (stop it from Bambu Studio instead). Duration 1 is a
+  placeholder (mode 0 stops the run).
+- FarmPoller.cs, PollControlsAsync: new ams_dry_start / ams_dry_stop
+  branch (Bambu only — any other adapter reports not supported).
+  New ExecBambuAmsDryAsync: a start needs a material and clamps the
+  duration; the detail string names the temp/hours/rotation so the
+  dashboard card shows what was actually sent.
+- DashboardClient.cs, PushStatusAsync: the ams projection now sends
+  dry_status (p.Ams.DryStatus). The dashboard 0242 card does NOT
+  read it yet — its time-remaining comes from the dashboard's own
+  dry-session record (started + duration); dry_status is the
+  printer's own word beside it, for a later dashboard build to read.
+- Program.cs:44, Version -> "2026.1120.1758-ams-drying".
+- CONTRACT.json (dashboard build dir, canonical copy): farm/controls
+  bridge_reads gains dry_material, dry_duration_hours, dry_rotate;
+  bridge/status ams_fields gains dry_status; dry_status added to the
+  status endpoint's sent_but_ignored (same bucket as light_verified —
+  sent, dashboard does not read it yet).
+- CONTRACT.md (both copies — the bridge copy was first re-synced
+  from the dashboard 0242 copy, which it was behind by exactly the
+  0242 drying rows/paragraph; the two copies are identical after
+  this build): §F.1 drying paragraph updated from "bridge support
+  NOT yet built" to the 1758 execution rules (idle-only start, live
+  tray resolution, temp map, dry_status reporting, first-use
+  verification owed); §D.2 ams line gains dry_status.
+- Harness mqtt-recovery-harness: 38 NEW drying checks (§1758).
+
+ROTATION — WHAT IS REAL AND WHAT IS NOT
+---------------------------------------
+Bambu Studio's own AMS Dryness Control panel has NO rotation switch
+(verified live on the P2S, Nov 20, 2026: Generic PETG 65 C / 12 h,
+Start button, no toggle anywhere). The MQTT command DOES carry
+rotate_tray — verified from three sources (reverse-engineered P2S
+protocol notes, pybambu's sent payload in HA issue #1997, Kiln MCP
+doc; Bambuddy confirms "Off by default"). No rotation parameter was
+invented. Caveat, carried in the contract: the whole AMS rotates as
+one mechanism, so a spool threaded into the feed tube mechanically
+locks rotation for the whole unit — a rotation request can be
+refused by the printer, and the bridge reports the publish outcome
+honestly either way.
+
+BUG FOUND + FIXED (reported per Marlena's bug rule)
+---------------------------------------------------
+The 1758 harness caught a latent ParseAms crash: the old tray-id
+read called GetString() directly, which THROWS on a JSON number —
+and the harness's real-shape fixture (like the existing FullReport
+fixture) carries NUMERIC tray ids, so ParseAms threw and
+GetStatusAsync reported the printer offline ("could not read") on
+any report with a populated tray. Live printers evidently report
+string ids today (AMS data flows), but a firmware that reports
+numeric ids must never take the whole status down. Fixed in this
+build: every id read goes through the new IdText helper (string
+as-is, number as raw digits, anything else ""), for tray ids and
+AMS unit ids alike. Pinned by the harness ("a NUMERIC tray id
+parses as text").
+
+VERIFICATION STATUS — READ THIS HONESTLY
+-----------------------------------------
+- The payload shape is verified from three independent sources
+  (reverse-engineered P2S protocol notes incl. the bambu-code-details
+  table, pybambu's sent payload in HA issue #1997, Kiln MCP doc).
+  `filament` + `close_power_conflict` are load-bearing on firmware
+  01.02.00.00+ per HA #1997 / PR #2052 (the printer silently ignores
+  the whole command without them; close_power_conflict false, or
+  cooling_temp < 45, is also silently ignored).
+- NO drying command has ever run from this bridge on a P2S or X2D.
+  The first real start/stop is a FIRST-USE VERIFICATION on an idle
+  printer: the bridge reports the printer's answer honestly (the
+  control stays pending on failure, never claims success), and the
+  dashboard card shows the bridge's verdict, not the session alone.
+- dry_status is verbatim passthrough of ams.ams[n].info: its exact
+  semantics on P2S/X2D are UNVERIFIED — no decode is attempted, and
+  the dashboard must not treat it as a decoded state. Time
+  remaining stays dashboard-side (session started + duration).
+- The P2S shop firmware version is unknown; the X2D shop firmware
+  version is unknown. The 01.02.00.00+ load-bearing behaviour is
+  per the HA sources, not observed on these printers.
+
+VERIFICATION (my VM)
+--------------------
+- dotnet build -c Release (SDK 8.0.428): 0 warnings / 0 errors.
+- Harness mqtt-recovery-harness: 98/98 (60 existing + 38 new drying
+  checks; exit code 0). New checks pin: the temp map incl. the
+  PLA-CF exact-match rule; every start/stop payload field incl. the
+  two silent-ignore traps (filament present, close_power_conflict
+  true, cooling_temp 45); rotate_tray pass-through; duration in
+  hours; ParseAms tray_info_idx + AMS unit capture; DryStatus
+  verbatim incl. numeric info; ResolveDryTray match / no-match /
+  no-code-refusal.
+- Contract check vs dashboard 2026.1120.0242-farm-maintenance-ams-heater:
+  30/30 PASS (one failure on the first run — dry_status sent but not
+  read by the dashboard handler — fixed by adding dry_status to the
+  status endpoint's sent_but_ignored, the light_verified precedent;
+  re-ran 30/30).
+- Zip: C3DBridge-2026.1120.1758-ams-drying-source.zip,
+  576,801 bytes, SHA-256
+  d9a766ebe16258ee7b7dbf1d9fbfebbf4b07b0e29d05f6ca087db9f5a85ab7db,
+  53 entries (file list identical to 1757's). Only 6 files differ in content from the 1757 zip:
+  Program.cs, Models.cs, FarmPoller.cs, DashboardClient.cs,
+  Printers/BambuAdapter.cs, CONTRACT.md. (The harness is not in the
+  zip, same as 1757; CONTRACT.json lives in the dashboard build dir,
+  not the bridge zip.) NO installer bundled (deploys use the
+  known-good installer already on 3d1PC).
+- Drive "source code 3d": zip ID 1yFmXygcv0TY-uRf6WbysR14sQPhg-mR8
+  (re-downloaded from Drive: same size + SHA; list-back confirms
+  exactly one copy in the folder). README (ID
+  1uf7w5dsxGXnn0dB5Wmg1hodSZiXw84HZ) updated in place, 1758 entry
+  at the top, verified byte-identical (SHA-256
+  053e8c7e2912bb58df4072f837caadc00d5934edf3b941df6f0a3427cf12a777).
+
+DEPLOY WATCH (after the Action1 deploy)
+----------------------------------------
+- Self-test after restart must stay 10/10 (bridge 1757 baseline).
+- The dashboard Farm card for the P2S should stop saying "Needs a
+  bridge update before the heater actually runs" — a Start now queues
+  a real request. Do NOT press Start during this deploy watch: the
+  heater stays off until Marlena says so.
+- First real drying start (when she approves it, on the idle P2S):
+  watch the bridge log for the "[Bambu] AMS drying started" line
+  (AMS id, filament code, material, temp, hours, rotation), then the
+  dashboard card should read "Heater on." If it instead reads "The
+  bridge could not start it: ...", the refusal reason names the cause
+  (no matching tray, no filament code, printer not idle, or MQTT
+  failure) — report it verbatim, do not retry with a guessed code.
+- After a start, watch the next status pushes: ams.dry_status should
+  carry whatever the printer reports in ams.ams[n].info — record the
+  raw value; it is the first observation of what `info` actually
+  contains on these printers.
+- The X2D's 17-hour print (starting Nov 20 evening) must not be
+  disturbed by the deploy: the bridge restart does not touch any
+  printer or print; if the X2D shows anything but idle/printing
+  normally after the restart, report it before doing anything else.

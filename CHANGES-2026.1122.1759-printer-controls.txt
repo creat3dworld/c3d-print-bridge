@@ -1,0 +1,272 @@
+C3DBridge 2026.1122.1759-printer-controls — PRINTER CONTROLS (bridge half of dashboard 2026.1122.0257-printer-controls)
+============================================================================
+Built: Nov 22, 2026 ~21:00 EST. Supersedes 2026.1120.1758-ams-drying (rollback).
+Rollback = 1758.
+BUILD ONLY — NOT deployed. Deploy goes through the still-signed-in
+Action1 session on 3d1PC afterwards: verify zip SHA + known-good
+installer first; confirm ZERO C3DBridge processes before the install
+AND before the restart; install with -InstallDir 'D:\C3D-Tools\Bridge'
+-SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1122.1759-printer-controls';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin.
+NO print. This build starts no print, buys nothing, and touches no
+printer state by itself — it only adds control executors the dashboard
+invokes and status fields the dashboard reads.
+
+DEPLOY-TIME CONFIG STEP (do not skip): home_power_allowed defaults
+to TRUE in this build (owner A7 decision, APPROVED Nov 22, 2026
+19:58 EST — "Yes on 1"), but a stored bridge-config.json on 3d1PC
+carrying home_power_allowed:false still wins over the code default.
+After the install, check D:\C3D-Tools\Bridge\bridge-config.json and
+flip home_power_allowed to true if it is false, or home stays gated
+off on that machine.
+
+PRE-DEPLOY EVIDENCE PRESERVATION (a deploy wipes the old bridge.log
+and the failed-slices folders): before ANY deploy, copy off 3d1PC —
+D:\C3D-Tools\u1-filament-probe-2026-11-22\ (objects-list.json,
+print-task-config.json, filament-detect.json — the live Nov 22 U1
+probe this build's filament parser was pinned against) and the
+current bridge.log. After the deploy those are unrecoverable from
+the PC; only the dashboard's Bridge errors table survives.
+
+WHY THIS BUILD EXISTS
+---------------------
+Dashboard 2026.1122.0257-printer-controls adds Farm-tab printer
+controls (temps, fans, speed, flow, object skip/exclude, error clear,
+calibration, Z offset, motors off, emergency stop, restart, filament
+record) and the U1 filament read. The design doc is
+build/DESIGN-2026.1122.0257-printer-controls.md. All four owner
+decisions are approved: (1) A7 home/power — home ON, no power path;
+(2) set_filament_record (U1 write) — approved; (3) Phase 2 (Z offset,
+motors off, clear error, calibration) — all in; (4) U1 speed clamp
+50–150% — approved.
+
+WHAT CHANGED (vs 1758)
+----------------------
+- Models.cs, FarmControl: heater (string), target_temp (int?),
+  fan_percent (int?), speed_preset (int?), speed_percent (int?),
+  flow_percent (int?), obj_list (List<int>?), object_name (string),
+  calibration_option (int?), z_adjust (double?) added.
+- Models.cs, PrinterStatus: nozzle_temp, bed_temp, chamber_temp,
+  fan_speed, speed_factor, extrude_factor (all double?) added.
+- Models.cs, BridgeConfig: HomePowerAllowed default changed to
+  = true (A7 approved Nov 22 19:58 EST). See the deploy-time step
+  above — a stored false still wins on that machine.
+- BambuAdapter.cs: ParseTelemetry reads nozzle_temper / bed_temper /
+  chamber_temper (°C) and cooling_fan_speed (native 0–15 scale ->
+  percent, clamped 0–100); chamber_temper exactly 5 is a firmware
+  sentinel for "no chamber sensor" -> null. Wired into
+  GetStatusAsync. NO speed readback parsed (spd_lvl / spd_mag were
+  never captured live) — Bambu speed controls report "sent,
+  unconfirmed". New payload builders (internal static, harness-
+  pinned): BuildPrintSpeedCommand (print_speed, param is the preset
+  as a string), BuildSkipObjectsCommand, BuildClearPrintErrorCommand
+  (clean_print_error), BuildCalibrateCommand (option bitmask).
+  TryBuildTempGcode: nozzle -> M104 max 300, bed -> M140 max 120,
+  chamber -> M141 max 65; above max / <0 / unknown heater / missing
+  target = refused, never clamped; the gcode_line param carries the
+  trailing newline the protocol doc shows. FanPercentToS (0–100 ->
+  0–255) and BuildFanGcode (0 -> M107, else M106 S<n>). Public
+  executors (FarmPoller-only): SetTempAsync, SetFanAsync,
+  SetPrintSpeedAsync (preset 1–4), SkipObjectsAsync,
+  ClearPrintErrorAsync, CalibrateAsync. Light verify generalized:
+  VerifyChamberLightOnAsync + new VerifyChamberLightOffAsync sharing
+  VerifyChamberLightAsync(bool on) against lights_report.
+- SnapmakerAdapter.cs: U1 FILAMENT READ — GetStatusAsync now calls
+  QueryFilamentAsync (60 s cache, keeps last-good on transient
+  failure) instead of the hardcoded Ams Known=false. One combined
+  query GET /printer/objects/query?print_task_config&filament_detect.
+  ParseU1Filament (internal static, pure): material =
+  filament_type[i] (+ filament_sub_type[i], e.g. "PLA Basic"); color
+  = filament_color_rgba[i] -> bare 6-hex uppercase, no '#' (same wire
+  form as Bambu slots; the bridge NEVER invents color names — the
+  hex->name table is dashboard-owned); vendor = filament_vendor[i]
+  (carried in Detail text); presence = filament_exist[i]. Empty <=>
+  type "NONE" or exist false — NEVER the color string. Slot ids are
+  touchscreen numbers 1–4. Known=true only with exactly one populated
+  slot (Bambu semantics); multiple -> Known=false with slots listed.
+  Unfamiliar shape -> Known=false honestly. filament_detect.info[i]
+  is cross-checked only when MAIN_TYPE != "NONE" (blank NONE = no
+  tag, not a disagreement); type and RGB_1 (low 24 bits) are compared
+  against rgba; the first disagreement is returned and logged once
+  per signature change; print_task_config wins. The "single-toolhead /
+  single extruder" comments are corrected — the U1 is a 4-toolhead
+  parallel toolchanger (extruder, extruder1–3); tool N sources slot N
+  1:1. Heater max temps: QueryHeaterMaxTempsAsync (10-min cache;
+  ParseHeaterMaxTemps from configfile max_temp for extruder /
+  extruder1–3 / heater_bed). G-code help probe: QueryGcodeHelpAsync
+  (10-min cache; ParseGcodeHelp — null = unknown/probe failed ->
+  fail-open, proceed; definitive absence -> fail-closed refuse).
+  Motion readback: QueryMotionAsync (fresh per tick; ParseMotion
+  from gcode_move + toolhead + fan + discovered fan_generic *) ->
+  public record U1Motion(SpeedFactor, ExtrudeFactor, FanPercent,
+  ActiveExtruder); exact `fan` preferred over fan_generic.
+  LOAD / UNLOAD REWRITTEN to the native AUTO_FEEDING path:
+  BuildAutoFeedingScript -> `AUTO_FEEDING EXTRUDER=<n> LOAD=1` /
+  `UNLOAD=1`; the old LOAD_FILAMENT / UNLOAD_FILAMENT macro calls
+  are DELETED (comments updated too). tray_index null/out of 0–3 ->
+  refused (must name toolhead T0–T3). No M109 preheat (AUTO_FEEDING
+  owns its heating sequence). INNER_FILAMENT_UNLOAD is never sent
+  (only a fallback when no slot resolves; this bridge always
+  resolves the slot). New executors (FarmPoller-only):
+  SetTempAsync (SET_HEATER_TEMPERATURE, clamped to the heater's
+  configfile max_temp, refused when unknown/above; chamber heater
+  refused — config name unknown, HELD), SetFanAsync (reuses
+  BambuAdapter.BuildFanGcode), SetSpeedFactorAsync (M220, clamp
+  50–150), SetFlowAsync (M221, clamp 50–150), EmergencyStopAsync
+  (POST /printer/emergency_stop, NEVER M112), RestartAsync (POST
+  /printer/restart), FirmwareRestartAsync (POST
+  /printer/firmware_restart), ExcludeObjectAsync (name validated by
+  IsSafeObjectName — rejects whitespace/control/;/quotes/=/ #;
+  requires EXCLUDE_OBJECT in gcode help), SetZOffsetAsync (clamp
+  ±0.2, SET_GCODE_OFFSET Z_ADJUST=<v> MOVE=1, invariant
+  formatting), MotorsOffAsync (M84), SetFilamentRecordAsync (tray
+  0–3, material uppercased, color MUST be hex -> TryColorToRgba
+  (6-hex -> +FF, 8-hex -> as-is; names refused); script
+  SET_PRINT_FILAMENT_CONFIG CONFIG_EXTRUDER=<n> FILAMENT_TYPE=<MAT>
+  FILAMENT_COLOR_RGBA=<RRGGBBAA>; sub-type/vendor NOT written).
+  Internal script builders + endpoint consts added for harness
+  pinning (BuildTempScript, BuildSpeedScript, BuildFlowScript,
+  BuildZOffsetScript, BuildFilamentRecordScript, EmergencyStopPath,
+  RestartPath, FirmwareRestartPath).
+- FarmPoller.cs: new PollControlsAsync branches (each: execute ->
+  log -> ReportControlAsync; unknown commands still report
+  unsupported, never execute): lights_off, set_temp, set_fan,
+  set_speed, set_flow (U1 only), skip_object (Bambu only),
+  exclude_object (U1 only), clear_error (Bambu only), calibrate
+  (Bambu only), emergency_stop (U1 only, no state gate), restart /
+  firmware_restart (U1 only), set_z_offset (U1 only), motors_off
+  (U1 only), set_filament_record (U1 only; material+color required
+  upfront). lights_off sets _lightStates[name] = "off" on success.
+  New shared gate helper RequireStateAsync (live GetStatusAsync ->
+  allow only listed states; offline/unknown refused). New Exec
+  helpers: ExecBambuLightsOffAsync, ExecSnapmakerLightsOffAsync
+  ("sent" — Moonraker reports no LED state),
+  ExecBambuTempAsync / ExecSnapmakerTempAsync (idle/printing),
+  ExecBambuFanAsync / ExecSnapmakerFanAsync (idle/printing),
+  ExecBambuSpeedAsync (printing; "sent, unconfirmed"),
+  ExecSnapmakerSpeedAsync / ExecSnapmakerFlowAsync (printing),
+  ExecBambuSkipObjectAsync (printing),
+  ExecSnapmakerExcludeObjectAsync (printing),
+  ExecBambuClearErrorAsync (error only), ExecBambuCalibrateAsync
+  (idle only), ExecSnapmakerRestartAsync (idle/error),
+  ExecSnapmakerZOffsetAsync (printing), ExecSnapmakerMotorsOffAsync
+  (idle), ExecSnapmakerFilamentRecordAsync (idle). home/power branch
+  message updated (A7 approved; reaching it means the stored config
+  still has the flag off). ExecSnapmakerLoadUnloadAsync comment
+  updated to AUTO_FEEDING.
+- Worker.cs / DashboardClient.cs / Program.cs: FLUIDD loop calls
+  QueryMotionAsync and overlays SpeedFactor, ExtrudeFactor,
+  FanSpeed, NozzleTemp (active toolhead's thermal), BedTemp
+  ("Heater Bed"), ChamberTemp (first sensor whose name contains
+  "chamber" or "cavity"). Helpers U1NozzleTemp, U1NamedTemp,
+  U1ChamberTemp (null when source absent, never guessed).
+  PushStatusAsync projection extended with nozzle_temp, bed_temp,
+  chamber_temp, fan_speed, speed_factor, extrude_factor.
+  Program.Version = "2026.1122.1759-printer-controls".
+- CONTRACT.md (bridge copy): §F.1 — new command names in the
+  command list, payload-field rows (heater, target_temp,
+  fan_percent, speed_preset, speed_percent, flow_percent, obj_list,
+  object_name, calibration_option, z_adjust), ams_dry_start /
+  ams_dry_stop added to the command table, tray_index row fixed
+  (U1: 0–3 = toolhead T0–T3), load/unload paragraph rewritten to
+  AUTO_FEEDING, execution paragraphs for the new commands, U1
+  topology note (4 toolheads, tool N <-> slot N), home/power
+  paragraph updated (A7 approved, flag default ON; power still no
+  path). §D.2 — temp rows now say the bridge SENDS them from
+  2026.1122.1759, plus fan_speed, speed_factor, extrude_factor
+  rows. The hex->name color-mapping table stays dashboard-owned
+  (not added to the bridge copy — adding it risks divergence).
+
+VERIFICATION
+------------
+- dotnet build -c Release: 0 warnings, 0 errors.
+- NEW harness harness/printer-controls-harness/ (81 checks, ALL
+  PASS): Bambu print_speed param string, skip_objects obj_list,
+  clean_print_error, calibration bitmask, gcode_line temp/fan forms
+  (incl. trailing \n), temp clamps/refusals (nozzle 301, bed 121,
+  chamber 66, unknown heater), fan conversion (0 -> M107, 50 ->
+  M106 S128, 100 -> S255, 150 clamped), calibration validity
+  (2/4/8/6/14 valid; 0/1/3/16 invalid), telemetry parse (full /
+  partial / sentinel-5 / missing); U1 filament parse with the LIVE
+  Nov 22 probe fixture (4 slots, "PLA Matte"/"PLA SnapSpeed", bare
+  hex), single-slot Known=true, white-vs-empty (FFFFFFFF + PLA +
+  exist true = white #FFFFFF; type NONE = empty), exist-false
+  empty, mismatched lengths -> Known=false, missing arrays ->
+  Known=false, filament_detect disagreement (type + RGB_1) with
+  print_task_config winning, blank NONE -> no disagreement;
+  RgbaToRgb; ParseHeaterMaxTemps; ParseGcodeHelp
+  (AUTO_FEEDING/EXCLUDE_OBJECT present/absent); ParseMotion
+  (gcode_move + toolhead + fan, fan_generic fallback); TryColorToRgba
+  (hex ok, names refused); IsSafeObjectName; U1 script builders
+  (AUTO_FEEDING LOAD/UNLOAD, SET_HEATER_TEMPERATURE, M220/M221 with
+  50–150 clamp, M106, Z-offset clamp ±0.2,
+  SET_PRINT_FILAMENT_CONFIG) and endpoint consts
+  (/printer/emergency_stop, /printer/restart,
+  /printer/firmware_restart); FarmControl JSON deserialization
+  round-trip of the new fields; PrinterStatus JSON keys for the new
+  telemetry fields.
+- mqtt-recovery-harness: 98 passed, 0 failed.
+- plate-harness: 143 passed, 2 failed — BOTH PRE-EXISTING STALENESS,
+  not 1759 regressions: (1) a hardcoded version assertion
+  ("version is 2026.1118.2137-auto-bed-check") that fails on every
+  version bump since 2137; (2) H15c "Snapmaker no URLs ->
+  LastSnapshotError no_snapshot_source" — unreachable since the
+  2026.1119.0710 monitor.jpg fallback always adds a candidate URL
+  (the no_snapshot_source branch can never fire). Left as-is;
+  harness maintenance, not this build.
+- thermal-harness: crashes at BuildSliceMachineBlock — pre-existing
+  staleness: the harness passes 4 args, the bridge method takes 5
+  (scriptsVersion was added in an earlier build, not 1759). Left
+  as-is.
+- Contract check: python3 build/tools/check-contract.py
+  --dashboard-src <0257 tree> — 30 passed, 0 failed, RESULT: PASS.
+  The 0257 dashboard tree exists (dashboard builder working in
+  parallel) and the build-root CONTRACT.json already carries the new
+  0257 names (dashboard side updated it); the check verified the
+  bridge's sends/reads against it and the 0257 handlers.
+
+FIRST-USE VERIFICATION OWED (live, after deploy — harness only
+from here; no printer access from this VM)
+---------------------------------------------------------------
+- AUTO_FEEDING load/unload: source-derived (helixscreen U1 backend
+  doc, code-verified against the U1's filament_feed.py; recorded
+  there as verified live on a physical U1, firmware 20260608) — NOT
+  verified on Marlena's U1/firmware. First load/unload on the U1 is
+  first-use verification. The live GET /printer/gcode/help probe was
+  not run from here.
+- Every new executor, per command, on its printer: lights_off,
+  set_temp, set_fan, set_speed (Bambu "sent, unconfirmed" — no
+  readback exists), set_flow, skip_object, exclude_object,
+  clear_error, calibrate, emergency_stop (U1), restart /
+  firmware_restart, set_z_offset, motors_off, set_filament_record.
+- U1 filament read: live probe values (Nov 22 19:51–19:53 EST)
+  already prove the shape; after deploy, confirm the dashboard Farm
+  tab shows the four U1 slots (PLA Matte blue / PLA black / PLA
+  SnapSpeed red / PLA SnapSpeed white) and that the mount job's AMS
+  gate becomes a genuine mismatch (PLA loaded vs PETG White needed)
+  instead of "Not reported".
+- set_filament_record: color must be hex; a name is refused, never
+  mapped. Sub-type/vendor are not written.
+
+DELIBERATELY LEFT OUT (with why)
+---------------------------------
+- Power execution path: none. No verified power path exists on any
+  brand; the bridge reports "not supported", never executes. Do not
+  invent one.
+- U1 chamber temp SET: HELD — the chamber heater's config name is
+  unknown until probed; the bridge refuses a chamber set_temp on
+  the U1 rather than guessing a name.
+- U1 named fans: HELD — only the primary fan (exact `fan`, else
+  first fan_generic) is read/controlled; named-fan control needs a
+  discovery pass that was not in the design.
+- Bambu speed readback: not built — no live spd_lvl / spd_mag
+  capture exists; Bambu speed reports "sent, unconfirmed".
+- Bambu emergency stop: not built — Cancel / stop is the abort;
+  no emergency-stop command exists on Bambu.
+- Emergency-stop job-failed marking: dashboard-side, from the
+  control report (FarmPoller has no current-job mapping).
+- Bambu chamber-temp X2D-only gate: dashboard-side (the bridge
+  carries no printer-model field).
+- Raw G-code console: not built. No control starts a print.
+- Hex->name color-mapping table: dashboard-owned, not in the bridge
+  copy of CONTRACT.md.

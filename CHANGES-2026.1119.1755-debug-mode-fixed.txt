@@ -1,0 +1,92 @@
+C3DBridge 2026.1119.1755-debug-mode-fixed — DEBUG MODE, STARTUP-HANG FIX
+========================================================================
+Built: Nov 19, 2026 ~23:25 EST. Supersedes 2026.1119.1754-debug-mode (rollback).
+Rollback = 1753 (Drive ID 12j1H_7i2O9KJ84BOR74C-EzKo8ZqRERe).
+Deploy: same Action1 window; verify zip SHA + known-good installer first;
+confirm ZERO C3DBridge processes before the install AND before the
+restart; install with -InstallDir 'D:\C3D-Tools\Bridge' -SourceDir
+'D:\C3D-Tools\Bridge-Update\2026.1119.1755-debug-mode-fixed';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin.
+Set debug_capture_minutes to 5 in bridge-config.json BEFORE the restart
+with a TARGETED edit (Python json.load/set/dump, or PowerShell
+ConvertTo-Json -Depth 10) — never a full ConvertTo-Json round-trip at
+default depth (it truncates nested fields). Reset it to 0 after the
+watch. NO print.
+
+WHY THIS BUILD EXISTS
+---------------------
+1754's deploy FAILED: the new bridge hung at startup (PID 25384 alive,
+logged only its capture-ON line at 22:47:06, then nothing for 8+ min —
+no version line, no self-test, no polls, no pushes; the dashboard
+showed a NEW "LAN bridge not connected" alert). 0 debug lines were
+captured. The rollback to 1753 (PID 18400, 10/10, 23:10) restored the
+farm, and 1753 did NOT hang on the SAME re-serialized config file
+(5,023 bytes) — so the hang was the 1754 build, not the config.
+
+ROOT CAUSE (code-read, leading hypothesis — not yet proven by a live
+reproduction): the single-instance check. In the 1754 deploy the
+installer instance (SYSTEM, 1754) was still running when the Admin
+instance started, so the new instance found the mutex held at the
+SAME version. IsNewer(1754, 1754) is false, so it took the "already
+running" branch — which showed a MODAL MessageBox and blocked
+forever on a headless scheduled-task session nobody watches. The
+capture-ON line (logged before the check) was the only trace. In the
+rollback, /End stopped the hung bridge FIRST and 0 processes were
+confirmed before the install, so the mutex was free at every step
+and 1753 started cleanly. The config re-serialization hypothesis is
+weakened by the rollback: the same file parses and runs fine.
+
+WHAT CHANGED (vs 1754)
+----------------------
+- Program.cs, TryTakeSingleInstance: the "already running" branch
+  NEVER shows a dialog any more. A headless scheduled-task bridge
+  must never block on a UI dialog. It now logs
+  "Bridge <version> is already running (pid <pid>)... will exit."
+  and returns false, so a duplicate instance exits cleanly.
+  BUG FOUND + FIXED (reported per Marlena's bug rule): a modal
+  MessageBox in the single-instance path can hang ANY bridge
+  deploy if the previous instance lingers — it hung 1754.
+- Program.cs, Main: DebugCapture.Start() moved to AFTER the
+  single-instance acquisition (tray path) and to just before the
+  Worker in the console path. A duplicate/exiting instance must
+  never log a capture-ON line for a window it will never run.
+- Version -> "2026.1119.1755-debug-mode-fixed".
+- Everything else is 1754 unchanged: the full debug mode
+  (DebugCapture engine, [debug-in] MQTT/Moonraker hooks,
+  [debug-out] SendAsync hook, traffic summary, 8000-char
+  truncation, response bodies never logged, API key never logged,
+  window never extends, off by default).
+
+VERIFICATION (my VM)
+--------------------
+- dotnet build (SDK 8.0.428): 0 warnings / 0 errors.
+- Harness mqtt-recovery-harness: 55/55 (46 existing + 9 DebugCapture).
+- Contract check vs dashboard 2026.1119.0220-camera-autoplay-auto-slice: 30/30 PASS.
+- Zip: C3DBridge-2026.1119.1755-debug-mode-fixed-source.zip,
+  571,416 bytes, SHA-256 b10159d88c50ee41ac19a490db830381b0a139a7e3c7d1c3770acc7fdaaf7c2c,
+  54 entries (file list identical to 1754's zip), NO installer bundled
+  (deploys use the known-good installer already on 3d1PC).
+- Drive "source code 3d": ID 1AAQydPhtMkZNCwHENr9-80MFpijFkNbd (list-back verified, 571,416 B).
+
+DEPLOY WATCH (5 min, window ON)
+-------------------------------
+Must report the [debug-out] status-push lines VERBATIM — does the
+push body carry ams.slots, and what response came back? That decides
+push-vs-dashboard for the AMS gate. Also [debug-in] counts per
+printer, the traffic summary, the collar job's gate state, and
+self-test mqtt_push. After the watch, reset debug_capture_minutes
+to 0 (no restart needed for that edit).
+
+STILL TO DO (dashboard debug mode — 0221)
+------------------------------------------
+- Settings toggle "Debug logging" (default OFF) + minutes
+  (default 5) + a debug-log viewer card.
+- When ON: the status-push handler logs the received payload
+  (truncated) + the stored live rows (per-printer state +
+  ams_slots) + the gate verdict per queued job; dispatch and
+  machine-config endpoints log outbound. Entries in a capped WP
+  option (last 200), auto-expire after the window. Access codes
+  never logged.
+- The toggle writes debug_capture_minutes into machine-config,
+  which this bridge build will then honour on sync (the field
+  will be added to the contract with that dashboard version).

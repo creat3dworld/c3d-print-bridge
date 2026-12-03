@@ -1,0 +1,257 @@
+C3DBridge 2026.1123.1762-nozzle-sizes-live — LIVE NOZZLE SIZES, ALL THREE PRINTERS
+================================================================================
+Built: Nov 23, 2026 ~19:00 EST (evening). Supersedes 2026.1123.1761-u1-raw-gcode-nozzle-detect (rollback).
+Rollback = 1761.
+BUILD ONLY — NOT deployed. Parent deploys through the still-signed-in
+Action1 session on 3d1PC: verify zip SHA + known-good installer first;
+confirm ZERO C3DBridge processes before the install AND before the
+restart; install with -InstallDir 'D:\C3D-Tools\Bridge'
+-SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1123.1762-nozzle-sizes-live';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin.
+NO print. This build starts no print, buys nothing, and touches no
+printer state by itself — it only READS nozzle sizes from live printer
+reports the printers already send. No live printer contact was made
+from this VM at any point in this build (all live values below come
+from the Nov 23 probe files in Drive, read-only).
+
+SPEC — DIAGNOSIS FIRST (read the actual code + the probe, do not guess)
+-----------------------------------------------------------------------
+BASELINE VERIFIED: the source tree matches the shipped 1761 source zip
+(C3DBridge-2026.1123.1761-u1-raw-gcode-nozzle-detect-source.zip) except
+for the two 0261-promotion edits already in the tree (Models.cs named
+`gcode_line` FarmControl property + the CONTRACT.md §F.1 wording for
+it) — i.e. this tree IS 1761 plus the already-landed dashboard-half
+promotion, nothing else drifted.
+
+PROBLEM: the dashboard showed nozzle size "unknown" on ALL printers
+(U1 "T0: unknown, T1: unknown, T2: unknown, T3: unknown", P2S
+"unknown", X2D "unknown") while AutoPrint is ON — so the dashboard's
+nozzle-mismatch gate (0261) could never fire and the Farm cards
+showed no nozzle at all.
+
+ROOT CAUSE 1 (U1 — the 1761 parser was wrong in TWO ways):
+- The 1761 reader only queried the Moonraker configfile and only
+  accepted JSON NUMBERS. The Nov 23 probe (Drive "source code 3d",
+  folder u1-nozzle-probe-2026-11-23, local copies in
+  probe-evidence-u1-nozzle-2026-11-23/) proves both premises wrong:
+  (a) Klipper configfile values are STRINGS — configfile.json shows
+  "nozzle_diameter": "0.400" on all four extruder sections — so the
+  number-only check rejected every value and the map came back empty.
+  (b) The live extruder objects DO carry nozzle_diameter — the 1761
+  note's claim ("extruder objects carry no nozzle field") is
+  DISPROVEN by the probe's extruders-toolhead-ptc.json:
+  extruder.nozzle_diameter = 0.2, extruder1/2/3 = 0.4 (JSON
+  numbers). `toolhead` names only the active extruder and
+  `print_task_config` carries filament fields only — those two
+  claims still hold.
+- KNOWN STALENESS in the configfile: it says 0.400 for ALL FOUR
+  toolheads, including T0, whose live value is 0.2 (Marlena's ground
+  truth, Nov 23 voice call, confirmed by the live object). The stored
+  config was never updated when the T0 nozzle was swapped. The
+  configfile is therefore usable ONLY as a per-toolhead fallback for
+  toolheads the live objects stay silent on — never as the primary
+  source, and never as a wholesale override.
+
+ROOT CAUSE 2 (Bambu — never wired): the bridge never read a nozzle
+diameter from the Bambu MQTT report at all. The live sources exist
+in the push report's `print` object, verified against the reference
+parsers ha-bambulab pybambu Info.print_update (models.py, fetched
+Nov 23) and the bambu-printer-manager data dictionary (validated
+against BambuStudio):
+- Single-nozzle (P2S): `print.nozzle_diameter`, a string ("0.4").
+- Dual-nozzle (X2D): `print.device.nozzle.info[]`, one entry per
+  nozzle: {"id": 0, "diameter": "0.4", "type": "HS01"} — id 0 =
+  right/main, 1 = left/aux. The top-level `nozzle_diameter` must
+  NEVER be read on a dual-nozzle printer: on those machines it
+  reports whichever nozzle is currently active (pybambu's
+  temperature code states the same rule for the top-level temp
+  keys), so applying it to index 0 would stomp the wrong nozzle.
+- CAVEAT (Home Assistant Bambu MQTT thread): the printer reports
+  its CONFIGURED nozzle size (defaults to 0.4, does not detect a
+  swap — the size must be changed on the printer when the nozzle
+  is changed). This is the printer's own live report, not a bridge
+  guess, but only as current as the printer's setting.
+- The bridge's FetchReportWithWaitAsync sends `pushall` and waits
+  for a LIVE report, so the `print` object parsed here is the full
+  pushall answer, not a delta fragment — the nozzle keys ride in
+  the same report as the temps/AMS data.
+
+DASHBOARD SIDE — NO CHANGE NEEDED: dashboard 0266 already renders
+`nozzle_diameters` per toolhead (class-c3d-farm.php
+nozzle_diameters_text(): U1 lists T0–T3 with "unknown" per missing
+key; Bambu lists reported toolheads, "unknown" when none) and gates
+a job on nozzle mismatch when the bridge reports a diameter. The
+wire key `nozzle_diameters` (CONTRACT.md §D.2) is unchanged; only
+its prose was corrected (below).
+
+WHAT CHANGED (vs 1761)
+----------------------
+1. U1 LIVE FIRST — SnapmakerAdapter.cs:
+   QueryNozzleDiametersAsync now queries the live extruder objects
+   first (new QueryLiveNozzleDiametersAsync: GET
+   /printer/objects/query?extruder&extruder1&extruder2&extruder3,
+   new harness-pinned ParseLiveNozzleDiameters reading
+   result.status.<section>.nozzle_diameter per toolhead), then
+   fills ONLY toolheads the live objects did not report from the
+   configfile (the 1761 query, factored into
+   QueryConfigfileNozzleDiametersAsync, filament-section probe
+   logging kept). Live wins its toolhead, always. Same 10-minute
+   cache, same empty-map-on-failure semantics, same Worker overlay
+   (no Worker change).
+2. TEXT-STORED VALUES FIXED — SnapmakerAdapter.cs:
+   ParseNozzleDiameters now accepts numeric strings via the new
+   shared TryParseDiameter (JSON number, or a string that parses
+   as a plain number with InvariantCulture; only POSITIVE values
+   kept; zero / negative / non-numeric / any other kind read as
+   absent, never throws). A genuinely non-numeric string is still
+   skipped. The 1761 harness test that pinned "non-numeric string
+   skipped" was corrected: the fixture used "0.4" (a NUMERIC
+   string — the probe's real form), which now parses; the test now
+   uses "abc".
+3. BAMBU LIVE DIAMETERS — BambuAdapter.cs: new
+   ParseNozzleDiameters(print, isDualNozzle) (internal static,
+   harness-pinned), wired into GetStatusAsync beside
+   ParseTelemetry: single-nozzle reads print.nozzle_diameter →
+   {"0": mm}; dual-nozzle reads print.device.nozzle.info[]
+   (id 0/1 + diameter, number or numeric string) → {"0"/"1": mm}
+   and NEVER the top-level key. Absent keys stay an empty map
+   (unknown), never guessed. No other Bambu behavior touched
+   (slicing, AMS, bed check, MQTT recovery, job dispatch).
+4. DOCS — Models.cs NozzleDiameters summary (sources per brand +
+   the T0 configfile staleness); CONTRACT.md (bridge copy) §D.2
+   nozzle_diameters row rewritten with the real sources, the
+   dual-nozzle rule, the Bambu configured-value caveat, and the
+   T0 staleness warning. CONTRACT.json bridge_version_audited
+   bumped to this build (1761 precedent — the checker reads that
+   file; no key lists changed, the wire is unchanged). The
+   dashboard build copy of CONTRACT.md was NOT edited (dashboard
+   builder owns it).
+5. NO DASHBOARD FILE CHANGED. No config change needed on the shop
+   PC. No new config knob. No dialog, prompt, or blocking wait
+   added (headless rule).
+
+NOT CHANGED (scope guard)
+-------------------------
+- Slicing, AMS parsing/gates, bed check, MQTT recovery/watchdog,
+  job dispatch, print-start, controls, thermals, files/history,
+  camera keepalive, DebugCapture. The only Bambu status addition
+  is the NozzleDiameters field on the same PrinterStatus object;
+  the only U1 status-path change is inside
+  QueryNozzleDiametersAsync.
+- CONSEQUENCE TO KNOW (not a change — the gate working as
+  designed): once the Bambus report diameters, the dashboard's
+  0261 nozzle-mismatch gate can now fire on them too: a job whose
+  file was sliced for a different nozzle than the printer reports
+  will be HELD with "Nozzle mismatch" instead of starting
+  silently. U1 jobs already gated this way.
+
+VERIFICATION
+------------
+- dotnet build -c Release (SDK 8.0.x via ~/.dotnet/dotnet):
+  0 warnings, 0 errors.
+- NEW harness harness/printer-controls-harness/ (186 checks, ALL
+  PASS — 170 carried over from 1761 + 16 new): string configfile
+  values ("0.2"/"0.4", the probe's real form) parse; genuinely
+  non-numeric "abc" skipped, numeric sibling kept; live U1
+  extruder objects (probe T0 0.2 / T1–T3 0.4) parse; live U1
+  partial (missing toolheads stay out); live U1 with no extruder
+  objects -> empty; Bambu single string "0.4" -> {"0":0.4} and
+  numeric 0.6 parses; Bambu single without the key -> empty;
+  Bambu dual info[] id/diameter -> per-nozzle map; Bambu dual
+  NEVER reads top-level nozzle_diameter (0.8 present, ignored);
+  Bambu dual entry without a diameter stays out; Bambu dual id
+  outside 0/1 ignored; TryParseDiameter number / numeric string /
+  zero / negative / non-numeric.
+- mqtt-recovery-harness: 98 passed, 0 failed.
+- plate-harness: 143 passed, 2 failed — BOTH PRE-EXISTING
+  STALENESS, not 1762 regressions (same two as 1759/1760/1761:
+  hardcoded version assertion "2026.1118.2137-auto-bed-check";
+  H15c "Snapmaker no URLs -> LastSnapshotError
+  no_snapshot_source", unreachable since the 0710 monitor.jpg
+  fallback). Left as-is.
+- Contract check: python3 build/tools/check-contract.py
+  --bridge-src <1762 tree> --dashboard-src <0266 tree> —
+  30 passed, 0 failed, RESULT: PASS. No dashboard file was
+  changed.
+- Zip: C3DBridge-2026.1123.1762-nozzle-sizes-live-source.zip,
+  620,582 bytes, SHA-256
+  2050c366d140a44451ae89a1b129847c263f8b1bd9b6cdf58d216f8fdd7735dc
+  (CONTRACT.md + src/C3DBridge/**, no bin/obj; file set identical
+  to the 1761 zip). Drive: folder "source code 3d"
+  (id 1eI61RraAXf_f-aCm6trOwDWk45c8GVot, found by name — never
+  duplicated), file ID 1oIEwArYdCGDsJ0MR9Xgyxo3uW2m-TKun, listed back, size
+  matches (620582).
+- README: build/README.md updated (1762 entry at TOP, above the
+  1761 entry); uploaded as an update of the existing Drive README
+  file (id 1uf7w5dsxGXnn0dB5Wmg1hodSZiXw84HZ — verified: local
+  copy was 201,595 bytes, exactly the Drive size, before editing;
+  Drive now 203,567 bytes, matching local).
+
+FIRST-USE VERIFICATION OWED (live, after deploy — harness only
+from here; no printer access from this VM)
+---------------------------------------------------------------
+- U1 (the fix's core): after deploy + one status tick, the Farm
+  card must read "T0: 0.2 mm, T1: 0.4 mm, T2: 0.4 mm, T3: 0.4 mm"
+  and the status push must carry nozzle_diameters
+  {"0":0.2,"1":0.4,"2":0.4,"3":0.4}. If T0 reads 0.4, the LIVE
+  path failed and the stale configfile fallback answered — do NOT
+  accept it: check bridge.log for the [nozzle] lines / Moonraker
+  errors, and fix the printer's stored config (touchscreen nozzle
+  setting) rather than the bridge. If any toolhead reads
+  "unknown", that toolhead's live object AND configfile both
+  stayed silent — report which one.
+- P2S: Farm card must read "T0: 0.4 mm" (the printer's configured
+  nozzle size; stock 0.4 expected — record whatever it actually
+  reports, do not force 0.4). If it reads "unknown", the pushall
+  report carries no nozzle_diameter on this firmware — report
+  that, the bridge keeps "unknown" rather than guessing.
+- X2D: Farm card must read "T0: 0.4 mm, T1: 0.4 mm" (main + aux;
+  stock 0.4 expected on both — record whatever it actually
+  reports). The two values must come from device.nozzle.info[]
+  (id 0 = main, id 1 = aux). If it reads "unknown", the report
+  carries no device.nozzle.info block on this firmware — report
+  that.
+- NOZZLE GATE SPOT-CHECK (consequence, not a new feature): a job
+  sliced for 0.4 mm on a printer reporting 0.4 must pass the gate
+  as before; do NOT test the mismatch refusal with a live job
+  unless Marlena asks — the gate logic itself is unchanged from
+  0261, only its input is now populated.
+- Every other executor, per command, on its printer (carried over
+  from 1759/1760/1761 — none of their code paths changed except
+  the nozzle readers above).
+- Deploy-time config step (carried over from 1759):
+  home_power_allowed defaults to TRUE in this build, but a
+  stored bridge-config.json on 3d1PC carrying
+  home_power_allowed:false still wins over the code default.
+  After the install, check D:\C3D-Tools\Bridge\bridge-config.json
+  and flip home_power_allowed to true if it is false.
+- Pre-deploy evidence preservation (carried over from 1759): a
+  deploy wipes the old bridge.log and the failed-slices folders.
+  Before ANY deploy, copy off 3d1PC the current bridge.log and
+  any failed-slices folders/result.json files still needed. The
+  probe evidence for this build is already safe: the Nov 23
+  probe files live in Drive (u1-nozzle-probe-2026-11-23) AND as
+  local copies in
+  ~/workspace/bridge-machine-update/probe-evidence-u1-nozzle-2026-11-23/
+  (configfile.json, extruders-toolhead-ptc.json,
+  objects-list.json — Drive CLI envelopes included).
+
+DELIBERATELY LEFT OUT (with why)
+--------------------------------
+- `nozzle_id` ("HS00-0.4") as a Bambu diameter fallback: the
+  encoded id does carry the diameter after the dash, but it is a
+  second-order source and the diameter fields are the documented
+  primary; if a Bambu firmware ever omits nozzle_diameter /
+  device.nozzle.info[].diameter while reporting nozzle_id, that
+  is a new probe question, not a guess to bake in now.
+- Updating the U1's STORED configfile (T0 0.400 → 0.2): the
+  bridge cannot write the printer's Klipper config, and a bridge
+  that rewrote printer config would be a new behavior with its
+  own risk. The fix is a human step on the printer (touchscreen
+  nozzle setting / SAVE_CONFIG). Until then the live path is
+  correct and the stale fallback only answers when the live
+  objects stay silent.
+- Dashboard half: none needed — 0266 already renders and gates
+  on nozzle_diameters.
+- Bambu emergency stop: EXCLUDED (carried over). Power execution
+  path: none (carried over).

@@ -6,6 +6,7 @@
 // dashboard on creat3dworld.com; this code moves messages faithfully
 // and reports real status, or reports that something is unknown.
 
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace C3DBridge;
@@ -111,6 +112,21 @@ public sealed record PrinterConfig
     /// <summary>Optional override: Bambu MQTT port (default 8883),
     /// Snapmaker Moonraker port (default 7125).</summary>
     [JsonPropertyName("port")] public int? Port { get; init; }
+    /// <summary>SECOND-ADDRESS FALLBACK (2026.1129.1775,
+    /// CONTRACT.md §F.12): the printer's recorded second
+    /// address — a Tailscale / VPN address (e.g.
+    /// 100.83.247.71) or a second LAN address — tried when
+    /// the primary address stops answering, before the
+    /// printer is declared offline. Read from the
+    /// device-config pull (DeviceConfigSync / Configure
+    /// pull); blank = none recorded, never a guessed
+    /// address. A value identical to the primary, or with
+    /// unexpected characters, is normalized to blank
+    /// (PrinterAddressFallback). Local config only — it is
+    /// never sent to the dashboard on its own (the
+    /// dashboard's registry is the source of truth and
+    /// re-attaches it on every device-config fetch).</summary>
+    [JsonPropertyName("second_address")] public string? SecondAddress { get; init; }
 }
 
 /// <summary>Local bridge configuration. Loaded from bridge-config.json
@@ -147,6 +163,14 @@ public sealed record BridgeConfig
     /// <summary>Seconds between heartbeats. Default 60. The dashboard
     /// treats a heartbeat older than 10 minutes as stale.</summary>
     [JsonPropertyName("heartbeat_interval_seconds")] public int HeartbeatIntervalSeconds { get; init; } = 60;
+    /// <summary>DEBUG MODE (2026.1119.1754) — minutes of full
+    /// message capture from bridge start (0 = off, default).
+    /// When &gt; 0 the bridge logs every inbound printer message
+    /// and every outbound dashboard call for that many minutes,
+    /// then stops by itself. A dashboard toggle (0221) can also
+    /// start a window via machine-config; either way a running
+    /// window is never extended.</summary>
+    [JsonPropertyName("debug_capture_minutes")] public int DebugCaptureMinutes { get; init; }
     /// <summary>Auto-update option (2273). Default OFF: nothing
     /// changes unless the user opts in. When ON, the tray app
     /// checks for a newer bridge version on startup and every
@@ -155,16 +179,16 @@ public sealed record BridgeConfig
     /// installer like every other local setting.</summary>
     [JsonPropertyName("auto_update")] public bool AutoUpdate { get; init; }
     /// <summary>AUTO-START BUILD — Home/Power safety gate (A7).
-    /// Default FALSE: Home and Power control intents are
-    /// reported as gated, never executed, until the owner
-    /// decides when (if ever) the bridge may home or power
-    /// a printer. Setting this true WITHOUT that decision is
-    /// a misconfiguration, not an approval: the flag only
-    /// takes effect after the owner states the A7 decision.
+    /// APPROVED Nov 22, 2026 19:58 EST (Marlena: "Yes on 1"):
+    /// the bridge may home a printer and the dashboard may
+    /// offer Home. Default TRUE from 2026.1122.1759: a stored
+    /// config file that already carries
+    /// home_power_allowed:false still wins for that install,
+    /// so the deploy must flip the stored value on 3d1PC.
     /// Power has no verified execution path on any brand
     /// even when this is true (it needs a smart-plug
     /// decision), so power stays reported-unsupported.</summary>
-    [JsonPropertyName("home_power_allowed")] public bool HomePowerAllowed { get; init; }
+    [JsonPropertyName("home_power_allowed")] public bool HomePowerAllowed { get; init; } = true;
     /// <summary>AUTO-START BUILD — slicer executables for
     /// in-dashboard slicing. Full paths to the slicer CLIs
     /// on this PC, or empty = not configured (slice jobs
@@ -186,6 +210,23 @@ public sealed record BridgeConfig
     /// take before the bridge kills it and reports failure.
     /// Default 15.</summary>
     [JsonPropertyName("slice_timeout_minutes")] public int SliceTimeoutMinutes { get; init; } = 15;
+    /// <summary>BRIDGE SLICE SERVICE (2026.1128.1774) —
+    /// whether the LAN slice-service HTTP listener starts.
+    /// Default true. When false the service does not bind
+    /// at all and the self-test reports it skipped.</summary>
+    [JsonPropertyName("slice_service_enabled")] public bool SliceServiceEnabled { get; init; } = true;
+    /// <summary>BRIDGE SLICE SERVICE (2026.1128.1774) — TCP
+    /// port the slice service binds. Default 8092: 8090 is
+    /// the AllMyPrinters agent and 8080 its slicer on this
+    /// PC. Valid range 1024-65535; out of range falls back
+    /// to the default and is logged.</summary>
+    [JsonPropertyName("slice_service_port")] public int SliceServicePort { get; init; } = 8092;
+    /// <summary>BRIDGE SLICE SERVICE (2026.1128.1774) —
+    /// which interfaces the slice service binds: "lan"
+    /// (loopback + the primary LAN IPv4s, default) or
+    /// "loopback" (127.0.0.1 only). Anything else falls
+    /// back to "lan" and is logged.</summary>
+    [JsonPropertyName("slice_service_bind")] public string SliceServiceBind { get; init; } = "lan";
     /// <summary>BLENDER MESH TOOL (2026.1109.0163) — Blender
     /// used to run the mesh-check / mesh-fix jobs from the
     /// dashboard library. Default D:\C3D-Tools\Blender\
@@ -215,6 +256,17 @@ public sealed record BridgeConfig
     /// safety check ever touches them. Label/document output
     /// only, once a dashboard route exists for it.</summary>
     [JsonPropertyName("non3d_printers")] public List<string> Non3DPrinters { get; init; } = new();
+    /// <summary>ACCESS-CODE PERSIST (2026.1129.1777, contract
+    /// §R.3): dashboard codes this bridge PROVED wrong — the
+    /// printer refused one with NotAuthorized while the local
+    /// config code worked. Keyed by normalized serial
+    /// (lowercase, trimmed), value the rejected dashboard
+    /// code. A code in this map is never re-adopted, across
+    /// restarts; a CHANGED dashboard value (different from
+    /// the mapped one) is adopted normally. Values are
+    /// DPAPI-protected on save and unprotected on load,
+    /// exactly like a printer's AccessCode (Config.cs).</summary>
+    [JsonPropertyName("rejected_dashboard_codes")] public Dictionary<string, string> RejectedDashboardCodes { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>THERMAL LABEL PRINTING (2026.1114.2145,
     /// contract §S) — Windows printer name of the FlashLabel
     /// Y43BT thermal label printer (official FlashLabel
@@ -305,6 +357,88 @@ public sealed record DashboardJob
     [JsonPropertyName("file_url")] public string FileUrl { get; init; } = "";
     [JsonPropertyName("file_name")] public string FileName { get; init; } = "";
     [JsonPropertyName("file_sha256")] public string FileSha256 { get; init; } = "";
+    /// <summary>GATE TOGGLES (2026.1126.1770-gate-toggles):
+    /// per-gate debug toggles for this job, served by the
+    /// dashboard on farm/jobs (CONTRACT.md §A) and read by
+    /// FarmPoller. The legacy bridge/jobs path does not serve
+    /// them, so a DashboardJob built from that endpoint always
+    /// carries all gates ON — the farm path is where the
+    /// toggles bite. A gate the dashboard does not name stays
+    /// ON: Safety.InterlockRefusal skips only the AMS
+    /// material/color refusal when Ams is false, and only the
+    /// idle refusal when PrinterLive is false; the dashboard
+    /// verdict check ("ready") is never toggled.</summary>
+    [JsonIgnore] public GateToggles GateToggles { get; init; } = new();
+}
+
+/// <summary>Per-gate debug toggles for one farm job (2026.1126.
+/// 1770-gate-toggles, dashboard 0287). Wire shape: a JSON
+/// object on GET farm/jobs, keys `ams`, `slice`,
+/// `printer_live`, `wake`, each boolean. true = the gate is
+/// enforced (ON); false = the gate is bypassed (debug OFF).
+/// All default true: an absent `gate_toggles` field, an
+/// absent key, or an explicit null all mean "that gate ON"
+/// (the bridge coalesces null to a fresh all-true instance
+/// at every use site — see FarmJob.Gates — so a missing
+/// field can never silently turn a gate off).</summary>
+public sealed record GateToggles
+{
+    [JsonPropertyName("ams")] public bool Ams { get; init; } = true;
+    [JsonPropertyName("slice")] public bool Slice { get; init; } = true;
+    [JsonPropertyName("printer_live")] public bool PrinterLive { get; init; } = true;
+    [JsonPropertyName("wake")] public bool Wake { get; init; } = true;
+}
+
+/// <summary>Bed-clear re-check cadence for one farm job
+/// (2026.1203.1787-bed-clear-recheck, dashboard 0324).
+/// Wire shape: a JSON object on GET farm/jobs, keys
+/// `waiting_minutes`, `idle_minutes`,
+/// `post_finish_minutes`, each minutes. Defaults are
+/// Marlena's numbers (5 / 60 / 15): while a job waits on
+/// the bed-clean hold, while no job waits, and once after
+/// the last job's finished signal. Effective() is the
+/// only way to read these: a null object, a missing key
+/// (0 after deserialization), or a value outside its
+/// range all read as the default for that key — a
+/// dashboard that serves nothing paces the re-check at
+/// 5 / 60 / 15, and a bad value can never spin the
+/// re-check every tick or stall it.</summary>
+public sealed record BedClearRecheckSettings
+{
+    public const int DefaultWaitingMinutes = 5;
+    public const int DefaultIdleMinutes = 60;
+    public const int DefaultPostFinishMinutes = 15;
+    public const int WaitingMin = 1;
+    public const int WaitingMax = 120;
+    public const int IdleMin = 5;
+    public const int IdleMax = 1440;
+    public const int PostFinishMin = 1;
+    public const int PostFinishMax = 120;
+
+    [JsonPropertyName("waiting_minutes")] public int WaitingMinutes { get; init; }
+    [JsonPropertyName("idle_minutes")] public int IdleMinutes { get; init; }
+    [JsonPropertyName("post_finish_minutes")] public int PostFinishMinutes { get; init; }
+
+    public static BedClearRecheckSettings Defaults => new()
+    {
+        WaitingMinutes = DefaultWaitingMinutes,
+        IdleMinutes = DefaultIdleMinutes,
+        PostFinishMinutes = DefaultPostFinishMinutes,
+    };
+
+    public static BedClearRecheckSettings Effective(BedClearRecheckSettings? served)
+    {
+        if (served is null) return Defaults;
+        return new BedClearRecheckSettings
+        {
+            WaitingMinutes = served.WaitingMinutes >= WaitingMin && served.WaitingMinutes <= WaitingMax
+                ? served.WaitingMinutes : DefaultWaitingMinutes,
+            IdleMinutes = served.IdleMinutes >= IdleMin && served.IdleMinutes <= IdleMax
+                ? served.IdleMinutes : DefaultIdleMinutes,
+            PostFinishMinutes = served.PostFinishMinutes >= PostFinishMin && served.PostFinishMinutes <= PostFinishMax
+                ? served.PostFinishMinutes : DefaultPostFinishMinutes,
+        };
+    }
 }
 
 /// <summary>A Print Farm job from GET farm/jobs, plus its
@@ -327,6 +461,12 @@ public sealed record FarmJob
     [JsonPropertyName("color")] public string Color { get; init; } = "";
     [JsonPropertyName("qty")] public int Qty { get; init; } = 1;
     [JsonPropertyName("status")] public string Status { get; init; } = "";
+    /// <summary>Dashboard bed flag for this job. READ ONLY
+    /// since 2026.1125.1766-remove-bed-check: the automatic
+    /// empty-bed gate is gone on all printers, so this flag
+    /// never gates a start on the bridge (nor on the
+    /// dashboard since 0279). Kept on the wire — no
+    /// contract change.</summary>
     [JsonPropertyName("bed_confirmed")] public bool BedConfirmed { get; init; }
     [JsonPropertyName("ams_confirmed")] public bool AmsConfirmed { get; init; }
     /// <summary>BED WATCH BUILD (2026.1109): how the bed check
@@ -336,7 +476,10 @@ public sealed record FarmJob
     /// Marlena's Nov 9 choice); anything else, including
     /// absent, means manual bed confirmation on the
     /// dashboard side (bed_confirmed flag). The bridge never
-    /// invents this: an absent or unknown value is manual.</summary>
+    /// invents this: an absent or unknown value is manual.
+    /// Since 2026.1125.1766-remove-bed-check the value only
+    /// selects the post-dispatch bed-watch monitor for a
+    /// Bambu job (HMS 0300-8017) — it never gates a start.</summary>
     [JsonPropertyName("bed_check")] public string BedCheck { get; init; } = "";
     /// <summary>True only when the dashboard explicitly
     /// delegated the bed check to the printer ("printer").</summary>
@@ -366,6 +509,58 @@ public sealed record FarmJob
     /// for ("" = not recorded, never guessed). A known
     /// mismatch against the target printer holds the job.</summary>
     [JsonPropertyName("sliced_for")] public string SlicedFor { get; init; } = "";
+    /// <summary>GATE TOGGLES (2026.1126.1770-gate-toggles,
+    /// dashboard 0287): per-gate debug toggles served on
+    /// farm/jobs. Null when the dashboard serves no
+    /// `gate_toggles` field for this job — never a missing
+    /// gate: use Gates, which coalesces null to all-true.</summary>
+    [JsonPropertyName("gate_toggles")] public GateToggles? GateToggles { get; init; }
+    /// <summary>2026.1203.1787-bed-clear-recheck: the
+    /// bed-clear re-check cadence served on farm/jobs
+    /// (dashboard 0324), in minutes. Null when the
+    /// dashboard serves no `bed_clear_recheck` field for
+    /// this job — never a missing cadence: use
+    /// BedClearRecheckEffective, which coalesces null to
+    /// Marlena's defaults (5 waiting / 60 idle / 15
+    /// post-finish) and clamps out-of-range values to
+    /// those defaults.</summary>
+    [JsonPropertyName("bed_clear_recheck")] public BedClearRecheckSettings? BedClearRecheck { get; init; }
+    /// <summary>Effective re-check cadence for this job:
+    /// the served object, or Marlena's defaults when the
+    /// field is absent or null. Every cadence site reads
+    /// this, never BedClearRecheck directly, so a missing
+    /// field paces the re-check at 5 / 60 / 15.</summary>
+    [JsonIgnore] public BedClearRecheckSettings BedClearRecheckEffective => BedClearRecheckSettings.Effective(BedClearRecheck);
+    /// <summary>Effective toggles for this job: the served
+    /// object, or all-true when the field is absent or null.
+    /// Every gate site reads this, never GateToggles
+    /// directly, so a missing field defaults every gate ON.</summary>
+    [JsonIgnore] public GateToggles Gates => GateToggles ?? new GateToggles();
+    /// <summary>2026.1202.1785-fleet-hub-parity (G10):
+    /// extension data for fields the dashboard does not
+    /// yet serve as named properties (same pattern as
+    /// FarmControl's extension data, 2026.1123.1761).
+    /// `source_url` / `source_sha256` are now named
+    /// properties below (contract check needs named
+    /// properties — extension data is invisible to it);
+    /// ExtensionData stays for genuinely unknown future
+    /// fields only. The bridge never invents these —
+    /// absent means "".</summary>
+    [JsonExtensionData] public Dictionary<string, JsonElement>? ExtensionData { get; init; }
+    /// <summary>G10: dashboard-supplied download URL for
+    /// the file, when the job carries no `file_url`.
+    /// "" when absent. Only ever printed after a SHA-256
+    /// match against SourceSha256 (see FarmPoller).
+    /// Named property (not extension data) so the
+    /// contract check can see it.</summary>
+    [JsonPropertyName("source_url")] public string SourceUrl { get; init; } = "";
+    /// <summary>G10: expected SHA-256 (lowercase hex) of
+    /// the file at SourceUrl. "" when absent — and a job
+    /// with a source_url but no source_sha256 is HELD,
+    /// never printed unverified. Named property (not
+    /// extension data) so the contract check can see
+    /// it.</summary>
+    [JsonPropertyName("source_sha256")] public string SourceSha256 { get; init; } = "";
 }
 
 /// <summary>One in-dashboard slice request from GET
@@ -401,6 +596,24 @@ public sealed record SliceJob
     [JsonPropertyName("preset_printer")] public string PresetPrinter { get; init; } = "";
     [JsonPropertyName("preset_process")] public string PresetProcess { get; init; } = "";
     [JsonPropertyName("preset_filament")] public string PresetFilament { get; init; } = "";
+    /// <summary>Copy count the dashboard sends on the slice job
+    /// (CONTRACT.md §E.1, dashboard 0256). 1 is a single copy; a
+    /// missing, zero or negative value also reads as 1 (legacy
+    /// jobs carry no quantity field at all). The bridge arranges
+    /// this many copies on the plate for a quantity above 1 and
+    /// verifies the sliced output carries them (SliceQuantity);
+    /// quantity 1 slices exactly as before.</summary>
+    [JsonPropertyName("quantity")] public int Quantity { get; init; } = 1;
+    /// <summary>U1 TOOL ASSIGNMENT (2026.1125.1765, contract
+    /// §E.1): the toolhead the sliced G-code must declare
+    /// (0-3). Absent (or 0) = today's behavior: the model lands
+    /// on extruder 1 and the file declares T0. The dashboard
+    /// sets it when the file's (or the requesting job's)
+    /// material+color matches a live slot on the target printer;
+    /// the bridge never invents it. Only snapmaker-orca honors
+    /// it — other slicers ignore it. A value outside 0-3 fails
+    /// the slice honestly, never clamped or guessed.</summary>
+    [JsonPropertyName("target_tool")] public int TargetTool { get; init; } = 0;
 }
 
 /// <summary>One thermal print job from GET farm/print-jobs
@@ -470,6 +683,13 @@ public sealed record MachineConfig
     [JsonPropertyName("printers")] public List<MachineConfigPrinter> Printers { get; init; } = new();
     [JsonPropertyName("bridge_version_latest")] public string BridgeVersionLatest { get; init; } = "";
     [JsonPropertyName("machine_config_version")] public int MachineConfigVersion { get; init; }
+    /// <summary>SCRIPT VERSIONS (2026.1116.0211, contract
+    /// §T.3): the helper scripts' OWN version number.
+    /// Increments only when a script actually changes on
+    /// the dashboard — never on an unrelated dashboard
+    /// update. The bridge syncs its scripts when this
+    /// passes the version it last applied.</summary>
+    [JsonPropertyName("scripts_version")] public int ScriptsVersion { get; init; }
     /// <summary>BRIDGE PRIORITY (2026.1111.0177) — printer IP
     /// strings this bridge owns (CONTRACT.md §Q.1), computed
     /// by the dashboard from the bridge priority order +
@@ -490,6 +710,25 @@ public sealed record MachineConfigPrinter
     [JsonPropertyName("serial")] public string Serial { get; init; } = "";
 }
 
+/// <summary>One printer row from GET bridge/device-config
+/// (CONTRACT.md §K.3, §F.12, 2026.1129.1775). The pull
+/// returns the dashboard's stored device-config blob rows
+/// (camelCase, the one exception — §K.3) with the registry's
+/// second_address merged in by the dashboard (matched by
+/// serial first, then by IP; absent when none is recorded).
+/// The bridge reads ONLY these four fields: the identity
+/// (deviceId / serial) and the addresses (ip /
+/// second_address) — every other blob field (credentials,
+/// camera, mac) is Configure-time data the runtime never
+/// touches. Unknown fields are ignored by the deserializer.</summary>
+public sealed record DeviceConfigPrinter
+{
+    [JsonPropertyName("ip")] public string Ip { get; init; } = "";
+    [JsonPropertyName("deviceId")] public string DeviceId { get; init; } = "";
+    [JsonPropertyName("serial")] public string Serial { get; init; } = "";
+    [JsonPropertyName("second_address")] public string SecondAddress { get; init; } = "";
+}
+
 /// <summary>One printer's dashboard-stored LAN access code
 /// (2026.1112.2143-printer-access-codes, contract §R): GET
 /// /wp-json/c3d-shipping/v1/bridge/printer-access-code?serial=…
@@ -501,6 +740,40 @@ public sealed record PrinterAccessCode
     [JsonPropertyName("serial")] public string Serial { get; init; } = "";
     [JsonPropertyName("has_code")] public bool HasCode { get; init; }
     [JsonPropertyName("access_code")] public string AccessCode { get; init; } = "";
+}
+
+/// <summary>One access-code verify request from GET
+/// /wp-json/c3d-shipping/v1/bridge/access-code-verify-requests
+/// (2026.1129.0309-access-code-verify + bridge
+/// 2026.1129.1777-access-code-persist, CONTRACT.md §R.4).
+/// The dashboard queues one when a LAN access code is typed
+/// in the Add/Edit printer form; the bridge polls for them,
+/// tests the candidate code against the printer with
+/// BambuAdapter.TryIdentifyAsync WITHOUT adopting it, and
+/// reports the outcome on POST access-code-verify-report.
+/// The candidate value is never logged.</summary>
+public sealed record AccessCodeVerifyRequest
+{
+    [JsonPropertyName("verify_id")] public string VerifyId { get; init; } = "";
+    [JsonPropertyName("serial")] public string Serial { get; init; } = "";
+    [JsonPropertyName("printer_ip")] public string PrinterIp { get; init; } = "";
+    [JsonPropertyName("access_code")] public string AccessCode { get; init; } = "";
+}
+
+/// <summary>One bridge helper script from GET
+/// /wp-json/c3d-shipping/v1/bridge/scripts (2026.1116.0210,
+/// contract §T). Name is the relative path under the bridge
+/// tools/ folder (e.g. 3mf-to-stl.py, blender/clean_for_print.py).
+/// Version is the dashboard build version the script shipped in
+/// (informational — the bridge compares Sha256, never Version).
+/// Sha256 is the lowercase hex SHA-256 of the decoded bytes;
+/// ContentBase64 is the script bytes, base64-encoded.</summary>
+public sealed record BridgeScript
+{
+    [JsonPropertyName("name")] public string Name { get; init; } = "";
+    [JsonPropertyName("version")] public string Version { get; init; } = "";
+    [JsonPropertyName("sha256")] public string Sha256 { get; init; } = "";
+    [JsonPropertyName("content_base64")] public string ContentBase64 { get; init; } = "";
 }
 
 /// <summary>One Blender mesh job from GET farm/blender-jobs
@@ -573,9 +846,26 @@ public sealed record OcrJob
 /// farm/controls (DRAFT 2026-10-29). The dashboard records
 /// these when the Lights / Home / Power buttons are clicked;
 /// the bridge executes what it safely can and reports back.
-/// Command is "home", "lights", "power", or "reboot"
-/// (dashboard-side validation); anything else is reported
-/// as unsupported, never executed.</summary>
+/// Command is "home", "lights", "power", "reboot",
+/// "load_filament", "unload_filament", "ams_dry_start", or
+/// "ams_dry_stop" (dashboard-side validation); anything
+/// else is reported as unsupported, never executed.
+/// Load/unload carry a payload: TrayIndex is the 0-based
+/// AMS tray (Bambu only; null = unspecified — the U1 has a
+/// single extruder and ignores it), Material/Color name the
+/// spool being loaded (empty for an unload), SpoolLabel is
+/// the tracker-type label the operator picked
+/// (informational). The payload fields are absent
+/// (null/empty) on every other command.
+/// 2026.1119.0710-resume-filament: load/unload added (see
+/// CONTRACT.md §F.1).
+/// 2026.1120.1758-ams-drying: ams_dry_start carries
+/// DryMaterial (e.g. "PLA"), DryDurationHours (1-24, 12
+/// default), DryRotate (default off); ams_dry_stop carries
+/// none of the three. The bridge resolves the temperature
+/// from DryMaterial and the filament code from the live
+/// tray — the dashboard never sends a temperature or a
+/// filament code (see CONTRACT.md §F.1).</summary>
 public sealed record FarmControl
 {
     [JsonPropertyName("printer_ip")] public string PrinterIp { get; init; } = "";
@@ -583,6 +873,98 @@ public sealed record FarmControl
     [JsonPropertyName("command")] public string Command { get; init; } = "";
     [JsonPropertyName("set_at")] public string SetAt { get; init; } = "";
     [JsonPropertyName("set_unix")] public long SetUnix { get; init; }
+    [JsonPropertyName("tray_index")] public int? TrayIndex { get; init; }
+    [JsonPropertyName("material")] public string Material { get; init; } = "";
+    [JsonPropertyName("color")] public string Color { get; init; } = "";
+    [JsonPropertyName("spool_label")] public string SpoolLabel { get; init; } = "";
+    [JsonPropertyName("dry_material")] public string DryMaterial { get; init; } = "";
+    [JsonPropertyName("dry_duration_hours")] public int DryDurationHours { get; init; }
+    [JsonPropertyName("dry_rotate")] public bool DryRotate { get; init; }
+    /// <summary>2026.1122.1759-printer-controls (CONTRACT.md
+    /// §F.1): `set_temp` — heater name (`nozzle` / `bed` /
+    /// `chamber` on Bambu; `extruder` / `extruder1`–`extruder3`
+    /// / `heater_bed` on the U1) and target °C. The dashboard
+    /// never sends a temperature the bridge has not clamped:
+    /// Bambu clamps to its own maxima (nozzle 300, bed 120,
+    /// chamber 65) and refuses above; the U1 clamps to the
+    /// heater's `max_temp` from the printer's own configfile
+    /// and refuses when that is unknown. No-wait form only
+    /// (M104/M140/M141, SET_HEATER_TEMPERATURE) — never
+    /// M109/M190 outside load/unload.</summary>
+    [JsonPropertyName("heater")] public string Heater { get; init; } = "";
+    [JsonPropertyName("target_temp")] public int? TargetTemp { get; init; }
+    /// <summary>2026.1122.1759-printer-controls: `set_fan` —
+    /// part-cooling fan percent 0–100. The bridge clamps to
+    /// 0–100 and converts to 0–255 (M106 S / M107); the
+    /// dashboard never sends a raw S value.</summary>
+    [JsonPropertyName("fan_percent")] public int? FanPercent { get; init; }
+    /// <summary>2026.1122.1759-printer-controls: `set_speed`
+    /// on Bambu — print-speed preset 1–4 (1 silent, 2
+    /// standard, 3 sport, 4 ludicrous). Anything else is
+    /// refused, never mapped to a preset.</summary>
+    [JsonPropertyName("speed_preset")] public int? SpeedPreset { get; init; }
+    /// <summary>2026.1122.1759-printer-controls: `set_speed`
+    /// on the U1 — speed percent, clamped 50–150 by the
+    /// bridge (M220 S). `set_flow` carries `flow_percent`
+    /// instead (M221 S, same 50–150 clamp).</summary>
+    [JsonPropertyName("speed_percent")] public int? SpeedPercent { get; init; }
+    [JsonPropertyName("flow_percent")] public int? FlowPercent { get; init; }
+    /// <summary>2026.1122.1759-printer-controls:
+    /// `skip_object` on Bambu — the plate's object ids to
+    /// skip. They come from the sliced plate's object list;
+    /// the dashboard never lets the operator type an id.
+    /// Empty/absent is refused.</summary>
+    [JsonPropertyName("obj_list")] public List<int>? ObjList { get; init; }
+    /// <summary>2026.1122.1759-printer-controls:
+    /// `exclude_object` on the U1 — the plate's object name
+    /// to exclude. Names come from the plate, never typed;
+    /// the bridge refuses names carrying whitespace,
+    /// control characters, `;`, quotes, `=` or `#` (they
+    /// would break Klipper's parameter parse and could
+    /// inject a second command).</summary>
+    [JsonPropertyName("object_name")] public string ObjectName { get; init; } = "";
+    /// <summary>2026.1122.1759-printer-controls: `calibrate`
+    /// on Bambu — bitmask 2 bed-leveling / 4 vibration /
+    /// 8 flow, OR'd. Any other bit is refused.</summary>
+    [JsonPropertyName("calibration_option")] public int? CalibrationOption { get; init; }
+    /// <summary>2026.1122.1759-printer-controls: `set_z_offset`
+    /// on the U1 — Z adjust in mm, clamped to ±0.2 per click by the bridge
+    /// (SET_GCODE_OFFSET Z_ADJUST=… MOVE=1).</summary>
+    [JsonPropertyName("z_adjust")] public double? ZAdjust { get; init; }
+    /// <summary>2026.1123.1761-u1-raw-gcode-nozzle-detect,
+    /// promoted to a named property by dashboard
+    /// 2026.1123.0261-u1-console-nozzle-display: `raw_gcode`
+    /// — the owner-typed raw G-code line, carried on the
+    /// wire as `gcode_line` (CONTRACT.md §F.1). Named
+    /// since 0261, when the dashboard half of the console
+    /// (record_control serving `gcode_line`) landed and
+    /// CONTRACT.json gained the bridge_reads /
+    /// dashboard_serves entries, so the contract check
+    /// verifies it end to end. The ExtensionData fallback
+    /// stays: the shipped 1761 binary reads `gcode_line`
+    /// from extension data (it predates this property),
+    /// and any older dashboard record still arrives that
+    /// way — RawGcodeLine prefers the named property and
+    /// falls back to extension data. A line that arrives
+    /// here is NEVER executed unchecked —
+    /// FarmPoller.ValidateRawGcode refuses print-starting
+    /// / homing-into-a-print / over-max-temp / M112 / M999
+    /// forms before anything is sent.</summary>
+    [JsonPropertyName("gcode_line")] public string GcodeLine { get; init; } = "";
+    [JsonExtensionData] public Dictionary<string, JsonElement>? ExtensionData { get; init; }
+    /// <summary>The raw G-code line for a `raw_gcode`
+    /// intent (`gcode_line` on the wire), or "" when the
+    /// intent carries none. Named property first (0261+),
+    /// extension data as fallback (1761 binary / older
+    /// records); never serialized back out.</summary>
+    [JsonIgnore]
+    public string RawGcodeLine =>
+        !string.IsNullOrWhiteSpace(GcodeLine) ? GcodeLine :
+        ExtensionData is not null &&
+        ExtensionData.TryGetValue("gcode_line", out var el) &&
+        el.ValueKind == JsonValueKind.String
+            ? el.GetString() ?? ""
+            : "";
 }
 
 public sealed record DashboardJobItem
@@ -618,6 +1000,25 @@ public sealed record PrinterStatus
     // learned Moonraker hostname (SnapmakerAdapter.SerialKey).
     // Empty when unknown — never a guessed value.
     [JsonPropertyName("serial")] public string Serial { get; init; } = "";
+    /// <summary>2026.1202.0319-watchtower-phase2 (gap #21):
+    /// printer model as the bridge determines it ("P2S" /
+    /// "X2D", "" = unknown, never guessed). Bambu only, from
+    /// the factory serial prefix — see BambuAdapter.
+    /// ModelFromSerial. Non-Bambu adapters leave this "".
+    /// The dashboard prefers it over its own serial-keyed
+    /// record on the printer card; an older dashboard
+    /// ignores the unknown field.</summary>
+    [JsonPropertyName("model")] public string Model { get; init; } = "";
+    /// <summary>2026.1202.0319-watchtower-phase2 (gap #10):
+    /// extruded filament in mm for the current print, as
+    /// the printer itself reports it — Moonraker
+    /// print_stats.filament_used on the U1 only. Null when
+    /// the printer reports none (every Bambu: the MQTT
+    /// print object carries no filament-used figure).
+    /// FarmPoller converts it to grams at a terminal report
+    /// (SnapmakerAdapter.FilamentGramsFromMm); it is never
+    /// sent on the status projection.</summary>
+    [JsonPropertyName("filament_used_mm")] public double? FilamentUsedMm { get; init; }
     [JsonPropertyName("state")] public string State { get; init; } = "offline";
     // idle | printing | paused | error | offline
     [JsonPropertyName("native_state")] public string NativeState { get; init; } = "";
@@ -643,6 +1044,65 @@ public sealed record PrinterStatus
     /// unknown JSON fields, so this is backward
     /// compatible.</summary>
     [JsonPropertyName("hms_codes")] public IReadOnlyList<string> HmsCodes { get; init; } = new List<string>();
+    /// <summary>FARM REWRITE (2026.1117.2136, B3): the full
+    /// 16-digit HMS codes, "XXXX-XXXX-XXXX-XXXX" form — attr
+    /// (8 hex) + code (8 hex). The 8-digit HmsCodes above
+    /// carry the attr half only; a diagnosis must never be
+    /// made from an 8-digit prefix alone (the Nov 17 readings
+    /// were wrong: 0500_0400 = download/file errors not AMS;
+    /// 0C00_0100 on the P2S = toolhead camera not lidar).
+    /// NEW BRIDGE FIELD — needs a contract entry (dashboard
+    /// side) before the dashboard reads it; see the
+    /// 2136 changes file.</summary>
+    [JsonPropertyName("hms_full_codes")] public IReadOnlyList<string> HmsFullCodes { get; init; } = new List<string>();
+    /// <summary>FARM REWRITE (2026.1117.2136, B3): the
+    /// printer's print_error value (0 = none reported).
+    /// NEW BRIDGE FIELD — needs a contract entry (dashboard
+    /// side); see the 2136 changes file.</summary>
+    [JsonPropertyName("print_error")] public uint PrintError { get; init; }
+    /// <summary>FARM REWRITE (2026.1117.2136, B3): one-line
+    /// fault summary built from print_error + the full HMS
+    /// codes, e.g. "print_error=0x0502402D; HMS
+    /// 0300-8017-0001-0001". "" when the printer reports no
+    /// fault. NEW BRIDGE FIELD — needs a contract entry
+    /// (dashboard side); see the 2136 changes file.</summary>
+    [JsonPropertyName("fault_summary")] public string FaultSummary { get; init; } = "";
+    /// <summary>FLEET-HUB PARITY GAP G4 (2026.1202.1785):
+    /// plain-language descriptions for HmsFullCodes, in the
+    /// same order — parallel lists, so the dashboard pairs
+    /// each code with its description by index. Sourced from
+    /// the Bambu Lab Wiki (ErrorDescriptions); an unknown
+    /// code reads "Unknown error code &lt;code&gt;", never
+    /// blank. Empty when the printer reports no HMS codes.
+    /// NEW BRIDGE FIELD — needs a contract entry (dashboard
+    /// side) before the dashboard reads it.</summary>
+    [JsonPropertyName("hms_descriptions")] public IReadOnlyList<string> HmsDescriptions { get; init; } = new List<string>();
+    /// <summary>FLEET-HUB PARITY GAP G4 (2026.1202.1785):
+    /// plain-language description for PrintError, from the
+    /// Bambu Lab Wiki (ErrorDescriptions); "Unknown error
+    /// code 0x........" when the value is not in the table.
+    /// Null when PrintError is 0 (no error reported).
+    /// NEW BRIDGE FIELD — needs a contract entry (dashboard
+    /// side) before the dashboard reads it.</summary>
+    [JsonPropertyName("print_error_description")] public string? PrintErrorDescription { get; init; }
+    /// <summary>FARM REWRITE (2026.1117.2136, B2/B3): whether
+    /// the printer's live report proves an aux-nozzle feed is
+    /// loaded — Bambu only, from print.vt_tray (the external
+    /// spool, tray 254). The X2D's aux nozzle has no AMS by
+    /// default, so a nozzle-2 job is refused without this.
+    /// NEW BRIDGE FIELD — needs a contract entry (dashboard
+    /// side); see the 2136 changes file.</summary>
+    [JsonPropertyName("aux_feed_verified")] public bool AuxFeedVerified { get; init; }
+    /// <summary>FARM REWRITE (2026.1117.2136, B2): material
+    /// the aux feed reports (vt_tray tray_type), "" when
+    /// none. NEW BRIDGE FIELD — needs a contract entry
+    /// (dashboard side); see the 2136 changes file.</summary>
+    [JsonPropertyName("aux_feed_material")] public string AuxFeedMaterial { get; init; } = "";
+    /// <summary>FARM REWRITE (2026.1117.2136, B2): color the
+    /// aux feed reports (vt_tray tray_color, RRGGBB), "" when
+    /// none. NEW BRIDGE FIELD — needs a contract entry
+    /// (dashboard side); see the 2136 changes file.</summary>
+    [JsonPropertyName("aux_feed_color")] public string AuxFeedColor { get; init; } = "";
     [JsonPropertyName("ams")] public AmsState Ams { get; init; } = new();
     [JsonPropertyName("camera_available")] public bool CameraAvailable { get; init; }
     [JsonPropertyName("light_state")] public string LightState { get; init; } = "unknown";
@@ -656,12 +1116,25 @@ public sealed record PrinterStatus
     /// dashboards ignore unknown JSON fields.</summary>
     [JsonPropertyName("light_verified")] public string LightVerified { get; init; } = "unknown";
     [JsonPropertyName("light_verified_unix")] public long LightVerifiedUnix { get; init; }
-    /// <summary>BRIDGE-READS BUILD: per-toolhead nozzle diameters
+    /// <summary>BRIDGE-READS BUILD, 2026.1123.1762-
+    /// nozzle-sizes-live: per-toolhead nozzle diameters
     /// in mm, keyed by tool index ("0" = first toolhead,
-    /// "1" = second, …), from the printer's own config
-    /// (Snapmaker Moonraker configfile query). Empty =
-    /// unknown, never invented. Older dashboards ignore
-    /// unknown JSON fields, so this is backward compatible.</summary>
+    /// "1" = second, …), read from the PRINTER's own
+    /// live report — never from a bridge config file,
+    /// never invented. U1: the live Moonraker extruder
+    /// objects (extruder / extruder1–3 nozzle_diameter),
+    /// with the configfile as a per-toolhead fallback
+    /// only for toolheads the live objects did not
+    /// report (the configfile is known stale for T0:
+    /// 0.400 stored vs 0.2 live). Bambu: the MQTT push
+    /// report's `print` object — `nozzle_diameter` on a
+    /// single-nozzle printer, `device.nozzle.info[]`
+    /// (`id` 0/1 + `diameter`) on a dual-nozzle printer;
+    /// the top-level key is never read on a dual-nozzle
+    /// printer (it reports the active nozzle only).
+    /// Empty = unknown, never invented. Older dashboards
+    /// ignore unknown JSON fields, so this is backward
+    /// compatible.</summary>
     [JsonPropertyName("nozzle_diameters")] public Dictionary<string, double> NozzleDiameters { get; init; } = new();
     /// <summary>BRIDGE-READS BUILD: the file tool the bridge
     /// last parsed for a job dispatched to this printer
@@ -681,6 +1154,84 @@ public sealed record PrinterStatus
     /// null when the label names none. Never measured,
     /// never taken from extrusion widths.</summary>
     [JsonPropertyName("file_nozzle_mm")] public double? FileNozzleMm { get; init; }
+    /// <summary>2026.1122.1759-printer-controls: live
+    /// temperatures / fan readback for the card's Live
+    /// console line (CONTRACT.md §D.2). Bambu: read from
+    /// the push report's `print` object (`nozzle_temper` /
+    /// `bed_temper` / `chamber_temper` in °C;
+    /// `cooling_fan_speed` on the printer's native 0–15
+    /// scale, converted to percent). U1: overlaid by the
+    /// Worker from the Moonraker thermals + motion queries
+    /// (active toolhead's nozzle, heater_bed, chamber/cavity
+    /// sensor when one is discovered, `fan` speed × 100).
+    /// Null = the printer did not report it, never a
+    /// guessed value. Older dashboards ignore unknown JSON
+    /// fields, so this is backward compatible.</summary>
+    [JsonPropertyName("nozzle_temp")] public double? NozzleTemp { get; init; }
+    [JsonPropertyName("bed_temp")] public double? BedTemp { get; init; }
+    [JsonPropertyName("chamber_temp")] public double? ChamberTemp { get; init; }
+    /// <summary>2026.1202.1785-fleet-hub-parity (G5): live
+    /// temperature TARGETS from the printer's own report
+    /// (CONTRACT.md §D.2). Bambu: `nozzle_target_temper` /
+    /// `bed_target_temper` in the push report's `print`
+    /// object (0 = not heating, per the protocol docs —
+    /// sent as reported, never mapped to null). There is
+    /// NO chamber target field in the report, so
+    /// ChamberTargetTemp stays null on Bambu, never
+    /// invented. U1: the Worker overlays the chamber /
+    /// heater targets from the Moonraker thermals where a
+    /// heater reports one. Null = the printer did not
+    /// report a target. Older dashboards ignore unknown
+    /// JSON fields, so this is backward compatible.</summary>
+    [JsonPropertyName("nozzle_target_temp")] public double? NozzleTargetTemp { get; init; }
+    [JsonPropertyName("bed_target_temp")] public double? BedTargetTemp { get; init; }
+    [JsonPropertyName("chamber_target_temp")] public double? ChamberTargetTemp { get; init; }
+    /// <summary>2026.1202.1785-fleet-hub-parity (G5):
+    /// firmware-upgrade state, verbatim from the printer's
+    /// own report (CONTRACT.md §D.2). Bambu:
+    /// `print.upgrade_state` — `new_version_state` (int),
+    /// `ota_new_version_number` (the offered version
+    /// string, "" when none), `force_upgrade` (bool).
+    /// The VALUE MEANINGS of new_version_state are NOT
+    /// established from any source the bridge read, so the
+    /// bridge reports the number verbatim and never maps
+    /// it to "update available" itself — the dashboard
+    /// displays it raw. Null / "" = the printer reported
+    /// no upgrade_state block. Non-Bambu adapters leave
+    /// these unset.</summary>
+    [JsonPropertyName("upgrade_new_version_state")] public int? UpgradeNewVersionState { get; init; }
+    [JsonPropertyName("upgrade_new_version")] public string UpgradeNewVersion { get; init; } = "";
+    [JsonPropertyName("upgrade_force")] public bool? UpgradeForce { get; init; }
+    [JsonPropertyName("fan_speed")] public double? FanSpeed { get; init; }
+    /// <summary>2026.1122.1759-printer-controls: U1 motion
+    /// factors from Moonraker `gcode_move` (`speed_factor`
+    /// / `extrude_factor`, 1.0 = 100%), read back on the
+    /// status tick so a speed/flow set verifies on the next
+    /// tick. Null = not reported. Bambu leaves these null:
+    /// the U1 is the only printer whose speed is a factor;
+    /// a Bambu speed set verifies against `speed_preset` /
+    /// `speed_percent` below instead.</summary>
+    [JsonPropertyName("speed_factor")] public double? SpeedFactor { get; init; }
+    [JsonPropertyName("extrude_factor")] public double? ExtrudeFactor { get; init; }
+    /// <summary>2026.1122.1760-heater-real-state: Bambu
+    /// live speed readback from the push report's `print`
+    /// object — `spd_lvl` (preset 1 silent · 2 standard ·
+    /// 3 sport · 4 ludicrous) and `spd_mag` (speed
+    /// multiplier percent, 100 = standard). The readback
+    /// the 0257 design left unverified, now protocol-
+    /// verified (HA X1/X1C MQTT thread verbatim printer
+    /// traffic, Bambu-Lab-Cloud-API MQTT protocol doc,
+    /// desktop-bambulab live consumer — all three carry
+    /// `spd_lvl` / `spd_mag` in the `print` object). A
+    /// Bambu `set_speed` verifies on the next status tick:
+    /// the card confirms it when the reported preset
+    /// matches the requested one. Null = the report
+    /// carried no speed fields (a partial fragment), never
+    /// a guess. U1 leaves these null (its speed is
+    /// `speed_factor`). Older dashboards ignore unknown
+    /// JSON fields, so this is backward compatible.</summary>
+    [JsonPropertyName("speed_preset")] public int? SpeedPreset { get; init; }
+    [JsonPropertyName("speed_percent")] public int? SpeedPercent { get; init; }
     /// <summary>FLUIDD SLICE 1: live heater/sensor readings
     /// from the printer's Moonraker objects query (U1 only;
     /// Bambu adapters leave this empty). Empty = unknown,
@@ -698,6 +1249,52 @@ public sealed record PrinterStatus
     /// Null = not fetched (dashboard renders "Not
     /// available"); empty = fetched, but no jobs.</summary>
     [JsonPropertyName("job_history")] public List<JobHistoryEntry>? JobHistory { get; init; }
+    /// <summary>2026.1202.1785-fleet-hub-parity (G8): the
+    /// printer's cached print files (Bambu /cache over
+    /// FTPS, U1 from Moonraker server/files/list), newest
+    /// first where the source orders them that way.
+    /// Null = the bridge has not successfully fetched the
+    /// list yet (dashboard renders "Not available"); an
+    /// empty list = fetched, but no cached files. The
+    /// per-file `md5` is null for Bambu — no hash command
+    /// exists over Bambu FTPS — and is never invented;
+    /// G1 matches on file name + exact byte size instead.</summary>
+    [JsonPropertyName("cache_files")] public List<CacheFile>? CacheFiles { get; init; }
+    /// <summary>2026.1202.1785-fleet-hub-parity (G11):
+    /// bed-confirm state (CONTRACT.md §D.2 / §F.1).
+    /// "unknown" = the bridge has not seen a finished
+    /// print on this printer since it started (U1 always:
+    /// no bed_clean concept). "awaiting_confirm" = a print
+    /// finished or failed on this printer and the bed has
+    /// not been confirmed clear since (the next Bambu job
+    /// holds on `bed-clean` until confirmed or the
+    /// 30-minute auto-release). "confirmed" = the bed was
+    /// confirmed clear (dashboard bed_clean control, the
+    /// auto-release, or a new print's native start-time
+    /// foreign-object check passing). Never snapshot
+    /// comparison — the confirm is an operator step, and
+    /// the automatic detection is the printer's own
+    /// start-time check.</summary>
+    [JsonPropertyName("bed_clean_state")] public string BedCleanState { get; init; } = "unknown";
+    /// <summary>2026.1202.1785-fleet-hub-parity (G11):
+    /// Unix seconds when the bed was last confirmed
+    /// clear, or null when never confirmed (unknown /
+    /// awaiting). Set by the bed_clean control, by the
+    /// 30-minute auto-release, or by a print confirming
+    /// started (native check passed).</summary>
+    [JsonPropertyName("bed_clean_confirmed_unix")] public long? BedCleanConfirmedUnix { get; init; }
+    /// <summary>2026.1203.1787-bed-clear-recheck: WHICH
+    /// real signal confirmed the bed clear (CONTRACT.md
+    /// §F.1). Exactly one of "bed_clean_control" (the
+    /// operator tapped Confirm bed clear), "print_started"
+    /// (a print started — the printer's own start-time
+    /// foreign-object check passed), or
+    /// "auto_release_30min" (the 30-minute bound
+    /// elapsed). "" when never confirmed. The dashboard
+    /// writes its bed-clear pass only from one of these
+    /// words — a confirmation with no named signal never
+    /// becomes a pass.</summary>
+    [JsonPropertyName("bed_clean_confirmed_by")] public string BedCleanConfirmedBy { get; init; } = "";
 }
 
 /// <summary>One heater or temperature sensor reading, as
@@ -709,6 +1306,19 @@ public sealed record ThermalReading
     [JsonPropertyName("name")] public string Name { get; init; } = "";
     [JsonPropertyName("actual")] public double? Actual { get; init; }
     [JsonPropertyName("target")] public double? Target { get; init; }
+}
+
+/// <summary>2026.1202.1785-fleet-hub-parity (G8): one
+/// cached print file on a printer (Bambu /cache or the
+/// U1's gcode store). `md5` is null for Bambu: no hash
+/// command exists over Bambu FTPS, so the field is
+/// present-but-null, never invented; the U1 reports the
+/// size Moonraker lists and likewise no hash.</summary>
+public sealed record CacheFile
+{
+    [JsonPropertyName("file_name")] public string FileName { get; init; } = "";
+    [JsonPropertyName("md5")] public string? Md5 { get; init; }
+    [JsonPropertyName("size_bytes")] public long? SizeBytes { get; init; }
 }
 
 /// <summary>One file on the printer, from Moonraker
@@ -746,6 +1356,53 @@ public sealed record AmsState
     [JsonPropertyName("color")] public string Color { get; init; } = "";
     [JsonPropertyName("detail")] public string Detail { get; init; } = "";
     [JsonPropertyName("slots")] public List<AmsSlot> Slots { get; init; } = new();
+    /// <summary>AMS DRYING (2026.1120.1758): the live drying
+    /// state the printer itself reports, verbatim from
+    /// `ams.ams[n].info` in the printer's own report —
+    /// "" when the printer reports none. Verbatim
+    /// passthrough: the bridge does NOT decode it, so the
+    /// dashboard must not treat it as a decoded state
+    /// either — its exact semantics on P2S/X2D are
+    /// unverified (first-use verification owed). The
+    /// dashboard's own dry-session record (started +
+    /// duration) is what shows time remaining; this field
+    /// is the printer's own word beside it. First
+    /// non-empty unit info wins when several AMS units
+    /// report one. Older dashboards ignore unknown JSON
+    /// fields, so this is backward compatible.</summary>
+    [JsonPropertyName("dry_status")] public string DryStatus { get; init; } = "";
+    /// <summary>AMS DRYING, DECODED (2026.1122.1760-heater-
+    /// real-state, CONTRACT.md §D.2): the same `ams.ams[n]`
+    /// unit block, decoded — `info` is a 32-bit bitfield
+    /// (BambuStudio `DevFilaSystem.cpp ParseAmsInfo()`),
+    /// so `dry_status` above stays verbatim while these
+    /// fields carry what the card renders. DryState is
+    /// `info` bits 4–7: `off` / `checking` / `drying` /
+    /// `cooling` / `stopping` / `error` / `heat_ooc` /
+    /// `product_test`, "" when the unit reports no info
+    /// or an unmapped value. DrySubStatus is bits 22–25:
+    /// `off` / `heating` / `dehumidify`, "" likewise.
+    /// DryTemp is the unit's measured `temp` (°C).
+    /// DryHumidity is `humidity_raw` (percent — the 1–5
+    /// `humidity` index is never sent as a percent).
+    /// DryRemainingMinutes is `dry_time` (minutes left in
+    /// the running dry). DryRefusals is `dry_sf_reason`
+    /// (why a dry cannot start now — e.g. 8 = plug in the
+    /// external AMS power adapter; [] = a dry can start;
+    /// null = the unit reported no refusal list). All six
+    /// come from the first unit reporting any drying
+    /// datum; null/"" = the printer reported nothing for
+    /// that field, never a guess. First-use verification
+    /// owed: no drying command has ever run from this
+    /// bridge, so the decode is protocol-verified
+    /// (BambuStudio + bambu-printer-manager agree) but
+    /// not yet live-verified on Marlena's AMS 2 Pro.</summary>
+    [JsonPropertyName("dry_state")] public string DryState { get; init; } = "";
+    [JsonPropertyName("dry_sub_status")] public string DrySubStatus { get; init; } = "";
+    [JsonPropertyName("dry_temp")] public double? DryTemp { get; init; }
+    [JsonPropertyName("dry_humidity")] public int? DryHumidity { get; init; }
+    [JsonPropertyName("dry_remaining_minutes")] public int? DryRemainingMinutes { get; init; }
+    [JsonPropertyName("dry_refusals")] public List<int>? DryRefusals { get; init; }
     /// <summary>GATE-AMS BUILD (2026.1105): unix time this AMS
     /// reading was observed from the printer's own report. The
     /// dashboard can show the age instead of presenting a stale
@@ -753,6 +1410,20 @@ public sealed record AmsState
     /// unreachable). Older dashboards ignore unknown JSON
     /// fields.</summary>
     [JsonPropertyName("ams_observed_unix")] public long AmsObservedUnix { get; init; }
+    /// <summary>2026.1202.1786-manual-filament-sync: the AMS
+    /// unit ids the printer reported in this push
+    /// (`ams.ams[].id`, 0 = first unit), in array order.
+    /// Internal only — the status push does NOT send it (the
+    /// projection in DashboardClient lists only
+    /// slot/material/color/tag_uid, like AmsId/TrayInfoIdx
+    /// above); FarmPoller uses it to resolve the `ams_id`
+    /// for a set_filament on a tray the printer currently
+    /// reports nothing for, instead of refusing. Empty when
+    /// the printer reported no AMS units at all (or is
+    /// unreachable). Never a guess: the ids come from the
+    /// printer's own unit blocks, via AmsUnitId.</summary>
+    [JsonIgnore]
+    public List<int> UnitIds { get; init; } = new();
 }
 
 /// <summary>One populated AMS tray, as reported by the
@@ -762,6 +1433,36 @@ public sealed record AmsSlot
     [JsonPropertyName("slot")] public string Slot { get; init; } = "";
     [JsonPropertyName("material")] public string Material { get; init; } = "";
     [JsonPropertyName("color")] public string Color { get; init; } = "";
+    /// <summary>AMS DRYING (2026.1120.1758): the Bambu
+    /// filament profile code the printer reports for this
+    /// tray (`tray_info_idx`, e.g. "GFA01" for PLA,
+    /// "GFG99" for PETG), "" when the printer reports
+    /// none. Resolved live at execution time for the
+    /// drying command — the `filament` field is
+    /// load-bearing on firmware 01.02.00.00+, so a drying
+    /// start is refused honestly when the tray reports
+    /// no code, never guessed from the material name.
+    /// Internal: the status push does NOT send it (no
+    /// dashboard consumer; the projection lists only
+    /// slot/material/color).</summary>
+    [JsonPropertyName("tray_info_idx")] public string TrayInfoIdx { get; init; } = "";
+    /// <summary>AMS DRYING (2026.1120.1758): the AMS unit
+    /// this tray belongs to (0 = first unit), carried so
+    /// the drying command sends the right `ams_id`.
+    /// Internal, like TrayInfoIdx: not sent in the status
+    /// push.</summary>
+    [JsonPropertyName("ams_id")] public int AmsId { get; init; }
+    /// <summary>2026.1202.1785-fleet-hub-parity (G2/G3):
+    /// the RFID tag UID of the spool in this tray, verbatim
+    /// from the printer's report (`ams.ams[].tray.tag_uid`).
+    /// "0000000000000000" (or "") = no tag / no RFID
+    /// spool. A non-zero tag means the spool is RFID-
+    /// authenticated and the bridge must REFUSE any tray
+    /// edit for it (the printer's own record wins — the
+    /// API rule, enforced in code in SetFilamentAsync,
+    /// not just docs). Sent in the status push so the
+    /// dashboard can show the guard state too.</summary>
+    [JsonPropertyName("tag_uid")] public string TagUid { get; init; } = "";
 }
 
 /// <summary>One bed-view snapshot, captured by the bridge on the

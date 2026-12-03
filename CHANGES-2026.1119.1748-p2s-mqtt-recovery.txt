@@ -1,0 +1,166 @@
+CHANGES — C3D Bridge 2026.1119.1748-p2s-mqtt-recovery
+====================================================
+Date: 2026-11-19
+Base: 2026.1119.0710-resume-filament (src/C3DBridge tree at 0710)
+Version bump: Program.cs 2026.1119.0710-resume-filament -> 2026.1119.1748-p2s-mqtt-recovery
+Deploy: NOT deployed by this build. No print started. No printer touched.
+No dashboard contacted. Build + verify only, offline. Deploy runs on
+3d1PC via Action1 with: Install-C3DBridge.ps1 -InstallDir 'D:\C3D-Tools\Bridge'
+-SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1119.1748-p2s-mqtt-recovery'
+(see pre-deploy checklist at the end of this file).
+Hard constraint honoured: C3DBridge-2026.1119.0710-resume-filament-
+source.zip was NOT rebuilt, overwritten, or touched.
+
+THE INCIDENT (Nov 19, 2026)
+----------------------------
+After the 17:26 bridge restart, the P2S (10.0.0.125) answered every
+poll with a bare FINISH fragment — gcode_state + subtask_id + stale
+HMS codes, no telemetry — so LastPushUtc stayed fresh, the MQTT push
+watchdog stayed quiet for 17+ minutes, and the dashboard starved with
+no live AMS (the collar job held on the missing live AMS report).
+Bambu Studio on the same PC saw the P2S fine over LAN with live
+temperatures and AMS (PETG black in A1/A2). The X2D (10.0.0.214),
+whose broker answers nothing, was watched and recovered normally —
+its watchdog lines (recovery attempts #1-3) are in the same log.
+
+ROOT CAUSE
+----------
+BambuAdapter.FetchReportWithWaitAsync stamped LastPushUtc on ANY
+MQTT message received, before the message was validated as a usable
+report. The P2S fragment counted as a push, so the watchdog (keyed
+on LastPushUtc) never fired. LogPushSummary logs once per change,
+which is why the log shows no repeated P2S lines — the feed looked
+quietly healthy while delivering nothing usable.
+
+WHAT THIS BUILD CHANGES
+-----------------------
+Live vs transport. BambuAdapter gains LastLivePushUtc, stamped ONLY
+when a fetched message parses into a report carrying actual telemetry
+(HasLiveTelemetry on the parsed `print` object: any of `ams`,
+`nozzle_temper`, `bed_temper`, `mc_percent`, `vt_tray`). A bare
+fragment updates LastPushUtc (transport) but never LastLivePushUtc
+(live state). HMS codes deliberately do NOT count: the 17:27
+fragment carried stale HMS entries, and HMS is fault history, not
+live telemetry — counting it would have left the P2S invisible
+again. IsLiveReport is the payload-level version of the same bar
+(valid JSON, has a `print` object, HasLiveTelemetry on it).
+
+Watchdog keys off live state. MqttPushWatchdog.CheckAsync now
+measures silence on LastLivePushUtc (same thresholds: printing 5
+min, idle 10 min; same backoff 2/5/10 min; same mqtt_push_silent
+report at 10 min, same code/severity/source/payload). When the
+transport is still pushing but no live report arrives, the silence
+log line says so ("Transport still pushing N min ago — messages
+arrive but carry no live state.") — that split is the diagnostic
+the incident was missing.
+
+Recovery waits for a live report. AttemptPushRecoveryAsync now uses
+FetchLiveReportWithWaitAsync (20 s): one connect / subscribe /
+pushall cycle that keeps listening past non-live messages and
+returns true only on a live report. A fragment re-arms the wait
+instead of ending it. (A message arriving in the re-arm gap is
+dropped — the loop keeps waiting for the next one until the
+deadline, so nothing is lost but a little time.)
+
+Deferred printers no longer vanish silently. Closing an open
+silence episode because the printer became deferred logs one line
+("closing its silence episode without recovery"), and a deferred
+printer with a stale live feed logs once per episode ("live feed
+is stale ... standing aside"). A deferred printer is still never
+reported and never recovered — only made visible in the log.
+
+Self-test reads the live clock. SelfTest.CheckMqttPush now reads
+LastLivePushUtc (same check name "mqtt_push", same result values
+pass/fail/skip, same 10-minute bar). The old code would have
+PASSED the P2S while the dashboard starved.
+
+No dashboard change. No new wire name, no new error code, no
+CONTRACT.md change from this fix. mqtt_push_silent still fires at
+10 min with the same code/severity/source/payload.
+
+FILES CHANGED
+-------------
+- src/C3DBridge/Printers/BambuAdapter.cs — LastLivePushUtc property;
+  GetStatusAsync stamps it when HasLiveTelemetry(print); new
+  HasLiveTelemetry + IsLiveReport helpers; AttemptPushRecoveryAsync
+  now uses FetchLiveReportWithWaitAsync (new); LastPushUtc doc
+  comment corrected (transport, not live state).
+- src/C3DBridge/MqttPushWatchdog.cs — silence measured on
+  LastLivePushUtc; transport-vs-live divergence note on the
+  recovery log line; deferred episode-close + deferred-stale
+  once-per-episode logging (new Episode.DeferredStaleLogged,
+  cleared by ResetEpisode); header/class comments updated.
+- src/C3DBridge/SelfTest.cs — CheckMqttPush reads LastLivePushUtc.
+- src/C3DBridge/Program.cs — version 2026.1119.1748-p2s-mqtt-recovery.
+- CONTRACT.md — re-synced to the canonical dashboard copy
+  (byte-identical). The bridge copy had drifted: the dashboard
+  0220 build added §A.3 dashboard-stored fields + the auto-shift
+  rule change + camera viewer notes, all dashboard-internal, no
+  new wire fields. The contract checker ignores §A.3; the sync is
+  a doc copy only, no wire change.
+
+VERIFICATION (this build, Linux VM)
+-----------------------------------
+- dotnet build -c Release: 0 warnings, 0 errors. NOTE: the system
+  dotnet (8.0.134, /usr/lib/dotnet) CANNOT build this project — it
+  lacks the WindowsDesktop SDK targets (MSB4019). Build with the
+  ~/.dotnet SDK 8.0.428: ~/.dotnet/dotnet build -c Release
+  src/C3DBridge/C3DBridge.csproj. (The 0710 build used the same
+  ~/.dotnet SDK.)
+- Harness harness/mqtt-recovery-harness/ (direct DLL reference,
+  same pattern as plate-harness; real MqttPushWatchdog + real
+  BambuAdapter @ 127.0.0.1 with reflection-set timestamps; real
+  IsLiveReport / HasLiveTelemetry / CheckMqttPush via reflection;
+  no printer, no dashboard, no network): 33 passed, 0 failed.
+  Covers: the P2S 17:27 fragment shape is NOT live; HMS-only is
+  NOT live; full report IS live; the P2S incident replayed
+  (fresh transport + stale live) triggers recovery attempt #1
+  with the divergence note + mqtt_push_silent; the X2D case
+  (both stale) is unchanged and has no divergence note; a
+  healthy printer stays silent; a deferred stale printer logs
+  once and is never recovered; deferring mid-episode closes it
+  with one line; backoff (two immediate ticks = one attempt);
+  the 5-minute fresh-bridge grace window; self-test fails on
+  fresh-transport + stale-live (the regression the old code
+  missed).
+- Contract check: python3 tools/check-contract.py --dashboard-src
+  c3d-shipping-dashboard-2026.1119.0220-camera-autoplay-auto-slice
+  (from ~/workspace/goals/shipping-dashboard-with-auto-rate-shopping/build):
+  30 passed, 0 failed. RESULT: PASS.
+
+NOT VERIFIED (needs the deploy, on 3d1PC)
+-----------------------------------------
+- Live recovery against a real P2S: the harness proves the logic
+  on the real classes, but no real broker was involved. After
+  deploy, watch bridge.log for the first P2S silence episode:
+  a "[mqtt-watchdog] Silence on 'P2S'" line, a recovery attempt,
+  and either "Pushes resumed" or a continued mqtt_push_silent.
+- The 20-second live wait against a real broker that answers
+  slowly (fragment first, live report behind it) — the re-arm
+  loop is exercised only by the harness's unit bar, not by a
+  live broker.
+- Bambu temperatures on the dashboard remain "Not reported" —
+  EXPECTED bridge behaviour (BambuAdapter never sets Thermals
+  on the status it posts), not part of this outage and not
+  changed here.
+
+PRE-DEPLOY CHECKLIST (for the deploy run)
+-----------------------------------------
+1. Upload this source zip to Drive "source code 3d" (done by the
+   build — see the build report for the Drive ID).
+2. On 3d1PC, download the zip (Drive web download in Edge —
+   the Admin user has no gdrive account) to
+   D:\C3D-Tools\Bridge-Update\2026.1119.1748-p2s-mqtt-recovery.
+3. Install with: Install-C3DBridge.ps1 -InstallDir
+   'D:\C3D-Tools\Bridge' -SourceDir
+   'D:\C3D-Tools\Bridge-Update\2026.1119.1748-p2s-mqtt-recovery'
+   (ALWAYS pass both; bare install uses the older source and a
+   fresh config with no API key).
+4. Restart ONLY via: schtasks /End /TN "C3D Print Bridge" then
+   schtasks /Run /TN "C3D Print Bridge" (as Admin; /Run alone
+   does nothing while the task is running; never as SYSTEM —
+   the API key is DPAPI-encrypted under Admin).
+5. Verify: bridge self-test 10/10; the P2S shows live AMS
+   (black PETG A1/A2) on the dashboard; the collar job's AMS
+   gate clears. Rollback: 2026.1119.0710-resume-filament
+   (Drive ID 1YxPdZOfmhOWBAGQGMgZixZuID4nd3oxZ).

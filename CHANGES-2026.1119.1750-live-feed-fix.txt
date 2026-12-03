@@ -1,0 +1,137 @@
+CHANGES — C3D Bridge 2026.1119.1750-live-feed-fix
+====================================================
+Date: 2026-11-19 (evening)
+Base: 2026.1119.1749-watchdog-diag (src/C3DBridge tree at 1749)
+Version bump: Program.cs 2026.1119.1749-watchdog-diag -> 2026.1119.1750-live-feed-fix
+Deploy: real fix for the P2S MQTT fault — deploys under Marlena's blanket
+build/deploy permission (Nov 19 ~07:19). No print started. No printer
+touched. No dashboard contacted.
+Hard constraints honoured: the 1748 and 1749 zips were NOT rebuilt,
+overwritten, or touched. Rollback = 1748
+(Drive ID 1rTfglDnFffWFWbNPbDQnLEGkBet_E_KG). Do not roll back without
+reporting the failure first.
+
+THE CAUSE — FOUND BY THE 1749 DIAGNOSTIC (Nov 19, 2026, 19:43–19:59)
+-------------------------------------------------------------------
+Bridge 1749 deployed 19:43, self-test 10/10, watched 17 minutes.
+27 DIAG lines, all consistent: CheckAsync runs every ~70 s and sees
+all 3 adapters; grace expires ~19:53 as expected; both Bambu printers
+deferred=False. And on EVERY tick, lastLive and lastPush refresh to
+~6–9 s before the tick, so silenceAge stays 0.1–0.2 min and never
+reaches the 10-minute threshold. The watchdog is working as coded —
+its silence measurement never accumulates.
+
+Why: the 1748 "live" test counted mc_percent as live telemetry, and
+the P2S's bare FINISH fragment carries mc_percent (100, finished)
+with NO ams and NO temperatures. Every ~70 s poll stamped
+LastLivePushUtc while the dashboard starved (AMS/temps "Not
+reported"). The 1748 model of the fragment (gcode_state + subtask +
+HMS, no telemetry) came from the bridge log summary, which never
+prints mc_percent — the DIAG lines read the adapter timestamps
+directly and proved the fragment passes the test.
+
+Second half of the cause: the routine poll takes the FIRST MQTT
+message, which is the broker's retained FINISH fragment, and
+disconnects before the pushall answer behind it. The full report
+arrives behind the fragment and is never read. That is why the
+dashboard shows no live AMS even though the printer answers every
+poll — and why 1748's recovery alone could never clear the gate:
+AttemptPushRecoveryAsync fetched a live report and threw it away
+(returned bool only), so the next poll took the fragment again.
+
+THE FIX (this build)
+--------------------
+1. HasLiveTelemetry tightened (BambuAdapter.cs): live = ams OR
+   nozzle_temper OR bed_temper ONLY. mc_percent and vt_tray no
+   longer count — progress alone is a stale state word, and the
+   aux-feed flag alone is not a live feed. These are the fields
+   the dashboard consumes (AMS gate needs ams; temps need the
+   temp keys). A genuine live report during a print carries
+   ams + temps + mc_percent together, so the tightened bar still
+   passes for real reports. IsLiveReport delegates to
+   HasLiveTelemetry, so the recovery fetch gets the same bar —
+   a fragment can no longer count as "recovered".
+2. Routine poll waits for the live answer (BambuAdapter.cs):
+   FetchReportWithWaitAsync now loops like the recovery fetch —
+   each message stamps LastPushUtc; a non-live message re-arms
+   a fresh slot and the wait continues until the 6 s deadline.
+   The retained fragment no longer ends the poll. If no live
+   report arrives in 6 s the poll returns null and the printer
+   reports offline (honest: the feed is broken), and the
+   watchdog + 20 s recovery engage. FetchLiveReportWithWaitAsync
+   now delegates to the same method — one fetch, one liveness
+   bar. Two fetches with different bars is the drift that
+   starved the dashboard.
+3. DIAG logging REMOVED (MqttPushWatchdog.cs): the _lastDiagUtc
+   field and both DIAG log blocks are gone. The harness
+   "healthy printer: no watchdog lines" assertion passes again.
+
+PACKAGING CHANGE — NO INSTALLER BUNDLED
+----------------------------------------
+This zip bundles NO Install-C3DBridge.ps1. The 1748/1749 zips bundled
+an UNVERIFIED installer (28,819 B / 470 lines / SHA-256 26bc138f...),
+which was never run — both deploys used the known-good installer
+already on 3d1PC. Bundling it was a trap; it is removed. The deploy
+uses D:\C3D-Tools\Bridge-Update\Install-C3DBridge.ps1 on 3d1PC,
+verified first: 27,365 bytes, 445 lines,
+SHA-256 cec6aaa41bb67546acfb894b0c6dda81686bc4e04ab3c295ee9c0355af3a0cb0.
+
+VERIFICATION (my VM, before deploy)
+------------------------------------
+- dotnet build (SDK 8.0.428, ~/.dotnet/dotnet): 0 warnings / 0 errors.
+- Harness mqtt-recovery-harness: 40/40 PASS (33 in 1748 + 7 new:
+  FINISH fragment WITH mc_percent is NOT live; mc_percent-only
+  NOT live; vt_tray-only NOT live; nozzle_temper-only LIVE;
+  bed_temper-only LIVE; plus the HasLiveTelemetry equivalents.
+  The 1748 assertion "report with only mc_percent is LIVE" was
+  WRONG and is corrected — it is the exact payload that fooled
+  1748. The P2S fragment fixture now includes mc_percent:100,
+  the shape the DIAG proved is real.)
+- Contract check vs dashboard 2026.1119.0220-camera-autoplay-auto-slice:
+  30/30 PASS. No new wire name, no new error code.
+- Zip: C3DBridge-2026.1119.1750-live-feed-fix-source.zip,
+  565,506 bytes, SHA-256
+  41ad8c2934c81a34ad9e68b0da306cdbb45b76e9f45c23fdc7a8a31ad2f22349,
+  53 entries (same file set as 1749 minus the installer).
+  CONTRACT.md byte-identical to the 1749 zip.
+
+WHAT THE LIVE WATCH MUST SHOW (deploy verification)
+---------------------------------------------------
+- Zip SHA-256 matches on 3d1PC before installing.
+- Known-good installer verified (27,365 B / 445 lines / cec6aaa4...)
+  BEFORE running; the zip contains no installer to run by mistake.
+- Install with -InstallDir 'D:\C3D-Tools\Bridge' -SourceDir
+  'D:\C3D-Tools\Bridge-Update\2026.1119.1750-live-feed-fix'.
+  bridge-config.json preserved.
+- Restart ONLY via schtasks /End then /Run "C3D Print Bridge"
+  as Admin. Self-test 10/10. Machine-config shows version
+  2026.1119.1750-live-feed-fix.
+- Watch bridge.log ~10–15 min and report EXACTLY:
+  * The dashboard Farm page: P2S live AMS (A1/A2 black PETG)
+    and temperatures must show as REPORTED, not "Not reported".
+  * The collar job farm_1795095485_8379: AMS must flip to
+    CONFIRMED (bed already CONFIRMED, bed check PASS 0.377).
+  * No "[mqtt-watchdog] DIAG" lines anywhere (logging removed).
+  * No mqtt_push_silent lines — the feed is live now, so the
+    watchdog should stay quiet for the right reason.
+  * No "[Bambu] Push" lines repeating the bare FINISH fragment
+    as the only traffic (LogPushSummary dedupes, so only the
+    first fragment line is expected).
+- If the AMS gate still has not cleared after ~15 min, or the
+  dashboard still shows "Not reported", REPORT the failure first
+  (with the exact log lines) — do not roll back silently.
+  Rollback = 1748 (Drive ID 1rTfglDnFffWFWbNPbDQnLEGkBet_E_KG).
+
+KNOWN LIMITS (stated, not hidden)
+---------------------------------
+- The fragment-skip poll is verified LIVE (deploy watch), not by
+  the harness: the harness has no MQTT broker, so no test drives
+  a fragment-then-live sequence through the real fetch. The
+  decision bar (IsLiveReport/HasLiveTelemetry) IS harness-tested
+  40/40 on the real code.
+- If a printer's pushall answer takes longer than the routine
+  6 s wait, that poll returns null and the printer shows
+  offline for the tick; the next tick retries. The 20 s
+  recovery wait is unchanged for slow answers.
+- P2S serial discrepancy unresolved (config …6C09… vs log
+  …5C09…); the log adopts the code for 22E8AJ5C0900458.

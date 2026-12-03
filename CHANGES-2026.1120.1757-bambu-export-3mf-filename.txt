@@ -1,0 +1,104 @@
+C3DBridge 2026.1120.1757-bambu-export-3mf-filename — BAMBU --export-3mf DOUBLED-PATH FIX
+============================================================================
+Built: Nov 20, 2026 ~14:57 EST. Supersedes 2026.1119.1756-console-log-fix (rollback).
+Rollback = 1756 (Drive ID 16BhTi1gZOfpoyndsxF9xxt1wo7E10YIC).
+BUILD ONLY — NOT deployed. Deploy goes through the still-signed-in
+Action1 session on 3d1PC afterwards: verify zip SHA + known-good
+installer first; confirm ZERO C3DBridge processes before the install
+AND before the restart; install with -InstallDir 'D:\C3D-Tools\Bridge'
+-SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1120.1757-bambu-export-3mf-filename';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin.
+NO print.
+
+WHY THIS BUILD EXISTS — THE BUG, PROVEN TODAY
+----------------------------------------------
+Every Bambu Studio slice job failed on Nov 20, 2026 with
+"Slicer exited with code -13" — 5 jobs in today's bridge.log
+(13:33, 13:35, 14:23, 14:25, 14:27), all with "Unable to open the
+file plate1.gcode.3mf.tmp". Root cause: the bridge passed
+--export-3mf as an ABSOLUTE path while also passing --outputdir,
+and Bambu Studio treats --export-3mf as a filename relative to
+--outputdir, so it joins them into the invalid doubled path
+"out/D:\...\out\plate1.gcode.3mf" and cannot open it. The slicing
+itself SUCCEEDS — the failed folder holds a complete plate_1.gcode
+(13,192,462 bytes); only the .3mf export fails. The fix was
+verified manually twice on 3d1PC before this build: re-running the
+exact bridge command with --export-3mf changed to just the filename
+"plate1.gcode.3mf" produced the missing plate1.gcode.3mf
+(4,296,568 bytes) plus gcode + result.json both times.
+
+WHAT CHANGED (vs 1756)
+----------------------
+- SlicePoller.cs:338-341, Bambu branch: the --export-3mf argument
+  is now just the filename — `args += BambuExport3mfArg(job.Plate);`
+  instead of `Path.Combine(outDir, $"plate{exportPlate}.gcode.3mf")`.
+- SlicePoller.cs:535-550, NEW internal static BambuExport3mfArg(int
+  plate): returns ` --export-3mf "plate{N}.gcode.3mf"` (plate <= 0
+  defaults to 1, same as before). NOTE: the brief said "one line";
+  the argument construction was pulled into this tiny helper so the
+  harness can pin it — the CLI fragment the slicer receives is
+  byte-identical to the one-line fix. No other behaviour changed.
+- SlicePoller.cs:553, ReportBambuPlateAsync exportPath UNCHANGED:
+  still the absolute `Path.Combine(run.OutDir, $"plate{plate}.gcode.3mf")`
+  used to validate the plate on disk (exists + ZIP-plate check)
+  before reporting 'done'. Only the CLI argument changed.
+- Program.cs:44, Version -> "2026.1120.1757-bambu-export-3mf-filename".
+- OrcaSlicer path untouched (plain G-code, no --export-3mf); no
+  other slicer flags touched. The printable-size warning and
+  Invalid T command log lines are non-fatal — they appear in the
+  successful manual re-runs too — and were NOT chased.
+- Harness mqtt-recovery-harness: 4 NEW slice checks (after the 1756
+  log check): plate 1 is the exact bare-filename argument, plate 3
+  likewise, plate 0 defaults to plate 1, and the argument carries
+  no directory separator (no doubled path). The separator check
+  fails by construction on the old Path.Combine form (an absolute
+  Windows path necessarily contains separators); the exact-string
+  checks pin the bare filename.
+- Everything else is 1756 unchanged.
+
+BUG FOUND + FIXED (reported per Marlena's bug rule)
+---------------------------------------------------
+The doubled --export-3mf path above: every Bambu slice since the
+farm rewrite (2026.1117.2136, B4) passed an absolute export path,
+so every Bambu slice failed at the export step with code -13 even
+though the slice itself succeeded. The failure was invisible as a
+path bug because the bridge only kept the slicer's exit code and
+the "Unable to open the file" line, not the joined path.
+
+VERIFICATION (my VM)
+--------------------
+- dotnet build -c Release (SDK 8.0.428): 0 warnings / 0 errors.
+- Harness mqtt-recovery-harness: 60/60 (56 existing + 4 new slice
+  checks; exit code 0).
+- Contract check vs dashboard 2026.1120.0232-cancel-label-platform-banner:
+  30/30 PASS.
+- Zip: C3DBridge-2026.1120.1757-bambu-export-3mf-filename-source.zip,
+  572,609 bytes, SHA-256
+  1fb21932e4dbad2681107ac094e0f0ab9c4d6ccbf067df81cd54edd65410b731,
+  53 entries (file list identical to 1756's zip — the 1756 zip
+  carried one stray empty "src/" dir entry). Only 3 files differ
+  in content from the 1756 zip: Program.cs, SlicePoller.cs, and
+  CONTRACT.md. The CONTRACT.md difference is PRE-EXISTING, not
+  from this build: the bridge copy already carried the dashboard
+  0221 debug_capture_minutes and 0227 cancel_notice additions
+  (the dashboard owns the names; the bridge copy tracks them).
+  NO installer bundled (deploys use the known-good installer
+  already on 3d1PC).
+- Drive "source code 3d": zip ID 1Xu5wha-SjUSwWqBc7OhvJsRXieLEKpeb
+  (re-downloaded from Drive: same size + SHA; list-back confirms
+  exactly one copy in the folder). README (ID
+  1uf7w5dsxGXnn0dB5Wmg1hodSZiXw84HZ) updated in place, 1757 entry
+  at the top, verified byte-identical (SHA-256
+  0cd65d326816479828596e0b3ab83b87ce1b878b397f56cfd9b34014d0ce28fa).
+
+DEPLOY WATCH (after the Action1 deploy)
+----------------------------------------
+- The next Bambu slice should report done with a validated
+  .gcode.3mf plate (not code -13). Watch the first Bambu slice
+  job's bridge log lines: the logged command line must show
+  --export-3mf "plate1.gcode.3mf" (bare filename) and the
+  "plate validated and reported" line must follow.
+- The 5 failed jobs from today (13:33, 13:35, 14:23, 14:25, 14:27)
+  were failed by the old build; check in the dashboard whether
+  they are re-queued/retried or need re-queueing by hand.
+- Self-test after restart must stay 10/10 (bridge 1756 baseline).

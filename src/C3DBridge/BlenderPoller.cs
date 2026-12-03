@@ -58,6 +58,7 @@ public sealed class BlenderPoller
 
     private readonly DashboardClient _dashboard;
     private readonly BridgeConfig _config;
+    private readonly BridgeScriptsSync _scripts;
     private RunningBlender? _running;
     private bool _endpointMissingLogged;
 
@@ -73,10 +74,11 @@ public sealed class BlenderPoller
         Task<string> StdErrTask,
         JsonElement? Before);
 
-    public BlenderPoller(DashboardClient dashboard, BridgeConfig config)
+    public BlenderPoller(DashboardClient dashboard, BridgeConfig config, BridgeScriptsSync scripts)
     {
         _dashboard = dashboard;
         _config = config;
+        _scripts = scripts;
     }
 
     /// <summary>True while a Blender run is in progress on
@@ -121,6 +123,12 @@ public sealed class BlenderPoller
 
     private async Task StartBlenderAsync(BlenderJob job, CancellationToken ct)
     {
+        // SCRIPT VERSIONS (2026.1116.0211, contract §T.3):
+        // before-print gate — when the dashboard's scripts
+        // version is newer than the one applied here, sync
+        // the scripts first, then run the Blender job on
+        // the update.
+        await _scripts.EnsureCurrentAsync(ct);
         var action = (job.Action ?? "").Trim().ToLowerInvariant();
         if (action != "mesh_check" && action != "mesh_fix")
         {
@@ -138,13 +146,17 @@ public sealed class BlenderPoller
         var scriptsDir = Path.Combine(Config.AppDir, "tools", "blender");
         var reportScript = Path.Combine(scriptsDir, "mesh_report.py");
         var cleanScript = Path.Combine(scriptsDir, "clean_for_print.py");
-        if (!File.Exists(reportScript))
+        // BRIDGE SCRIPT PULL (2026.1116.0210, contract §T):
+        // a missing script is fetched from the dashboard once
+        // before the job fails honestly — a wiped tools/
+        // folder heals itself on the next job.
+        if (!File.Exists(reportScript) && !await _scripts.EnsureScriptAsync("blender/mesh_report.py", ct))
         {
             Program.Log($"[blender] Job {job.BlenderJobId}: mesh_report.py is missing (tools\\blender\\mesh_report.py). Failing honestly.");
             await _dashboard.ReportBlenderAsync(job.BlenderJobId, "failed", "The Blender mesh scripts are missing on this bridge (tools\\blender\\mesh_report.py). Redeploy the bridge.", null, null, null, ct);
             return;
         }
-        if (action == "mesh_fix" && !File.Exists(cleanScript))
+        if (action == "mesh_fix" && !File.Exists(cleanScript) && !await _scripts.EnsureScriptAsync("blender/clean_for_print.py", ct))
         {
             Program.Log($"[blender] Job {job.BlenderJobId}: clean_for_print.py is missing (tools\\blender\\clean_for_print.py). Failing honestly.");
             await _dashboard.ReportBlenderAsync(job.BlenderJobId, "failed", "The Blender mesh scripts are missing on this bridge (tools\\blender\\clean_for_print.py). Redeploy the bridge.", null, null, null, ct);
@@ -158,7 +170,7 @@ public sealed class BlenderPoller
             return;
         }
 
-        var workDir = Path.Combine(Config.TempDir, "blender_" + job.BlenderJobId);
+        var workDir = Path.Combine(Config.TempDir, FileNames.WorkDirName("blender", job.BlenderJobId));
         try { Directory.CreateDirectory(workDir); }
         catch (Exception ex)
         {
@@ -518,7 +530,11 @@ public sealed class BlenderPoller
         if (pythonExe is null)
             return (false, "Python is not installed on the shop PC, so the 3MF model could not be converted to STL for Blender. Install Python 3.10+ with trimesh and networkx (pip install trimesh networkx) and make python available on PATH.");
         var script = Path.Combine(Config.AppDir, "tools", "3mf-to-stl.py");
-        if (!File.Exists(script))
+        // BRIDGE SCRIPT PULL (2026.1116.0210, contract §T):
+        // a wiped tools/ folder heals itself — fetch the
+        // dashboard scripts once and re-check before failing
+        // the Blender run honestly.
+        if (!File.Exists(script) && !await _scripts.EnsureScriptAsync("3mf-to-stl.py", ct))
             return (false, "The 3MF-to-STL script is missing on the shop PC (tools\\3mf-to-stl.py). Redeploy the bridge.");
         var (ok, text, reason) = await RunToolWithOutputAsync(
             pythonExe, $"\"{script}\" --in \"{input3mf}\" --out \"{outputStl}\"", TimeSpan.FromMinutes(5), ct);

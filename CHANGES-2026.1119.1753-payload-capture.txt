@@ -1,0 +1,78 @@
+C3DBridge 2026.1119.1753-payload-capture — DIAGNOSTIC BUILD (logging only)
+=====================================================================
+Built: Nov 19, 2026 ~21:50 EST. Supersedes 2026.1119.1752-ams-only-live (rollback).
+Deploy: same Action1 window; verify zip SHA + known-good installer first;
+install with -InstallDir 'D:\C3D-Tools\Bridge' -SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1119.1753-payload-capture';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin. NO print.
+
+WHY THIS BUILD EXISTS
+---------------------
+After 1752 (AMS-only liveness bar), the 5-minute watch showed a
+contradiction no amount of bar-tuning can resolve:
+- The self-test passed mqtt_push with 0 SKIPS at 21:31:29, which
+  means the first poll (21:31:09) stamped LastLivePushUtc, which
+  means the P2S's retained FINISH fragment passed the AMS-only
+  bar, which means it carries a populated AMS tray
+  (HasLiveTelemetry and ParseAms use the identical rule).
+- Yet the dashboard shows "Filament / AMS: Not reported" for
+  every printer and the collar job's AMS gate is still held.
+- The bridge -> dashboard handoff was verified sound in code
+  (ParseAms -> AmsState.Slots -> ams.slots[] -> dashboard
+  ams_slots[] -> ams_tray_verdict_for_job, IP-matched; the
+  morning's 07:34 confirmation proves the path works).
+So the break is either in what the fragment actually contains
+(the bar and ParseAms may be reading different reports) or in
+the status the bridge sends — and the log summary prints only
+gcode_state/subtask_id/print_error/hms, never ams, temps,
+mc_percent, or vt_tray. Three fixes (1750, 1751, 1752) each
+guessed the fragment's contents from that summary and each
+guessed wrong. This build stops guessing: it logs the raw
+payload once, so the real fix is built from what the printer
+actually sends.
+
+WHAT CHANGED (diagnostic logging only — NO behavior, wire, or
+contract change)
+---------------------------------------------------------------
+- BambuAdapter.cs: new per-adapter counter _payloadLogsLeft = 3.
+  In GetStatusAsync, right after the HasLiveTelemetry stamp
+  decision, for the first 3 polls only, log one line:
+    [payload] <name> (<ip>): live=<bool> slots=<json> print=<raw print object>
+  where live is the HasLiveTelemetry verdict, slots is the
+  JSON of the AmsState.Slots ParseAms will send in the status,
+  and print is the raw MQTT print object (truncated at 8000
+  chars with a length note if longer). After 3 polls the
+  logging stops by itself; the log stays bounded.
+- Program.cs: version string -> "2026.1119.1753-payload-capture".
+- NOTHING else changed. Same liveness bar as 1752 (AMS data
+  only), same poll, same watchdog, same status push.
+
+WHAT THE DEPLOY MUST REPORT BACK (5-minute watch, per Marlena)
+---------------------------------------------------------------
+- Self-test result (10/10 expected) + mqtt_push pass/skip.
+- The [payload] lines from bridge.log (first 3 polls, P2S and
+  X2D): the FULL raw print object for each, plus the live
+  verdict and the slots JSON. These lines are the whole point
+  of the build — copy them verbatim.
+- Whether the dashboard AMS gate cleared or not (secondary;
+  this build changes no gate behavior).
+- NO rollback unless told. NO print.
+
+VERIFICATION (my VM)
+--------------------
+- dotnet build (SDK 8.0.428): 0 warnings / 0 errors.
+- Harness mqtt-recovery-harness: 46/46.
+- Contract check vs dashboard 2026.1119.0220-camera-autoplay-auto-slice: 30/30 PASS.
+- Zip: C3DBridge-2026.1119.1753-payload-capture-source.zip,
+  566,146 bytes, SHA-256 394b4891a5f6ca423c765d0cc925ce676ccd6bbf39ff7f619949d9673b9dfdfb,
+  53 entries, NO installer bundled (deploys use the known-good
+  installer already on 3d1PC).
+- Drive "source code 3d": ID 12j1H_7i2O9KJ84BOR74C-EzKo8ZqRERe (list-back verified, 566,146 B).
+
+KNOWN LIMITS / MUST-DO
+----------------------
+- DIAGNOSTIC ONLY. The [payload] logging MUST be removed in
+  the fix build that follows it (the real fix is built from
+  the payload this build captures).
+- The payload log lines may contain the printer's full
+  telemetry; they contain no access codes or keys.
+- Rollback = 1752 (Drive ID 1GaoyNx_n04cOgxP33lc8vPXit-XO5mgD).

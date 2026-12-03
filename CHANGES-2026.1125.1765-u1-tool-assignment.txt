@@ -1,0 +1,177 @@
+C3DBridge 2026.1125.1765-u1-tool-assignment — U1 TOOL ASSIGNMENT
+====================================================================================
+Built: Nov 25, 2026. Supersedes 2026.1124.1764-single-tool-quantity-plate (rollback).
+Rollback = 1764.
+BUILD ONLY — NOT deployed. Parent deploys through the still-signed-in
+Action1 session on 3d1PC: verify zip SHA + known-good installer first;
+confirm ZERO C3DBridge processes before the install AND before the
+restart; install with -InstallDir 'D:\C3D-Tools\Bridge'
+-SourceDir 'D:\C3D-Tools\Bridge-Update\2026.1125.1765-u1-tool-assignment';
+restart ONLY via schtasks /End then /Run "C3D Print Bridge" as Admin.
+NO print. This build starts no print, buys nothing, and touches no
+printer state by itself — it only changes (a) how the U1 slice is
+invoked when the dashboard asks for a tool other than T0, and (b) the
+numbering the U1 adapter reports for live slots. No live printer
+contact was made from this VM at any point in this build (all G-code
+evidence below comes from real slices run on this VM against the real
+OrcaSlicer 2.5.0 CLI and the real U1 presets).
+
+SPEC — DIAGNOSIS FIRST (full evidence: SPEC-2026.1125.1765-u1-tool-assignment.md;
+shared design + contract + deploy plan: build/DESIGN-2026.1125.0276-u1-tool-assignment.md)
+------------------------------------------------------------------------------
+BASELINE VERIFIED: the source tree matches the shipped 1764 source zip
+(C3DBridge-2026.1124.1764-single-tool-quantity-plate-source.zip, SHA-256
+0ff24b966d4d6e75ac80c37c858cd9eee6b9c591ba43780548e78edaae865a0c)
+exactly — diff exit 0 on src/ (bin/obj excluded) — before any 1765
+change was made. This tree IS 1764 plus the changes below, nothing
+else drifted.
+
+PROBLEM: two U1 jobs are held and cannot start — Bench-Car
+farm_1795450401_8644 and 6-hangers farm_1795641375_6040 — both with
+"file declares tool T0, but the job's slot maps to tool T2. Job left
+queued." The live-U1 #869 test (6-hangers, black PLA, T1, 0.4mm)
+cannot run until this is fixed. Three tools are involved: the slice
+declares T0, black PLA physically sits on T1 (Slot 2), and the farm
+job's slot maps to T2.
+
+ROOT CAUSE 1 (slice, proven): the bridge loads one filament preset
+as filament #1 and slices an STL, so the model always lands on
+extruder 1. No tool parameter exists anywhere (slice form,
+bridge-config, profiles). The 3MF-to-STL conversion discards the
+3MF's per-object filament assignment.
+
+ROOT CAUSE 2 (slot, proven): the U1 adapter reports live slot ids
+1-based ("1".."4") while the Bambu adapter reports 0-based tray ids
+and the dashboard's ams_slot_a_form assumes 0-based input — so a
+live T1 tray ("2") becomes ams_slot "A3", which the bridge maps to
+tool T2. Off by one.
+
+FIX (mechanism proven on real slices, OrcaSlicer 2.5.0, Nov 25):
+--load-filament-ids "<target+1>" with the job's preset loaded
+(target+1) times declares the requested tool (T1 with ids "2",
+T2 with ids "3"); the quantity path carries the assignment in the
+assemble list's filaments array ([target+1]) — the ids flag and
+--load-assemble-list together exit -2, so they are never combined.
+Target 0 is today's exact invocation. The U1 adapter now reports
+0-based tool indices (contract §F.3), so live id "1" -> dashboard
+"A2" -> bridge tool 1.
+
+CHANGES (7 source files + harnesses)
+------------------------------------------------------------------------------
+1. src/C3DBridge/Program.cs
+   - Version 2026.1124.1764-single-tool-quantity-plate ->
+     2026.1125.1765-u1-tool-assignment.
+2. src/C3DBridge/Models.cs (SliceJob)
+   - New TargetTool ("target_tool", int, default 0): the toolhead
+     the sliced G-code must declare (0-3). Absent/0 = today's
+     behavior. Only snapmaker-orca honors it.
+3. src/C3DBridge/SlicePoller.cs
+   - New internal static BuildToolFilamentArgs(filamentJson,
+     targetTool): target 0 -> one filament, no ids flag; target n
+     (1-3) -> the preset repeated (n+1) times +
+     --load-filament-ids "<n+1>".
+   - StartSliceAsync validates target_tool 0-3 (outside fails
+     honestly, never clamped); only snapmaker-orca honors it (a
+     target tool on any other slicer is logged and ignored — the
+     file-tool gate is the backstop).
+   - Quantity 1 appends the ids flag; quantity > 1 writes the
+     assemble list with filaments [target+1] and NO ids flag.
+   - "Slicing started" log line notes the target tool.
+4. src/C3DBridge/SliceQuantity.cs
+   - BuildAssembleList gains filamentIndex = 1 (1-based position
+     in the loaded filament list; clamped 1-4). Default keeps
+     every existing caller exact.
+5. src/C3DBridge/Printers/SnapmakerAdapter.cs
+   - ParseU1Filament reports Slot = i (0-based tool index)
+     instead of (i + 1); doc comment updated to the canonical
+     rule. Prose detail strings ("slot 2 PLA Black") still use
+     touchscreen numbers — human-readable text, not wire values.
+6. src/C3DBridge/GcodeParse.cs
+   - SlotToToolIndex doc updated: the bare-integer branch is
+     legacy free text (1-based slot number as typed); the
+     canonical live wire value is the 0-based tool index.
+     Mapping code unchanged.
+7. src/C3DBridge/FarmPoller.cs
+   - Per-slot gate and file-tool gate comments updated to the
+     canonical rule (live slot ids ARE the tool index on every
+     printer). No behavior change.
+8. harness/slice-quantity-harness/Program.cs + .csproj
+   - New 1765 section (25 checks): BuildToolFilamentArgs for
+     targets 0-3; BuildAssembleList filamentIndex 1/2/3/4 + clamp
+     + default; SliceJob target_tool deserialization; the
+     SlotToToolIndex canonical chain; the REAL G-code proof via
+     the bridge's own parser (baseline T0, ids "2" T1, ids "3"
+     T2, assemble [2] T1, repeated-preset T1). Existing
+     BuildAssembleList calls pass the 4th argument explicitly
+     (reflection does not apply default parameter values).
+   - Version banner + csproj comment updated to 1765.
+9. harness/plate-harness/Program.cs + harness/printer-controls-harness/Program.cs
+   - Version assertions updated to 1765 (the two 1764 history
+     comments in plate-harness stay as 1764 — they describe that
+     build's feature).
+   - printer-controls U1 live-probe slot ids updated to the
+     0-based wire values ("0".."3"); check names keep the
+     touchscreen slot numbers.
+10. CONTRACT.md: NOT re-synced (see the 1764 note — prose drift is
+    two-way; the machine-readable CONTRACT.json is the authority).
+    The contract check runs against the dashboard 0276 tree (see
+    DESIGN §5) and must pass before the ship.
+
+VERIFICATION (all on this VM, no printer, no dashboard, no network)
+------------------------------------------------------------------------------
+- dotnet build -c Release src/C3DBridge/C3DBridge.csproj:
+  Build succeeded. 0 Warning(s), 0 Error(s).
+- slice-quantity-harness: 79 passed, 0 failed (25 new 1765 checks).
+- plate-harness: 147 passed, 1 failed. The 1 failure is H15c
+  (Snapmaker no URLs -> LastSnapshotError no_snapshot_source) —
+  PRE-EXISTING staleness, also failing in 1763 and 1764.
+- printer-controls-harness: ALL PASS (186 checks).
+- mqtt-recovery-harness: 98 passed, 0 failed.
+- Proof slices (harness/u1-tool-slice/, OrcaSlicer 2.5.0 + real U1
+  presets): baseline T0; ids "2" T1; ids "1" T0 (control); ids "3"
+  T2; assemble filaments [2] T1 (qty 2); black;black + ids "2" T1.
+  The T1 G-code uses extruder 2 throughout (4x T1, 0x T0; temps
+  target T1; header filament_colour #FFFFFF;#000000).
+- No PHP changed (bridge-only build); no PHP lint needed. No
+  placeholder text. No $variable edits (Python used for the
+  version-string replacements; verified by grep counts).
+- /tmp was 100% full (a stale 512 MB AppImage extraction, no
+  process using it) and was freed before the harness runs.
+
+FIRST-USE CHECK AFTER DEPLOY (parent runs this; do not run as part
+of the build)
+------------------------------------------------------------------------------
+1. Deploy 1765 (see header: zero processes, Admin-only /End + /Run).
+   Confirm the new bridge self-test 10/10 and the version string
+   in the header.
+2. Deploy-time check: snapmaker-orca.exe --help on 3d1PC must list
+   --load-filament-ids. If the fixed8 2.4.1 binary lacks the flag,
+   STOP — target_tool slices will fail with a slicer exit error in
+   the log, never a silent T0 slice.
+3. Regression check: the Farm card must STILL read "Slot 1 (T0) PLA
+   Matte Blue, Slot 2 (T1) PLA Black, Slot 3 (T2) PLA SnapSpeed
+   White, Slot 4 (T3) PLA SnapSpeed White". If the labels shift by
+   one, the adapter change and the dashboard display change did
+   not cancel out — stop.
+4. Deploy the dashboard 0276 FIRST (or alongside) so re-slices
+   carry target_tool; the bridge treats an absent field as 0, so
+   either order works.
+5. Force re-slice 6-hangers for the U1 from the farm job (job's PLA
+   Black resolves target_tool 1). Confirm the slice job carries
+   target_tool: 1 and the bridge log shows the repeated filament
+   list + --load-filament-ids "2".
+6. Confirm the sliced G-code declares T1 (bridge log file-declares
+   line at dispatch, or the dashboard file_parsed report), then
+   retry the #869 live test. Bench-Car unblocks the same way.
+
+SHIP — ZIP + DRIVE + README (verified)
+------------------------------------------------------------------------------
+- Zip: C3DBridge-2026.1125.1765-u1-tool-assignment-source.zip, 634,687 B,
+  SHA-256 97a95fa576d844734b4d540658894e2590da41634cf5673987568c916fcc930f
+  (56 files; extracted copy diffs byte-identical to src/ + CONTRACT.md).
+- Drive: "source code 3d" (1eI61RraAXf_f-aCm6trOwDWk45c8GVot),
+  file ID 15RywfXcLI1r2z3q2HIA1iDFHQfqallhV.
+- README: dashboard build README updated with the 0276 entry and
+  uploaded to Drive (file 1uf7w5dsxGXnn0dB5Wmg1hodSZiXw84HZ); the
+  bridge zip is the companion to dashboard 0276, which deploys
+  SECOND (bridge first — see DESIGN §6).

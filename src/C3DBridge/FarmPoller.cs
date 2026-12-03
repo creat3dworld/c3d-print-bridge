@@ -5,8 +5,9 @@
 // farm jobs. The dashboard Print Farm tab serves farm/jobs
 // with a dispatch map (start / pause / stop) and a file
 // reference per job, and the dashboard Start already gates
-// on bed-confirmed + AMS-confirmed + printer connected
-// before it dispatches. This poller is the bridge side:
+// on AMS-confirmed + printer connected before it dispatches
+// (the bed gate is gone dashboard-side in 0279 and
+// bridge-side in 2026.1125.1766). This poller is the bridge side:
 //
 //  - Poll GET /wp-json/c3d-shipping/v1/farm/jobs.
 //  - AMS SAFETY REPORT (2026.1109): for every queued job
@@ -21,7 +22,8 @@
 //    the bed, so the bed check stays manual.
 //  - For dispatch=start: resolve the printer by name, then
 //    by IP (never a substitute), require it idle right now,
-//    require both dashboard safety flags, require a live AMS
+//    require the AMS dashboard safety flag (the bed flag no
+//    longer gates — 2026.1125.1766), require a live AMS
 //    contradiction check (only when the printer actually
 //    reports AMS data), require a sliced G-code file whose
 //    recorded model matches the target printer (known
@@ -33,6 +35,18 @@
 //    job is then monitored: printing → idle means finished,
 //    error means failed, 10 minutes offline means failed,
 //    never printing within 2 minutes means failed.
+//  - CONTRACT-GAPS BUILD (2026.1201.1783): reconcile
+//    unstarted farm jobs every poll. A job this bridge did
+//    not start (manual start, another bridge, or a job
+//    running across a bridge restart) is adopted while the
+//    printer is live-printing — one 'printing' farm job
+//    matching the printer by IP or name, exactly one —
+//    and then monitored for its finish like a started job.
+//    A printer already idle with a finish word (FINISH on
+//    Bambu, complete on Snapmaker) and exactly one 'printing'
+//    farm job gets a 'finished' report at once; a FAILED word
+//    gets a 'failed' report. Anything else reports nothing —
+//    the bridge never guesses a finish.
 //  - For dispatch=pause/stop: execute via the brand
 //    adapter (Moonraker pause/cancel; Bambu MQTT pause/
 //    stop) and report 'paused' / 'finished', or
@@ -65,6 +79,7 @@
 //  - Never substitutes another printer, never guesses a
 //    file from a title, never slices anything.
 
+using System.Globalization;
 using C3DBridge.Printers;
 
 namespace C3DBridge;
@@ -77,6 +92,15 @@ public sealed class FarmPoller
     private readonly ErrorReporter _errors;
     private readonly HashSet<string> _loggedHold = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _loggedDispatch = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>GATE TOGGLES (2026.1126.1770-gate-toggles):
+    /// job+gate pairs whose bypass line was already logged
+    /// this run. A bypass is logged once per job per gate —
+    /// the same once-per-job convention as _loggedHold /
+    /// _loggedDispatch: the dispatch loop re-evaluates a queued
+    /// job every poll, so logging every skip would spam one
+    /// line per gate per poll for a held job. The first skip
+    /// is always in the log, so a bypass is never silent.</summary>
+    private readonly HashSet<string> _loggedGateBypass = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>AMS SAFETY REPORT (2026.1109): true once the
     /// dashboard has answered the safety-report route with
     /// 404 — the route is not installed on that dashboard —
@@ -93,9 +117,29 @@ public sealed class FarmPoller
     /// describes the most recent file parsed for a job on
     /// that printer, not a live printer state.</summary>
     private readonly Dictionary<string, GcodeDeclaration> _lastParse = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>WAKE / AUTO-RECOVERY (2026.1126.1768-wake-
+    /// stale-recovery): the per-printer wake throttle lives
+    /// here (one attempt per 10 minutes per printer), owned
+    /// by the farm poller because only the dispatch gate
+    /// wakes a printer.</summary>
+    private readonly PrinterWake _wake = new();
 
     public GcodeDeclaration? ParseFor(string printerName) =>
         _lastParse.TryGetValue(printerName, out var d) ? d : null;
+
+    /// <summary>CONTRACT-GAPS BUILD (2026.1201.1783): the
+    /// live farm job key for a printer — the JobId of the
+    /// farm job this bridge is currently monitoring on it
+    /// (started or adopted), or null when no job is active.
+    /// The Worker overlays it onto the status projection as
+    /// current_job_key, so the dashboard's
+    /// reconcile_for_job can return 'same' instead of
+    /// 'unknown': the record the bridge sent is the one
+    /// still live on the printer. A null key is never
+    /// invented — an unmonitored printer reports no key,
+    /// never a guess.</summary>
+    public string? CurrentJobKeyFor(string printerName) =>
+        _activeFarm.TryGetValue(printerName, out var a) ? a.Job.JobId : null;
 
     /// <summary>SPEED FIX (2026.1103): true while a farm
     /// job this bridge started has not yet been seen
@@ -124,7 +168,32 @@ public sealed class FarmPoller
         // "started" report is held until printing confirms,
         // so an HMS 0300-8017 bed failure can fail the job
         // without it ever having been reported started.
-        bool BedWatchPending = false);
+        bool BedWatchPending = false,
+        // 2026.1202.1785-fleet-hub-parity (G1): true when
+        // this job's start skipped the upload because the
+        // file was already in the printer's cache — carried
+        // so the monitor's "started" report can say so.
+        bool PrintedFromCache = false);
+
+    /// <summary>2026.1202.1785-fleet-hub-parity (G11):
+    /// the bed-confirm hold is bounded to 30 minutes:
+    /// after that the next start attempt proceeds and the
+    /// printer's own start-time foreign-object check
+    /// (HMS 0300-8017) is the safety net. A job NEVER
+    /// waits on bed confirmation forever. The bound lives
+    /// in BedClearRecheck.HoldMinutes (one source of
+    /// truth, shared with the re-check cadence).</summary>
+    private const int BedCleanHoldMinutes = BedClearRecheck.HoldMinutes;
+
+    /// <summary>2026.1203.1787-bed-clear-recheck: per-Bambu
+    /// re-check clock — (last re-check, last finished
+    /// signal, the finish the post-finish re-check
+    /// already ran for), keyed by printer name. A
+    /// printer that leaves awaiting_confirm drops its
+    /// entry; a bridge restart drops them all (the
+    /// adapter's own bed state resets with it, so there
+    /// is no stale clock to resume from).</summary>
+    private readonly Dictionary<string, (DateTime LastRecheckUtc, DateTime FinishedUtc, DateTime PostFinishDoneForUtc)> _bedRecheck = new(StringComparer.OrdinalIgnoreCase);
 
     public FarmPoller(DashboardClient dashboard, PrinterRegistry printers, BridgeConfig config, ErrorReporter errors)
     {
@@ -181,6 +250,10 @@ public sealed class FarmPoller
             {
                 await TryPauseFarmJobAsync(job, statuses, ct);
             }
+            else if (dispatch == "resume")
+            {
+                await TryResumeFarmJobAsync(job, statuses, ct);
+            }
             else if (dispatch == "stop")
             {
                 await TryStopFarmJobAsync(job, statuses, ct);
@@ -193,7 +266,243 @@ public sealed class FarmPoller
                     Program.Log($"[farm] Dispatch '{dispatch}' for job {job.JobId} ('{job.Title}') is not executed by this stage; job left untouched.");
             }
         }
+        await ReconcileUnstartedAsync(jobs, statuses, ct);
         await MonitorFarmActiveAsync(statuses, ct);
+        // 2026.1203.1787-bed-clear-recheck: the bed-clear
+        // re-check cadence — re-evaluate every Bambu
+        // printer in awaiting_confirm on Marlena's
+        // schedule (5 min waiting / 60 min idle / 15 min
+        // after the last finish), even when no dispatch
+        // is pending. Runs last so the monitor's
+        // finish/start observations this tick are already
+        // in. The U1 never enters it (Bambu only).
+        await RecheckBedsAsync(jobs, ct);
+    }
+
+    /// <summary>2026.1203.1787-bed-clear-recheck: the
+    /// bed-clear re-check cadence. For every Bambu printer
+    /// in awaiting_confirm, when a re-check is due
+    /// (BedClearRecheck.DueReasons, from the dashboard's
+    /// bed_clear_recheck settings — Marlena's 5 / 60 /
+    /// 15 by default), re-read the printer's fresh live
+    /// state and apply every real clear signal it proves
+    /// (BedClearRecheck.DismissalFor): a print started
+    /// (start-time check passed) or the 30-minute bound
+    /// elapsed. A dismissal marks the bed confirmed with
+    /// its source, clears the in-memory bed-clean hold
+    /// for the waiting job(s) on that printer, and is
+    /// reported to the dashboard on the next status push
+    /// (bed_clean_state + bed_clean_confirmed_unix +
+    /// bed_clean_confirmed_by, within 30 seconds) — the
+    /// dashboard clears the job's hold and writes the
+    /// bed-clear pass from that push. No signal leaves
+    /// the hold and waits for the next due re-check; the
+    /// re-check itself is silent then (a dismissal is the
+    /// only log line). A fresh read that fails or reports
+    /// offline proves nothing — the hold stands. The
+    /// existing dispatch-time hold (TryStartFarmJobAsync)
+    /// is untouched: the cadence is additive, it never
+    /// replaces the dispatch gate, and the 30-minute
+    /// bound is the same bound in both places.</summary>
+    private async Task RecheckBedsAsync(List<FarmJob> jobs, CancellationToken ct)
+    {
+        var settings = jobs.Count > 0 ? jobs[0].BedClearRecheckEffective : BedClearRecheckSettings.Defaults;
+        var now = DateTime.UtcNow;
+        foreach (var bambu in _printers.All.OfType<BambuAdapter>())
+        {
+            if (!string.Equals(bambu.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase))
+            {
+                _bedRecheck.Remove(bambu.Name);
+                continue;
+            }
+            _bedRecheck.TryGetValue(bambu.Name, out var state);
+            var waiting = jobs.Any(j =>
+                (string.Equals((j.Status ?? "").Trim(), "queued", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals((j.Status ?? "").Trim(), "pending_bridge_confirmation", StringComparison.OrdinalIgnoreCase))
+                && (string.Equals((j.Printer ?? "").Trim(), bambu.Name, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals((j.PrinterIp ?? "").Trim(), bambu.Ip, StringComparison.OrdinalIgnoreCase)));
+            var (waitingDue, idleDue, postFinishDue) = BedClearRecheck.DueReasons(
+                now, state.LastRecheckUtc, waiting, state.FinishedUtc, state.PostFinishDoneForUtc, settings);
+            if (!waitingDue && !idleDue && !postFinishDue)
+                continue;
+            _bedRecheck[bambu.Name] = (
+                now,
+                state.FinishedUtc,
+                postFinishDue ? state.FinishedUtc : state.PostFinishDoneForUtc);
+            PrinterStatus fresh;
+            try
+            {
+                fresh = await bambu.GetStatusAsync(ct);
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"[farm] Bed re-check on '{bambu.Name}': fresh read failed ({ex.Message}); hold stands until the next due re-check.");
+                continue;
+            }
+            var (source, reason) = BedClearRecheck.DismissalFor(fresh, bambu.BedCleanAwaitingSinceUtc, now);
+            if (source is null)
+                continue;
+            bambu.MarkBedCleanConfirmed(source);
+            Program.Log($"[farm] Bed re-check on '{bambu.Name}': {reason}; bed-clean hold dismissed (source: {source}).");
+            foreach (var job in jobs)
+            {
+                var isWaiting = (string.Equals((job.Status ?? "").Trim(), "queued", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals((job.Status ?? "").Trim(), "pending_bridge_confirmation", StringComparison.OrdinalIgnoreCase))
+                    && (string.Equals((job.Printer ?? "").Trim(), bambu.Name, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals((job.PrinterIp ?? "").Trim(), bambu.Ip, StringComparison.OrdinalIgnoreCase));
+                if (isWaiting)
+                    ClearHold(job.JobId, "bed-clean");
+            }
+        }
+    }
+
+    /// <summary>2026.1203.1787-bed-clear-recheck: a print
+    /// finished or failed on this Bambu printer — the bed
+    /// now awaits confirmation (MarkPrintFinished), and
+    /// the re-check clock starts here: the 15-minute
+    /// post-finish re-check is due 15 minutes after THIS
+    /// finish. Idempotent like MarkPrintFinished itself:
+    /// a re-mark while already awaiting keeps the
+    /// ORIGINAL finish time, so the bound and the
+    /// post-finish re-check are both measured from the
+    /// first finish, never reset by a re-mark.</summary>
+    private void NoteBedFinished(BambuAdapter bambu)
+    {
+        var alreadyAwaiting = string.Equals(bambu.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase);
+        bambu.MarkPrintFinished();
+        if (alreadyAwaiting)
+            return;
+        _bedRecheck.TryGetValue(bambu.Name, out var prev);
+        _bedRecheck[bambu.Name] = (prev.LastRecheckUtc, DateTime.UtcNow, DateTime.MinValue);
+    }
+
+    /// <summary>CONTRACT-GAPS BUILD (2026.1201.1783): reconcile
+    /// farm jobs this bridge did not start, every poll — so a
+    /// finished job is reported even when the bridge missed
+    /// its finish moment (manual start, another bridge, or a
+    /// job running across a bridge restart). Two halves, both
+    /// gated on exactly one 'printing' farm job matching the
+    /// printer by IP or name — the dashboard's own
+    /// one-print-at-a-time rule, mirrored here, so a finish
+    /// is never attributed to the wrong job:
+    ///
+    /// (a) ADOPT WHILE PRINTING — a printer live-printing
+    /// with no active entry and exactly one matching
+    /// 'printing' job is adopted into _activeFarm with
+    /// PrintConfirmed=true (the print is already live, so
+    /// there is nothing to confirm and no 2-minute no-start
+    /// clock) and added to _startedFarm (so a later
+    /// dispatch=start for the same job cannot start it
+    /// twice). No 'started' report is sent — the dashboard
+    /// already has the job printing. The existing monitor
+    /// then reports the finish live. BedWatchPending=false:
+    /// adoption is not a delegated start, so no bed-watch
+    /// report is held.
+    ///
+    /// (b) FINISH ALREADY-IDLE — a printer idle with no
+    /// active entry and exactly one matching 'printing' job
+    /// gets its finish from the printer's own finish word:
+    /// NativeState FINISH (Bambu) or complete (Snapmaker)
+    /// reports 'finished'; FAILED reports 'failed' with the
+    /// fault detail; cancelled, a bare idle word, or any
+    /// other word reports nothing — the bridge never
+    /// guesses a finish. This half exists because the
+    /// finish word survives in bare MQTT fragments that
+    /// lack mc_percent, where the dashboard's
+    /// progress-based sweep cannot fire. A failed report
+    /// retries on the next poll (the job stays 'printing'
+    /// dashboard-side); a successful one ends the job, so
+    /// the next poll has no candidate. The dashboard's
+    /// 'finished' handler is idempotent (already-done
+    /// stamps only, already-failed+cancelled never
+    /// resurrects), so a duplicate or late report is safe.
+    ///
+    /// Jobs with a pause/stop dispatch in flight this tick
+    /// are skipped — the dispatch path owns them right now
+    /// and the reconcile picks them up on the next tick once
+    /// the outcome is known. A start dispatch on a
+    /// 'printing' job is a no-op in the dispatch path (the
+    /// start gate only fires for queued jobs), so it does
+    /// not block adoption. Deferred printers never reach
+    /// here: the Worker never polls their status, so no
+    /// live row exists to reconcile against — adoption is
+    /// inherently ownership-scoped.</summary>
+    private async Task ReconcileUnstartedAsync(List<FarmJob> jobs, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
+        foreach (var (name, live) in statuses)
+        {
+            if (_activeFarm.ContainsKey(name))
+                continue;
+            var state = (live.State ?? "").Trim().ToLowerInvariant();
+            if (state != "printing" && state != "idle")
+                continue;
+            var candidates = jobs.Where(j =>
+            {
+                var js = (j.Status ?? "").Trim().ToLowerInvariant();
+                if (js != "printing")
+                    return false;
+                var dispatch = (j.Dispatch ?? "").Trim().ToLowerInvariant();
+                if (dispatch is "pause" or "stop")
+                    return false;
+                var ipMatch = !string.IsNullOrWhiteSpace(j.PrinterIp) &&
+                    string.Equals(j.PrinterIp.Trim(), (live.Ip ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
+                var nameMatch = string.Equals((j.Printer ?? "").Trim(), name, StringComparison.OrdinalIgnoreCase);
+                return ipMatch || nameMatch;
+            }).ToList();
+            if (candidates.Count != 1)
+                continue;
+            var job = candidates[0];
+
+            if (state == "printing")
+            {
+                var adapter = _printers.Find(name);
+                if (adapter is null)
+                    continue;
+                _activeFarm[name] = new FarmActive(job, adapter, DateTime.UtcNow, true, DateTime.UtcNow, false);
+                _startedFarm.Add(job.JobId);
+                Program.Log($"[farm] Adopted unstarted job {job.JobId} ('{job.Title}') on '{name}' — printer already printing; monitoring for finish.");
+                continue;
+            }
+
+            // Idle, no active entry: finish from the printer's
+            // own finish word, or nothing.
+            var native = (live.NativeState ?? "").Trim().ToUpperInvariant();
+            if (native == "FINISH" || native == "COMPLETE")
+            {
+                var (recGrams, recBasis) = MeasuredGrams(live, job, true);
+                var ok = await _dashboard.ReportFarmJobAsync(job.JobId, "finished",
+                    "Print finished (printer idle after printing; finish confirmed on reconcile).", recGrams, ct, filamentUsedGBasis: recBasis);
+                if (ok)
+                    Program.Log($"[farm] Job {job.JobId} on '{name}': finished — printer idle with finish word (reconciled unstarted job).");
+                else
+                    Program.Log($"[farm] Job {job.JobId} on '{name}': finish report failed; will retry on the next poll.");
+            }
+            else if (native == "FAILED")
+            {
+                // FARM REWRITE (2026.1117.2136, B3) — same
+                // fault detail as the monitor's error branch:
+                // the full fault detail, never the bare
+                // "Printer reports a failed print."
+                var fault = (live.FaultSummary ?? "").Trim();
+                var reason = $"Printer '{name}' reports a failed print" +
+                    (string.IsNullOrWhiteSpace(live.Detail) ? "." : $": {live.Detail}") +
+                    (fault.Length > 0 && !(live.Detail ?? "").Contains(fault, StringComparison.Ordinal) ? $" Fault: {fault}." : "");
+                var (faultCodes, faultError) = FaultFields(live);
+                var (recFailGrams, recFailBasis) = MeasuredGrams(live, job, true);
+                var ok = await _dashboard.ReportFarmJobAsync(job.JobId, "failed", reason, recFailGrams, ct, faultCodes, faultError, filamentUsedGBasis: recFailBasis);
+                if (ok)
+                    Program.Log($"[farm] Job {job.JobId} on '{name}': failed — printer reports a failed print (reconciled unstarted job).");
+                else
+                {
+                    Program.Log($"[farm] Job {job.JobId} on '{name}': failed report failed; will retry on the next poll.");
+                    await _errors.ReportAsync("farm.reconcile_failed_report", "error", "farm",
+                        $"Reconciled 'failed' report for job {job.JobId} on '{name}' was not accepted by the dashboard.",
+                        reason, job.JobId, "", ct);
+                }
+            }
+            // Any other finish word (IDLE, CANCELLED, blank):
+            // no proof of a finish — report nothing.
+        }
     }
 
     /// <summary>AMS SAFETY REPORT (2026.1109): for one queued
@@ -222,9 +531,27 @@ public sealed class FarmPoller
         var status = (job.Status ?? "").Trim().ToLowerInvariant();
         if (status != "queued" && status != "pending_bridge_confirmation")
             return;
+        // GATE TOGGLE (2026.1126.1770-gate-toggles): with the
+        // job's `ams` toggle OFF the bridge reports no AMS
+        // verdict for this job — the dashboard's flag stands
+        // as-is — and the bypass is logged (once per job, via
+        // LogGateBypass). The verdict evaluation itself
+        // (EvaluateAmsMatch) is unchanged: with the toggle ON
+        // it still proves or contradicts exactly as in 1769.
+        if (!job.Gates.Ams)
+        {
+            LogGateBypass(job.JobId, "ams");
+            return;
+        }
         var adapter = _printers.Find(job.Printer);
+        // IP AUTO-FIX (2026.1130.1780, §F.17): a job queued
+        // against the stale address still finds its printer —
+        // the IP fallback matches the configured address OR
+        // the live-verified one (a move that has not promoted
+        // the local config yet must not orphan the job).
         adapter ??= _printers.All.FirstOrDefault(a =>
-            string.Equals(a.Ip, job.PrinterIp, StringComparison.OrdinalIgnoreCase));
+            string.Equals(a.Ip, job.PrinterIp, StringComparison.OrdinalIgnoreCase) ||
+            (a.LiveIp is not null && string.Equals(a.LiveIp, job.PrinterIp, StringComparison.OrdinalIgnoreCase)));
         if (adapter is null)
             return;
         if (!statuses.TryGetValue(adapter.Name, out var live) ||
@@ -248,8 +575,8 @@ public sealed class FarmPoller
             return;
         }
         Program.Log(verdict.Value
-            ? $"[farm] Job {job.JobId}: live AMS matches the job ({job.Material} {job.Color}) on '{adapter.Name}' — AMS confirmed to the dashboard."
-            : $"[farm] Job {job.JobId}: live AMS contradicts the job ({job.Material} {job.Color}) on '{adapter.Name}' — AMS unconfirmed to the dashboard.");
+            ? $"[farm] Job {job.JobId}: live AMS matches the job ({job.Material} {job.Color}) on '{adapter.Name}' — AMS confirmed to the dashboard.{AmsLog.SlotsSuffix(live)}"
+            : $"[farm] Job {job.JobId}: live AMS contradicts the job ({job.Material} {job.Color}) on '{adapter.Name}' — AMS unconfirmed to the dashboard.{AmsLog.SlotsSuffix(live)}");
     }
 
     /// <summary>AMS SAFETY REPORT (2026.1109): the live AMS
@@ -265,8 +592,11 @@ public sealed class FarmPoller
     /// (Ams.Known). A job slot that maps but whose tray the
     /// printer does not report is unknowable, not the
     /// aggregate's tray: it returns null instead of
-    /// comparing against a different tray. Material compares
-    /// case-insensitively; color uses the same three-way
+    /// comparing against a different tray. Material compares on
+    /// the normalized base (Safety.MaterialsMatch, mirroring the
+    /// dashboard's ams_material_base in 0285 — "PLA SnapSpeed"
+    /// matches a job asking for "PLA", "PLA-CF" stays distinct);
+    /// color uses the same three-way
     /// split as Safety (ColorsMatch = match, ColorsContradict
     /// = contradiction, neither = incomparable, e.g. a name
     /// versus a hex value — null). A blank job material or
@@ -302,7 +632,7 @@ public sealed class FarmPoller
         {
             if (string.IsNullOrWhiteSpace(source.Material))
                 return null;
-            if (!string.Equals(job.Material.Trim(), source.Material.Trim(), StringComparison.OrdinalIgnoreCase))
+            if (!Safety.MaterialsMatch(job.Material, source.Material))
                 return false;
             checkedAny = true;
         }
@@ -320,6 +650,142 @@ public sealed class FarmPoller
         return checkedAny ? true : (bool?)null;
     }
 
+    /// <summary>GATE TOGGLES (2026.1126.1770-gate-toggles):
+    /// log the exact bypass line for one skipped gate, once
+    /// per job+gate per bridge run (see _loggedGateBypass).
+    /// The line is the contract wording, nothing appended:
+    /// `gate bypassed by dashboard toggle: &lt;gate&gt;` — the
+    /// job is named by the adjacent hold/start lines. Every
+    /// gate site that skips because its toggle is OFF calls
+    /// this; a bypass is never silent.</summary>
+    private void LogGateBypass(string jobId, string gate)
+    {
+        if (_loggedGateBypass.Add(jobId + ":" + gate))
+            Program.Log($"gate bypassed by dashboard toggle: {gate}");
+    }
+
+    /// <summary>START GATE (2026.1125.1766-remove-bed-check):
+    /// the only dashboard-flag gate on a farm-job start is
+    /// AMS. The automatic empty-bed gate is gone on ALL
+    /// printers (Marlena, Nov 25 2026 — it kept failing on
+    /// verified-clear beds; the dashboard half is 0279):
+    /// bed_confirmed / bed_check are still read (no
+    /// contract change) but never gate a start. Bambu
+    /// delegation ("printer") is harmless — it only selects
+    /// the post-dispatch bed-watch monitor (the printer's
+    /// own HMS 0300-8017 detection), never a hold. GATE
+    /// TOGGLE (2026.1126.1770-gate-toggles): with the job's
+    /// `ams` toggle OFF this returns null — the unconfirmed
+    /// flag never holds the job. The caller logs the bypass
+    /// line. Returns null when the job may proceed, or the
+    /// hold reason when AMS is unconfirmed.</summary>
+    internal static string? StartGateHoldReason(FarmJob job) =>
+        !job.Gates.Ams || job.AmsConfirmed
+            ? null
+            : $"[farm] Job {job.JobId} dispatch=start, but AMS is not confirmed (ams={job.AmsConfirmed}). Job left queued; bridge never starts on an unconfirmed gate.";
+
+    /// <summary>GATE TOGGLES (2026.1126.1770-gate-toggles):
+    /// the sliced-file gates, as one testable decision: the
+    /// unsliced-kind gate, the not-a-G-code gate, and the
+    /// sliced-for-model gate, in dispatch order. Returns the
+    /// hold key + reason for the first gate that refuses, or
+    /// null when the file passes all three. The caller wraps
+    /// this in the `slice` toggle: OFF skips the call (and
+    /// logs the bypass line) instead of holding. NOT in here:
+    /// the no-file gate (nothing to send without a file — it
+    /// is not a slice check), the download/SHA check, the
+    /// G-code readability parse, the file-tool gate (below —
+    /// it needs the parsed declaration, which only exists
+    /// after the download), plate packaging (which builds the
+    /// sendable artifact), and the pre-send plate verification
+    /// (a separate call site, also skipped when `slice` is
+    /// OFF). fileName is the post-hyphenation, post-repair
+    /// name; isBambuPlate is true only for a real Bambu plate
+    /// name on a Bambu adapter.</summary>
+    internal static (string Key, string Reason)? SliceFileGateHoldReason(FarmJob job, string fileName, bool isBambuPlate, string printerModel)
+    {
+        if (job.FileNeedsSlicing || !string.Equals(job.FileKind, "sliced", StringComparison.OrdinalIgnoreCase))
+            return ("unsliced",
+                $"[farm] Job {job.JobId} ('{job.Title}') carries an unsliced file (kind '{job.FileKind}'). Slice it for the target printer first; job left queued.");
+        var ext = Path.GetExtension(fileName).ToLowerInvariant();
+        if (!isBambuPlate && ext != ".gcode" && ext != ".gco")
+            return ("not-gcode",
+                $"[farm] Job {job.JobId} ('{job.Title}') resolves to '{fileName}', not a G-code file. A 3MF is never uploaded as a print file; job left queued.");
+        var sfModel = NormPrinterModel(job.SlicedFor);
+        var printerNorm = NormPrinterModel(printerModel);
+        if (sfModel != "" && printerNorm != "" &&
+            !printerNorm.Contains(sfModel) && !sfModel.Contains(printerNorm))
+            return ("sliced-for",
+                $"[farm] Job {job.JobId} ('{job.Title}') was sliced for '{job.SlicedFor}', but the target printer is '{printerModel}'. A sliced file is only sent to a matching printer; job left queued.");
+        return null;
+    }
+
+    /// <summary>GATE TOGGLES (2026.1126.1770-gate-toggles):
+    /// the file-tool gate, as one testable decision: the
+    /// parsed file's declared tool known AND the job's slot
+    /// known AND they differ — hold. Either side unknown
+    /// means no hold. The caller wraps this in the `slice`
+    /// toggle the same way as SliceFileGateHoldReason. The
+    /// signature is exactly the 1770 one (three arguments):
+    /// older harnesses call it by reflection with three
+    /// arguments, so a fourth parameter — even an optional
+    /// one — would break them. The live-head diagnosis rides
+    /// the separate LiveHeadNoteForFileTool below.</summary>
+    internal static (string Key, string Reason)? SliceToolGateHoldReason(FarmJob job, int? declaredToolIdx, int? slotIdx)
+    {
+        if (declaredToolIdx is not null && slotIdx is not null && declaredToolIdx.Value != slotIdx.Value)
+            return ("file-tool",
+                $"[farm] Job {job.JobId} ('{job.Title}') file declares tool T{declaredToolIdx.Value}, but the job's slot maps to tool T{slotIdx.Value}. A file is never sent to a mismatched tool; re-slice for the loaded tool or correct the slot. Job left queued.");
+        return null;
+    }
+
+    /// <summary>LIVE-COLOR RESLICE (2026.1126.1771-live-color-
+    /// reslice): the live-head sentence appended to a
+    /// file-tool hold reason, or "" when there is nothing to
+    /// add. `liveHeadIdx` is the head the job's material+color
+    /// lives on RIGHT NOW (Safety.LiveHeadForJob, from the
+    /// printer's live slots), or null when the diagnosis does
+    /// not apply (a printing / bridge-confirmation-pending job
+    /// — see LiveResliceDiagnosisApplies — or no live slot
+    /// holds the filament). It never changes the hold itself —
+    /// a mismatch still holds — it only names the fix: a third
+    /// head means re-slice for that head; the live head
+    /// equalling the declared tool means the file is already
+    /// right and the job's slot is stale; the live head
+    /// equalling the slot means the slot is right and the file
+    /// needs the re-slice. Null, an unknown side, or no
+    /// mismatch returns "" (the exact 1770 reason stands: a
+    /// color on NO head is left alone, never sliced for a
+    /// wrong head).</summary>
+    internal static string LiveHeadNoteForFileTool(FarmJob job, int? declaredToolIdx, int? slotIdx, int? liveHeadIdx)
+    {
+        if (liveHeadIdx is null || declaredToolIdx is null || slotIdx is null ||
+            declaredToolIdx.Value == slotIdx.Value)
+            return "";
+        if (liveHeadIdx.Value == declaredToolIdx.Value)
+            return $" Live slots hold {job.Material} {job.Color} on T{liveHeadIdx.Value} right now — the file already declares the right head; the job's slot is stale, correct the slot (no re-slice needed).";
+        if (liveHeadIdx.Value == slotIdx.Value)
+            return $" Live slots hold {job.Material} {job.Color} on T{liveHeadIdx.Value} right now — the job's slot already points at the right head; re-slice for T{liveHeadIdx.Value}.";
+        return $" Live slots hold {job.Material} {job.Color} on T{liveHeadIdx.Value} right now — re-slice for T{liveHeadIdx.Value}.";
+    }
+
+    /// <summary>LIVE-COLOR RESLICE (2026.1126.1771-live-color-
+    /// reslice): true only for a QUEUED farm job — the only
+    /// status a live-color re-slice diagnosis may be computed
+    /// for. A printing job is never re-sliced (its print is
+    /// already running on the head it started on), and a
+    /// bridge-confirmation-pending job is never re-sliced
+    /// either (its start is already forwarded and awaiting
+    /// print confirmation — re-slicing under it would strand
+    /// the confirmation). The dispatch guard in
+    /// TryStartFarmJobAsync already returns early for any
+    /// other status; this is the explicit, testable form of
+    /// that guard for the new diagnosis call sites, so a
+    /// future caller cannot compute a re-slice target for a
+    /// job that must not be re-sliced.</summary>
+    internal static bool LiveResliceDiagnosisApplies(FarmJob job) =>
+        string.Equals((job.Status ?? "").Trim(), "queued", StringComparison.OrdinalIgnoreCase);
+
     private async Task TryStartFarmJobAsync(FarmJob job, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
         // A job already handed to a printer (this run) is
@@ -336,8 +802,14 @@ public sealed class FarmPoller
             return;
 
         var adapter = _printers.Find(job.Printer);
+        // IP AUTO-FIX (2026.1130.1780, §F.17): same live-IP
+        // fallback as the AMS safety path above — a queued job
+        // carrying the stale address still dispatches to its
+        // printer by name, and by live address when the name
+        // lookup misses.
         adapter ??= _printers.All.FirstOrDefault(a =>
-            string.Equals(a.Ip, job.PrinterIp, StringComparison.OrdinalIgnoreCase));
+            string.Equals(a.Ip, job.PrinterIp, StringComparison.OrdinalIgnoreCase) ||
+            (a.LiveIp is not null && string.Equals(a.LiveIp, job.PrinterIp, StringComparison.OrdinalIgnoreCase)));
         if (adapter is null)
         {
             await ReportHoldAsync(job.JobId, "no-printer",
@@ -345,26 +817,132 @@ public sealed class FarmPoller
             return;
         }
         ClearHold(job.JobId, "no-printer");
+        // GATE TOGGLES (2026.1126.1770-gate-toggles): this
+        // job's toggles, read once here and used by every gate
+        // below. All true when the dashboard serves no
+        // gate_toggles field (FarmJob.Gates coalesces null).
+        var gates = job.Gates;
         if (!statuses.TryGetValue(adapter.Name, out var live) ||
             !string.Equals(live.State, "idle", StringComparison.OrdinalIgnoreCase))
         {
-            // Busy, offline, or unknown: leave queued, retry later.
-            return;
+            // GATE TOGGLES (2026.1126.1770-gate-toggles,
+            // Marlena Nov 26 2026): `printer_live` OFF skips
+            // the live-idle start-time check entirely — the job
+            // proceeds on the last-known status (or a synthesized
+            // idle status when the bridge has no status at all:
+            // no live data means no live contradiction for the
+            // AMS checks below either). The operator asked for
+            // this bypass explicitly; starting on a printer the
+            // bridge cannot see is the operator's call, and the
+            // bypass line is in the log. `wake` OFF skips the
+            // wake attempt below (no light toggle, no bed jog,
+            // no latch clear) and the job holds, with the bypass
+            // line — it never proceeds on a stale status it did
+            // not try to refresh.
+            if (!gates.PrinterLive)
+            {
+                LogGateBypass(job.JobId, "printer_live");
+                live ??= new PrinterStatus { Name = adapter.Name, Type = adapter.Type, Ip = adapter.Ip, State = "idle" };
+                ClearHold(job.JobId, "wake");
+            }
+            else if (!gates.Wake)
+            {
+                LogGateBypass(job.JobId, "wake");
+                await ReportHoldAsync(job.JobId, "wake",
+                    $"[farm] Job {job.JobId}: printer '{adapter.Name}' is not live-idle and the wake gate is bypassed by dashboard toggle — no wake attempted (no light toggle, no bed jog, no latch clear). Job left queued.", ct);
+                return;
+            }
+            else
+            {
+                // WAKE / AUTO-RECOVERY (2026.1126.1768-wake-
+                // stale-recovery, Marlena Nov 26 2026): the printer
+                // is not live-idle — it may be asleep with a stale
+                // error latch (the P2S, Nov 26: feed silent, old HMS
+                // from a cancelled print, AMS already confirmed).
+                // Try once to wake it (light first, bed jog only if
+                // confirmed idle and the light drew no fresh report,
+                // latch clear only for an unchanged fault) and
+                // re-check; a fresh idle report lets the dispatch
+                // carry on below on that fresh status. Throttled to
+                // one attempt per 10 minutes per printer, so a held
+                // job never hammers the printer. A real error (or no
+                // answer at all) keeps the job queued, with the wake
+                // attempt + outcome in the log and on the job's
+                // "wake" hold key — never silent, never forced.
+                var wake = await _wake.TryWakeForDispatchAsync(adapter, live, _activeFarm.ContainsKey(adapter.Name), ct);
+                if (!wake.Dispatchable)
+                {
+                    await ReportHoldAsync(job.JobId, "wake", wake.HoldReason, ct);
+                    return;
+                }
+                ClearHold(job.JobId, "wake");
+                live = wake.FreshStatus!;
+            }
         }
-        // BED WATCH BUILD (2026.1109): a Bambu job whose bed
-        // check the dashboard delegated to the printer may
-        // start without the manual bed flag — the printer's
-        // own start-time foreign-object detection is the bed
-        // checker, and the bridge watches for its failure
-        // code after dispatch (see the monitor). A delegated
-        // marker on a non-Bambu printer is NOT honoured (the
-        // U1 has no printer-side bed detection); such a job
-        // stays held on the manual gate.
+        // BED CHECK REMOVED (2026.1125.1766-remove-bed-check,
+        // Marlena Nov 25 2026): the automatic empty-bed gate
+        // is gone on ALL printers — the dashboard half is
+        // 0279. bedDelegated below no longer gates a start:
+        // it only selects the post-dispatch bed-watch monitor
+        // (the printer's own start-time foreign-object
+        // detection, HMS 0300-8017), which fails a job the
+        // printer itself refuses to start and never holds
+        // one. A delegated marker on a non-Bambu printer is
+        // still not a bed-watch (the U1 has no printer-side
+        // bed detection) — it simply means nothing now.
         var bedDelegated = job.BedCheckDelegatedToPrinter && adapter is BambuAdapter;
-        if ((!job.BedConfirmed && !bedDelegated) || !job.AmsConfirmed)
+        // 2026.1202.1785-fleet-hub-parity (G11): bed-confirm
+        // hold. A print finished or failed on this Bambu
+        // printer and the bed has not been confirmed clear
+        // since — the next job HOLDS with a clear reason
+        // and a bounded path forward, never forever: the
+        // operator taps "Confirm bed clear" on the
+        // dashboard (farm control `bed_clean`), waits for
+        // the 30-minute auto-release, or moves the job to
+        // another printer. This hold is Marlena's rule
+        // (Dec 2, 2026 — the bed check revoked, reimplemented
+        // as a confirm step), NOT a debug gate: it is
+        // independent of the gate toggles and of the removed
+        // snapshot-comparison bed check — there is no
+        // snapshot comparison anywhere in this build. The
+        // automatic, fast detection of a clear bed is the
+        // printer's own start-time foreign-object check
+        // (HMS 0300-8017): a print that confirms started
+        // passed it, so MarkPrintStarted clears the state.
+        // The U1 has no bed_clean concept and is unaffected.
+        if (adapter is BambuAdapter bambuHold)
         {
-            await ReportHoldAsync(job.JobId, "gates",
-                $"[farm] Job {job.JobId} dispatch=start, but dashboard safety flags are not both confirmed (bed={job.BedConfirmed}, ams={job.AmsConfirmed}{(bedDelegated ? ", bed delegated to printer" : "")}). Job left queued; bridge never starts on an unconfirmed gate.", ct);
+            if (string.Equals(bambuHold.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase))
+            {
+                var age = DateTime.UtcNow - bambuHold.BedCleanAwaitingSinceUtc;
+                if (age < TimeSpan.FromMinutes(BedCleanHoldMinutes))
+                {
+                    var releaseAt = bambuHold.BedCleanAwaitingSinceUtc.AddMinutes(BedCleanHoldMinutes);
+                    await ReportHoldAsync(job.JobId, "bed-clean",
+                        $"[farm] Job {job.JobId}: printer '{adapter.Name}' finished its last print {(int)age.TotalMinutes} min ago and the bed has not been confirmed clear since. Job left queued — tap \"Confirm bed clear\" on the dashboard, wait for the auto-release at {releaseAt:HH:mm} UTC, or move the job to another printer.", ct);
+                    return;
+                }
+                // BOUNDED: 30 minutes elapsed — auto-release.
+                // The printer's own start-time check is the
+                // safety net from here: an occupied bed makes
+                // the printer refuse with HMS 0300-8017 and
+                // the bed-watch monitor fails the job fast.
+                bambuHold.MarkBedCleanConfirmed("auto_release_30min");
+                Program.Log($"[farm] Job {job.JobId}: bed-clean hold on '{adapter.Name}' auto-released after {BedCleanHoldMinutes} minutes without confirmation; the printer's start-time check is the safety net.");
+            }
+            ClearHold(job.JobId, "bed-clean");
+        }
+        // GATE TOGGLE (2026.1126.1770-gate-toggles): with the
+        // job's `ams` toggle OFF the unconfirmed-AMS flag never
+        // holds the job (StartGateHoldReason returns null) and
+        // the bypass is logged.
+        if (!gates.Ams)
+        {
+            LogGateBypass(job.JobId, "ams");
+        }
+        else if (StartGateHoldReason(job) is { } gateReason)
+        {
+            await ReportHoldAsync(job.JobId, "gates", gateReason, ct);
             return;
         }
         ClearHold(job.JobId, "gates");
@@ -372,92 +950,182 @@ public sealed class FarmPoller
         // only when the printer actually reports AMS data.
         // A name-vs-hex color pair is incomparable, not a
         // contradiction — the dashboard's verdict stands.
-        if (live.Ams.Known)
+        // GATE TOGGLE (2026.1126.1770-gate-toggles): with the
+        // job's `ams` toggle OFF this aggregate check is
+        // skipped (bypass logged) instead of holding.
+        if (!gates.Ams)
+        {
+            LogGateBypass(job.JobId, "ams");
+        }
+        else if (live.Ams.Known)
         {
             if (!string.IsNullOrWhiteSpace(job.Material) && !string.IsNullOrWhiteSpace(live.Ams.Material) &&
-                !string.Equals(job.Material.Trim(), live.Ams.Material.Trim(), StringComparison.OrdinalIgnoreCase))
+                !Safety.MaterialsMatch(job.Material, live.Ams.Material))
             {
                 await ReportHoldAsync(job.JobId, "ams-material",
-                    $"[farm] Job {job.JobId}: live AMS material changed since dispatch (printer reports '{live.Ams.Material}', job needs '{job.Material}'). Job left queued.", ct);
+                    $"[farm] Job {job.JobId}: live AMS material changed since dispatch (printer reports '{live.Ams.Material}', job needs '{job.Material}'). Job left queued.{AmsLog.SlotsSuffix(live)}", ct);
                 return;
             }
             if (!string.IsNullOrWhiteSpace(job.Color) && !string.IsNullOrWhiteSpace(live.Ams.Color) &&
                 Safety.ColorsContradict(job.Color, live.Ams.Color))
             {
                 await ReportHoldAsync(job.JobId, "ams-color",
-                    $"[farm] Job {job.JobId}: live AMS color changed since dispatch (printer reports '{live.Ams.Color}', job needs '{job.Color}'). Job left queued.", ct);
+                    $"[farm] Job {job.JobId}: live AMS color changed since dispatch (printer reports '{live.Ams.Color}', job needs '{job.Color}'). Job left queued.{AmsLog.SlotsSuffix(live)}", ct);
                 return;
             }
         }
         ClearHold(job.JobId, "ams-material");
         ClearHold(job.JobId, "ams-color");
+        // FARM REWRITE (2026.1117.2136, B1): the job's AMS tray,
+        // mapped once here and reused by the per-slot gate, the
+        // file-tool gate, the pre-send verifier, and the start
+        // payload — never recomputed per call site. A Bambu job
+        // whose slot cannot be mapped refuses NOW, before any
+        // download: an unknown tray never defaults to tray 0
+        // (the Nov 17 P2S incident: job said A3, the bridge
+        // sent tray 0).
+        var trayIdx = GcodeFileParser.SlotToToolIndex(job.AmsSlot);
+        if (adapter is BambuAdapter && trayIdx is null)
+        {
+            // GATE TOGGLE (2026.1126.1770-gate-toggles): with
+            // the job's `ams` toggle OFF an unmappable slot
+            // does not hold the job — trayIdx stays null, the
+            // pre-send AMS/tray checks below are skipped the
+            // same way, and the start carries a null tray (the
+            // printer's default tray). The bypass is logged.
+            if (!gates.Ams)
+            {
+                LogGateBypass(job.JobId, "ams");
+            }
+            else
+            {
+                await ReportHoldAsync(job.JobId, "ams-slot-unknown",
+                    $"[farm] Job {job.JobId} ('{job.Title}') specifies AMS slot '{job.AmsSlot}' which cannot be mapped to a tray. Set a slot like A1-A4 on the job; the bridge never defaults to tray 0. Job left queued.{AmsLog.SlotsSuffix(live)}", ct);
+                return;
+            }
+        }
+        ClearHold(job.JobId, "ams-slot-unknown");
         // GATE-AMS BUILD (2026.1105): live per-slot check. The
         // single-filament check above only runs when exactly
         // one tray is populated — with a full 4-slot AMS it
         // never runs at all, so a job could start on a slot
         // whose live filament contradicts the job. Check the
         // job's own slot against the live per-slot rows: the
-        // job's ams_slot maps to a tool index (SlotToToolIndex,
-        // same 1-based assumption as the file-tool gate), and
-        // the live slot is the tray whose id equals that index
-        // (Bambu tray ids are 0-based within the AMS unit, the
-        // same numbering StartPrint's ams_mapping uses —
-        // confirm on the first live run). A material or color
-        // contradiction on THAT slot holds the job; an
-        // unmappable slot, a missing live slot, or
-        // incomparable values mean no hold — the dashboard's
-        // verdict stands.
-        var liveSlotIdx = GcodeFileParser.SlotToToolIndex(job.AmsSlot);
-        if (liveSlotIdx is not null)
+        // job's ams_slot maps to a tool index (SlotToToolIndex),
+        // and the live slot is the tray whose id equals that
+        // index — live slot ids ARE the tool index on every
+        // printer (contract §F.3, bridge 1765: Bambu tray ids
+        // are 0-based, and the U1 adapter reports 0-based tool
+        // indices). A material or color contradiction on THAT
+        // slot holds the job; an unmappable slot, a missing
+        // live slot, or incomparable values mean no hold — the
+        // dashboard's verdict stands.
+        var liveSlotIdx = trayIdx;
+        if (!gates.Ams)
+        {
+            // GATE TOGGLE (2026.1126.1770-gate-toggles): with
+            // the job's `ams` toggle OFF the per-slot check is
+            // skipped (bypass logged) instead of holding on a
+            // live slot that contradicts the job.
+            LogGateBypass(job.JobId, "ams");
+        }
+        else if (liveSlotIdx is not null)
         {
             var liveSlot = live.Ams.Slots.FirstOrDefault(s =>
                 string.Equals(s.Slot.Trim(), liveSlotIdx.Value.ToString(), StringComparison.Ordinal));
             if (liveSlot is not null)
             {
+                // LIVE-COLOR RESLICE (2026.1126.1771-live-color-
+                // reslice): when the job's own slot contradicts
+                // the job, say where the filament actually lives
+                // right now — the slot is stale, not the filament
+                // missing. Queued jobs only (never a printing or
+                // bridge-confirmation-pending one). The hold is
+                // unchanged; only the reason gains the live head.
+                var liveHeadNote = "";
+                if (LiveResliceDiagnosisApplies(job))
+                {
+                    var liveHead = Safety.LiveHeadForJob(job.Material, job.Color, live);
+                    if (liveHead is not null && liveHead.Value != liveSlotIdx.Value)
+                        liveHeadNote = $" Live slots hold {job.Material} {job.Color} on T{liveHead.Value} — the job's slot looks stale; correct the slot or re-slice for T{liveHead.Value}.";
+                }
                 if (!string.IsNullOrWhiteSpace(job.Material) && !string.IsNullOrWhiteSpace(liveSlot.Material) &&
-                    !string.Equals(job.Material.Trim(), liveSlot.Material.Trim(), StringComparison.OrdinalIgnoreCase))
+                    !Safety.MaterialsMatch(job.Material, liveSlot.Material))
                 {
                     await ReportHoldAsync(job.JobId, "ams-slot-material",
-                        $"[farm] Job {job.JobId}: live AMS slot {job.AmsSlot} reports material '{liveSlot.Material}', job needs '{job.Material}'. Job left queued.", ct);
+                        $"[farm] Job {job.JobId}: live AMS slot {job.AmsSlot} reports material '{liveSlot.Material}', job needs '{job.Material}'. Job left queued.{liveHeadNote}{AmsLog.SlotsSuffix(live)}", ct);
                     return;
                 }
                 if (!string.IsNullOrWhiteSpace(job.Color) && !string.IsNullOrWhiteSpace(liveSlot.Color) &&
                     Safety.ColorsContradict(job.Color, liveSlot.Color))
                 {
                     await ReportHoldAsync(job.JobId, "ams-slot-color",
-                        $"[farm] Job {job.JobId}: live AMS slot {job.AmsSlot} reports color '{liveSlot.Color}', job needs '{job.Color}'. Job left queued.", ct);
+                        $"[farm] Job {job.JobId}: live AMS slot {job.AmsSlot} reports color '{liveSlot.Color}', job needs '{job.Color}'. Job left queued.{liveHeadNote}{AmsLog.SlotsSuffix(live)}", ct);
                     return;
                 }
             }
         }
         ClearHold(job.JobId, "ams-slot-material");
         ClearHold(job.JobId, "ams-slot-color");
-        // File gates: a missing, unsliced, or wrong-kind
-        // file is a hold with a reason, never a failed
-        // print — the operator fixes the file and the next
-        // poll picks the job up.
-        if (job.FileMissing || string.IsNullOrWhiteSpace(job.FileUrl))
+        // 2026.1202.1785-fleet-hub-parity (G10): print from
+        // a dashboard-supplied URL — SAFE FORM ONLY. When the
+        // job carries no `file_url` but does carry
+        // `source_url` + `source_sha256` (CONTRACT.md §A),
+        // the file is downloaded from the source URL and
+        // SHA-256-verified exactly like a dashboard download
+        // (DownloadFileAsync) before anything is printed.
+        // The Bearer key is never sent to an external host
+        // (see DownloadFileAsync). A source_url WITHOUT a
+        // source_sha256 is HELD — never printed unverified.
+        // `file_url` present wins: the existing path below
+        // is unchanged.
+        var downloadUrl = job.FileUrl ?? "";
+        var expectedHash = job.FileSha256;
+        var fromSourceUrl = false;
+        if (string.IsNullOrWhiteSpace(downloadUrl) && !string.IsNullOrWhiteSpace(job.SourceUrl))
+        {
+            if (string.IsNullOrWhiteSpace(job.SourceSha256))
+            {
+                await ReportHoldAsync(job.JobId, "unverified-source",
+                    $"[farm] Job {job.JobId} ('{job.Title}') carries a source URL but no expected SHA-256 — the file cannot be verified, so it is never printed. Job left queued.", ct);
+                return;
+            }
+            downloadUrl = job.SourceUrl;
+            expectedHash = job.SourceSha256;
+            fromSourceUrl = true;
+            Program.Log($"[farm] Job {job.JobId} ('{job.Title}') will download its file from the dashboard-supplied source URL (SHA-256 verified before printing).");
+        }
+        else if (job.FileMissing || string.IsNullOrWhiteSpace(job.FileUrl))
         {
             await ReportHoldAsync(job.JobId, "no-file",
                 $"[farm] Job {job.JobId} ('{job.Title}') is dispatched and its printer is idle, but the farm job carries no print file yet. Job left queued; never guessed.", ct);
             return;
         }
         ClearHold(job.JobId, "no-file");
-        if (job.FileNeedsSlicing || !string.Equals(job.FileKind, "sliced", StringComparison.OrdinalIgnoreCase))
-        {
-            await ReportHoldAsync(job.JobId, "unsliced",
-                $"[farm] Job {job.JobId} ('{job.Title}') carries an unsliced file (kind '{job.FileKind}'). Slice it for the target printer first; job left queued.", ct);
-            return;
-        }
-        ClearHold(job.JobId, "unsliced");
+        ClearHold(job.JobId, "unverified-source");
         var fileName = SanitizeFileName(job.FileName ?? "");
+        if (string.IsNullOrWhiteSpace(fileName) && fromSourceUrl)
+        {
+            // G10: no dashboard file name — take the last URL
+            // segment (sanitized, never trusted raw: no path
+            // separators survive SanitizeFileName).
+            var last = downloadUrl.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "";
+            fileName = SanitizeFileName(Uri.UnescapeDataString(last));
+        }
         if (string.IsNullOrWhiteSpace(fileName))
             fileName = job.JobId + ".gcode";
         // The pre-repair name, for the Drive fallback below:
         // the WordPress dedup suffix never survives into the
         // local Drive folders, but the file may have been
-        // uploaded there under either spelling.
+        // uploaded there under either spelling. It is also the
+        // pre-hyphenation name: a file stored on Drive under
+        // its old underscore spelling is still found.
         var originalFileName = fileName;
+        // FARM REWRITE (2026.1117.2136, B5): the dispatch
+        // naming path hyphenates — an underscore in the
+        // dashboard file name never reaches a temp file, an
+        // FTPS destination, or a subtask_name.
+        fileName = FileNames.Hyphenate(fileName);
         // WordPress/Media dedup renames a stored Bambu plate to
         // ".gcode-<digits>.3mf" (and defensively ".gcode_<digits>.3mf");
         // repair it to the canonical ".gcode.3mf" before the plate
@@ -473,7 +1141,6 @@ public sealed class FarmPoller
                 fileName = repairedFileName;
             }
         }
-        var ext = Path.GetExtension(fileName).ToLowerInvariant();
         // 2026.1102.2214-send-fallback — Bambu plates: a
         // .gcode.3mf plate is the Bambu-native sliced file
         // (FTPS upload to /cache + project_file), so it
@@ -482,34 +1149,36 @@ public sealed class FarmPoller
         // refusal below stands for every other adapter.
         var isBambuPlate = adapter is BambuAdapter &&
             (fileName.EndsWith(".gcode.3mf", StringComparison.OrdinalIgnoreCase) || fileName.EndsWith(".gcode_.3mf", StringComparison.OrdinalIgnoreCase));
-        if (!isBambuPlate && ext != ".gcode" && ext != ".gco")
+        // GATE TOGGLE (2026.1126.1770-gate-toggles): with the
+        // job's `slice` toggle OFF the sliced-file gates
+        // (unsliced / not-gcode / sliced-for — see
+        // SliceFileGateHoldReason) are skipped and the bypass
+        // is logged, so the file is sent as-is. The no-file
+        // gate above still holds: a bypass cannot conjure a
+        // file. Stale hold keys clear on a pass or a bypass,
+        // exactly as they did when each gate passed in turn.
+        if (!gates.Slice)
         {
-            // Defense in depth: even a "sliced" record must
-            // name a G-code file. A 3MF here is refused —
-            // Moonraker print/start cannot print it.
-            await ReportHoldAsync(job.JobId, "not-gcode",
-                $"[farm] Job {job.JobId} ('{job.Title}') resolves to '{fileName}', not a G-code file. A 3MF is never uploaded as a print file; job left queued.", ct);
+            LogGateBypass(job.JobId, "slice");
+            ClearHold(job.JobId, "unsliced");
+            ClearHold(job.JobId, "not-gcode");
+            ClearHold(job.JobId, "sliced-for");
+        }
+        else if (SliceFileGateHoldReason(job, fileName, isBambuPlate, adapter.Name) is { } sliceHold)
+        {
+            await ReportHoldAsync(job.JobId, sliceHold.Key, sliceHold.Reason, ct);
             return;
         }
-        ClearHold(job.JobId, "not-gcode");
-        // Sliced-for gate (mirror of the dashboard rule):
-        // normalize both sides the same way (lowercase,
-        // strip brand words, strip non-alphanumerics); a
-        // known mismatch on both sides holds the job.
-        var sfModel = NormPrinterModel(job.SlicedFor);
-        var printerModel = NormPrinterModel(adapter.Name);
-        if (sfModel != "" && printerModel != "" &&
-            !printerModel.Contains(sfModel) && !sfModel.Contains(printerModel))
+        else
         {
-            await ReportHoldAsync(job.JobId, "sliced-for",
-                $"[farm] Job {job.JobId} ('{job.Title}') was sliced for '{job.SlicedFor}', but the target printer is '{adapter.Name}'. A sliced file is only sent to a matching printer; job left queued.", ct);
-            return;
+            ClearHold(job.JobId, "unsliced");
+            ClearHold(job.JobId, "not-gcode");
+            ClearHold(job.JobId, "sliced-for");
         }
-        ClearHold(job.JobId, "sliced-for");
 
         // Carry the job out: download (verified) → upload → start.
-        var tempPath = Path.Combine(Config.TempDir, job.JobId + "_" + fileName);
-        var (dlOk, dlReason) = await _dashboard.DownloadFileAsync(job.FileUrl, tempPath, job.FileSha256, ct);
+        var tempPath = Path.Combine(Config.TempDir, FileNames.DispatchTempName(job.JobId, fileName));
+        var (dlOk, dlReason) = await _dashboard.DownloadFileAsync(downloadUrl, tempPath, expectedHash, ct);
         if (!dlOk)
         {
             // G: FALLBACK (2026.1105): the dashboard download
@@ -522,7 +1191,7 @@ public sealed class FarmPoller
             // hold: leave queued and retry on a later poll,
             // never report a failed print for a file problem.
             var (localOk, _) = await DriveDesktopClient.TryUseLocalCopyAsync(
-                fileName, originalFileName, job.FileSha256, tempPath, _config, ct);
+                fileName, originalFileName, expectedHash, tempPath, _config, ct);
             if (localOk)
             {
                 Program.Log($"[farm] Job {job.JobId} file download failed ({dlReason}); used the local Drive for Desktop copy instead.");
@@ -563,7 +1232,14 @@ public sealed class FarmPoller
             if (decl.ParseOk)
             {
                 _lastParse[adapter.Name] = decl;
-                await _dashboard.ReportFileParseAsync(job.JobId, decl, ct);
+                // 2026.1119.0710-resume-filament: the file
+                // totals ride the same report (CONTRACT.md
+                // §C.1) — grams (header or E-sum) + minutes
+                // (header). Slicer estimates, never measured
+                // use; the dashboard stores only a positive
+                // figure and never clears the dispatch for it.
+                await _dashboard.ReportFileParseAsync(job.JobId, decl, ct,
+                    decl.TotalGrams, decl.TotalGramsBasis, decl.TotalMinutes, decl.TotalMinutesBasis);
             }
             if (!decl.ParseOk)
             {
@@ -578,26 +1254,397 @@ public sealed class FarmPoller
         // hold): parsed declared tool known AND printer-side
         // tool known AND they differ -> hold with reason.
         // Printer-side tool comes from the job's ams_slot via
-        // SlotToToolIndex; unmappable slot labels ("AMS A2",
-        // blank) and tool-less files mean unknown -> no hold.
-        // The bare-integer -> 1-based mapping is ASSUMED (see
-        // SlotToToolIndex): a wrong assumption can only hold
-        // a job, never mis-start one, but confirm the
-        // numbering on the first live run.
+        // SlotToToolIndex; unmappable slot labels and tool-less
+        // files mean unknown -> no hold. The mapping is
+        // SlotToToolIndex (see it): A-form and T-form are
+        // exact, a bare integer is a legacy 1-based slot
+        // number. A wrong mapping can only hold a job, never
+        // mis-start one.
         var declaredIdx = GcodeFileParser.ToolToIndex(decl.FirstTool);
-        var slotIdx = GcodeFileParser.SlotToToolIndex(job.AmsSlot);
-        if (declaredIdx is not null && slotIdx is not null && declaredIdx.Value != slotIdx.Value)
+        var slotIdx = trayIdx;
+        // G-CODE TOOL REMAP (2026.1126.1772-gcode-tool-remap):
+        // at dispatch, instead of holding a single-tool U1 job
+        // on a file-tool mismatch (and waiting for a re-slice
+        // that stores a new plate), rewrite the downloaded
+        // G-code's tool numbers to the live head — on a temp
+        // file only, never stored — verify the remapped file
+        // declares the live head, and send it. One stored slice
+        // serves any head; that is the storage saving. The
+        // remap runs AFTER the parse and BEFORE the file-tool
+        // gate, for non-Bambu plates only, with the `slice`
+        // gate ON only (OFF sends the file as-is — no remap),
+        // and for QUEUED jobs only (LiveResliceDiagnosisApplies
+        // — a printing or bridge-confirmation-pending job never
+        // reaches a remap; the dispatch path already requires
+        // idle, and this is the dispatch-to-start method only).
+        // Bambu plates never remap (isBambuPlate → skip). A
+        // failed plan or a failed verification falls through
+        // to the existing file-tool gate unchanged (it holds
+        // with the file-tool reason + live-head note; the
+        // dashboard re-slices per 0288). A successful remap
+        // satisfies the file-tool gate (single-tool + material
+        // + nozzle + live head already proved, remapped file
+        // verified), so the gate is not run for this dispatch.
+        string? remappedPath = null;
+        var remapSatisfiedGate = false;
+        var remapNote = "";
+        if (!isBambuPlate && gates.Slice && LiveResliceDiagnosisApplies(job))
         {
-            await ReportHoldAsync(job.JobId, "file-tool",
-                $"[farm] Job {job.JobId} ('{job.Title}') file declares tool T{declaredIdx.Value}, but the job's slot maps to tool T{slotIdx.Value}. A file is never sent to a mismatched tool; re-slice for the loaded tool or correct the slot. Job left queued.", ct);
+            var liveHead = Safety.LiveHeadForJob(job.Material, job.Color, live);
+            if (liveHead is not null && declaredIdx is not null && liveHead.Value != declaredIdx.Value)
+            {
+                double? liveNozzleMm = null;
+                if (live.NozzleDiameters.TryGetValue(
+                        liveHead.Value.ToString(System.Globalization.CultureInfo.InvariantCulture), out var headNozzle))
+                    liveNozzleMm = headNozzle;
+                if (GcodeToolRemap.TryPlan(decl, job.Material, job.Color, liveHead, liveNozzleMm,
+                        out var mapping, out var planReason))
+                {
+                    var fromTool = declaredIdx.Value;
+                    var candidatePath = tempPath + ".remap";
+                    var rewritten = await GcodeToolRemap.RemapFileAsync(tempPath, candidatePath, mapping, ct);
+                    if (rewritten > 0 && await GcodeToolRemap.VerifyRemappedAsync(candidatePath, liveHead.Value, ct))
+                    {
+                        remappedPath = candidatePath;
+                        decl = await GcodeFileParser.ParseAsync(candidatePath, ct);
+                        _lastParse[adapter.Name] = decl;
+                        remapSatisfiedGate = true;
+                        remapNote = $"Remapped T{fromTool}->T{liveHead.Value} at dispatch (live {job.Material} {job.Color} on T{liveHead.Value}); no new slice stored.";
+                        Program.Log($"[farm] Job {job.JobId} tool remap: T{fromTool} -> T{liveHead.Value} (live {job.Material} {job.Color} on T{liveHead.Value}); no new slice stored");
+                    }
+                    else
+                    {
+                        Cleanup(candidatePath);
+                        Program.Log($"[farm] Job {job.JobId} tool remap verification failed for T{fromTool} -> T{liveHead.Value}; falling through to the file-tool gate (re-slice path).");
+                    }
+                }
+                else if (!string.Equals(planReason, GcodeToolRemap.AlreadyCorrectReason, StringComparison.Ordinal))
+                {
+                    Program.Log($"[farm] Job {job.JobId} {planReason}");
+                }
+            }
+        }
+        // GATE TOGGLE (2026.1126.1770-gate-toggles): with the
+        // job's `slice` toggle OFF the file-tool gate is
+        // skipped (bypass logged) instead of holding on a
+        // declared-tool / job-slot mismatch. LIVE-COLOR
+        // RESLICE (2026.1126.1771-live-color-reslice): when
+        // the gate fires, the hold reason names the live head
+        // — see the branch below.
+        if (!gates.Slice)
+        {
+            LogGateBypass(job.JobId, "slice");
+            ClearHold(job.JobId, "file-tool");
+        }
+        else if (remapSatisfiedGate)
+        {
+            // G-CODE TOOL REMAP (2026.1126.1772-gcode-tool-
+            // remap): the remap already proved single-tool +
+            // material + nozzle + live head, and the remapped
+            // file was verified to declare the live head — the
+            // file-tool gate is satisfied by the remap and is
+            // not run for this dispatch.
+            ClearHold(job.JobId, "file-tool");
+            Program.Log($"[farm] Job {job.JobId} file-tool gate satisfied by the tool remap; gate not run.");
+        }
+        else if (SliceToolGateHoldReason(job, declaredIdx, slotIdx) is { } toolHold)
+        {
+            // LIVE-COLOR RESLICE (2026.1126.1771-live-color-
+            // reslice): the hold itself is unchanged — the job
+            // still waits, it has no slice for the live head yet
+            // — but the reason names the head the job's
+            // material+color lives on RIGHT NOW (live slots;
+            // queued jobs only, never a printing or
+            // bridge-confirmation-pending one), so the
+            // dashboard/operator can see that a re-slice for
+            // T<live> (or a slot correction, when the file
+            // already declares the live head) is the fix,
+            // instead of a bare mismatch. The bridge never
+            // queues that re-slice itself: slice jobs come from
+            // the dashboard (farm/slice-jobs), which resolves
+            // target_tool from the same live slots — the bridge
+            // slices for the head the dashboard asks for and
+            // verifies the output declares it (SlicePoller).
+            var reason = toolHold.Reason;
+            if (LiveResliceDiagnosisApplies(job))
+                reason += LiveHeadNoteForFileTool(job, declaredIdx, slotIdx,
+                    Safety.LiveHeadForJob(job.Material, job.Color, live));
+            await ReportHoldAsync(job.JobId, toolHold.Key, reason, ct);
             Cleanup(tempPath);
             return;
         }
-        ClearHold(job.JobId, "file-tool");
-        var (upOk, upReason) = await adapter.UploadFileAsync(tempPath, fileName, ct);
-        if (!upOk)
+        else
+        {
+            ClearHold(job.JobId, "file-tool");
+        }
+        // BAMBU PLATE PACKAGING (2026.1117.1920-gcode3mf-package):
+        // Bambu Studio slices produce plain G-code, and the
+        // dashboard stores plain G-code slices (its slice-report
+        // endpoint rejects anything that does not read as
+        // G-code, so packaging at slice time is impossible).
+        // A plain G-code file renamed to .gcode.3mf is NOT a
+        // plate: BambuAdapter.ReadNozzleMapping opens the plate
+        // as a ZIP, finds no project_settings.config, and
+        // StartPrint is refused on the dual-nozzle X2D — that
+        // was the Blink failure and the farm's 11.5% success
+        // rate. So, for Bambu printers only, the downloaded
+        // file is packaged into a REAL .gcode.3mf ZIP here,
+        // after every file gate and before upload; the packaged
+        // file is what gets uploaded and started, under the
+        // same file NAME (RepairPlateFileName already gave it
+        // the .gcode.3mf name). An already-packaged plate is
+        // used as-is; a packaging failure HOLDS the job
+        // ("plate-package") and files an error report — the
+        // job stays queued for retry, and a print is NEVER
+        // started from an unpackaged or bad file.
+        var startPath = remappedPath ?? tempPath;
+        string? packagedPath = null;
+        string? plateRemappedPath = null;
+        string? normalizedPath = null;
+        void CleanupStartFiles()
         {
             Cleanup(tempPath);
+            if (remappedPath is not null) Cleanup(remappedPath);
+            if (packagedPath is not null) Cleanup(packagedPath);
+            if (plateRemappedPath is not null) Cleanup(plateRemappedPath);
+            if (normalizedPath is not null) Cleanup(normalizedPath);
+        }
+        if (adapter is BambuAdapter bambuAdapter)
+        {
+            var plateNumber = int.TryParse(job.Plate, out var pn) && pn > 0 ? pn : 1;
+            var (packOk, packPath, alreadyPackaged, packError) = BambuPlatePackager.PackageForPrint(
+                startPath, tempPath + ".plate", plateNumber, bambuAdapter.Name, bambuAdapter.IsDualNozzle, job.Material, job.Title);
+            if (!packOk)
+            {
+                Cleanup(tempPath);
+                if (remappedPath is not null) Cleanup(remappedPath);
+                Program.Log($"[farm] Job {job.JobId} plate packaging failed: {packError}");
+                await ReportHoldAsync(job.JobId, "plate-package",
+                    $"[farm] Job {job.JobId} ('{job.Title}') sliced file could not be packaged into a .gcode.3mf plate ({packError}). Job left queued.", ct);
+                await _errors.ReportAsync("plate_package_failed", "error", "farm",
+                    $"Packaging of farm job {job.JobId} failed.", packError ?? "", job.JobId, "", ct);
+                return;
+            }
+            if (!alreadyPackaged && packPath is not null)
+            {
+                packagedPath = packPath;
+                startPath = packPath;
+                Program.Log($"[farm] Job {job.JobId} sliced G-code packaged into a real .gcode.3mf plate ({new FileInfo(packPath).Length} bytes).");
+            }
+        }
+        // BAMBU PLATE CONFIG NORMALIZATION (2026.1129.1779-
+        // slice-config-complete): an already-packaged plate is
+        // used as-is by PackageForPrint — including one whose
+        // project_settings.config filament_map is SHORTER than
+        // the project filament count (the CLI export's Echo
+        // Spot plate: 4 entries for a 5-filament project).
+        // That plate remaps fine and passes pre-send
+        // verification (both only check USED positions), then
+        // FAILS at StartPrint, which validates every position.
+        // So the config is completed HERE, from the plate's own
+        // embedded G-code header, through the ONE shared
+        // routine the slice service uses too — the
+        // ALREADY-STORED plate works on retry without a
+        // re-slice. Runs unconditionally (it is a repair, like
+        // packaging — not a policy gate, so the `slice` toggle
+        // does not skip it). A plate that cannot be normalized
+        // is NOT held here: it continues on the original plate
+        // and the remap / verifier / StartPrint still refuse a
+        // mapping that cannot be determined, with their own
+        // reasons. On success the normalized plate is what
+        // gets remapped, verified, uploaded and started.
+        if (adapter is BambuAdapter bambuNormalize)
+        {
+            var (normOk, normPath, alreadyComplete, normError, normDetail) =
+                BambuPlatePackager.TryNormalizePlateConfig(startPath, tempPath + ".normalized-plate", bambuNormalize.IsDualNozzle);
+            if (!alreadyComplete && normOk && normPath is not null)
+            {
+                normalizedPath = normPath;
+                startPath = normPath;
+                Program.Log($"[farm] Job {job.JobId} plate config normalized at dispatch: {normDetail}");
+            }
+            else if (!alreadyComplete && !normOk)
+            {
+                Program.Log($"[farm] Job {job.JobId} plate config normalization failed ({normError}); continuing with the original plate — the remap, pre-send verifier and StartPrint still refuse a mapping that cannot be determined.");
+            }
+        }
+        // BAMBU PLATE TOOL REMAP (2026.1129.1778-remap-before-
+        // verify): the 1772 remap excluded Bambu plates
+        // ("Bambu plates never remap"), so an aux-sliced plate
+        // reached the pre-send verifier unchanged — and the
+        // verifier refused it, six times for the Echo Spot job
+        // (plate1.gcode-241.3mf, filament position 2 on nozzle
+        // 2/aux). The remap runs HERE — AFTER packaging
+        // (startPath is the real plate) and BEFORE pre-send
+        // verification — so the verifier checks the REMAPPED
+        // plate, never the original. Conditions, all required:
+        // a Bambu plate on a DUAL-nozzle printer (a P2S has no
+        // aux nozzle to remap away from), the `slice` gate ON
+        // (OFF sends the file as-is — no remap), a QUEUED job
+        // only (LiveResliceDiagnosisApplies — a printing or
+        // bridge-confirmation-pending job never reaches a
+        // remap), and the live head for the job's
+        // material+color IS the job's own tray (Safety.
+        // LiveHeadForJob — table-aware for named colors — must
+        // equal trayIdx: a stale slot means the dashboard
+        // corrects the slot or re-slices, and this dispatch
+        // does not rewrite a plate for the wrong tray). The
+        // plate remap itself (BambuPlatePackager.
+        // TryRemapPlateToMainNozzleAsync) proves the plate is
+        // single-tool, material-matching, and nozzle-matching,
+        // rewrites every plate record that names the nozzle
+        // (G-code, config filament_map, md5, first_extruder,
+        // slice_info, filament_sequence), and verifies the
+        // remapped plate before returning it — on a TEMP file
+        // only, never the stored slice. A refused remap falls
+        // through to the verifier on the ORIGINAL plate (the
+        // re-slice path); a missing live head holds the same
+        // way — the job NEVER prints from the aux nozzle and
+        // never loads an external spool. On success the
+        // remapped declaration replaces `decl` for the
+        // file_parsed totals report below (the 1772 pattern:
+        // the report describes the bytes about to be sent),
+        // and the started reason carries the remap note.
+        if (isBambuPlate && adapter is BambuAdapter bambuRemap && bambuRemap.IsDualNozzle && gates.Slice && LiveResliceDiagnosisApplies(job))
+        {
+            double? liveNozzleMm = null;
+            if (live.NozzleDiameters.TryGetValue(
+                    GcodeToolRemap.BambuMainTool.ToString(System.Globalization.CultureInfo.InvariantCulture), out var mainNozzle))
+                liveNozzleMm = mainNozzle;
+            var liveHead = Safety.LiveHeadForJob(job.Material, job.Color, live);
+            if (liveHead is null)
+            {
+                Program.Log($"[farm] Job {job.JobId} Bambu plate remap skipped: no live head holds {job.Material} {job.Color}; the plate stays as sliced and the pre-send verifier decides (an aux-sliced plate holds, never prints from the aux nozzle).");
+            }
+            else if (trayIdx is null || liveHead.Value != trayIdx.Value)
+            {
+                Program.Log($"[farm] Job {job.JobId} Bambu plate remap skipped: live {job.Material} {job.Color} is on T{liveHead.Value} but the job's slot maps to tray {(trayIdx is null ? "?" : trayIdx.Value.ToString(System.Globalization.CultureInfo.InvariantCulture))}; the slot is stale — correct the slot or re-slice, no remap. The pre-send verifier decides from here.");
+            }
+            else
+            {
+                var remapResult = await BambuPlatePackager.TryRemapPlateToMainNozzleAsync(
+                    startPath, tempPath + ".remap-plate", job.Material, job.Color, liveNozzleMm, ct);
+                if (remapResult.AlreadyCorrect)
+                {
+                    Program.Log($"[farm] Job {job.JobId} Bambu plate already declares the main nozzle; no remap needed.");
+                }
+                else if (remapResult.Ok && remapResult.RemappedPath is not null)
+                {
+                    plateRemappedPath = remapResult.RemappedPath;
+                    startPath = remapResult.RemappedPath;
+                    if (remapResult.RemappedDecl is not null)
+                    {
+                        decl = remapResult.RemappedDecl;
+                        _lastParse[adapter.Name] = decl;
+                    }
+                    remapSatisfiedGate = true;
+                    remapNote = remapResult.Detail;
+                    Program.Log($"[farm] Job {job.JobId} Bambu plate remapped to the main nozzle: {remapResult.Detail}");
+                }
+                else
+                {
+                    Program.Log($"[farm] Job {job.JobId} Bambu plate remap refused ({remapResult.Error}); falling through to pre-send verification on the original plate (re-slice path).");
+                }
+            }
+        }
+        // FILE TOTALS (2026.1119.0710-resume-filament,
+        // CONTRACT.md §C.1): a Bambu plate is a ZIP, so there
+        // is no G-code declaration to parse from it — but its
+        // slice_info.config carries the slicer's own weight
+        // (grams) and prediction (seconds). Read them from
+        // the packaged plate (freshly packaged or already-
+        // packaged) and report them on the same file_parsed
+        // report the plain-G-code path uses. A missing /
+        // unreadable total is simply not reported (nulls);
+        // the report is informational only and never holds
+        // the job.
+        if (adapter is BambuAdapter)
+        {
+            var (plateGrams, plateMinutes) = BambuPlatePackager.TryReadPlateTotals(startPath);
+            if (plateGrams is not null || plateMinutes is not null)
+            {
+                await _dashboard.ReportFileParseAsync(job.JobId, decl, ct,
+                    plateGrams, plateGrams is not null ? "header" : null,
+                    plateMinutes, plateMinutes is not null ? "header" : null);
+            }
+        }
+        // PRE-SEND VERIFICATION (2026.1117.2136-farm-rewrite,
+        // B2): an artifact-integrity gate on the exact bytes
+        // about to be sent — the packaged plate, the job's
+        // tray, and the printer's live status. It does NOT
+        // override dashboard assignment or confirmations (the
+        // dashboard remains the authority for those); it
+        // refuses only when the artifact itself is wrong (not
+        // a real plate, nozzle unfed, mapping length wrong,
+        // tray unverified). Any failure HOLDS the job with the
+        // specific reason code and files an error report — the
+        // job stays queued, nothing is uploaded, nothing
+        // starts. Bambu plates only: a plain-G-code adapter
+        // has no plate to verify.
+        if (adapter is BambuAdapter bambuVerify)
+        {
+            // GATE TOGGLES (2026.1126.1770-gate-toggles):
+            // `slice` OFF skips the whole pre-send plate
+            // verification (bypass logged) — the plate is sent
+            // as-is. `ams` OFF keeps the verification but with
+            // its AMS/tray checks skipped (enforceAms: false —
+            // see PreSendVerifier): the plate-integrity checks
+            // still run. The bypass line for `ams` here is the
+            // same once-per-job line the earlier AMS sites
+            // already logged, so this site does not log again.
+            if (!gates.Slice)
+            {
+                LogGateBypass(job.JobId, "slice");
+            }
+            else
+            {
+                var verdict = PreSendVerifier.Verify(startPath, bambuVerify.IsDualNozzle, trayIdx, job.Material, job.Color, live, enforceAms: gates.Ams);
+                if (!verdict.Ok)
+                {
+                    CleanupStartFiles();
+                    Program.Log($"[farm] Job {job.JobId} pre-send verification refused the send ({verdict.ReasonCode}): {verdict.Reason}");
+                    await ReportHoldAsync(job.JobId, verdict.ReasonCode,
+                        $"[farm] Job {job.JobId} ('{job.Title}') pre-send verification refused the send: {verdict.Reason} Job left queued; nothing was uploaded.", ct);
+                    await _errors.ReportAsync("pre_send_verification_failed", "error", "farm",
+                        $"Pre-send verification refused farm job {job.JobId}.", verdict.Reason, job.JobId, "", ct);
+                    return;
+                }
+                Program.Log($"[farm] Job {job.JobId} pre-send verification passed ({verdict.Detail}).");
+            }
+        }
+        // 2026.1202.1785-fleet-hub-parity (G1): cached-file
+        // reprint — the printer may already hold this exact
+        // file, so skip the upload. The check is EXACT, not
+        // name+size: a fresh live listing must still show the
+        // repaired name at the exact byte size AND the upload
+        // journal must hold this bridge's own upload of the
+        // same bytes (full-file MD5 match — see
+        // CachedFileReprint). It runs AFTER the pre-send
+        // verification above, so a skipped upload is still a
+        // verified plate. Any doubt uploads exactly as today.
+        // The skip is logged and reported with the started
+        // report (printed_from_cache).
+        var printedFromCache = false;
+        try
+        {
+            var (cacheHit, cacheDetail) = await C3DBridge.Printers.CachedFileReprint.TrySkipUploadAsync(adapter, startPath, fileName, ct);
+            Program.Log($"[farm] Job {job.JobId} {cacheDetail}");
+            printedFromCache = cacheHit;
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[farm] Job {job.JobId} cache check failed ({ex.Message}) — upload proceeds.");
+            printedFromCache = false;
+        }
+        var upOk = printedFromCache;
+        var upReason = "";
+        if (!printedFromCache)
+        {
+            (upOk, upReason) = await adapter.UploadFileAsync(startPath, fileName, ct);
+        }
+        if (!upOk)
+        {
+            CleanupStartFiles();
             Program.Log($"[farm] Job {job.JobId} upload to '{adapter.Name}' failed: {upReason}");
             await _dashboard.ReportFarmJobAsync(job.JobId, "failed", upReason, null, ct);
             // BRIDGE-CONFIG HEALTH (2026.1109.2139): an
@@ -608,17 +1655,17 @@ public sealed class FarmPoller
                 $"Upload of farm job {job.JobId} to '{adapter.Name}' failed.", upReason, job.JobId, "", ct);
             return;
         }
-        var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, tempPath);
+        var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx);
         if (!startOk)
         {
-            Cleanup(tempPath);
+            CleanupStartFiles();
             Program.Log($"[farm] Job {job.JobId} start on '{adapter.Name}' failed: {startReason}");
             await _dashboard.ReportFarmJobAsync(job.JobId, "failed", startReason, null, ct);
             return;
         }
-        Cleanup(tempPath);
+        CleanupStartFiles();
         _startedFarm.Add(job.JobId);
-        _activeFarm[adapter.Name] = new FarmActive(job, adapter, DateTime.UtcNow, false, DateTime.UtcNow, bedDelegated);
+        _activeFarm[adapter.Name] = new FarmActive(job, adapter, DateTime.UtcNow, false, DateTime.UtcNow, bedDelegated, printedFromCache);
         if (bedDelegated)
         {
             // BED WATCH: the "started" report waits until the
@@ -634,8 +1681,23 @@ public sealed class FarmPoller
         }
         else
         {
+            // G-CODE TOOL REMAP (2026.1126.1772-gcode-tool-
+            // remap): when the dispatch remapped the file, the
+            // started reason records the actual remap in job
+            // history ("Remapped T<from>->T<to> at dispatch
+            // (live <material> <color> on T<to>); no new slice
+            // stored."), riding the existing free-text `reason`
+            // field — no new wire field. A bed-delegated
+            // (Bambu) start reports "started" later from the
+            // monitor, so it carries no remap note here; the
+            // remap itself is already in the bridge log.
+            var startedReason = remapSatisfiedGate
+                ? remapNote + $" Start command forwarded to '{adapter.Name}'. Printing is confirmed by later status polls."
+                : $"Start command forwarded to '{adapter.Name}'. Printing is confirmed by later status polls.";
+            // 2026.1202.1785-fleet-hub-parity (G1): say when
+            // the start skipped the upload (printed_from_cache).
             var reported = await _dashboard.ReportFarmJobAsync(job.JobId, "started",
-                $"Start command forwarded to '{adapter.Name}'. Printing is confirmed by later status polls.", null, ct);
+                startedReason, null, ct, printedFromCache: printedFromCache ? true : null);
             Program.Log(reported
                 ? $"[farm] Job {job.JobId} ('{job.Title}') started on '{adapter.Name}'."
                 : $"[farm] Job {job.JobId} ('{job.Title}') start command sent to '{adapter.Name}', but the 'started' report did not reach the dashboard — the job is monitored here and its finish will still be reported.");
@@ -680,6 +1742,49 @@ public sealed class FarmPoller
         }
     }
 
+    private async Task TryResumeFarmJobAsync(FarmJob job, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
+        // RESUME (2026.1119.0710-resume-filament, CONTRACT.md
+        // §D.1): the mirror of TryPauseFarmJobAsync. The
+        // dashboard dispatches resume only for paused jobs;
+        // anything else means the state already moved on, so
+        // there is nothing to resume. The live state must be
+        // paused too — a job the dashboard thinks is paused
+        // while the printer already finished or cancelled is
+        // left alone (the monitor resolves it).
+        if (!string.Equals((job.Status ?? "").Trim(), "paused", StringComparison.OrdinalIgnoreCase))
+            return;
+        var adapter = ResolveAdapter(job);
+        if (adapter is null)
+        {
+            Program.Log($"[farm] Resume for job {job.JobId}: no printer '{job.Printer}' / {job.PrinterIp} on this bridge. No substitution.");
+            return;
+        }
+        if (!statuses.TryGetValue(adapter.Name, out var live) ||
+            !string.Equals(live.State, "paused", StringComparison.OrdinalIgnoreCase))
+        {
+            // Not paused right now: leave the dispatch for
+            // a later poll (or for the monitor to resolve).
+            return;
+        }
+        var (ok, reason) = adapter switch
+        {
+            SnapmakerAdapter snap => await snap.ResumePrintAsync(ct),
+            BambuAdapter bambu => await bambu.ResumePrintAsync(ct),
+            _ => (false, $"Resume is not supported for printer type '{adapter.Type}'."),
+        };
+        if (ok)
+        {
+            Program.Log($"[farm] Job {job.JobId} resumed on '{adapter.Name}'.");
+            await _dashboard.ReportFarmJobAsync(job.JobId, "started", "Bridge confirmed the printer resumed.", null, ct);
+        }
+        else
+        {
+            Program.Log($"[farm] Job {job.JobId} resume on '{adapter.Name}' failed: {reason}");
+            await _dashboard.ReportFarmControlAsync(job.JobId, "control_failed", reason, "resume", ct);
+        }
+    }
+
     private async Task TryStopFarmJobAsync(FarmJob job, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
         // The dashboard dispatches stop only for printing or
@@ -717,7 +1822,17 @@ public sealed class FarmPoller
             _activeFarm.Remove(adapter.Name);
             _startedFarm.Remove(job.JobId);
             Program.Log($"[farm] Job {job.JobId} stopped on '{adapter.Name}'.");
-            await _dashboard.ReportFarmJobAsync(job.JobId, "finished", "Bridge confirmed the print stopped.", null, ct);
+            // 2026.1202.1785-fleet-hub-parity (G11): the print
+            // was stopped by bridge command — the bed may hold
+            // its remains, so it awaits confirmation before
+            // the next Bambu job.
+            if (adapter is BambuAdapter bambuStop)
+                NoteBedFinished(bambuStop);
+            // 2026.1202.0319-watchtower-phase2: the stop
+            // landed on a printing/paused job, so the live
+            // extruded figure is this job's — attach it.
+            var (stopGrams, stopBasis) = MeasuredGrams(live, job, true);
+            await _dashboard.ReportFarmJobAsync(job.JobId, "finished", "Bridge confirmed the print stopped.", stopGrams, ct, filamentUsedGBasis: stopBasis);
         }
         else
         {
@@ -734,6 +1849,43 @@ public sealed class FarmPoller
     private static bool HasForeignObjectHms(PrinterStatus live) =>
         live.HmsCodes is not null && live.HmsCodes.Any(c =>
             string.Equals((c ?? "").Trim(), "0300-8017", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>FARM REWRITE (2026.1117.2136, B3 follow-up):
+    /// the structured fault fields for a failed farm-job
+    /// report — the printer's full 16-digit HMS codes +
+    /// print_error, null when the live status reports no
+    /// fault (empty code list / print_error 0). The dashboard
+    /// reads these as structured fields on failed reports
+    /// (with a parse_fault_from_reason() fallback on the
+    /// FaultSummary carried in the reason text).</summary>
+    private static (IReadOnlyList<string>? Codes, uint? Error) FaultFields(PrinterStatus live) =>
+        ((live.HmsFullCodes is { Count: > 0 } ? live.HmsFullCodes : null),
+         live.PrintError != 0 ? live.PrintError : (uint?)null);
+
+    /// <summary>2026.1202.0319-watchtower-phase2 (gap #10,
+    /// CONTRACT.md §C.2): measured grams for a terminal
+    /// report, from the printer's own live reading — the
+    /// U1's Moonraker print_stats.filament_used (mm) via
+    /// SnapmakerAdapter.FilamentGramsFromMm, basis
+    /// "moonraker_mm". Bambu never reports a reading, so
+    /// Bambu always yields (null, null) here. Only for a
+    /// print confirmed started: a job that never started
+    /// (upload/start failure, bed-watch failure, no-start)
+    /// would otherwise inherit the PREVIOUS print's
+    /// filament_used figure, which is stale, not this
+    /// job's. An unknown material also yields null — never
+    /// a converted guess. Callers pass printConfirmed =
+    /// active.PrintConfirmed on monitor paths, true on the
+    /// reconcile paths (the dashboard record says the job
+    /// was printing and the printer just finished/failed
+    /// it).</summary>
+    private static (double? Grams, string? Basis) MeasuredGrams(PrinterStatus live, FarmJob job, bool printConfirmed)
+    {
+        if (!printConfirmed) return (null, null);
+        if (live.FilamentUsedMm is not double mm) return (null, null);
+        var grams = SnapmakerAdapter.FilamentGramsFromMm(mm, job.Material);
+        return grams is null ? (null, null) : (grams, "moonraker_mm");
+    }
 
     private async Task MonitorFarmActiveAsync(IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
@@ -761,16 +1913,31 @@ public sealed class FarmPoller
                 _startedFarm.Remove(active.Job.JobId);
                 var bedReason = $"Printer '{printerName}' reports foreign objects on the build plate (HMS 0300-8017) — the printer's own start-time bed check found the bed occupied. Job failed; the bed was never confirmed empty.";
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — {bedReason}");
-                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", bedReason, null, ct);
+                var (bedCodes, bedError) = FaultFields(live);
+                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", bedReason, null, ct, bedCodes, bedError);
                 await _errors.ReportAsync("printer_fault", "error", "printer",
                     $"Farm job {active.Job.JobId} failed: printer '{printerName}' reports foreign objects on the build plate (HMS 0300-8017).",
                     bedReason, active.Job.JobId, "", ct);
+                // 2026.1202.1785-fleet-hub-parity (G11): the
+                // bed is occupied — the next Bambu job holds
+                // on `bed-clean` until confirmed or the
+                // 30-minute auto-release.
+                if (active.Adapter is BambuAdapter bambuBed)
+                    NoteBedFinished(bambuBed);
                 continue;
             }
             if (live.State == "printing")
             {
                 var wasBedWatch = active.BedWatchPending;
                 _activeFarm[printerName] = active with { PrintConfirmed = true, BedWatchPending = false, LastSeenOnline = DateTime.UtcNow };
+                // 2026.1202.1785-fleet-hub-parity (G11): the
+                // print confirmed started — the printer's own
+                // start-time foreign-object check passed, so
+                // the bed was clear at start. This IS the
+                // automatic, fast detection of a clear bed;
+                // it clears any awaiting-confirm state.
+                if (active.Adapter is BambuAdapter bambuStart)
+                    bambuStart.MarkPrintStarted();
                 if (wasBedWatch)
                 {
                     // The print confirmed started with no
@@ -779,7 +1946,7 @@ public sealed class FarmPoller
                     // this is the first "started" report for
                     // this job (none was sent at dispatch).
                     var started = await _dashboard.ReportFarmJobAsync(active.Job.JobId, "started",
-                        $"Printing confirmed on '{printerName}' — the printer's start-time bed check passed (no foreign objects reported).", null, ct);
+                        $"Printing confirmed on '{printerName}' — the printer's start-time bed check passed (no foreign objects reported).", null, ct, printedFromCache: active.PrintedFromCache ? true : null);
                     Program.Log(started
                         ? $"[farm] Job {active.Job.JobId} ('{active.Job.Title}') printing confirmed on '{printerName}' (bed check delegated to printer; passed)."
                         : $"[farm] Job {active.Job.JobId} ('{active.Job.Title}') printing confirmed on '{printerName}', but the 'started' report did not reach the dashboard — the job is monitored here and its finish will still be reported.");
@@ -791,17 +1958,46 @@ public sealed class FarmPoller
                 _activeFarm.Remove(printerName);
                 _startedFarm.Remove(active.Job.JobId);
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': finished — printer idle after printing.");
-                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "finished", "Print finished (printer idle after printing).", null, ct);
+                var (finGrams, finBasis) = MeasuredGrams(live, active.Job, active.PrintConfirmed);
+                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "finished", "Print finished (printer idle after printing).", finGrams, ct, filamentUsedGBasis: finBasis);
+                // 2026.1202.1785-fleet-hub-parity (G11): a
+                // print finished — the bed now awaits
+                // confirmation before the next Bambu job.
+                if (active.Adapter is BambuAdapter bambuFin)
+                    NoteBedFinished(bambuFin);
                 continue;
             }
             if (live.State == "error")
             {
                 _activeFarm.Remove(printerName);
                 _startedFarm.Remove(active.Job.JobId);
+                // FARM REWRITE (2026.1117.2136, B3): the monitor
+                // reports the full fault detail — print_error +
+                // full 16-digit HMS codes — never the bare
+                // "Printer reports a failed print." On FAILED the
+                // Detail already carries it; the structured
+                // FaultSummary covers every other error state.
+                var fault = (live.FaultSummary ?? "").Trim();
                 var reason = $"Printer '{printerName}' reports an error" +
-                    (string.IsNullOrWhiteSpace(live.Detail) ? "." : $": {live.Detail}");
+                    (string.IsNullOrWhiteSpace(live.Detail) ? "." : $": {live.Detail}") +
+                    (fault.Length > 0 && !(live.Detail ?? "").Contains(fault, StringComparison.Ordinal) ? $" Fault: {fault}." : "");
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — {reason}");
-                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", reason, null, ct);
+                var (faultCodes, faultError) = FaultFields(live);
+                // 2026.1202.0319-watchtower-phase2: measured
+                // grams only when the print confirmed started;
+                // an error before confirmation would inherit
+                // the previous print's figure.
+                var (errGrams, errBasis) = MeasuredGrams(live, active.Job, active.PrintConfirmed);
+                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", reason, errGrams, ct, faultCodes, faultError, filamentUsedGBasis: errBasis);
+                // 2026.1202.1785-fleet-hub-parity (G11): a
+                // print failed — the bed may hold its remains,
+                // so it awaits confirmation before the next
+                // Bambu job (a failure before the print
+                // confirmed started still leaves whatever was
+                // on the bed; the state is set, never guessed
+                // away).
+                if (active.Adapter is BambuAdapter bambuErr)
+                    NoteBedFinished(bambuErr);
                 // BRIDGE-CONFIG HEALTH (2026.1109.2139):
                 // a printer-reported error on a farm job is
                 // a printer_fault error report (with job_id),
@@ -828,7 +2024,8 @@ public sealed class FarmPoller
                 _activeFarm.Remove(printerName);
                 _startedFarm.Remove(active.Job.JobId);
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — printer did not start printing within 2 minutes of the start command.");
-                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", $"Printer '{printerName}' did not start printing within 2 minutes of the start command.", null, ct);
+                var (noStartCodes, noStartError) = FaultFields(live);
+                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", $"Printer '{printerName}' did not start printing within 2 minutes of the start command.", null, ct, noStartCodes, noStartError);
                 continue;
             }
             if (live.State != "offline")
@@ -837,15 +2034,26 @@ public sealed class FarmPoller
     }
 
     /// <summary>Farm controls: lights execute (Snapmaker
-    /// SET_LED, Bambu ledctrl); home/power are GATED on
-    /// the bridge's home_power_allowed flag (owner A7
-    /// decision, default off) and reported as gated, never
-    /// executed, until that decision is made. Power has no
-    /// verified execution path on any brand even when the
-    /// flag is on. Every outcome is reported back so the
-    /// dashboard can clear the intent and show the result
-    /// — nothing is silently dropped, nothing is executed
-    /// on a guess.</summary>
+    /// SET_LED, Bambu ledctrl); home executes behind the
+    /// bridge's home_power_allowed flag — owner A7 decision
+    /// APPROVED Nov 22, 2026 19:58 EST, flag default ON
+    /// from 2026.1122.1759 (a stored config carrying false
+    /// still wins for that install). Power has no verified
+    /// execution path on any brand even when the flag is on
+    /// and is reported as not supported, never executed.
+    /// 2026.1122.1759-printer-controls adds lights_off,
+    /// set_temp, set_fan, set_speed, set_flow, skip_object,
+    /// exclude_object, clear_error, calibrate,
+    /// emergency_stop, restart, firmware_restart,
+    /// set_z_offset, motors_off, set_filament_record — each
+    /// with its live-state gate in its Exec helper, in the
+    /// same shape as ExecBambuRebootAsync /
+    /// ExecSnapmakerLoadUnloadAsync (read live state →
+    /// refuse with a reason → execute → report). Unknown
+    /// commands report unsupported, never execute. Every
+    /// outcome is reported back so the dashboard can clear
+    /// the intent and show the result — nothing is silently
+    /// dropped, nothing is executed on a guess.</summary>
     private async Task PollControlsAsync(CancellationToken ct)
     {
         var (controls, problem) = await _dashboard.PollFarmControlsAsync(ct);
@@ -857,9 +2065,13 @@ public sealed class FarmPoller
         }
         foreach (var control in controls)
         {
-            var adapter = _printers.Find(control.PrinterName);
-            adapter ??= _printers.All.FirstOrDefault(a =>
-                string.Equals(a.Ip, control.PrinterIp, StringComparison.OrdinalIgnoreCase));
+            // 2026.1122.1760-heater-real-state: resolve by
+            // NAME first (the farm list), IP only as a
+            // fallback — and the legacy `lights` branch
+            // below refuses an IP-only match (see
+            // ResolveControlAdapter). Every other command
+            // keeps the fallback, unchanged.
+            var (adapter, byName) = ResolveControlAdapter(_printers, control.PrinterName, control.PrinterIp);
             if (adapter is null)
             {
                 Program.Log($"[farm] Control '{control.Command}' for '{control.PrinterName}' / {control.PrinterIp} has no matching printer on this bridge. No substitution; reported as failed.");
@@ -869,6 +2081,25 @@ public sealed class FarmPoller
             var command = control.Command.Trim().ToLowerInvariant();
             if (command == "lights")
             {
+                // LEGACY LIGHTS FARM-LIST CHECK
+                // (2026.1122.1760-heater-real-state): `lights`
+                // is the oldest control and the only one that
+                // ever resolved by IP alone — an intent naming
+                // a printer that is NOT in this bridge's farm
+                // list would still fire when its IP happened
+                // to match a configured printer. Every newer
+                // command refuses an unknown printer, and
+                // `lights` now does the same: the printer
+                // must resolve BY NAME. A stale dashboard
+                // name (or an empty one) is refused with a
+                // reason, never executed on the IP match.
+                if (!byName)
+                {
+                    var unknownName = $"Lights refused: printer '{control.PrinterName}' is not in this bridge's farm list — the IP alone does not identify a farm printer.";
+                    Program.Log($"[farm] Control 'lights' for '{control.PrinterName}' / {control.PrinterIp} not executed: {unknownName}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, unknownName, ct);
+                    continue;
+                }
                 var (ledOk, ledReason, ledDetail) = adapter switch
                 {
                     SnapmakerAdapter snap => await ExecLightsAsync(snap, ct),
@@ -908,11 +2139,550 @@ public sealed class FarmPoller
                     rebootOk ? rebootDetail : rebootReason, ct);
                 continue;
             }
+            if (command == "load_filament" || command == "unload_filament")
+            {
+                // LOAD / UNLOAD (2026.1119.0710-resume-filament,
+                // corrected 2026.1122.1759-printer-controls,
+                // CONTRACT.md §F.1): physical filament change
+                // on an idle printer. Bambu via MQTT
+                // ams_change_filament; Snapmaker via the native
+                // AUTO_FEEDING EXTRUDER=<n> LOAD=1 / UNLOAD=1
+                // (tray_index names the toolhead). The
+                // live-state gate in the Exec helpers is the
+                // safety: idle ONLY (not error — an errored
+                // printer may have a jammed nozzle), so a stale
+                // dashboard page cannot load a printer that
+                // has since started. A load also needs a
+                // material + color (the dashboard requires
+                // them); an unload does not.
+                var isLoad = command == "load_filament";
+                if (isLoad && (string.IsNullOrWhiteSpace(control.Material) || string.IsNullOrWhiteSpace(control.Color)))
+                {
+                    const string noMaterial = "Load refused: no material and color were supplied with the load request.";
+                    Program.Log($"[farm] Control 'load_filament' for {adapter.Name} not executed: {noMaterial}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noMaterial, ct);
+                    continue;
+                }
+                var (loadOk, loadReason, loadDetail) = adapter switch
+                {
+                    BambuAdapter bambu => await ExecBambuLoadUnloadAsync(bambu, isLoad, control, ct),
+                    SnapmakerAdapter snapmaker => await ExecSnapmakerLoadUnloadAsync(snapmaker, isLoad, control, ct),
+                    _ => (false, $"{(isLoad ? "Load" : "Unload")} is not supported for printer type '{adapter.Type}'.", ""),
+                };
+                var verb = isLoad ? "Load" : "Unload";
+                Program.Log(loadOk
+                    ? $"[farm] {verb} filament sent to {adapter.Name} (tray {(control.TrayIndex?.ToString() ?? "default")}, {control.Material} {control.Color})."
+                    : $"[farm] {verb} filament to {adapter.Name} failed: {loadReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, loadOk,
+                    loadOk ? loadDetail : loadReason, ct);
+                continue;
+            }
+            if (command == "ams_dry_start" || command == "ams_dry_stop")
+            {
+                // AMS DRYING (2026.1120.1758-ams-drying,
+                // CONTRACT.md §F.1): heated-AMS drying on a
+                // Bambu printer (AMS 2 Pro / AMS HT). Bambu
+                // only — a Snapmaker or generic adapter
+                // reports not supported, never executed. The
+                // live-state gate in ExecBambuAmsDryAsync is
+                // the safety: a start runs only on an idle
+                // printer (heating the whole AMS chamber under
+                // a running print risks softening the feeding
+                // filament); a stop runs in any live state
+                // (turning the heater OFF can never hurt a
+                // print). A start also needs a material and a
+                // loaded tray carrying it; a stop needs a
+                // populated tray to name. Every outcome is
+                // reported back so the dashboard can clear the
+                // intent and show the result — nothing is
+                // silently dropped.
+                if (adapter is not BambuAdapter bambu)
+                {
+                    const string notBambu = "AMS drying is only supported on Bambu printers with a heated AMS.";
+                    Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {notBambu}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                    continue;
+                }
+                var isStart = command == "ams_dry_start";
+                var (dryOk, dryReason, dryDetail) = await ExecBambuAmsDryAsync(bambu, isStart, control, ct);
+                var dryVerb = isStart ? "Start AMS drying" : "Stop AMS drying";
+                Program.Log(dryOk
+                    ? $"[farm] {dryVerb} sent to {adapter.Name}."
+                    : $"[farm] {dryVerb} to {adapter.Name} failed: {dryReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, dryOk,
+                    dryOk ? dryDetail : dryReason, ct);
+                continue;
+            }
+            if (command == "lights_off")
+            {
+                // LIGHTS OFF (2026.1122.1759-printer-controls,
+                // CONTRACT.md §F.1): the missing half of
+                // lights. Bambu: ledctrl off + lights_report
+                // verification (mirror of the ON path — a
+                // publish the printer never confirms is
+                // reported as failed). U1: SET_LED off; no
+                // printer-reported LED state exists, so OFF
+                // is "sent" and the next snapshot shows
+                // whether the chamber is dark. Any state.
+                var (offOk, offReason, offDetail) = adapter switch
+                {
+                    SnapmakerAdapter snap => await ExecSnapmakerLightsOffAsync(snap, ct),
+                    BambuAdapter bambu => await ExecBambuLightsOffAsync(bambu, ct),
+                    _ => (false, $"Light control is not supported for printer type '{adapter.Type}'.", ""),
+                };
+                if (offOk)
+                    _lightStates[adapter.Name] = "off";
+                Program.Log(offOk
+                    ? $"[farm] Lights OFF sent to {adapter.Name}."
+                    : $"[farm] Lights OFF to {adapter.Name} failed: {offReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, offOk,
+                    offOk ? offDetail : offReason, ct);
+                continue;
+            }
+            if (command == "set_temp")
+            {
+                // TEMP SET (2026.1122.1759-printer-controls,
+                // CONTRACT.md §F.1): heater + target_temp.
+                // Bambu: gcode_line M104/M140/M141, clamped
+                // 300/120/65 (chamber X2D only — the bridge
+                // carries no model field, so that gate is
+                // dashboard-side). U1: SET_HEATER_TEMPERATURE,
+                // clamped to the heater's own max_temp from
+                // configfile. Idle or printing. No-wait only.
+                var (tempOk, tempReason, tempDetail) = adapter switch
+                {
+                    BambuAdapter bambu => await ExecBambuTempAsync(bambu, control, ct),
+                    SnapmakerAdapter snap => await ExecSnapmakerTempAsync(snap, control, ct),
+                    _ => (false, $"Temperature set is not supported for printer type '{adapter.Type}'.", ""),
+                };
+                Program.Log(tempOk
+                    ? $"[farm] Temp set sent to {adapter.Name} ({control.Heater} {control.TargetTemp}°C)."
+                    : $"[farm] Temp set to {adapter.Name} failed: {tempReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, tempOk,
+                    tempOk ? tempDetail : tempReason, ct);
+                continue;
+            }
+            if (command == "set_fan")
+            {
+                // FAN SET (2026.1122.1759-printer-controls):
+                // fan_percent 0–100, converted to 0–255 in
+                // the bridge (M106 S / M107). Primary fan
+                // only. Printing, or idle (test).
+                var (fanOk, fanReason, fanDetail) = adapter switch
+                {
+                    BambuAdapter bambu => await ExecBambuFanAsync(bambu, control, ct),
+                    SnapmakerAdapter snap => await ExecSnapmakerFanAsync(snap, control, ct),
+                    _ => (false, $"Fan set is not supported for printer type '{adapter.Type}'.", ""),
+                };
+                Program.Log(fanOk
+                    ? $"[farm] Fan set sent to {adapter.Name} ({control.FanPercent}%)."
+                    : $"[farm] Fan set to {adapter.Name} failed: {fanReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, fanOk,
+                    fanOk ? fanDetail : fanReason, ct);
+                continue;
+            }
+            if (command == "set_speed")
+            {
+                // SPEED (2026.1122.1759-printer-controls):
+                // Bambu preset 1–4 (print_speed), U1 percent
+                // 50–150 (M220 S, owner-approved clamp).
+                // Printing only. Bambu has no verified speed
+                // readback, so its report is "sent,
+                // unconfirmed"; the U1 verifies against
+                // gcode_move.speed_factor on the next tick.
+                var (speedOk, speedReason, speedDetail) = adapter switch
+                {
+                    BambuAdapter bambu => await ExecBambuSpeedAsync(bambu, control, ct),
+                    SnapmakerAdapter snap => await ExecSnapmakerSpeedAsync(snap, control, ct),
+                    _ => (false, $"Speed set is not supported for printer type '{adapter.Type}'.", ""),
+                };
+                Program.Log(speedOk
+                    ? $"[farm] Speed set sent to {adapter.Name}."
+                    : $"[farm] Speed set to {adapter.Name} failed: {speedReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, speedOk,
+                    speedOk ? speedDetail : speedReason, ct);
+                continue;
+            }
+            if (command == "set_flow")
+            {
+                // FLOW (2026.1122.1759-printer-controls, U1
+                // only): flow_percent 50–150 (M221 S).
+                // Printing only. Bambu reports not supported
+                // — there is no verified Bambu flow command.
+                if (adapter is not SnapmakerAdapter snapFlow)
+                {
+                    const string notU1 = "Flow set is only supported on the U1 (M221).";
+                    Program.Log($"[farm] Control 'set_flow' for {adapter.Name} not executed: {notU1}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                    continue;
+                }
+                var (flowOk, flowReason, flowDetail) = await ExecSnapmakerFlowAsync(snapFlow, control, ct);
+                Program.Log(flowOk
+                    ? $"[farm] Flow set sent to {adapter.Name} ({control.FlowPercent}%)."
+                    : $"[farm] Flow set to {adapter.Name} failed: {flowReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, flowOk,
+                    flowOk ? flowDetail : flowReason, ct);
+                continue;
+            }
+            if (command == "skip_object")
+            {
+                // SKIP OBJECT (2026.1122.1759-printer-controls,
+                // Bambu only): obj_list from the plate.
+                // Printing only.
+                if (adapter is not BambuAdapter bambuSkip)
+                {
+                    const string notBambu = "Skip object is only supported on Bambu printers (skip_objects).";
+                    Program.Log($"[farm] Control 'skip_object' for {adapter.Name} not executed: {notBambu}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                    continue;
+                }
+                var (skipOk, skipReason, skipDetail) = await ExecBambuSkipObjectAsync(bambuSkip, control, ct);
+                Program.Log(skipOk
+                    ? $"[farm] Skip object sent to {adapter.Name}."
+                    : $"[farm] Skip object to {adapter.Name} failed: {skipReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, skipOk,
+                    skipOk ? skipDetail : skipReason, ct);
+                continue;
+            }
+            if (command == "exclude_object")
+            {
+                // EXCLUDE OBJECT (2026.1122.1759-printer-
+                // controls, U1 only): object_name from the
+                // plate. Printing only; runs only when
+                // [exclude_object] is configured (the
+                // gcode-help probe decides).
+                if (adapter is not SnapmakerAdapter snapEx)
+                {
+                    const string notU1 = "Exclude object is only supported on the U1 (EXCLUDE_OBJECT).";
+                    Program.Log($"[farm] Control 'exclude_object' for {adapter.Name} not executed: {notU1}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                    continue;
+                }
+                var (exOk, exReason, exDetail) = await ExecSnapmakerExcludeObjectAsync(snapEx, control, ct);
+                Program.Log(exOk
+                    ? $"[farm] Exclude object sent to {adapter.Name}."
+                    : $"[farm] Exclude object to {adapter.Name} failed: {exReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, exOk,
+                    exOk ? exDetail : exReason, ct);
+                continue;
+            }
+            if (command == "clear_error")
+            {
+                // CLEAR ERROR (2026.1122.1759-printer-controls,
+                // Bambu only): clean_print_error. Error state
+                // only. Clears the printer's error latch; it
+                // does not clear the job's failed state and
+                // does not restart a failed print.
+                if (adapter is not BambuAdapter bambuErr)
+                {
+                    const string notBambu = "Clear error is only supported on Bambu printers (clean_print_error).";
+                    Program.Log($"[farm] Control 'clear_error' for {adapter.Name} not executed: {notBambu}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                    continue;
+                }
+                var (errOk, errReason, errDetail) = await ExecBambuClearErrorAsync(bambuErr, ct);
+                Program.Log(errOk
+                    ? $"[farm] Clear error sent to {adapter.Name}."
+                    : $"[farm] Clear error to {adapter.Name} failed: {errReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, errOk,
+                    errOk ? errDetail : errReason, ct);
+                continue;
+            }
+            if (command == "calibrate")
+            {
+                // CALIBRATION (2026.1122.1759-printer-controls,
+                // Bambu only): calibration_option bitmask 2/4/8.
+                // Idle only — a calibration run moves the
+                // toolhead and heats the bed.
+                if (adapter is not BambuAdapter bambuCal)
+                {
+                    const string notBambu = "Calibration is only supported on Bambu printers.";
+                    Program.Log($"[farm] Control 'calibrate' for {adapter.Name} not executed: {notBambu}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                    continue;
+                }
+                var (calOk, calReason, calDetail) = await ExecBambuCalibrateAsync(bambuCal, control, ct);
+                Program.Log(calOk
+                    ? $"[farm] Calibration sent to {adapter.Name}."
+                    : $"[farm] Calibration to {adapter.Name} failed: {calReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, calOk,
+                    calOk ? calDetail : calReason, ct);
+                continue;
+            }
+            if (command == "emergency_stop")
+            {
+                // EMERGENCY STOP (2026.1122.1759-printer-
+                // controls, U1 only): POST
+                // /printer/emergency_stop — immediate, never
+                // M112. The ONE control with no state gate:
+                // a hung controller is exactly when it is
+                // needed. It kills the print; the dashboard
+                // marks the job failed from this report.
+                // Bambu has no equivalent (stop/Cancel is
+                // the abort) and reports not supported.
+                if (adapter is not SnapmakerAdapter snapEstop)
+                {
+                    const string notU1 = "Emergency stop is only supported on the U1. On a Bambu printer, Cancel (stop) is the abort.";
+                    Program.Log($"[farm] Control 'emergency_stop' for {adapter.Name} not executed: {notU1}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                    continue;
+                }
+                var (estopOk, estopReason) = await snapEstop.EmergencyStopAsync(ct);
+                var estopDetail = estopOk
+                    ? $"Emergency stop sent to {adapter.Name} — the print was killed. Treat the running job as failed (emergency stop)."
+                    : "";
+                Program.Log(estopOk
+                    ? $"[farm] Emergency stop sent to {adapter.Name}."
+                    : $"[farm] Emergency stop to {adapter.Name} failed: {estopReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, estopOk,
+                    estopOk ? estopDetail : $"Emergency stop to {adapter.Name} failed: {estopReason}", ct);
+                continue;
+            }
+            if (command == "restart" || command == "firmware_restart")
+            {
+                // RESTART / FIRMWARE RESTART
+                // (2026.1122.1759-printer-controls, U1 only):
+                // POST /printer/restart (Klippy only) or
+                // /printer/firmware_restart (Klippy + MCUs).
+                // Idle or error only.
+                if (adapter is not SnapmakerAdapter snapRestart)
+                {
+                    const string notU1 = "Restart is only supported on the U1. On a Bambu printer, Reboot is the restart.";
+                    Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {notU1}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                    continue;
+                }
+                var (restartOk, restartReason, restartDetail) = await ExecSnapmakerRestartAsync(snapRestart, command == "firmware_restart", ct);
+                var restartVerb = command == "firmware_restart" ? "Firmware restart" : "Restart";
+                Program.Log(restartOk
+                    ? $"[farm] {restartVerb} sent to {adapter.Name}."
+                    : $"[farm] {restartVerb} to {adapter.Name} failed: {restartReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, restartOk,
+                    restartOk ? restartDetail : restartReason, ct);
+                continue;
+            }
+            if (command == "set_z_offset")
+            {
+                // Z OFFSET (2026.1122.1759-printer-controls,
+                // U1 only): z_adjust ±0.2 mm per click
+                // (SET_GCODE_OFFSET Z_ADJUST=… MOVE=1).
+                // Printing only.
+                if (adapter is not SnapmakerAdapter snapZ)
+                {
+                    const string notU1 = "Z offset is only supported on the U1.";
+                    Program.Log($"[farm] Control 'set_z_offset' for {adapter.Name} not executed: {notU1}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                    continue;
+                }
+                var (zOk, zReason, zDetail) = await ExecSnapmakerZOffsetAsync(snapZ, control, ct);
+                Program.Log(zOk
+                    ? $"[farm] Z offset sent to {adapter.Name} ({control.ZAdjust} mm)."
+                    : $"[farm] Z offset to {adapter.Name} failed: {zReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, zOk,
+                    zOk ? zDetail : zReason, ct);
+                continue;
+            }
+            if (command == "motors_off")
+            {
+                // MOTORS OFF (2026.1122.1759-printer-controls,
+                // U1 only): M84. Idle only — turning the
+                // steppers off under a print drops the
+                // toolhead.
+                if (adapter is not SnapmakerAdapter snapM)
+                {
+                    const string notU1 = "Motors off is only supported on the U1 (M84).";
+                    Program.Log($"[farm] Control 'motors_off' for {adapter.Name} not executed: {notU1}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                    continue;
+                }
+                var (mOk, mReason, mDetail) = await ExecSnapmakerMotorsOffAsync(snapM, ct);
+                Program.Log(mOk
+                    ? $"[farm] Motors off sent to {adapter.Name}."
+                    : $"[farm] Motors off to {adapter.Name} failed: {mReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, mOk,
+                    mOk ? mDetail : mReason, ct);
+                continue;
+            }
+            if (command == "set_filament_record")
+            {
+                // FILAMENT RECORD (2026.1122.1759-printer-
+                // controls, U1 only, owner-approved Nov 22):
+                // SET_PRINT_FILAMENT_CONFIG for tray 0–3.
+                // Idle only, after a physical load the
+                // operator confirms. Writes what the operator
+                // says is loaded into the printer's own
+                // record; the card shows "record set by
+                // operator" until the next RFID read or print
+                // overwrites it.
+                if (adapter is not SnapmakerAdapter snapRec)
+                {
+                    const string notU1 = "Set filament record is only supported on the U1.";
+                    Program.Log($"[farm] Control 'set_filament_record' for {adapter.Name} not executed: {notU1}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                    continue;
+                }
+                if (string.IsNullOrWhiteSpace(control.Material) || string.IsNullOrWhiteSpace(control.Color))
+                {
+                    const string noMaterial = "Filament record refused: no material and color were supplied with the record request.";
+                    Program.Log($"[farm] Control 'set_filament_record' for {adapter.Name} not executed: {noMaterial}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noMaterial, ct);
+                    continue;
+                }
+                var (recOk, recReason, recDetail) = await ExecSnapmakerFilamentRecordAsync(snapRec, control, ct);
+                Program.Log(recOk
+                    ? $"[farm] Filament record set on {adapter.Name} (tray {control.TrayIndex}, {control.Material} {control.Color})."
+                    : $"[farm] Filament record to {adapter.Name} failed: {recReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, recOk,
+                    recOk ? recDetail : recReason, ct);
+                continue;
+            }
+            if (command == "raw_gcode")
+            {
+                // RAW G-CODE CONSOLE (2026.1123.1761-u1-raw-
+                // gcode-nozzle-detect, CONTRACT.md §F.1): one
+                // owner-typed G-code line. Both brands: Bambu
+                // via MQTT gcode_line (the verified form the
+                // typed temp/fan/home sends already use),
+                // U1 via Moonraker POST /printer/gcode/script
+                // (the verified form the typed SET_LED /
+                // AUTO_FEEDING sends already use). The line
+                // arrives as `gcode_line` on the control
+                // record (dashboard half lands next build;
+                // until then no intent can carry one, so
+                // this branch can only refuse "no line").
+                // Safety is ValidateRawGcode's: idle or
+                // printing only, print-starting / motion-
+                // into-a-print / over-max-temp / M112 / M999
+                // refused with a plain reason, never
+                // executed. Neither printer gives an
+                // execution readback for a raw line, so a
+                // send is reported honestly as "sent,
+                // unconfirmed" — the next status push shows
+                // the effect. It never touches a job's gates.
+                var (rawOk, rawReason, rawDetail) = adapter switch
+                {
+                    BambuAdapter bambu => await ExecBambuRawGcodeAsync(bambu, control, _config.HomePowerAllowed, ct),
+                    SnapmakerAdapter snap => await ExecSnapmakerRawGcodeAsync(snap, control, _config.HomePowerAllowed, ct),
+                    _ => (false, $"Raw G-code is not supported for printer type '{adapter.Type}'.", ""),
+                };
+                Program.Log(rawOk
+                    ? $"[farm] Raw G-code sent to {adapter.Name}."
+                    : $"[farm] Raw G-code to {adapter.Name} failed: {rawReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, rawOk,
+                    rawOk ? rawDetail : rawReason, ct);
+                continue;
+            }
+            if (command == "set_filament")
+            {
+                // 2026.1202.1785-fleet-hub-parity (G2/G3):
+                // set a Bambu AMS tray's filament — or the
+                // external spool's — on the printer itself
+                // (CONTRACT.md §F.1). `tray_index` 0–3 = the
+                // AMS slot, 254 = the external spool. The
+                // live slot is resolved from a FRESH status
+                // read (never a stale or assumed tray): its
+                // `ams_id` goes on the wire and its live
+                // `tag_uid` feeds the RFID guard — an
+                // RFID-tagged tray is refused by
+                // SetFilamentAsync, in code, not just docs.
+                // 2026.1202.1786-manual-filament-sync: a tray
+                // the printer reports NOTHING for is still
+                // settable when the printer is live and
+                // reports the AMS unit that tray belongs to
+                // (ResolveSetFilamentTray) — a generic spool
+                // just swapped in, no RFID, no type/color
+                // yet. Still refused: printer offline, no
+                // live AMS unit for the tray, unknown
+                // material, non-hex color — each with a plain
+                // reason. Bambu only.
+                if (adapter is not BambuAdapter bambuSet)
+                {
+                    const string notBambu = "Set filament is only supported on Bambu printers (AMS / external spool).";
+                    Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {notBambu}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                    continue;
+                }
+                if (control.TrayIndex is null || string.IsNullOrWhiteSpace(control.Material) || string.IsNullOrWhiteSpace(control.Color))
+                {
+                    const string noArgs = "Set filament refused: the control needs a tray (tray_index 0–3, or 254 for the external spool), a material, and a hex color.";
+                    Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {noArgs}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noArgs, ct);
+                    continue;
+                }
+                var tray = control.TrayIndex.Value;
+                (bool Ok, string Reason) setResult;
+                if (tray == 254)
+                {
+                    setResult = await bambuSet.SetExternalFilamentAsync(control.Material, control.Color, ct);
+                }
+                else if (tray is >= 0 and <= 3)
+                {
+                    var liveSet = await bambuSet.GetStatusAsync(ct);
+                    var (trayOk, trayAmsId, trayTagUid, trayRefusal) = BambuAdapter.ResolveSetFilamentTray(liveSet, tray);
+                    if (!trayOk)
+                    {
+                        var noTray = trayRefusal == "offline"
+                            ? $"Set filament refused: tray {tray} is not reported live on '{adapter.Name}' right now — the printer may be offline or the tray empty. No tray was changed."
+                            : $"Set filament refused: tray {tray} is not reported live on '{adapter.Name}' right now — the printer is live but reports no AMS unit for that tray. No tray was changed.";
+                        Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {noTray}");
+                        await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noTray, ct);
+                        continue;
+                    }
+                    setResult = await bambuSet.SetFilamentAsync(trayAmsId, tray, tray, control.Material, control.Color, trayTagUid, ct);
+                }
+                else
+                {
+                    var badTray = $"Set filament refused: tray_index {tray} is not a valid tray (0–3 for AMS slots, 254 for the external spool).";
+                    Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {badTray}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, badTray, ct);
+                    continue;
+                }
+                Program.Log(setResult.Ok
+                    ? $"[farm] Filament set on {adapter.Name} (tray {tray}, {control.Material} {control.Color})."
+                    : $"[farm] Filament set on {adapter.Name} failed: {setResult.Reason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, setResult.Ok,
+                    setResult.Ok ? $"Filament set on {adapter.Name} (tray {tray}, {control.Material} {control.Color}) — sent; the next status push shows the new tray." : setResult.Reason, ct);
+                continue;
+            }
+            if (command == "bed_clean")
+            {
+                // 2026.1202.1785-fleet-hub-parity (G11):
+                // confirm the bed is clear after a print
+                // (CONTRACT.md §F.1). Bambu only. The
+                // adapter gates on a FRESH status read
+                // (FINISHED or FAILED only) and reports the
+                // printer's answer honestly; on success the
+                // bed-confirm state becomes "confirmed" and
+                // the next job's `bed-clean` hold clears.
+                if (adapter is not BambuAdapter bambuClean)
+                {
+                    const string notBambu = "Bed clean is only supported on Bambu printers.";
+                    Program.Log($"[farm] Control 'bed_clean' for {adapter.Name} not executed: {notBambu}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                    continue;
+                }
+                var (cleanOk, cleanReason) = await bambuClean.BedCleanAsync(ct);
+                Program.Log(cleanOk
+                    ? $"[farm] Bed clean confirmed on {adapter.Name}."
+                    : $"[farm] Bed clean on {adapter.Name} failed: {cleanReason}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, cleanOk,
+                    cleanOk ? $"Bed confirmed clear on {adapter.Name}." : cleanReason, ct);
+                continue;
+            }
             if (command == "home" || command == "power")
             {
                 if (!_config.HomePowerAllowed)
                 {
-                    var gated = $"{char.ToUpper(command[0]) + command[1..]} execution is gated on the owner's undecided safety decision (A7): the bridge will not {command} a printer until the owner decides when {command}ing is allowed. This is a gate, not a missing feature.";
+                    // A7 was APPROVED Nov 22, 2026 19:58 EST
+                    // and the flag defaults ON from
+                    // 2026.1122.1759 — reaching this branch
+                    // means the stored bridge config on this
+                    // machine still carries
+                    // home_power_allowed:false (a stored false
+                    // wins over the default), so the deploy
+                    // must flip it. This is a gate, not a
+                    // missing feature.
+                    var gated = $"{char.ToUpper(command[0]) + command[1..]} execution is gated: this bridge's stored config has home_power_allowed off (owner A7 was approved Nov 22 — flip the stored flag on this machine). This is a gate, not a missing feature.";
                     Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {gated}");
                     await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, gated, ct);
                     continue;
@@ -948,7 +2718,7 @@ public sealed class FarmPoller
     {
         var (ok, reason) = await snap.SetCavityLedAsync(true, ct);
         return ok
-            ? (true, "", "U1 cavity LED turned on.")
+            ? (true, "", "U1 cavity LED turned on (sent — Moonraker reports no LED state, so the next snapshot shows whether the chamber is lit).")
             : (false, $"U1 cavity LED call failed: {reason}", "");
     }
 
@@ -1015,11 +2785,634 @@ public sealed class FarmPoller
             : (false, $"Reboot command to {snapmaker.Name} failed: {reason}", "");
     }
 
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuLoadUnloadAsync(BambuAdapter bambu, bool isLoad, FarmControl control, CancellationToken ct)
+    {
+        // LOAD / UNLOAD (2026.1119.0710-resume-filament,
+        // CONTRACT.md §F.1): read the LIVE state at execution
+        // time and proceed only for idle — the same gate shape
+        // as ExecBambuRebootAsync, stricter: an errored
+        // printer is refused too (a jammed nozzle must not be
+        // loaded into). The dashboard disables load/unload
+        // while printing/paused, but the page can be stale,
+        // so the bridge is the final gate.
+        var live = await bambu.GetStatusAsync(ct);
+        var state = (live.State ?? "").Trim().ToLowerInvariant();
+        var verb = isLoad ? "Load" : "Unload";
+        if (state != "idle")
+            return (false, $"{verb} refused: printer '{bambu.Name}' is {state} — filament is only changed on an idle printer.", "");
+        var (ok, reason) = isLoad
+            ? await bambu.LoadFilamentAsync(control.TrayIndex, control.Material, control.Color, ct)
+            : await bambu.UnloadFilamentAsync(control.TrayIndex, control.Material, ct);
+        return ok
+            ? (true, "", $"{verb} command sent to {bambu.Name} (tray {(control.TrayIndex?.ToString() ?? "default")}, {control.Material} {control.Color}). The printer runs the change; the bridge reports its AMS state on the next poll.")
+            : (false, $"{verb} command to {bambu.Name} failed: {reason}", "");
+    }
+
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuAmsDryAsync(BambuAdapter bambu, bool isStart, FarmControl control, CancellationToken ct)
+    {
+        // AMS DRYING (2026.1120.1758-ams-drying,
+        // CONTRACT.md §F.1): a start needs a material (the
+        // dashboard requires it) and a duration inside
+        // 1-24 h (12 when the record carries none or an
+        // out-of-range value — an older dashboard record
+        // deserializes DryDurationHours as 0). A stop
+        // carries no payload. The idle gate and the live
+        // tray resolution live in the adapter methods; this
+        // helper only validates the record and shapes the
+        // dashboard-facing detail.
+        if (isStart)
+        {
+            if (string.IsNullOrWhiteSpace(control.DryMaterial))
+            {
+                const string noMaterial = "Drying refused: no material was supplied with the dry request.";
+                Program.Log($"[farm] Control 'ams_dry_start' for {bambu.Name} not executed: {noMaterial}");
+                return (false, noMaterial, "");
+            }
+            var hours = control.DryDurationHours is >= 1 and <= 24 ? control.DryDurationHours : 12;
+            var (ok, reason) = await bambu.StartAmsDryingAsync(control.DryMaterial, hours, control.DryRotate, ct);
+            return ok
+                ? (true, "", $"AMS drying started on {bambu.Name} ({control.DryMaterial.Trim()} at {BambuAdapter.DryTempForMaterial(control.DryMaterial)}°C, {hours}h, spool rotation {(control.DryRotate ? "on" : "off")}). The printer runs the dry; the dashboard session counts the time down.")
+                : (false, $"AMS drying start to {bambu.Name} failed: {reason}", "");
+        }
+        var (stopOk, stopReason) = await bambu.StopAmsDryingAsync(ct);
+        return stopOk
+            ? (true, "", $"AMS drying stopped on {bambu.Name}.")
+            : (false, $"AMS drying stop to {bambu.Name} failed: {stopReason}", "");
+    }
+
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerLoadUnloadAsync(SnapmakerAdapter snapmaker, bool isLoad, FarmControl control, CancellationToken ct)
+    {
+        // LOAD / UNLOAD (2026.1119.0710-resume-filament,
+        // corrected 2026.1122.1759-printer-controls): the U1
+        // mirror of ExecBambuLoadUnloadAsync — idle only,
+        // same gate. The native path is now AUTO_FEEDING
+        // EXTRUDER=<n> LOAD=1 / UNLOAD=1 (see
+        // SnapmakerAdapter); the old LOAD_FILAMENT /
+        // UNLOAD_FILAMENT macros are deleted.
+        var live = await snapmaker.GetStatusAsync(ct);
+        var state = (live.State ?? "").Trim().ToLowerInvariant();
+        var verb = isLoad ? "Load" : "Unload";
+        if (state != "idle")
+            return (false, $"{verb} refused: printer '{snapmaker.Name}' is {state} — filament is only changed on an idle printer.", "");
+        var (ok, reason) = isLoad
+            ? await snapmaker.LoadFilamentAsync(control.TrayIndex, control.Material, control.Color, ct)
+            : await snapmaker.UnloadFilamentAsync(control.TrayIndex, control.Material, ct);
+        return ok
+            ? (true, "", $"{verb} command sent to {snapmaker.Name} ({control.Material} {control.Color}). The printer runs the change; the bridge reports its state on the next poll.")
+            : (false, $"{verb} command to {snapmaker.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: read the
+    /// LIVE state at execution time and allow only the
+    /// listed states. Returns (allowed, state, refusal).
+    /// The dashboard hides/disables a control with a reason
+    /// when the last known state forbids it, but the page
+    /// can be stale, so the bridge is the final gate — the
+    /// same shape as the inline gates in
+    /// ExecBambuRebootAsync, factored out so the twelve
+    /// new executors share one gate instead of twelve
+    /// copies. A state the bridge cannot confirm
+    /// (offline/unknown) is never in the allowed list, so
+    /// it is refused with the reason.</summary>
+    /// <summary>2026.1123.1761-u1-raw-gcode-nozzle-detect:
+    /// the raw G-code console validator — pure, no printer
+    /// contact, so the harness pins it without a printer.
+    /// The 0257 design said "no raw G-code console"; this
+    /// build adds one under the design's own safety pattern
+    /// (three-layer gating + never claimed until confirmed
+    /// + the bridge clamps, the dashboard clamps), with the
+    /// validator as the second layer: the dashboard console
+    /// is layer one, this is layer two, and the printer's
+    /// own answer (or its absence) is layer three. A line
+    /// that passes here is ONE line, already checked
+    /// against the printer's live state (`state`) and the
+    /// printer's own temperature limits — it can never
+    /// start a print, pause/cancel one, home or move axes
+    /// into a print, change the toolhead or the extrusion
+    /// mode, load/unload filament, write config, restart
+    /// firmware, or heat past the config max. Refusals
+    /// carry a plain reason; nothing is clamped silently.
+    /// `brand` is `bambu` / `snapmaker`; `u1HeaterMaxTemps`
+    /// is the U1's configfile max_temp map (heater name →
+    /// °C) and `u1ActiveExtruder` the active toolhead name
+    /// (e.g. `extruder1`) — both ignored on Bambu, both
+    /// required for a U1 nozzle-temp line. Returns the
+    /// comment-stripped line to send (`CleanLine`).</summary>
+    internal static (bool Ok, string Reason, string CleanLine) ValidateRawGcode(
+        string? line, string brand, string state, bool homeAllowed,
+        IReadOnlyDictionary<string, double>? u1HeaterMaxTemps, string? u1ActiveExtruder)
+    {
+        var st = (state ?? "").Trim().ToLowerInvariant();
+        if (st is not ("idle" or "printing"))
+            return (false, $"Raw G-code refused: printer is {st} — the console runs only when the printer is idle or printing.", "");
+        if (string.IsNullOrWhiteSpace(line))
+            return (false, "Raw G-code refused: no G-code line was supplied with the raw_gcode request.", "");
+        if (line.Contains('\n') || line.Contains('\r'))
+            return (false, "Raw G-code refused: one line only — a multi-line block is never sent.", "");
+        if (line.Length > 200)
+            return (false, "Raw G-code refused: the line is over 200 characters.", "");
+        // A ';' starts a G-code comment: validate (and send)
+        // the code before it. A comment can never hide a
+        // second command — everything after ';' is inert.
+        var code = line.Split(';')[0].Trim();
+        if (code.Length == 0)
+            return (false, "Raw G-code refused: the line is only a comment.", "");
+        var tokens = code.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+        var firstRaw = tokens[0];
+        var first = firstRaw.ToUpperInvariant();
+        // Word commands (no M/G number): refused by raw
+        // spelling — the command word is the first token,
+        // so a typed-command name can never smuggle past
+        // the M-code check below.
+        if (first is "AUTO_FEEDING" or "LOAD_FILAMENT" or "UNLOAD_FILAMENT" or
+            "SET_PRINT_FILAMENT_CONFIG" or "SAVE_CONFIG" or "RESTART" or
+            "FIRMWARE_RESTART" or "BED_MESH_CALIBRATE")
+            return (false, $"Raw G-code refused: '{firstRaw}' is a printer command with its own typed control — use that control, never the raw console.", "");
+        if (first.StartsWith("SET_", StringComparison.Ordinal))
+            return (false, "Raw G-code refused: Klipper SET_* commands are refused in the raw console — every one of them has a typed control (set_temp, set_filament_record, lights, set_z_offset).", "");
+        // Split the first token into its command word
+        // (letters + digits, e.g. M104) and any attached
+        // parameters (e.g. M104S200 -> S200): a temperature
+        // set must never dodge the max check by omitting
+        // the space.
+        var cmdEnd = 0;
+        while (cmdEnd < first.Length && char.IsLetter(first[cmdEnd])) cmdEnd++;
+        while (cmdEnd < first.Length && char.IsDigit(first[cmdEnd])) cmdEnd++;
+        var cmd = first[..cmdEnd];
+        var attached = first[cmdEnd..];
+        var attachedParams = new List<(char Letter, double Value)>();
+        for (var i = 0; i < attached.Length;)
+        {
+            if (!char.IsLetter(attached[i]))
+                return (false, $"Raw G-code refused: could not parse '{line.Trim()}' — the first token is malformed.", "");
+            var letter = attached[i];
+            var j = i + 1;
+            if (j < attached.Length && (attached[j] == '-' || attached[j] == '+')) j++;
+            var numStart = j;
+            while (j < attached.Length && (char.IsDigit(attached[j]) || attached[j] == '.')) j++;
+            if (j == numStart || !double.TryParse(attached[numStart..j], NumberStyles.Float, CultureInfo.InvariantCulture, out var v))
+                return (false, $"Raw G-code refused: could not parse '{line.Trim()}' — the first token is malformed.", "");
+            attachedParams.Add((letter, v));
+            i = j;
+        }
+        double? Param(char letter)
+        {
+            foreach (var (l, v) in attachedParams)
+                if (l == letter) return v;
+            foreach (var t in tokens.Skip(1))
+            {
+                if (t.Length < 2 || char.ToUpperInvariant(t[0]) != letter) continue;
+                if (double.TryParse(t[1..], NumberStyles.Float, CultureInfo.InvariantCulture, out var v)) return v;
+            }
+            return null;
+        }
+        // Print-starting / print-affecting / dangerous codes.
+        // Each refusal names the hazard in plain words.
+        var denyReason = cmd switch
+        {
+            "M0" or "M1" or "M25" => "a pause is a job action — pause the job from the queue, never from the raw console",
+            "M21" or "M22" or "M23" or "M26" => "SD/file selection is a print-starting action",
+            "M24" or "M32" => "starting a print from a file is refused — the console never starts a print",
+            "M30" => "ending a program is a print action",
+            "M108" => "breaking out of a heat wait would abort a load/unload heat sequence",
+            "M109" or "M190" or "M191" => "the blocking-wait heat form is refused — use the no-wait form (M104 / M140 / M141) or the set_temp control",
+            "M112" => "M112 emergency stop is refused in the raw console — use the emergency_stop control on the U1, or Cancel/stop on a Bambu printer",
+            "M999" => "M999 firmware restart is refused in the raw console — use the restart / firmware_restart control",
+            "M997" => "a firmware update is refused in the raw console",
+            "M302" => "allowing cold extrusion bypasses the printer's own extrusion safety",
+            "M303" => "PID autotune heats aggressively and moves nothing — it is refused in the raw console",
+            "M500" or "M502" => "writing or resetting stored config is refused in the raw console",
+            "M600" or "M701" or "M702" => "a filament change is a load/unload action — use the load/unload control, never the raw console",
+            "M82" or "M83" => "changing the extrusion mode would corrupt a running print",
+            "G92" => "setting positions would corrupt a running print's coordinates",
+            _ => "",
+        };
+        if (denyReason.Length > 0)
+            return (false, $"Raw G-code refused: '{cmd}' — {denyReason}.", "");
+        // Tool change (bare T0–T3): the toolhead is chosen
+        // by the print and the set_filament_record path,
+        // never by a typed line.
+        if (cmd.Length > 1 && cmd[0] == 'T' && cmd[1..].All(char.IsDigit))
+            return (false, "Raw G-code refused: a tool change (T0–T3) is refused in the raw console — the toolhead is chosen by the print, never by a typed line.", "");
+        var printing = st == "printing";
+        if (cmd == "G28")
+        {
+            if (printing)
+                return (false, "Raw G-code refused: G28 homing into a print is refused — home only while the printer is idle.", "");
+            if (!homeAllowed)
+                return (false, "Raw G-code refused: homing is gated off — this bridge's stored config has home_power_allowed off (owner A7 was approved Nov 22 — flip the stored flag on this machine).", "");
+            return (true, "", code);
+        }
+        if (cmd is "G0" or "G1" or "G2" or "G3")
+        {
+            if (printing)
+                return (false, $"Raw G-code refused: {cmd} motion into a print is refused — move axes only while the printer is idle.", "");
+            return (true, "", code);
+        }
+        if (cmd == "M84")
+        {
+            if (printing)
+                return (false, "Raw G-code refused: M84 motors-off under a print would drop the toolhead — use it only while the printer is idle.", "");
+            return (true, "", code);
+        }
+        if (cmd is "M104" or "M140" or "M141" or "M106")
+        {
+            if (cmd == "M106")
+            {
+                var s = Param('S');
+                if (s is not null && (s.Value < 0 || s.Value > 255))
+                    return (false, $"Raw G-code refused: fan S value {s.Value:0} is outside 0–255.", "");
+                return (true, "", code);
+            }
+            var temp = Param('S');
+            if (temp is null)
+                return (false, $"Raw G-code refused: {cmd} carries no temperature (S value).", "");
+            var isBambu = brand.Trim().Equals("bambu", StringComparison.OrdinalIgnoreCase);
+            double max;
+            string heaterName;
+            if (isBambu)
+            {
+                if (Param('T') is not null)
+                    return (false, "Raw G-code refused: tool selection (T) is not part of the raw console on a Bambu printer — the printer has one nozzle.", "");
+                (heaterName, max) = cmd switch
+                {
+                    "M104" => ("nozzle", 300),
+                    "M140" => ("bed", 120),
+                    _ => ("chamber", 65),
+                };
+            }
+            else
+            {
+                if (cmd == "M141")
+                    return (false, "Raw G-code refused: M141 chamber heat on the U1 is refused — the chamber heater's config name is unknown until probed (HELD).", "");
+                string heaterKey;
+                if (cmd == "M140")
+                {
+                    heaterKey = "heater_bed";
+                }
+                else
+                {
+                    var tool = Param('T');
+                    if (tool is null)
+                    {
+                        heaterKey = string.IsNullOrWhiteSpace(u1ActiveExtruder) ? "" : u1ActiveExtruder.Trim().ToLowerInvariant();
+                        if (heaterKey.Length == 0)
+                            return (false, "Raw G-code refused: the U1's active toolhead is unknown, so no safe nozzle limit is known — refused, never guessed.", "");
+                    }
+                    else
+                    {
+                        if (tool.Value < 0 || tool.Value > 3 || tool.Value != Math.Truncate(tool.Value))
+                            return (false, $"Raw G-code refused: tool T{tool.Value:0} is outside T0–T3 on the U1.", "");
+                        heaterKey = tool.Value == 0 ? "extruder" : $"extruder{tool.Value:0}";
+                    }
+                }
+                heaterName = heaterKey;
+                if (u1HeaterMaxTemps is null || !u1HeaterMaxTemps.TryGetValue(heaterKey, out max))
+                    return (false, $"Raw G-code refused: the U1 reports no max_temp for heater '{heaterKey}', so no safe limit is known — refused, never guessed.", "");
+            }
+            if (temp.Value < 0 || temp.Value > max)
+                return (false, $"Raw G-code refused: temperature {temp.Value:0}°C for the {heaterName} heater is outside 0–{max:0}°C — refused, not clamped.", "");
+            return (true, "", code);
+        }
+        if (cmd is "M220" or "M221")
+        {
+            var s = Param('S');
+            if (s is null)
+                return (false, $"Raw G-code refused: {cmd} carries no percent (S value).", "");
+            if (s.Value < 50 || s.Value > 150)
+                return (false, $"Raw G-code refused: {cmd} S{s.Value:0}% is outside the owner-approved 50–150% clamp — refused, not clamped.", "");
+            return (true, "", code);
+        }
+        return (true, "", code);
+    }
+
+    private static async Task<(bool Allowed, string State, string Refusal)> RequireStateAsync(
+        IPrinterAdapter adapter, string verb, string[] allowed, CancellationToken ct)
+    {
+        var live = await adapter.GetStatusAsync(ct);
+        var state = (live.State ?? "").Trim().ToLowerInvariant();
+        if (allowed.Contains(state, StringComparer.OrdinalIgnoreCase))
+            return (true, state, "");
+        var allowedText = allowed.Length == 1 ? allowed[0] : string.Join(" or ", allowed);
+        return (false, state, $"{verb} refused: printer '{adapter.Name}' is {state} — this control runs only when the printer is {allowedText}.");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: lights OFF
+    /// on Bambu — ledctrl off, claimed only when the
+    /// printer confirms mode "off" in lights_report (the
+    /// mirror of ExecBambuLightsAsync).</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuLightsOffAsync(BambuAdapter bambu, CancellationToken ct)
+    {
+        var (verified, observed, reason) = await bambu.VerifyChamberLightOffAsync(ct);
+        return verified
+            ? (true, "", "Chamber light turned off (Bambu ledctrl, printer-confirmed in lights_report).")
+            : (false, $"Chamber light not confirmed off: {reason} (last printer-reported mode: '{observed}').", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: lights OFF
+    /// on the U1 — SET_LED off. Moonraker reports no LED
+    /// state, so this is "sent", honestly: the next
+    /// snapshot shows whether the chamber is dark.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerLightsOffAsync(SnapmakerAdapter snap, CancellationToken ct)
+    {
+        var (ok, reason) = await snap.SetCavityLedAsync(false, ct);
+        return ok
+            ? (true, "", "U1 cavity LED turned off (sent — Moonraker reports no LED state, so the next snapshot shows whether the chamber is dark).")
+            : (false, $"U1 cavity LED call failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: Bambu temp
+    /// set — idle or printing. The heater clamp/refusal
+    /// lives in BambuAdapter.TryBuildTempGcode; this helper
+    /// only gates the live state.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuTempAsync(BambuAdapter bambu, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(bambu, "Temperature set", new[] { "idle", "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await bambu.SetTempAsync(control.Heater, control.TargetTemp, ct);
+        return ok
+            ? (true, "", $"Temperature set sent to {bambu.Name} ({control.Heater} {control.TargetTemp}°C, no-wait). The next status push shows the new target.")
+            : (false, $"Temperature set to {bambu.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: U1 temp set
+    /// — idle or printing. The heater clamp/refusal lives
+    /// in SnapmakerAdapter.SetTempAsync (max_temp from the
+    /// printer's own configfile); this helper only gates
+    /// the live state.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerTempAsync(SnapmakerAdapter snap, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(snap, "Temperature set", new[] { "idle", "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await snap.SetTempAsync(control.Heater, control.TargetTemp, ct);
+        return ok
+            ? (true, "", $"Temperature set sent to {snap.Name} ({control.Heater} {control.TargetTemp}°C, no-wait). The next status push shows the new target.")
+            : (false, $"Temperature set to {snap.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1123.1761-u1-raw-gcode-nozzle-detect:
+    /// U1 raw G-code — idle or printing. The U1 limits
+    /// (configfile max_temp map + active toolhead) are
+    /// read live here and handed to ValidateRawGcode; the
+    /// validator refuses anything unsafe before the line
+    /// is sent. Moonraker accepts the script with a 2xx
+    /// and gives no execution readback, so the report is
+    /// honestly "sent, unconfirmed". Only FarmPoller may
+    /// call this (state gate + validation).</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerRawGcodeAsync(SnapmakerAdapter snap, FarmControl control, bool homeAllowed, CancellationToken ct)
+    {
+        var (allowed, state, refusal) = await RequireStateAsync(snap, "Raw G-code", new[] { "idle", "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var maxTemps = await snap.QueryHeaterMaxTempsAsync(ct);
+        var motion = await snap.QueryMotionAsync(ct);
+        var (ok, reason, clean) = ValidateRawGcode(control.RawGcodeLine, "snapmaker", state, homeAllowed, maxTemps, motion.ActiveExtruder);
+        if (!ok) return (false, reason, "");
+        var (sent, sendReason) = await snap.SendRawGcodeAsync(clean, ct);
+        return sent
+            ? (true, "", $"Raw G-code '{clean}' sent to {snap.Name} (sent — Moonraker accepted the script but gives no execution readback, so the next status push shows the effect).")
+            : (false, $"Raw G-code to {snap.Name} failed: {sendReason}", "");
+    }
+
+    /// <summary>2026.1123.1761-u1-raw-gcode-nozzle-detect:
+    /// Bambu raw G-code — idle or printing. The Bambu
+    /// maxima (nozzle 300 / bed 120 / chamber 65) are the
+    /// same ones TryBuildTempGcode enforces for the typed
+    /// temp set. MQTT gcode_line gives no readback, so the
+    /// report is honestly "sent, unconfirmed". Only
+    /// FarmPoller may call this (state gate + validation).</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuRawGcodeAsync(BambuAdapter bambu, FarmControl control, bool homeAllowed, CancellationToken ct)
+    {
+        var (allowed, state, refusal) = await RequireStateAsync(bambu, "Raw G-code", new[] { "idle", "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason, clean) = ValidateRawGcode(control.RawGcodeLine, "bambu", state, homeAllowed, null, null);
+        if (!ok) return (false, reason, "");
+        var (sent, sendReason) = await bambu.SendRawGcodeAsync(clean, ct);
+        return sent
+            ? (true, "", $"Raw G-code '{clean}' sent to {bambu.Name} (sent — the printer gives no readback for a gcode_line, so the next status push shows the effect).")
+            : (false, $"Raw G-code to {bambu.Name} failed: {sendReason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: Bambu fan
+    /// set — printing, or idle (test).</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuFanAsync(BambuAdapter bambu, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(bambu, "Fan set", new[] { "idle", "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await bambu.SetFanAsync(control.FanPercent, ct);
+        return ok
+            ? (true, "", $"Fan set sent to {bambu.Name} ({control.FanPercent}% — sent, unconfirmed: the next status push shows the fan speed the printer reports).")
+            : (false, $"Fan set to {bambu.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: U1 fan set
+    /// — printing, or idle (test).</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerFanAsync(SnapmakerAdapter snap, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(snap, "Fan set", new[] { "idle", "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await snap.SetFanAsync(control.FanPercent, ct);
+        return ok
+            ? (true, "", $"Fan set sent to {snap.Name} ({control.FanPercent}%). The next status push shows the fan speed the printer reports.")
+            : (false, $"Fan set to {snap.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: Bambu speed
+    /// preset — printing only. The publish only proves the
+    /// command was sent; the live preset is confirmed from
+    /// the next push report (`spd_lvl` / `spd_mag`, wired
+    /// 2026.1122.1760-heater-real-state — the 0257 "sent,
+    /// unconfirmed" wording is superseded: the card
+    /// confirms the set when the reported preset matches
+    /// the requested one).</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuSpeedAsync(BambuAdapter bambu, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(bambu, "Speed set", new[] { "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await bambu.SetPrintSpeedAsync(control.SpeedPreset, ct);
+        return ok
+            ? (true, "", $"Speed preset {control.SpeedPreset} sent to {bambu.Name} (the next status push reports the printer's live speed preset — the card confirms it when the reported preset matches the requested one).")
+            : (false, $"Speed set to {bambu.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: U1 speed
+    /// factor — printing only. Readback:
+    /// gcode_move.speed_factor on the next tick.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerSpeedAsync(SnapmakerAdapter snap, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(snap, "Speed set", new[] { "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await snap.SetSpeedFactorAsync(control.SpeedPercent, ct);
+        return ok
+            ? (true, "", $"Speed {control.SpeedPercent}% sent to {snap.Name} (M220, clamped 50–150%). The next status push shows the speed factor the printer reports.")
+            : (false, $"Speed set to {snap.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: U1 flow
+    /// factor — printing only. Readback:
+    /// gcode_move.extrude_factor on the next tick.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerFlowAsync(SnapmakerAdapter snap, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(snap, "Flow set", new[] { "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await snap.SetFlowAsync(control.FlowPercent, ct);
+        return ok
+            ? (true, "", $"Flow {control.FlowPercent}% sent to {snap.Name} (M221, clamped 50–150%). The next status push shows the extrude factor the printer reports.")
+            : (false, $"Flow set to {snap.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: Bambu skip
+    /// object — printing only.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuSkipObjectAsync(BambuAdapter bambu, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(bambu, "Skip object", new[] { "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await bambu.SkipObjectsAsync(control.ObjList, ct);
+        return ok
+            ? (true, "", $"Skip object sent to {bambu.Name} (objects {string.Join(",", control.ObjList ?? new List<int>())}). The printer skips them; the print continues.")
+            : (false, $"Skip object to {bambu.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: U1 exclude
+    /// object — printing only. The [exclude_object]
+    /// configuration probe lives in
+    /// SnapmakerAdapter.ExcludeObjectAsync.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerExcludeObjectAsync(SnapmakerAdapter snap, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(snap, "Exclude object", new[] { "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await snap.ExcludeObjectAsync(control.ObjectName, ct);
+        return ok
+            ? (true, "", $"Exclude object sent to {snap.Name} (object '{control.ObjectName}'). The printer excludes it; the print continues.")
+            : (false, $"Exclude object to {snap.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: Bambu clear
+    /// error — error state only.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuClearErrorAsync(BambuAdapter bambu, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(bambu, "Clear error", new[] { "error" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await bambu.ClearPrintErrorAsync(ct);
+        if (!ok) return (false, $"Clear error to {bambu.Name} failed: {reason}", "");
+        // STALE-ERROR FIX (2026.1130): a clean_print_error
+        // publish that the printer ignores must not report
+        // as a clear — re-read the printer's live state and
+        // report ok only if it actually left error. A
+        // publish-only success used to be recorded as a
+        // successful clear while the printer stayed in
+        // error, so the dashboard stopped retrying and the
+        // printer sat idle on a false error. The re-read
+        // uses the fault-aware state mapping, so a cleared
+        // fault reads idle even while gcode_state is still
+        // FAILED.
+        await Task.Delay(TimeSpan.FromSeconds(2), ct);
+        var live = await bambu.GetStatusAsync(ct);
+        var liveState = (live.State ?? "").Trim().ToLowerInvariant();
+        if (liveState == "error")
+            return (false, $"Clear error sent to {bambu.Name} but the printer still reports error ({live.NativeState} / {live.FaultSummary}). The clear did not take effect.", "");
+        if (liveState == "offline")
+            return (false, $"Clear error sent to {bambu.Name} but the printer did not answer the verification read — the clear is unverified.", "");
+        return (true, "", $"Clear error sent to {bambu.Name}. The printer's error latch is cleared; the job's failed state in the dashboard is unchanged and the print does not restart.");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: Bambu
+    /// calibration — idle only.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuCalibrateAsync(BambuAdapter bambu, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(bambu, "Calibration", new[] { "idle" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await bambu.CalibrateAsync(control.CalibrationOption, ct);
+        return ok
+            ? (true, "", $"Calibration sent to {bambu.Name} (option {control.CalibrationOption}). The printer runs it; allow time before treating the printer as idle.")
+            : (false, $"Calibration to {bambu.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: U1 Klippy /
+    /// firmware restart — idle or error only.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerRestartAsync(SnapmakerAdapter snap, bool firmware, CancellationToken ct)
+    {
+        var verb = firmware ? "Firmware restart" : "Restart";
+        var (allowed, state, refusal) = await RequireStateAsync(snap, verb, new[] { "idle", "error" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = firmware
+            ? await snap.FirmwareRestartAsync(ct)
+            : await snap.RestartAsync(ct);
+        return ok
+            ? (true, "", $"{verb} command sent to {snap.Name} (was {state}). {(firmware ? "Klippy and the MCUs reset" : "Klippy restarts")}; the bridge reports unreachable until it is back, and the dashboard shows restarting until the next successful status poll.")
+            : (false, $"{verb} to {snap.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: U1 Z offset
+    /// — printing only. The ±0.2 mm clamp lives in
+    /// SnapmakerAdapter.SetZOffsetAsync.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerZOffsetAsync(SnapmakerAdapter snap, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(snap, "Z offset", new[] { "printing" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await snap.SetZOffsetAsync(control.ZAdjust, ct);
+        return ok
+            ? (true, "", $"Z offset {control.ZAdjust} mm sent to {snap.Name} (SET_GCODE_OFFSET, clamped to ±0.2 mm per click).")
+            : (false, $"Z offset to {snap.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: U1 motors
+    /// off — idle only.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerMotorsOffAsync(SnapmakerAdapter snap, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(snap, "Motors off", new[] { "idle" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await snap.MotorsOffAsync(ct);
+        return ok
+            ? (true, "", $"Motors off sent to {snap.Name} (M84). The toolhead can be moved by hand now.")
+            : (false, $"Motors off to {snap.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1759-printer-controls: U1 filament
+    /// record write — idle only. The hex-color and
+    /// toolhead validation lives in
+    /// SnapmakerAdapter.SetFilamentRecordAsync.</summary>
+    private static async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerFilamentRecordAsync(SnapmakerAdapter snap, FarmControl control, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(snap, "Set filament record", new[] { "idle" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (ok, reason) = await snap.SetFilamentRecordAsync(control.TrayIndex, control.Material, control.Color, ct);
+        return ok
+            ? (true, "", $"Filament record set on {snap.Name} (toolhead T{control.TrayIndex}: {control.Material} {control.Color}, by operator). The touchscreen and the dashboard now agree until the next RFID read or print overwrites it.")
+            : (false, $"Set filament record to {snap.Name} failed: {reason}", "");
+    }
+
+    /// <summary>2026.1122.1760-heater-real-state: resolve
+    /// a control intent to an adapter — by NAME first
+    /// (the farm list), by IP only as a fallback. Returns
+    /// whether the match came from the name: the legacy
+    /// `lights` branch refuses an IP-only match (an intent
+    /// naming a printer that is not in the farm list must
+    /// never fire on an IP coincidence), while every other
+    /// command keeps the fallback. Internal static so the
+    /// harness can pin the resolution without a dashboard.</summary>
+    internal static (IPrinterAdapter? Adapter, bool ByName) ResolveControlAdapter(PrinterRegistry printers, string name, string ip)
+    {
+        var byName = printers.Find(name);
+        if (byName is not null) return (byName, true);
+        // IP AUTO-FIX (2026.1130.1780, §F.17): the IP fallback
+        // matches the configured address or the live-verified
+        // one, so a control naming a moved printer by its live
+        // address still resolves.
+        var byIp = printers.All.FirstOrDefault(a =>
+            string.Equals(a.Ip, ip, StringComparison.OrdinalIgnoreCase) ||
+            (a.LiveIp is not null && string.Equals(a.LiveIp, ip, StringComparison.OrdinalIgnoreCase)));
+        return (byIp, false);
+    }
+
     private IPrinterAdapter? ResolveAdapter(FarmJob job)
     {
         var adapter = _printers.Find(job.Printer);
+        // IP AUTO-FIX (2026.1130.1780, §F.17): same live-IP
+        // fallback as the dispatch paths — a job carrying the
+        // stale address still resolves to its printer.
         adapter ??= _printers.All.FirstOrDefault(a =>
-            string.Equals(a.Ip, job.PrinterIp, StringComparison.OrdinalIgnoreCase));
+            string.Equals(a.Ip, job.PrinterIp, StringComparison.OrdinalIgnoreCase) ||
+            (a.LiveIp is not null && string.Equals(a.LiveIp, job.PrinterIp, StringComparison.OrdinalIgnoreCase)));
         return adapter;
     }
 
@@ -1084,9 +3477,12 @@ public sealed class FarmPoller
         // No-underscore rule (Nov 7, 2026): invalid filename
         // characters are replaced with a hyphen, never an
         // underscore, so a sanitized name can never carry "_"
-        // into a printer-bound filename.
+        // into a printer-bound filename. FARM REWRITE
+        // (2026.1117.2136, B5): underscores already in the
+        // name are hyphenated too, at this same boundary.
         foreach (var c in Path.GetInvalidFileNameChars())
             name = name.Replace(c, '-');
+        name = FileNames.Hyphenate(name);
         return string.IsNullOrWhiteSpace(name) ? "print-file" : name;
     }
 }

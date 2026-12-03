@@ -64,6 +64,8 @@ public sealed class Worker
     private readonly FarmPoller _farmPoller;
     private readonly IpReconciler _ipReconciler;
     private SlicePoller _slicePoller;
+    private SliceService? _sliceService;
+    private bool _sliceServiceStarted;
     private ThermalPrintPoller _thermalPrintPoller;
     private readonly BlenderPoller _blenderPoller;
     private readonly LithophanePoller _lithophanePoller;
@@ -72,6 +74,7 @@ public sealed class Worker
     // reporting, machine-config sync, and self-test.
     private readonly ErrorReporter _errorReporter;
     private readonly MachineConfigSync _machineConfigSync;
+    private readonly BridgeScriptsSync _bridgeScriptsSync;
     private readonly SelfTestRunner _selfTest;
     private readonly DateTime _startedUtc = DateTime.UtcNow;
     // 2026.1112.2143-printer-access-codes — when this bridge
@@ -80,6 +83,79 @@ public sealed class Worker
     // a missing code is a dashboard-field edit away, not a
     // reason to hammer the endpoint on every 30-second tick.
     private readonly Dictionary<string, DateTime> _lastAccessCodeRequest = new(StringComparer.OrdinalIgnoreCase);
+    // 2026.1129.1777-access-code-persist — adopted codes
+    // awaiting their first proof, by normalized serial. An
+    // adopted code is persisted to the DPAPI-protected local
+    // config ONLY after it authenticates (a live MQTT report
+    // arrives with it); until then it lives in memory only,
+    // so a never-proven code can never overwrite the last
+    // proven disk code.
+    private readonly HashSet<string> _pendingCodePersist = new(StringComparer.OrdinalIgnoreCase);
+    // 2026.1129.1777 STALL RESILIENCE (Nov 29 17:39 timeline:
+    // the bridge stayed alive on heartbeat for 87 minutes
+    // while the printer poll loop went quiet) — last status
+    // attempt per printer, by name. Stamped when a printer's
+    // GetStatusAsync attempt STARTS, so a cycle that never
+    // attempts a printer is visible instead of silent. The
+    // heartbeat is a different section of the same tick and
+    // is NOT proof polling is running.
+    private readonly Dictionary<string, DateTime> _lastPollAttemptUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> _lastStallWarningUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _pollAttemptGate = new();
+    // 2026.1129.1777 STALL RESILIENCE — whether the
+    // all-Bambu-deferred warning below has already fired for
+    // the current episode, so standing aside logs once per
+    // episode instead of once per machine-config fetch.
+    private bool _allDeferredWarned;
+    // 2026.1129.1777-access-code-persist — dashboard codes
+    // this bridge PROVED wrong (the printer refused one with
+    // NotAuthorized while the local config code worked), by
+    // normalized serial. A blocklisted value is never
+    // re-adopted, across restarts; a CHANGED dashboard value
+    // is adopted normally. Loaded from bridge-config.json at
+    // construction; every addition is saved back at once.
+    private readonly Dictionary<string, string> _rejectedDashboardCodes = new(StringComparer.OrdinalIgnoreCase);
+    // 2026.1129.1777-access-code-persist — the registry
+    // Reload generation the access-code tick last saw. A
+    // Reload since then (move / re-scan / second-address
+    // sync) makes the next tick force-eligible, bypassing
+    // the 15-minute throttle for that tick.
+    private long _lastSeenReloadGeneration;
+    // 2026.1129.1777-access-code-persist — verify ids already
+    // tested this run. A request is tested ONCE per run: a failed
+    // report POST is logged, never retried by re-testing the
+    // same candidate — the dashboard expires the request after
+    // 15 minutes, and a fresh verify_id is queued when the
+    // owner re-saves the form (the dashboard re-queues, the
+    // bridge never does). Codes may ROTATE on the printer
+    // (Marlena, Nov 29 17:32: codes look like they regenerate),
+    // so the bridge must never hammer a printer with a
+    // rejected candidate in a loop.
+    private readonly HashSet<string> _verifyConsumedIds = new(StringComparer.Ordinal);
+    // 2026.1129.1777-access-code-persist — local-code fallback
+    // attempts already made, keyed "serial|dashboard-code|
+    // disk-code". A failed fallback is never re-tested for the
+    // same triple: the printer already answered, and retrying
+    // the same rejected code in a loop is exactly what a
+    // rotating-code printer must never be subjected to. A
+    // CHANGED dashboard value (or disk code) is a new triple
+    // and is tested normally.
+    private readonly HashSet<string> _localFallbackAttempted = new(StringComparer.Ordinal);
+    // 2026.1129.1777-access-code-persist — the last
+    // access_code_rejected report per serial, by the code
+    // value refused. One rejection report per EPISODE
+    // (serial + code value): the 15-minute error-report
+    // throttle is the ceiling, not the floor, and a printer
+    // that stays broken on the same code is not re-reported
+    // every 15 minutes. A changed code is a new episode and
+    // is reported; adopting a new code clears the entry.
+    private readonly Dictionary<string, string> _lastRejectedReport = new(StringComparer.OrdinalIgnoreCase);
+    // AMS SLOT LOGGING (2026.1127.1773-optimizations): the last
+    // per-printer AMS slot summary logged, so the 30-second status
+    // tick logs a line only when a printer's slots CHANGE (a spool
+    // swapped, a tray emptied, a printer going silent) instead of
+    // repeating the same line every tick.
+    private readonly Dictionary<string, string> _lastAmsSummary = new(StringComparer.OrdinalIgnoreCase);
     private bool _firstHeartbeatDone;
     private bool _heartbeatFailed;
     // BRIDGE PRIORITY (2026.1111.2142): ownership re-check
@@ -92,6 +168,15 @@ public sealed class Worker
     private DateTime _lastOwnershipRecheckUtc = DateTime.UtcNow;
     private HashSet<string> _ownedSnapshot = new(StringComparer.OrdinalIgnoreCase);
     private bool _hasOwnedSnapshot;
+    // SECOND-ADDRESS FALLBACK (2026.1129.1775): the runtime
+    // device-config sync (DeviceConfigSync) and its timer. A
+    // second address edited on the dashboard reaches the bridge
+    // within 30 minutes, or at once after the first heartbeat
+    // (ApplyConfigChangeAsync). Initialized to now so the first
+    // sync is the first-heartbeat one, not a loop-tick fetch
+    // before the bridge has even said hello.
+    private readonly DeviceConfigSync _deviceConfigSync;
+    private DateTime _lastDeviceConfigSyncUtc = DateTime.UtcNow;
     // MQTT-PUSH WATCHDOG (2026.1109.2140): detects a silent
     // Bambu push feed and actively recovers it (longer-wait
     // pushall, with backoff). Owns the mqtt_push_silent
@@ -131,21 +216,64 @@ public sealed class Worker
         _mqttWatchdog = new MqttPushWatchdog(_errorReporter);
         _farmPoller = new FarmPoller(dashboard, printers, cfg, _errorReporter);
         _ipReconciler = new IpReconciler(dashboard, printers);
-        _slicePoller = new SlicePoller(dashboard, cfg, _errorReporter);
+        _bridgeScriptsSync = new BridgeScriptsSync(dashboard);
+        // SCRIPT VERSIONS (2026.1116.0211, contract §T.3):
+        // the heartbeat slice_machine block reports the
+        // scripts version this bridge has applied.
+        dashboard.ScriptsVersionProvider = () => _bridgeScriptsSync.LastAppliedScriptsVersion;
+        _slicePoller = new SlicePoller(dashboard, cfg, _errorReporter, _bridgeScriptsSync);
+        // BRIDGE SLICE SERVICE (2026.1128.1774): the LAN
+        // slice-service listener. Constructed here with the
+        // bridge's API key and a live-AMS lookup from the
+        // last status poll; started on the worker loop's
+        // first tick (below), never in the ctor — the
+        // listener binds only once the worker is running.
+        _sliceService = new SliceService(cfg, () => Config.ReadKey(), GetLiveAms, _bridgeScriptsSync);
         _thermalPrintPoller = new ThermalPrintPoller(dashboard, cfg, _errorReporter);
         _machineConfigSync = new MachineConfigSync(dashboard);
+        _deviceConfigSync = new DeviceConfigSync(dashboard, printers);
         _selfTest = new SelfTestRunner(dashboard, _errorReporter);
-        _blenderPoller = new BlenderPoller(dashboard, cfg);
-        _lithophanePoller = new LithophanePoller(dashboard, cfg);
+        _blenderPoller = new BlenderPoller(dashboard, cfg, _bridgeScriptsSync);
+        _lithophanePoller = new LithophanePoller(dashboard, cfg, _bridgeScriptsSync);
         _ocrPoller = new OcrPoller(dashboard);
+        // 2026.1129.1777-access-code-persist — the rejected-dashboard-code
+        // blocklist survives restarts in bridge-config.json; load it now
+        // so the first startup fetch already refuses to re-adopt a code
+        // the printer proved wrong last run.
+        if (cfg.RejectedDashboardCodes is not null)
+            foreach (var kv in cfg.RejectedDashboardCodes)
+                if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                    _rejectedDashboardCodes[NormSerial(kv.Key)] = kv.Value;
+        _lastSeenReloadGeneration = _printers.ReloadGeneration;
     }
+
+    /// <summary>2026.1129.1777-access-code-persist — the
+    /// dashboard's serial key form (CONTRACT.md §R / diagnosis
+    /// §1: norm_serial is lowercase + trimmed). Blocklist and
+    /// pending-persist sets are keyed by this form.</summary>
+    private static string NormSerial(string? serial) => (serial ?? "").Trim().ToLowerInvariant();
 
     /// <summary>MULTI-BRIDGE (2026.1108): the live slice state
     /// the heartbeat/status slice_machine block reports —
-    /// "busy" while SlicePoller has a slice running, else
-    /// "idle" — so the dashboard knows this machine is free
-    /// to take the next slice job.</summary>
-    private string SliceStatus() => _slicePoller.IsSlicing ? "busy" : "idle";
+    /// "busy" while either front-end has a slice running
+    /// (the dashboard poller or the LAN slice service),
+    /// else "idle" — so the dashboard knows this machine
+    /// is free to take the next slice job.</summary>
+    private string SliceStatus() => _slicePoller.IsSlicing || (_sliceService?.IsSlicing == true) ? "busy" : "idle";
+
+    /// <summary>BRIDGE SLICE SERVICE (2026.1128.1774): the
+    /// live AMS state for a printer by name, from the last
+    /// status poll — the slice service's suggest-map
+    /// endpoint reads it. Null when the printer has never
+    /// reported (or the name is unknown); the caller then
+    /// says so instead of guessing.</summary>
+    private AmsState? GetLiveAms(string printerName)
+    {
+        foreach (var status in _lastStatuses.Values)
+            if (string.Equals(status.Name, printerName, StringComparison.OrdinalIgnoreCase))
+                return status.Ams;
+        return null;
+    }
 
     /// <summary>BRIDGE-CONFIG HEALTH (2026.1109.2139):
     /// fetch + apply the dashboard-held machine config,
@@ -156,15 +284,29 @@ public sealed class Worker
     /// failed fetch leaves the local config in place.</summary>
     private async Task ApplyConfigChangeAsync(CancellationToken ct)
     {
+        // BRIDGE SCRIPT PULL (2026.1116.0210, contract §T):
+        // fetch the dashboard-hosted helper scripts first,
+        // so a wiped tools/ folder is healed before the
+        // self-test and before any slice/blender/lithophane
+        // job needs them. A failed fetch keeps the local
+        // scripts and logs the reason; it never blocks the
+        // config sync below.
+        await _bridgeScriptsSync.SyncAsync(ct);
         var updated = await _machineConfigSync.FetchAndApplyAsync(ct);
         if (updated is not null) ApplyUpdatedConfig(updated);
+        // SECOND-ADDRESS FALLBACK (2026.1129.1775): the first
+        // heartbeat (and every machine-config version bump)
+        // also pulls the device config for second addresses —
+        // a fresh second address arrives at startup instead of
+        // waiting for the 30-minute timer below.
+        await _deviceConfigSync.SyncSecondAddressesAsync(ct);
         // BRIDGE PRIORITY (2026.1111.2142): apply ownership
         // BEFORE the self-test, so a newly deferred printer
         // already reports its checks as "skip" in this run.
         ApplyOwnership();
         var afterSetup = await SlicerSetup.EnsureSlicersConfiguredAsync(_errorReporter, ct);
         if (afterSetup is not null) ApplyUpdatedConfig(afterSetup);
-        await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct);
+        await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService);
     }
 
     /// <summary>BRIDGE PRIORITY (2026.1111.2142): push the
@@ -186,7 +328,18 @@ public sealed class Worker
         foreach (var adapter in _printers.All)
         {
             if (adapter is not C3DBridge.Printers.BambuAdapter bambu) continue;
-            var owned = _machineConfigSync.IsOwned(bambu.Ip);
+            // IP AUTO-FIX (2026.1130.1780, §F.17): a printer is
+            // owned when EITHER its configured address or its
+            // live-verified address is in the owned set. The
+            // dashboard's owned list comes from the live farm
+            // merge, so it converges on the new address first —
+            // checking the configured address only would defer
+            // a moved printer (no MQTT, no live reports) for
+            // exactly the outage this build fixes. The live
+            // address is serial-verified, so it never owns a
+            // stranger.
+            var owned = _machineConfigSync.IsOwned(bambu.Ip) ||
+                (bambu.LiveIp is not null && _machineConfigSync.IsOwned(bambu.LiveIp));
             var wasDeferred = bambu.Deferred;
             bambu.Deferred = !owned;
             if (wasDeferred == bambu.Deferred) continue;
@@ -207,6 +360,27 @@ public sealed class Worker
                 Program.Log("[machine-config] Owned-printer list changed (no adapter flag flipped).");
             _ownedSnapshot = current;
             _hasOwnedSnapshot = true;
+        }
+        // 2026.1129.1777 STALL RESILIENCE — a bridge with ALL
+        // Bambu printers deferred is standing aside entirely:
+        // no MQTT attempts, no code adoption, no watchdog
+        // recovery — while the heartbeat keeps going, so the
+        // process looks alive. Log that once per episode so
+        // the silence is visible instead of silent. (Nov 29
+        // 17:39 timeline: 87 minutes with zero pushes or
+        // adoptions and a live heartbeat fits this state.)
+        var bambus = _printers.All.OfType<C3DBridge.Printers.BambuAdapter>().ToList();
+        if (bambus.Count > 0 && bambus.All(b => b.Deferred))
+        {
+            if (!_allDeferredWarned)
+            {
+                _allDeferredWarned = true;
+                Program.Log("[machine-config] WARNING: all Bambu printers are deferred to the dashboard-assigned owner — this bridge is standing aside: no MQTT, no code adoption, no watchdog recovery for any Bambu printer. If this is wrong, check Settings > LAN bridge priority / owned_printers on the dashboard.");
+            }
+        }
+        else
+        {
+            _allDeferredWarned = false;
         }
         return changed;
     }
@@ -229,8 +403,14 @@ public sealed class Worker
         if (ApplyOwnership())
         {
             Program.Log("[machine-config] Printer ownership changed; running the bridge self-test.");
-            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct);
+            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService);
         }
+        // SCRIPT VERSIONS (2026.1116.0211, contract §T.3):
+        // the 2-minute recheck is the backstop for a
+        // scripts version that arrived with no heartbeat
+        // to carry it — the fetch above already recorded
+        // the version, so this syncs when it is newer.
+        await CheckScriptsVersionAsync(ct);
     }
 
     /// <summary>BRIDGE-CONFIG HEALTH (2026.1109.2139):
@@ -248,9 +428,24 @@ public sealed class Worker
         _cfg = cfg;
         _dashboard.UpdateConfig(cfg);
         if (!_slicePoller.IsSlicing)
-            _slicePoller = new SlicePoller(_dashboard, cfg, _errorReporter);
+            _slicePoller = new SlicePoller(_dashboard, cfg, _errorReporter, _bridgeScriptsSync);
         else
             Program.Log("Slicer paths updated on disk while a slice is running; the running slice keeps its configuration and the new paths apply to the next slice.");
+        // BRIDGE SLICE SERVICE (2026.1128.1774): the same
+        // rule as the poller — rebuild the service only
+        // when it is not slicing. A rebuild stops the old
+        // listener and starts a fresh one on the new
+        // config (port/bind/enabled); a running service
+        // slice keeps its configuration until it finishes.
+        if (_sliceService is not null && !_sliceService.IsSlicing)
+        {
+            _sliceService.Stop();
+            _sliceService = new SliceService(cfg, () => Config.ReadKey(), GetLiveAms, _bridgeScriptsSync);
+            if (_sliceServiceStarted)
+                _sliceService.Start();
+        }
+        else if (_sliceService is not null)
+            Program.Log("Slice service config updated while a service slice is running; the running slice keeps its configuration and the new settings apply to the next slice.");
         // THERMAL LABEL PRINTING (2026.1114.2145): the thermal
         // printer name comes from this config, so a fresh
         // poller picks it up. No in-flight print is lost by
@@ -280,41 +475,416 @@ public sealed class Worker
         await ApplyConfigChangeAsync(ct);
     }
 
+    /// <summary>SCRIPT VERSIONS (2026.1116.0211, contract
+    /// §T.3): when a heartbeat/status response carried a
+    /// scripts_version higher than the version last
+    /// applied, sync the helper scripts now — the bridge
+    /// picks a script update up within about a minute of
+    /// the dashboard change, with no restart and no job
+    /// needed. Lightweight on purpose: a scripts sync
+    /// only, never a config apply or a self-test. A
+    /// no-op when nothing new was seen.</summary>
+    private async Task CheckScriptsVersionAsync(CancellationToken ct)
+    {
+        if (!_dashboard.HasMachineId) return;
+        var seen = _dashboard.ScriptsVersionSeen;
+        if (seen <= 0 || seen <= _bridgeScriptsSync.LastAppliedScriptsVersion) return;
+        Program.Log($"[bridge-scripts] Dashboard reports scripts_version {seen} (applied {_bridgeScriptsSync.LastAppliedScriptsVersion}); fetching the update.");
+        await _bridgeScriptsSync.SyncAsync(ct);
+    }
+
     // 2026.1112.2143-printer-access-codes — ask the dashboard
     // for one Bambu printer's LAN access code and adopt it in
     // memory when the dashboard has one that differs from the
     // adapter's current code. Returns (adopted, hasCode,
-    // asked): asked is false when the 15-minute throttle
+    // asked, blocked): asked is false when the 15-minute throttle
     // skipped the fetch entirely, so the caller reports
     // nothing on a throttled tick — a missing code is
-    // reported once per fetch, not once per 30-second tick.
-    // A fetched code is NEVER written to a local config file
-    // and NEVER logged — it lives in the adapter's memory
-    // only, for this run. When force is false, at most one
-    // ask per printer per 15 minutes (the startup sync forces
-    // the first ask). A failed fetch returns (false, false,
-    // true) and logs only the reason, never a code value.
-    private async Task<(bool Adopted, bool HasCode, bool Asked)> FetchAndAdoptAccessCodeAsync(C3DBridge.Printers.BambuAdapter bambu, bool force, CancellationToken ct)
+    // reported once per fetch, not once per 30-second tick;
+    // blocked is true when the dashboard served a code this
+    // printer already proved wrong (2026.1129.1777 blocklist)
+    // and it was refused without adopting.
+    // A fetched code is NEVER logged. Since
+    // 2026.1129.1777-access-code-persist it IS written to the
+    // local config — but only after it first authenticates
+    // (PersistProvenAdoptedCodes, on the status tick); until
+    // then it lives in the adapter's memory only, and an
+    // adoption marks its serial pending-persist. When force is
+    // false, at most one ask per printer per 15 minutes (the
+    // startup sync forces the first ask; a Reload since the
+    // last tick forces the next one — see
+    // RequestAccessCodesAsync). A failed fetch returns (false,
+    // false, true, false) and logs only the reason, never a
+    // code value.
+    private async Task<(bool Adopted, bool HasCode, bool Asked, bool Blocked)> FetchAndAdoptAccessCodeAsync(C3DBridge.Printers.BambuAdapter bambu, bool force, CancellationToken ct)
     {
         var serial = bambu.SerialKey;
-        if (string.IsNullOrWhiteSpace(serial)) return (false, false, false);
+        if (string.IsNullOrWhiteSpace(serial)) return (false, false, false, false);
         if (!force)
         {
             if (_lastAccessCodeRequest.TryGetValue(serial, out var last) && DateTime.UtcNow - last < TimeSpan.FromMinutes(15))
-                return (false, false, false);
+                return (false, false, false, false);
         }
         _lastAccessCodeRequest[serial] = DateTime.UtcNow;
         var (ok, _, hasCode, code, problem) = await _dashboard.GetPrinterAccessCodeAsync(serial, ct);
         if (!ok)
         {
             Program.Log($"[access-code] Could not fetch the dashboard code for '{bambu.Name}' (serial {serial}): {problem}");
-            return (false, false, true);
+            return (false, false, true, false);
         }
-        if (!hasCode) return (false, false, true);
-        if (string.Equals(code, bambu.CurrentAccessCode, StringComparison.Ordinal)) return (false, true, true);
+        if (!hasCode) return (false, false, true, false);
+        if (string.Equals(code, bambu.CurrentAccessCode, StringComparison.Ordinal)) return (false, true, true, false);
+        // 2026.1129.1777-access-code-persist — the dashboard
+        // served the exact value this printer already refused
+        // while the local code worked: never re-adopt it, across
+        // restarts. A CHANGED value (different from the mapped
+        // one) falls through and is adopted normally.
+        if (_rejectedDashboardCodes.TryGetValue(NormSerial(serial), out var blockedCode)
+            && string.Equals(code, blockedCode, StringComparison.Ordinal))
+        {
+            Program.Log($"[access-code] The dashboard code for '{bambu.Name}' (serial {serial}) was already proved wrong by this printer and is blocklisted; not re-adopting it. The bridge keeps using its local code.");
+            return (false, true, true, true);
+        }
         bambu.UpdateAccessCode(code);
-        Program.Log($"[access-code] Adopted the dashboard-stored LAN access code for '{bambu.Name}' (serial {serial}); the bridge will connect with it on the next poll. The code is kept in memory only and is never written to a local config file.");
-        return (true, true, true);
+        _pendingCodePersist.Add(NormSerial(serial));
+        // A new code is a new episode: a rejection of the old
+        // code must not suppress the report for this one.
+        _lastRejectedReport.Remove(NormSerial(serial));
+        Program.Log($"[access-code] Adopted the dashboard-stored LAN access code for '{bambu.Name}' (serial {serial}); the bridge will connect with it on the next poll. The code is kept in memory until it first authenticates, then persisted to the local config as the last proven code.");
+        return (true, true, true, false);
+    }
+
+    /// <summary>2026.1129.1777-access-code-persist (+ Nov 29
+    /// 17:32 rotation note) — report access_code_rejected at
+    /// most ONCE per episode, where an episode is (serial,
+    /// refused code value). A printer that stays broken on
+    /// the same code is not re-reported every 15 minutes: the
+    /// 15-minute error-report throttle is the ceiling, not
+    /// the floor. A changed code is a new episode and is
+    /// reported (FetchAndAdopt clears the entry when it
+    /// adopts a new value). Never logs a code value.</summary>
+    private async Task ReportAccessCodeRejectedOnceAsync(C3DBridge.Printers.BambuAdapter bambu, string message, string detail, CancellationToken ct)
+    {
+        var serial = NormSerial(bambu.SerialKey);
+        var code = bambu.CurrentAccessCode;
+        if (_lastRejectedReport.TryGetValue(serial, out var lastCode)
+            && string.Equals(lastCode, code, StringComparison.Ordinal))
+            return;
+        _lastRejectedReport[serial] = code;
+        await _errorReporter.ReportAsync("access_code_rejected", "error", "printer", message, detail, "", "", ct);
+    }
+
+    /// <summary>2026.1129.1777-access-code-persist — persist
+    /// every adopted code that has now PROVEN itself, to the
+    /// DPAPI-protected local config via the existing
+    /// Config.Save() path (which DPAPI-protects non-empty
+    /// codes on save; Config.Load unprotects on load). Proof
+    /// is a live MQTT report with the adopted code: a status
+    /// other than offline with verdict "ok" means
+    /// GetStatusAsync returned a live report, which requires
+    /// the MQTT login with the current code to have
+    /// succeeded. An offline printer has proven nothing —
+    /// its adopted code stays in memory only, so it can never
+    /// overwrite the last proven disk code. A code already on
+    /// disk (equal to the adapter's) clears its pending mark
+    /// without a write. Runs on the status tick, after
+    /// RequestAccessCodesAsync. Never throws: a save failure
+    /// is logged and the serial stays pending for the next
+    /// tick. Never logs a code value.</summary>
+    private void PersistProvenAdoptedCodes(Dictionary<string, PrinterStatus> statuses)
+    {
+        if (_pendingCodePersist.Count == 0) return;
+        foreach (var adapter in _printers.All)
+        {
+            if (adapter is not C3DBridge.Printers.BambuAdapter bambu) continue;
+            var serial = NormSerial(bambu.SerialKey);
+            if (!_pendingCodePersist.Contains(serial)) continue;
+            if (!statuses.TryGetValue(bambu.Name, out var st)) continue;
+            if (string.Equals(st.State, "offline", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!string.Equals(st.AccessCodeStatus, "ok", StringComparison.OrdinalIgnoreCase)) continue;
+            var code = bambu.CurrentAccessCode;
+            if (string.IsNullOrEmpty(code)) { _pendingCodePersist.Remove(serial); continue; }
+            try
+            {
+                var (loaded, error) = Config.Load();
+                if (loaded is null)
+                {
+                    Program.Log($"[access-code] Could not persist the proven code for '{bambu.Name}': {error}");
+                    continue;
+                }
+                var printers = loaded.Printers.ToList();
+                var idx = printers.FindIndex(p => string.Equals(p.Name, bambu.Name, StringComparison.OrdinalIgnoreCase));
+                if (idx < 0) idx = printers.FindIndex(p => string.Equals(NormSerial(p.Serial), serial, StringComparison.Ordinal));
+                if (idx < 0) continue;
+                if (string.Equals(printers[idx].AccessCode, code, StringComparison.Ordinal))
+                {
+                    _pendingCodePersist.Remove(serial);
+                    continue;
+                }
+                printers[idx] = printers[idx] with { AccessCode = code };
+                Config.Save(loaded with { Printers = printers });
+                _pendingCodePersist.Remove(serial);
+                Program.Log($"[access-code] The adopted code for '{bambu.Name}' authenticated, so it is now persisted to the local config as the last proven code.");
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"[access-code] Could not persist the proven code for '{bambu.Name}': {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>2026.1129.1777-access-code-persist — break the
+    /// one-way-adoption brick loop (diagnosis §7 item 5 /
+    /// contract §R.3): when the printer refused the dashboard
+    /// code (verdict "rejected") and the LOCAL config still
+    /// holds a different code, try the local code ONCE with
+    /// BambuAdapter.TryIdentifyAsync. When it works, keep
+    /// using it, report error_code access_code_local_works
+    /// (source printer) so the dashboard flags its stored
+    /// value as wrong, and blocklist the rejected dashboard
+    /// value (serial -&gt; code in bridge-config.json) so the
+    /// same value is never re-adopted across restarts. A
+    /// CHANGED dashboard value is adopted normally on the
+    /// next fetch. Returns true when the fallback happened.
+    /// Never throws (a test failure is a plain false) and
+    /// never logs a code value.</summary>
+    private async Task<bool> TryLocalCodeFallbackAsync(C3DBridge.Printers.BambuAdapter bambu, CancellationToken ct)
+    {
+        var serial = NormSerial(bambu.SerialKey);
+        if (string.IsNullOrWhiteSpace(serial)) return false;
+        var dashboardCode = bambu.CurrentAccessCode;
+        if (string.IsNullOrEmpty(dashboardCode)) return false;
+        string? diskCode;
+        try
+        {
+            var (loaded, _) = Config.Load();
+            var row = loaded?.Printers.FirstOrDefault(p => string.Equals(p.Name, bambu.Name, StringComparison.OrdinalIgnoreCase))
+                ?? loaded?.Printers.FirstOrDefault(p => string.Equals(NormSerial(p.Serial), serial, StringComparison.Ordinal));
+            diskCode = row?.AccessCode;
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[access-code] Local-code fallback for '{bambu.Name}' could not read the local config: {ex.Message}");
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(diskCode)) return false;
+        if (string.Equals(diskCode, dashboardCode, StringComparison.Ordinal)) return false;
+        // 2026.1129.1777-access-code-persist (+ Nov 29 17:32
+        // rotation note) — a failed fallback is never re-tested
+        // for the same (serial, dashboard code, disk code)
+        // triple. The printer already answered; retrying the
+        // same rejected code every 15 minutes is a loop, and a
+        // rotating code makes it worse. A changed dashboard
+        // value is a new triple and is tested normally.
+        var attemptKey = serial + "|" + dashboardCode + "|" + diskCode;
+        if (_localFallbackAttempted.Contains(attemptKey)) return false;
+        bool works;
+        try
+        {
+            works = await C3DBridge.Printers.BambuAdapter.TryIdentifyAsync(bambu.Ip, bambu.MqttPort, bambu.SerialKey, diskCode, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[access-code] Local-code fallback test for '{bambu.Name}' failed: {ex.Message}");
+            return false;
+        }
+        // The test answered (works or not) — record the triple
+        // so this exact (serial, dashboard code, disk code) is
+        // never tested again. A test that threw above is NOT
+        // recorded: the printer never answered, so retrying it
+        // is not retrying a rejection.
+        _localFallbackAttempted.Add(attemptKey);
+        if (!works) return false;
+        bambu.UpdateAccessCode(diskCode);
+        _rejectedDashboardCodes[serial] = dashboardCode;
+        try
+        {
+            var (loaded, error) = Config.Load();
+            if (loaded is null)
+            {
+                Program.Log($"[access-code] Could not blocklist the rejected dashboard code for '{bambu.Name}': {error}");
+            }
+            else
+            {
+                var map = new Dictionary<string, string>(loaded.RejectedDashboardCodes ?? new Dictionary<string, string>(), StringComparer.OrdinalIgnoreCase);
+                map[serial] = dashboardCode;
+                Config.Save(loaded with { RejectedDashboardCodes = map });
+            }
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[access-code] Could not blocklist the rejected dashboard code for '{bambu.Name}': {ex.Message}");
+        }
+        // The rejected dashboard code never proved itself, so
+        // it is no longer pending persist; the local code it
+        // was replaced with is already on disk.
+        _pendingCodePersist.Remove(serial);
+        await _errorReporter.ReportAsync("access_code_local_works", "error", "printer",
+            $"Printer '{bambu.Name}' (serial {bambu.SerialKey}) refused the dashboard-stored LAN access code, but the local config code works.",
+            "The dashboard code was rejected and the local code works — the dashboard stored value is wrong. Read the CURRENT code off the printer's screen and re-enter it through the dashboard's guided flow, which verifies the new code before serving it. The bridge keeps using the local code and will not re-adopt the rejected dashboard value.", "", "", ct);
+        Program.Log($"[access-code] Printer '{bambu.Name}': the dashboard code was rejected; the local config code works, so the bridge keeps using it and blocklists the rejected dashboard value.");
+        return true;
+    }
+
+    /// <summary>2026.1129.1777-access-code-persist — poll the
+    /// dashboard's access-code verify queue (CONTRACT.md
+    /// §R.4) on the status tick (every
+    /// status_interval_seconds, default 30 s) and test each
+    /// pending candidate against its printer at printer_ip
+    /// with BambuAdapter.TryIdentifyDetailedAsync WITHOUT
+    /// adopting it — a failed test must not change the
+    /// adapter's adopted code, and a passed test must not
+    /// adopt it either (adoption happens only through the
+    /// normal §R.1 path after the dashboard marks the code
+    /// verified). Each outcome is reported via POST
+    /// access-code-verify-report with verify_id, serial, ok,
+    /// result (verified / rejected / unreachable / error) and
+    /// detail; ok is true exactly when result is verified. A
+    /// request for a printer this bridge defers (owned by
+    /// another bridge) is skipped, never tested. Never logs
+    /// a candidate code value.</summary>
+    private async Task PollAccessCodeVerifyRequestsAsync(CancellationToken ct)
+    {
+        if (!_dashboard.HasKey || !_dashboard.HasMachineId) return;
+        var (requests, problem) = await _dashboard.GetAccessCodeVerifyRequestsAsync(ct);
+        if (requests is null)
+        {
+            Program.Log($"[access-code] Could not poll verify requests: {problem}");
+            return;
+        }
+        foreach (var req in requests)
+        {
+            if (string.IsNullOrWhiteSpace(req.VerifyId) || string.IsNullOrWhiteSpace(req.Serial)) continue;
+            if (_verifyConsumedIds.Contains(req.VerifyId)) continue;
+            var owned = _printers.All.OfType<C3DBridge.Printers.BambuAdapter>()
+                .FirstOrDefault(a => string.Equals(NormSerial(a.SerialKey), NormSerial(req.Serial), StringComparison.Ordinal));
+            if (owned is not null && owned.Deferred) continue;
+            var codeBefore = owned?.CurrentAccessCode ?? "";
+            var port = owned?.MqttPort ?? 8883;
+            string outcome;
+            string detail;
+            try
+            {
+                var (identified, o, d) = await C3DBridge.Printers.BambuAdapter.TryIdentifyDetailedAsync(req.PrinterIp, port, req.Serial, req.AccessCode, ct);
+                outcome = o;
+                detail = d;
+                _ = identified;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                outcome = "error";
+                detail = $"Verify test failed: {ex.Message}";
+            }
+            var ok = string.Equals(outcome, "verified", StringComparison.Ordinal);
+            // 2026.1129.1777-access-code-persist (+ Nov 29 17:32
+            // rotation note) — the request is consumed by the
+            // test, whether or not the report POST lands. A
+            // failed POST is logged, never retried by re-testing
+            // the same candidate: the dashboard expires the
+            // request after 15 minutes, and the owner re-saving
+            // the form queues a FRESH verify_id. The bridge
+            // never re-queues a failed verify itself.
+            _verifyConsumedIds.Add(req.VerifyId);
+            var sent = await _dashboard.ReportAccessCodeVerifyAsync(req.VerifyId, req.Serial, ok, outcome, detail, ct);
+            if (!sent)
+                Program.Log($"[access-code] Verify {req.VerifyId} for serial {req.Serial} was tested ({outcome}) but the report did not reach the dashboard; the request will expire and is not re-tested.");
+            // The test must never adopt: TryIdentifyDetailedAsync
+            // is static and touches no adapter — assert it here,
+            // so a future refactor that breaks that shows up in
+            // the log instead of silently adopting a candidate.
+            var codeAfter = owned?.CurrentAccessCode ?? "";
+            if (!string.Equals(codeBefore, codeAfter, StringComparison.Ordinal))
+                Program.Log($"[access-code] WARNING: verify test for serial {req.Serial} changed the adapter code — this must never happen.");
+            Program.Log($"[access-code] Verify {req.VerifyId} for serial {req.Serial}: {outcome}.");
+        }
+    }
+
+    /// <summary>2026.1129.1777 STALL RESILIENCE (Nov 29 17:39
+    /// timeline: the bridge stayed alive on heartbeat for 87
+    /// minutes while the printer poll loop went quiet) — fan
+    /// out one status attempt per printer. Each printer is
+    /// isolated: a fault in one printer's attempt (throw) is
+    /// caught per printer and reported as that printer
+    /// offline, and never stops the other printers' attempts
+    /// or the next cycle. The attempt is stamped per printer
+    /// BEFORE its GetStatusAsync runs, so a cycle that never
+    /// attempts a printer is visible to CheckPollStall below.
+    /// A HANG in one printer's attempt still blocks the
+    /// WhenAll (no bridge-side connect timeout exists on the
+    /// MQTT path) — the stall warning, not this method, is
+    /// what makes a hung attempt visible.</summary>
+    private async Task<Dictionary<string, PrinterStatus>> PollPrinterStatusesAsync(CancellationToken ct)
+    {
+        var attemptUtc = DateTime.UtcNow;
+        var tasks = _printers.All.Select(async a =>
+        {
+            lock (_pollAttemptGate) { _lastPollAttemptUtc[a.Name] = attemptUtc; }
+            try { return await a.GetStatusAsync(ct); }
+            catch (Exception ex) { return new PrinterStatus { Name = a.Name, Type = a.Type, Ip = a.Ip, Serial = a.SerialKey, State = "offline", Detail = ex.Message }; }
+        });
+        var statuses = new Dictionary<string, PrinterStatus>(StringComparer.OrdinalIgnoreCase);
+        foreach (var st in await Task.WhenAll(tasks))
+            statuses[st.Name] = st;
+        return statuses;
+    }
+
+    /// <summary>2026.1129.1777 STALL RESILIENCE — warn when a
+    /// full poll cycle completes with no attempt for a
+    /// printer. Runs every loop tick (~5 s), so it fires even
+    /// when the status block itself is skipped or throws: the
+    /// check does not depend on the block it watches. A
+    /// printer is stalled when the gap since its last stamped
+    /// attempt exceeds twice the status interval (60 s at the
+    /// 30 s default — one slow cycle must not false-positive).
+    /// At most one warning per printer per 5 minutes while
+    /// stalled; a fresh attempt does not clear the throttle,
+    /// it just stops the gap growing, so a re-stall warns
+    /// again within 5 minutes. An empty registry warns the
+    /// same way: a bridge with no printers to poll is a stall
+    /// of a different shape. The heartbeat is deliberately
+    /// NOT consulted here — a live heartbeat does not prove
+    /// polling is running.</summary>
+    private void CheckPollStall(DateTime now)
+    {
+        var intervalSeconds = _cfg.StatusIntervalSeconds;
+        var threshold = TimeSpan.FromSeconds(Math.Max(intervalSeconds * 2, 60));
+        if (_printers.All.Count == 0)
+        {
+            WarnStallOnce("", now, "no printers are configured in this bridge — nothing to poll");
+            return;
+        }
+        foreach (var adapter in _printers.All)
+        {
+            DateTime last;
+            lock (_pollAttemptGate) { _lastPollAttemptUtc.TryGetValue(adapter.Name, out last); }
+            if (last == DateTime.MinValue)
+            {
+                if (now - _startedUtc >= threshold)
+                    WarnStallOnce(adapter.Name, now, $"no status attempt for printer '{adapter.Name}' since startup ({(now - _startedUtc).TotalSeconds:F0}s, expected every {intervalSeconds}s)");
+                continue;
+            }
+            var gap = now - last;
+            if (gap > threshold)
+                WarnStallOnce(adapter.Name, now, $"no status attempt for printer '{adapter.Name}' in {gap.TotalSeconds:F0}s (expected every {intervalSeconds}s)");
+        }
+    }
+
+    private void WarnStallOnce(string key, DateTime now, string detail)
+    {
+        lock (_pollAttemptGate)
+        {
+            if (_lastStallWarningUtc.TryGetValue(key, out var warned) && now - warned < TimeSpan.FromMinutes(5)) return;
+            _lastStallWarningUtc[key] = now;
+        }
+        Program.Log($"[stall] WARNING: {detail} — the printer poll loop may be stalled; a live heartbeat does NOT prove polling is running.");
     }
 
     // 2026.1112.2143-printer-access-codes — fetch the
@@ -352,16 +922,97 @@ public sealed class Worker
     // the dashboard can name the printer at the top of the
     // page — the error reporter throttles repeats to one per
     // 15 minutes.
+    /// <summary>2026.1122.1759-printer-controls: top-level
+    /// temps for the card's Live console line, derived from
+    /// the Moonraker thermals list + the active toolhead
+    /// (QueryMotionAsync). Nozzle = the ACTIVE extruder's
+    /// reading (toolhead.extruder, e.g. "extruder1" → the
+    /// "Extruder1" thermal); bed = Heater Bed; chamber =
+    /// the first sensor whose name mentions chamber or
+    /// cavity. Null when the source is absent — never
+    /// guessed, never the max or the first extruder.</summary>
+    private static double? U1NozzleTemp(List<ThermalReading> thermals, string activeExtruder)
+    {
+        if (string.IsNullOrWhiteSpace(activeExtruder)) return null;
+        var want = char.ToUpperInvariant(activeExtruder[0]) + activeExtruder[1..];
+        foreach (var t in thermals)
+            if (string.Equals(t.Name, want, StringComparison.OrdinalIgnoreCase))
+                return t.Actual;
+        return null;
+    }
+
+    // 2026.1202.1785-fleet-hub-parity (G5): the TARGET
+    // mirrors of the U1 temp helpers above — the target
+    // the same heater reports, null when it reports none.
+    // Never guessed: a heater with no target reads null.
+    private static double? U1NozzleTargetTemp(List<ThermalReading> thermals, string activeExtruder)
+    {
+        if (string.IsNullOrWhiteSpace(activeExtruder)) return null;
+        var want = char.ToUpperInvariant(activeExtruder[0]) + activeExtruder[1..];
+        foreach (var t in thermals)
+            if (string.Equals(t.Name, want, StringComparison.OrdinalIgnoreCase))
+                return t.Target;
+        return null;
+    }
+
+    private static double? U1NamedTargetTemp(List<ThermalReading> thermals, string name)
+    {
+        foreach (var t in thermals)
+            if (string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase))
+                return t.Target;
+        return null;
+    }
+
+    private static double? U1ChamberTargetTemp(List<ThermalReading> thermals)
+    {
+        foreach (var t in thermals)
+        {
+            var n = t.Name.ToLowerInvariant();
+            if (n.Contains("chamber") || n.Contains("cavity"))
+                return t.Target;
+        }
+        return null;
+    }
+
+    private static double? U1NamedTemp(List<ThermalReading> thermals, string name)
+    {
+        foreach (var t in thermals)
+            if (string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase))
+                return t.Actual;
+        return null;
+    }
+
+    private static double? U1ChamberTemp(List<ThermalReading> thermals)
+    {
+        foreach (var t in thermals)
+        {
+            var n = t.Name.ToLowerInvariant();
+            if (n.Contains("chamber") || n.Contains("cavity"))
+                return t.Actual;
+        }
+        return null;
+    }
+
     private async Task RequestAccessCodesAsync(Dictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
         if (!_dashboard.HasKey) return;
+        // 2026.1129.1777-access-code-persist — a Reload since
+        // the last tick (move / re-scan / second-address sync,
+        // or a machine-config apply) makes this tick
+        // force-eligible: the 15-minute throttle exists to
+        // avoid spamming the dashboard, not to leave a printer
+        // dark for 15 minutes after the bridge itself rebuilt
+        // its adapters. The generation is consumed here, so
+        // exactly one tick after each Reload is forced.
+        var reloadHappened = _printers.ReloadGeneration != _lastSeenReloadGeneration;
+        _lastSeenReloadGeneration = _printers.ReloadGeneration;
         foreach (var adapter in _printers.All)
         {
             if (adapter is not C3DBridge.Printers.BambuAdapter bambu) continue;
             if (bambu.Deferred) continue;
             if (!statuses.TryGetValue(bambu.Name, out var st)) continue;
             if (!string.Equals(st.State, "offline", StringComparison.OrdinalIgnoreCase)) continue;
-            var (adopted, hasCode, asked) = await FetchAndAdoptAccessCodeAsync(bambu, force: false, ct);
+            var (adopted, hasCode, asked, blocked) = await FetchAndAdoptAccessCodeAsync(bambu, force: reloadHappened, ct);
             if (!asked) continue;
             if (!hasCode)
             {
@@ -370,15 +1021,27 @@ public sealed class Worker
                         $"Printer '{bambu.Name}' (serial {bambu.SerialKey}) has no LAN access code the bridge can use.",
                         "Enter the code from the printer's screen in Printers on the Farm tab; the bridge fetches it from the dashboard.", "", "", ct);
                 else if (string.Equals(st.AccessCodeStatus, "rejected", StringComparison.OrdinalIgnoreCase))
-                    await _errorReporter.ReportAsync("access_code_rejected", "error", "printer",
+                    await ReportAccessCodeRejectedOnceAsync(bambu,
                         $"Printer '{bambu.Name}' (serial {bambu.SerialKey}) refused the LAN access code the bridge tried.",
-                        "Read the new code off the printer's screen and update it in Printers on the Farm tab; the bridge fetches it from the dashboard.", "", "", ct);
+                        "Read the new code off the printer's screen and update it in Printers on the Farm tab; the bridge fetches it from the dashboard.", ct);
             }
             else if (!adopted && string.Equals(st.AccessCodeStatus, "rejected", StringComparison.OrdinalIgnoreCase))
             {
-                await _errorReporter.ReportAsync("access_code_rejected", "error", "printer",
+                // 2026.1129.1777-access-code-persist — the
+                // dashboard code was refused. A blocklisted
+                // code means the fallback already happened and
+                // the local code is in use: the dashboard was
+                // already told (access_code_local_works), so
+                // there is nothing new to report. Otherwise
+                // try the local config code once; only when
+                // that also fails (or there is none) report
+                // the dashboard code as stale — once per
+                // episode (serial + refused code value).
+                if (blocked) continue;
+                if (await TryLocalCodeFallbackAsync(bambu, ct)) continue;
+                await ReportAccessCodeRejectedOnceAsync(bambu,
                     $"Printer '{bambu.Name}' (serial {bambu.SerialKey}) refused the LAN access code the dashboard has stored.",
-                    "The dashboard code is stale — read the new code off the printer's screen and update it in Printers on the Farm tab.", "", "", ct);
+                    "The dashboard code is stale — read the new code off the printer's screen and update it in Printers on the Farm tab.", ct);
             }
         }
     }
@@ -417,6 +1080,17 @@ public sealed class Worker
 
         while (!ct.IsCancellationRequested)
         {
+            // BRIDGE SLICE SERVICE (2026.1128.1774): start
+            // the LAN slice-service listener on the first
+            // loop tick. Start() never throws — a disabled
+            // service, a missing API key, or a bind failure
+            // logs and leaves the bridge running without it.
+            if (!_sliceServiceStarted)
+            {
+                _sliceServiceStarted = true;
+                try { _sliceService?.Start(); }
+                catch (Exception ex) { Program.Log($"[slice-service] Start failed ({ex.Message}); the bridge keeps running without it."); }
+            }
             try
             {
                 var now = DateTime.UtcNow;
@@ -443,14 +1117,13 @@ public sealed class Worker
                 Dictionary<string, PrinterStatus> statuses = new(StringComparer.OrdinalIgnoreCase);
                 if (now - lastStatus >= TimeSpan.FromSeconds(_cfg.StatusIntervalSeconds))
                 {
-                    lastStatus = now;
-                    var tasks = _printers.All.Select(async a =>
-                    {
-                        try { return await a.GetStatusAsync(ct); }
-                        catch (Exception ex) { return new PrinterStatus { Name = a.Name, Type = a.Type, Ip = a.Ip, Serial = a.SerialKey, State = "offline", Detail = ex.Message }; }
-                    });
-                    foreach (var st in await Task.WhenAll(tasks))
-                        statuses[st.Name] = st;
+                    // 2026.1129.1777 STALL RESILIENCE — the
+                    // interval clock advances ONLY on a completed
+                    // cycle (see the assignment at the end of this
+                    // block): a tick that throws mid-cycle retries
+                    // on the next loop iteration (~5 s) instead of
+                    // going quiet for a full interval.
+                    statuses = await PollPrinterStatusesAsync(ct);
 
                     var queueLength = _lastPollJobs.Count(j =>
                         string.Equals(j.SafetyVerdict, "ready", StringComparison.OrdinalIgnoreCase) &&
@@ -494,14 +1167,55 @@ public sealed class Worker
                             };
                         }
                     }
+                    // CONTRACT-GAPS BUILD (2026.1201.1783): overlay
+                    // the live farm job key per printer, so the
+                    // dashboard's reconcile_for_job can return
+                    // 'same' instead of 'unknown' (same pattern as
+                    // the light/parse overlays above). The key is
+                    // the JobId of the farm job this bridge is
+                    // currently monitoring on that printer — started
+                    // or adopted; null when no job is active, so a
+                    // stale key never survives a finished job.
+                    foreach (var name in statuses.Keys.ToList())
+                    {
+                        statuses[name] = statuses[name] with { CurrentJobKey = _farmPoller.CurrentJobKeyFor(name) };
+                    }
                     foreach (var adapter in _printers.All)
                     {
                         if (adapter is C3DBridge.Printers.SnapmakerAdapter snap &&
                             statuses.TryGetValue(adapter.Name, out var st))
                         {
-                            var diameters = await snap.QueryNozzleDiametersAsync(ct);
-                            if (diameters.Count > 0)
-                                statuses[adapter.Name] = st with { NozzleDiameters = diameters };
+                            // 2026.1129.1777 STALL RESILIENCE — one
+                            // adapter's overlay fault must not abort
+                            // the tick (which would skip the push,
+                            // the code adoption, the heartbeat, the
+                            // farm poll and the watchdog for that
+                            // cycle). The Moonraker queries already
+                            // swallow their own faults; this guards
+                            // the residual paths (keepalive, cache
+                            // reads) the same way.
+                            try
+                            {
+                                // U1 STOCK-CAMERA KEEPALIVE
+                                // (2026.1119.0710-resume-filament): the
+                                // stock `unisrv` camera sleeps when
+                                // idle, so the bridge holds a Moonraker
+                                // WebSocket per Snapmaker printer and
+                                // re-sends camera.start_monitor every
+                                // 10 s while running. Idempotent — a
+                                // second call is a no-op. Best-effort
+                                // and off the critical path: a camera
+                                // failure never stalls this tick.
+                                snap.StartCameraKeepalive();
+                                var diameters = await snap.QueryNozzleDiametersAsync(ct);
+                                if (diameters.Count > 0)
+                                    statuses[adapter.Name] = st with { NozzleDiameters = diameters };
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception ex)
+                            {
+                                Program.Log($"[status] Nozzle-diameter overlay for '{adapter.Name}' failed ({ex.Message}); the tick continues with the last-known values.");
+                            }
                         }
                     }
                     // FLUIDD SLICE 1: overlay Moonraker thermals
@@ -519,10 +1233,86 @@ public sealed class Worker
                         if (adapter is C3DBridge.Printers.SnapmakerAdapter snap &&
                             statuses.TryGetValue(adapter.Name, out var st))
                         {
-                            var thermals = await snap.QueryThermalsAsync(ct);
-                            var files = await snap.QueryPrinterFilesAsync(ct);
-                            var history = await snap.QueryJobHistoryAsync(ct);
-                            statuses[adapter.Name] = st with { Thermals = thermals, PrinterFiles = files, JobHistory = history };
+                            // 2026.1129.1777 STALL RESILIENCE — same
+                            // per-adapter guard as the nozzle overlay
+                            // above: one adapter's thermals/files/
+                            // history/motion fault must not abort the
+                            // tick for every printer.
+                            try
+                            {
+                                var thermals = await snap.QueryThermalsAsync(ct);
+                                var files = await snap.QueryPrinterFilesAsync(ct);
+                                var history = await snap.QueryJobHistoryAsync(ct);
+                            // 2026.1122.1759-printer-controls:
+                            // motion readback (gcode_move speed /
+                            // extrude factors, active toolhead,
+                            // part-fan speed) + the top-level
+                            // temps for the card's Live console
+                            // line, derived from the thermals list
+                            // + the active toolhead — never
+                            // guessed (null when the source is
+                            // absent). Bambu temps/fan ride on
+                            // the adapter's own status instead.
+                                var motion = await snap.QueryMotionAsync(ct);
+                                statuses[adapter.Name] = st with
+                                {
+                                    Thermals = thermals,
+                                    PrinterFiles = files,
+                                    JobHistory = history,
+                                    SpeedFactor = motion.SpeedFactor,
+                                    ExtrudeFactor = motion.ExtrudeFactor,
+                                    FanSpeed = motion.FanPercent,
+                                    NozzleTemp = U1NozzleTemp(thermals, motion.ActiveExtruder),
+                                    BedTemp = U1NamedTemp(thermals, "Heater Bed"),
+                                    ChamberTemp = U1ChamberTemp(thermals),
+                                    // 2026.1202.1785-fleet-hub-
+                                    // parity (G5): the same
+                                    // heaters' targets, from the
+                                    // same thermals list — null
+                                    // when a heater reports none.
+                                    NozzleTargetTemp = U1NozzleTargetTemp(thermals, motion.ActiveExtruder),
+                                    BedTargetTemp = U1NamedTargetTemp(thermals, "Heater Bed"),
+                                    ChamberTargetTemp = U1ChamberTargetTemp(thermals),
+                                    // 2026.1202.1785-fleet-hub-
+                                    // parity (G8): the U1's gcode
+                                    // store in the same cache_files
+                                    // shape as Bambu /cache (md5
+                                    // null — Moonraker lists no
+                                    // hash). Null = never fetched.
+                                    CacheFiles = files?.Select(f => new CacheFile { FileName = f.Filename, Md5 = null, SizeBytes = f.Size }).ToList(),
+                                };
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception ex)
+                            {
+                                Program.Log($"[status] Thermals/files/history overlay for '{adapter.Name}' failed ({ex.Message}); the tick continues with the last-known values.");
+                            }
+                        }
+                    }
+                    // 2026.1202.1785-fleet-hub-parity (G8):
+                    // Bambu /cache overlay — same shape as the
+                    // U1 overlay above, same per-adapter guard:
+                    // one printer's failed FTPS listing must
+                    // not abort the tick for every printer.
+                    // ListCacheFilesAsync is 5-minute cached
+                    // inside the adapter; a failure keeps the
+                    // last good list (or null when never
+                    // fetched), so the status keeps flowing.
+                    foreach (var adapter in _printers.All)
+                    {
+                        if (adapter is C3DBridge.Printers.BambuAdapter bambu &&
+                            statuses.TryGetValue(adapter.Name, out var bst))
+                        {
+                            try
+                            {
+                                var cache = await bambu.ListCacheFilesAsync(ct);
+                                statuses[adapter.Name] = bst with { CacheFiles = cache };
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception ex)
+                            {
+                                Program.Log($"[status] Cache-files overlay for '{adapter.Name}' failed ({ex.Message}); the tick continues with the last-known values.");
+                            }
                         }
                     }
                     if (_dashboard.HasKey)
@@ -534,24 +1324,86 @@ public sealed class Worker
                         // config-change self-test runs, so the
                         // self-test sees the adopted code.
                         await RequestAccessCodesAsync(statuses, ct);
+                        // 2026.1129.1777-access-code-persist —
+                        // persist any adopted code that has now
+                        // proven itself (a live report with it),
+                        // and poll the dashboard's access-code
+                        // verify queue (§R.4) on this same
+                        // status tick (every
+                        // status_interval_seconds, default 30 s).
+                        PersistProvenAdoptedCodes(statuses);
+                        await PollAccessCodeVerifyRequestsAsync(ct);
                         // BRIDGE-CONFIG HEALTH (2026.1109.2139):
                         // status responses carry
                         // machine_config_version too.
                         await CheckMachineConfigVersionAsync(ct);
+                        // SCRIPT VERSIONS (2026.1116.0211,
+                        // contract §T.3): status responses
+                        // carry scripts_version too.
+                        await CheckScriptsVersionAsync(ct);
                     }
                     else
                         foreach (var st in statuses.Values)
                             Program.Log($"[local] {st.Name}: {st.State} {st.Detail}");
+                    // AMS SLOT LOGGING (2026.1127.1773-optimizations):
+                    // log every slot's material+color on each status
+                    // refresh — change-only, so a steady AMS does
+                    // not repeat the same line every 30 seconds.
+                    // A printer that reports no AMS data logs its
+                    // "not reported" transition once, the same way.
+                    foreach (var st in statuses.Values)
+                    {
+                        var summary = AmsLog.FormatSlots(st.Ams);
+                        if (AmsLog.ShouldLogRefresh(st.Name, summary, _lastAmsSummary))
+                            Program.Log(AmsLog.FormatLine(st));
+                    }
                     // AUTO-START BUILD: learn Moonraker
                     // hostnames for IP-change matching (local
                     // config only; once per run per printer).
-                    await _ipReconciler.LearnHostnamesAsync(statuses, ct);
+                    // 2026.1129.1777 STALL RESILIENCE — guarded
+                    // like the overlays: a hostname-learning fault
+                    // must not abort the tick (it is the last line
+                    // of the status block, and a throw here would
+                    // also skip _lastStatuses = statuses).
+                    try { await _ipReconciler.LearnHostnamesAsync(statuses, ct); }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) { Program.Log($"[status] LearnHostnames failed ({ex.Message}); the tick continues."); }
+                    // 2026.1129.1777 STALL RESILIENCE — the
+                    // interval clock advances only now, on a
+                    // completed cycle: a tick that throws
+                    // mid-block retries on the next loop
+                    // iteration (~5 s) instead of going quiet
+                    // for a full interval.
+                    lastStatus = DateTime.UtcNow;
                 }
                 else
                 {
                     // Reuse the last known state between status ticks.
                     statuses = _lastStatuses;
                 }
+                // 2026.1129.1777 STALL RESILIENCE — runs every
+                // tick, outside the interval gate above, so it
+                // fires even when the status block is skipped
+                // or throws: a live heartbeat does NOT prove
+                // polling is running.
+                CheckPollStall(now);
+
+                // AUTO-RESCAN ON OFFLINE (2026.1130.1782,
+                // CONTRACT.md §F.4 — Marlena, Nov 30, 2026:
+                // "When a printer goes offline it needs to
+                // trigger a auto rescan for it"): a printer
+                // first seen offline gets an immediate LAN
+                // re-scan for its serial/hostname — it does
+                // not wait for the 10-minute offline-
+                // reconciler cycle — so a power-cycled
+                // printer that moved IP comes home to the
+                // dashboard on its own. Runs every tick; a
+                // cheap no-op when nothing is due. Guarded
+                // like LearnHostnamesAsync: a fault here
+                // must not abort the tick.
+                try { await _ipReconciler.RescanOfflineAsync(statuses, ct); }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex) { Program.Log($"[discovery] Offline auto-rescan failed ({ex.Message}); the tick continues."); }
 
                 // Auto-update guard: refresh from whatever state
                 // this tick knows, so the tray never has to guess.
@@ -572,7 +1424,7 @@ public sealed class Worker
                         {
                             _heartbeatFailed = false;
                             Program.Log("Heartbeat re-established after a failure; running the bridge self-test.");
-                            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct);
+                            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService);
                         }
                         // First successful heartbeat: fetch the
                         // dashboard-held machine config, auto-
@@ -583,6 +1435,7 @@ public sealed class Worker
                             await ApplyConfigChangeAsync(ct);
                         }
                         await CheckMachineConfigVersionAsync(ct);
+                        await CheckScriptsVersionAsync(ct);
                     }
                     else
                     {
@@ -606,6 +1459,20 @@ public sealed class Worker
                 {
                     _lastOwnershipRecheckUtc = now;
                     await RefreshOwnershipAsync(ct);
+                }
+
+                // SECOND-ADDRESS FALLBACK (2026.1129.1775): the
+                // device-config pull has no version signal (unlike
+                // machine-config), so second addresses are re-pulled
+                // on a 30-minute timer. A second address edited on
+                // the dashboard reaches the bridge within 30
+                // minutes; a bridge restart (or a Configure pull)
+                // brings it in at once. The sync merges ONLY
+                // second_address and never touches anything else.
+                if (_dashboard.HasKey && now - _lastDeviceConfigSyncUtc >= TimeSpan.FromMinutes(30))
+                {
+                    _lastDeviceConfigSyncUtc = now;
+                    await _deviceConfigSync.SyncSecondAddressesAsync(ct);
                 }
 
                 // 3. Job poll + execution + monitoring.
@@ -643,6 +1510,17 @@ public sealed class Worker
                         // pending move-report retries, on the
                         // same job-poll tick.
                         await _ipReconciler.ReconcileAsync(statuses, ct);
+                        // §F.4 PROACTIVE RE-SCAN (2026.1129.1775):
+                        // the offline reconciler above never fires
+                        // for a printer that is ONLINE at a new
+                        // address while the dashboard record is
+                        // stale (the P2S case) — this scan compares
+                        // the dashboard-recorded address per serial
+                        // against the live address and reports the
+                        // move when the printer verifies by serial
+                        // at the live address. Same tick, same
+                        // pending-report flush below.
+                        await _ipReconciler.RescanOnlineAsync(statuses, _machineConfigSync.RecordedPrinters, ct);
                         await _ipReconciler.FlushMoveReportsAsync(ct);
                         // AUTO-START BUILD: in-dashboard slicing
                         // (dashboard Slice action → bridge slicer
@@ -759,6 +1637,16 @@ public sealed class Worker
     // printer's bed is occupied by definition.
     private readonly Dictionary<string, DateTime> _lastBedSnapshotAttempt = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _cameraRefreshServed = new(StringComparer.OrdinalIgnoreCase);
+    // AUTO BED CHECK (2026.1118.2137, B3): last camera-discovery
+    // attempt per printer (startup run seeds it), so a snapshot
+    // request with no known URL re-runs discovery at most once
+    // per 10 minutes per printer.
+    private readonly Dictionary<string, DateTime> _lastCameraDiscoveryUtc = new(StringComparer.OrdinalIgnoreCase);
+    // AUTO BED CHECK (2026.1118.2137, B2): last snapshot-failure
+    // reason reported to the dashboard per printer, so a repeat
+    // of the same failure is reported only when a refresh was
+    // requested or the reason changed.
+    private readonly Dictionary<string, string> _lastSnapshotFailureReported = new(StringComparer.OrdinalIgnoreCase);
     private bool _bedSnapshotEndpointMissing;
     private DateTime _bedSnapshotEndpointMissingSince = DateTime.MinValue;
 
@@ -827,7 +1715,7 @@ public sealed class Worker
 
             // Carry the job out: download (verified) → upload → start.
             var tempPath = Path.Combine(Config.TempDir,
-                job.JobKey + "_" + SanitizeFileName(Path.GetFileName(job.FileName)));
+                FileNames.DispatchTempName(job.JobKey, SanitizeFileName(Path.GetFileName(job.FileName))));
             var (dlOk, dlReason) = await _dashboard.DownloadFileAsync(job.FileUrl, tempPath, job.FileSha256, ct);
             if (!dlOk)
             {
@@ -840,24 +1728,49 @@ public sealed class Worker
             }
 
             var fileName = Path.GetFileName(tempPath);
-            var (upOk, upReason) = await adapter.UploadFileAsync(tempPath, fileName, ct);
-            if (!upOk)
+            // G1 CACHED-FILE REPRINT (2026.1202.1785-fleet-
+            // hub-parity): the download above was SHA-256-
+            // verified — this check runs AFTER that and never
+            // skips it. When the exact file is already on the
+            // printer (fresh listing + journal MD5 match), the
+            // upload is skipped and the start below still runs
+            // for the cached file. Any doubt uploads exactly
+            // as before.
+            var (cacheHit, cacheDetail) = await CachedFileReprint.TrySkipUploadAsync(adapter, tempPath, fileName, ct);
+            if (cacheHit)
             {
-                Cleanup(tempPath);
-                await ReportTerminalAsync(new JobReport
+                Program.Log($"Job {job.JobKey} upload skipped: {cacheDetail}");
+            }
+            else
+            {
+                Program.Log($"Job {job.JobKey} {cacheDetail}");
+                var (upOk, upReason) = await adapter.UploadFileAsync(tempPath, fileName, ct);
+                if (!upOk)
                 {
-                    JobKey = job.JobKey, OrderId = job.OrderId, PrinterName = job.PrinterName,
-                    Status = "failed", Reason = upReason,
-                }, ct);
-                // BRIDGE-CONFIG HEALTH (2026.1109.2139): an
-                // FTPS upload failure is an error report too
-                // (upload_failed, source upload, with job_id).
-                await _errorReporter.ReportAsync("upload_failed", "error", "upload",
-                    $"Upload of job {job.JobKey} to '{job.PrinterName}' failed.", upReason, job.JobKey, "", ct);
-                continue;
+                    Cleanup(tempPath);
+                    await ReportTerminalAsync(new JobReport
+                    {
+                        JobKey = job.JobKey, OrderId = job.OrderId, PrinterName = job.PrinterName,
+                        Status = "failed", Reason = upReason,
+                    }, ct);
+                    // BRIDGE-CONFIG HEALTH (2026.1109.2139): an
+                    // FTPS upload failure is an error report too
+                    // (upload_failed, source upload, with job_id).
+                    await _errorReporter.ReportAsync("upload_failed", "error", "upload",
+                        $"Upload of job {job.JobKey} to '{job.PrinterName}' failed.", upReason, job.JobKey, "", ct);
+                    continue;
+                }
             }
 
-            var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobKey, ct, tempPath);
+            // FARM REWRITE (2026.1117.2136, B1): DashboardJob
+            // carries no AMS slot, so the tray is null — a
+            // Bambu start refuses that rather than defaulting
+            // to tray 0. The dashboard forces the bridge/jobs
+            // mirror's safety_verdict to 'held', so this path
+            // never starts a farm job; the refusal is the safe
+            // behaviour if a ready non-farm job ever arrives
+            // here without a slot.
+            var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobKey, ct, tempPath, trayIndex: null);
             if (!startOk)
             {
                 Cleanup(tempPath);
@@ -961,89 +1874,106 @@ public sealed class Worker
     /// source label) goes to the dashboard, as in 2274, and
     /// only the printer name and source label are logged.
     /// A discovery miss leaves the URL blank, so no snapshot
-    /// is sent — never a fake image.</summary>
+    /// is sent — never a fake image. AUTO BED CHECK
+    /// (2026.1118.2137, B3): the startup run seeds the
+    /// per-printer discovery clock; a snapshot request with
+    /// no known URL re-runs discovery for that printer only
+    /// (DiscoverCameraUrlsForAsync, via CaptureBedSnapshotsAsync),
+    /// at most once per 10 minutes per printer.</summary>
     private async Task DiscoverCameraUrlsAsync(CancellationToken ct)
     {
         foreach (var adapter in _printers.All)
         {
-            // Snapshot (2275). A miss here must NOT skip
-            // feed discovery below: a printer can have a
-            // feed even when its snapshot check missed, and
-            // an owner-set snapshot must not block feed
-            // discovery either.
-            string? url = null;
-            try { url = await adapter.TryAutoDiscoverSnapshotUrlAsync(ct); }
-            catch { url = null; }
-            if (!string.IsNullOrWhiteSpace(url))
-            {
-                var (loaded, error) = Config.Load();
-                if (loaded is null)
-                {
-                    Program.Log($"Camera auto-discovery for '{adapter.Name}': discovered a snapshot URL but could not reload the local config to save it ({error}). It will be used for this run only.");
-                }
-                else
-                {
-                    var idx = loaded.Printers.FindIndex(p => string.Equals(p.Name, adapter.Name, StringComparison.OrdinalIgnoreCase));
-                    if (idx >= 0 && string.IsNullOrWhiteSpace(loaded.Printers[idx].SnapshotUrl))
-                    {
-                        var printers = loaded.Printers.ToList();
-                        printers[idx] = printers[idx] with { SnapshotUrl = url, SnapshotAutoDiscovered = true };
-                        try
-                        {
-                            Config.Save(loaded with { Printers = printers });
-                            Program.Log($"Camera auto-discovery for '{adapter.Name}': snapshot URL saved to the local bridge config only (source: {adapter.SnapshotSource}).");
-                        }
-                        catch (Exception ex)
-                        {
-                            Program.Log($"Camera auto-discovery for '{adapter.Name}': discovered a snapshot URL but could not save it locally ({ex.Message}). It will be used for this run only.");
-                        }
-                    }
-                }
-            }
+            await DiscoverCameraUrlsForAsync(adapter, ct);
+            _lastCameraDiscoveryUtc[adapter.Name] = DateTime.UtcNow;
+        }
+    }
 
-            // Feed (2276): same once-per-startup rule, same
-            // local-only persistence, same never-overwrite
-            // rule. Only the feed TYPE is ever logged —
-            // never a URL, never a credential. An RTSP/other
-            // feed returns no URL (FeedUrl is null) but still
-            // reports its type, so Bed View knows to keep
-            // showing snapshots instead of a broken feed.
-            // For Snapmaker, snapshot discovery above already
-            // ran the shared webcam-list pass, so this call
-            // simply returns the feed found there.
-            string? feedUrl = null;
-            try { feedUrl = await adapter.TryAutoDiscoverFeedAsync(ct); }
-            catch { feedUrl = null; }
-            if (!string.IsNullOrWhiteSpace(feedUrl))
+    /// <summary>One printer's camera discovery pass (snapshot +
+    /// feed), shared by the startup run above and the B3 retry
+    /// in CaptureBedSnapshotsAsync. Same rules in both cases:
+    /// never overwrite an owner-set URL, persist a discovered
+    /// URL to the LOCAL bridge config only, log the outcome
+    /// with the source label only, never a URL or credential.</summary>
+    private async Task DiscoverCameraUrlsForAsync(IPrinterAdapter adapter, CancellationToken ct)
+    {
+        // Snapshot (2275). A miss here must NOT skip
+        // feed discovery below: a printer can have a
+        // feed even when its snapshot check missed, and
+        // an owner-set snapshot must not block feed
+        // discovery either.
+        string? url = null;
+        try { url = await adapter.TryAutoDiscoverSnapshotUrlAsync(ct); }
+        catch { url = null; }
+        if (!string.IsNullOrWhiteSpace(url))
+        {
+            var (loaded, error) = Config.Load();
+            if (loaded is null)
             {
-                var (loaded2, error2) = Config.Load();
-                if (loaded2 is null)
+                Program.Log($"Camera auto-discovery for '{adapter.Name}': discovered a snapshot URL but could not reload the local config to save it ({error}). It will be used for this run only.");
+            }
+            else
+            {
+                var idx = loaded.Printers.FindIndex(p => string.Equals(p.Name, adapter.Name, StringComparison.OrdinalIgnoreCase));
+                if (idx >= 0 && string.IsNullOrWhiteSpace(loaded.Printers[idx].SnapshotUrl))
                 {
-                    Program.Log($"Camera feed discovery for '{adapter.Name}': discovered a feed but could not reload the local config to save it ({error2}). It will be used for this run only.");
-                }
-                else
-                {
-                    var idx2 = loaded2.Printers.FindIndex(p => string.Equals(p.Name, adapter.Name, StringComparison.OrdinalIgnoreCase));
-                    if (idx2 >= 0 && string.IsNullOrWhiteSpace(loaded2.Printers[idx2].StreamUrl))
+                    var printers = loaded.Printers.ToList();
+                    printers[idx] = printers[idx] with { SnapshotUrl = url, SnapshotAutoDiscovered = true };
+                    try
                     {
-                        var printers2 = loaded2.Printers.ToList();
-                        printers2[idx2] = printers2[idx2] with { StreamUrl = feedUrl, StreamAutoDiscovered = true };
-                        try
-                        {
-                            Config.Save(loaded2 with { Printers = printers2 });
-                            Program.Log($"Camera feed discovery for '{adapter.Name}': feed saved to the local bridge config only (type: {adapter.FeedType}).");
-                        }
-                        catch (Exception ex)
-                        {
-                            Program.Log($"Camera feed discovery for '{adapter.Name}': discovered a feed but could not save it locally ({ex.Message}). It will be used for this run only.");
-                        }
+                        Config.Save(loaded with { Printers = printers });
+                        Program.Log($"Camera auto-discovery for '{adapter.Name}': snapshot URL saved to the local bridge config only (source: {adapter.SnapshotSource}).");
+                    }
+                    catch (Exception ex)
+                    {
+                        Program.Log($"Camera auto-discovery for '{adapter.Name}': discovered a snapshot URL but could not save it locally ({ex.Message}). It will be used for this run only.");
                     }
                 }
             }
-            else if (adapter.FeedUrl is null && adapter.FeedType != "none")
+        }
+
+        // Feed (2276): same once-per-startup rule, same
+        // local-only persistence, same never-overwrite
+        // rule. Only the feed TYPE is ever logged —
+        // never a URL, never a credential. An RTSP/other
+        // feed returns no URL (FeedUrl is null) but still
+        // reports its type, so Bed View knows to keep
+        // showing snapshots instead of a broken feed.
+        // For Snapmaker, snapshot discovery above already
+        // ran the shared webcam-list pass, so this call
+        // simply returns the feed found there.
+        string? feedUrl = null;
+        try { feedUrl = await adapter.TryAutoDiscoverFeedAsync(ct); }
+        catch { feedUrl = null; }
+        if (!string.IsNullOrWhiteSpace(feedUrl))
+        {
+            var (loaded2, error2) = Config.Load();
+            if (loaded2 is null)
             {
-                Program.Log($"Camera feed discovery for '{adapter.Name}': feed type is {adapter.FeedType}; no embeddable feed URL, snapshots remain the fallback.");
+                Program.Log($"Camera feed discovery for '{adapter.Name}': discovered a feed but could not reload the local config to save it ({error2}). It will be used for this run only.");
             }
+            else
+            {
+                var idx2 = loaded2.Printers.FindIndex(p => string.Equals(p.Name, adapter.Name, StringComparison.OrdinalIgnoreCase));
+                if (idx2 >= 0 && string.IsNullOrWhiteSpace(loaded2.Printers[idx2].StreamUrl))
+                {
+                    var printers2 = loaded2.Printers.ToList();
+                    printers2[idx2] = printers2[idx2] with { StreamUrl = feedUrl, StreamAutoDiscovered = true };
+                    try
+                    {
+                        Config.Save(loaded2 with { Printers = printers2 });
+                        Program.Log($"Camera feed discovery for '{adapter.Name}': feed saved to the local bridge config only (type: {adapter.FeedType}).");
+                    }
+                    catch (Exception ex)
+                    {
+                        Program.Log($"Camera feed discovery for '{adapter.Name}': discovered a feed but could not save it locally ({ex.Message}). It will be used for this run only.");
+                    }
+                }
+            }
+        }
+        else if (adapter.FeedUrl is null && adapter.FeedType != "none")
+        {
+            Program.Log($"Camera feed discovery for '{adapter.Name}': feed type is {adapter.FeedType}; no embeddable feed URL, snapshots remain the fallback.");
         }
     }
 
@@ -1057,7 +1987,16 @@ public sealed class Worker
     /// snapshot arriving at the dashboard NEVER confirms a bed
     /// on its own; a human must confirm from the image, and
     /// only a fresh snapshot on an idle printer counts there.
-    /// No credentials are in the payload.</summary>
+    /// No credentials are in the payload. AUTO BED CHECK
+    /// (2026.1118.2137): B1 — the U1 gets the same chamber-light
+    /// ensure as Bambu (Moonraker SET_LED, same 10-minute
+    /// throttle); B2 — a null return is reported to the dashboard
+    /// as snapshot_failed with the adapter's reason code (only on
+    /// a refresh request or a reason change; 15-minute throttle
+    /// underneath); B3 — a snapshot request with no known URL
+    /// re-runs camera discovery, at most once per 10 minutes
+    /// per printer. The bridge NEVER sends bed_vacant here or
+    /// anywhere else.</summary>
     private async Task CaptureBedSnapshotsAsync(
         IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
@@ -1087,6 +2026,19 @@ public sealed class Worker
                 now - last < TimeSpan.FromMinutes(1))
                 continue;
             _lastBedSnapshotAttempt[adapter.Name] = now;
+            // AUTO BED CHECK (2026.1118.2137, B3): a snapshot
+            // request with no known snapshot URL re-runs camera
+            // discovery for this printer, at most once per 10
+            // minutes (seeded by the startup run). Never
+            // overwrites an owner-set URL; the outcome is logged
+            // the same way as the startup run.
+            if (!adapter.HasKnownSnapshotUrl &&
+                (!_lastCameraDiscoveryUtc.TryGetValue(adapter.Name, out var lastDiscovery) ||
+                 now - lastDiscovery >= TimeSpan.FromMinutes(10)))
+            {
+                _lastCameraDiscoveryUtc[adapter.Name] = now;
+                await DiscoverCameraUrlsForAsync(adapter, ct);
+            }
             // GATE-LIGHT BUILD (2026.1105): for Bambu printers,
             // make sure the chamber light is verified on before
             // grabbing the frame — a dark frame is not bed
@@ -1095,16 +2047,48 @@ public sealed class Worker
             // verified on). A failed ensure logs inside the
             // adapter and the grab still runs, so a dark frame
             // is visible in the log instead of no frame at all.
+            // AUTO BED CHECK (2026.1118.2137, B1): the U1 gets
+            // the same ensure via its Moonraker SET_LED cavity
+            // light (EnsureCavityLightOnAsync, same throttle);
+            // a failed U1 ensure likewise logs and the grab
+            // still runs.
+            var lightVerified = true;
             if (adapter is BambuAdapter bambu)
             {
                 var lit = await bambu.EnsureChamberLightOnAsync(ct);
                 if (!lit)
+                {
+                    lightVerified = false;
                     Program.Log($"Bed View: chamber light on '{adapter.Name}' is not verified on; grabbing the snapshot anyway (frame may be dark).");
+                }
+            }
+            else if (adapter is SnapmakerAdapter snapmaker)
+            {
+                var lit = await snapmaker.EnsureCavityLightOnAsync(ct);
+                if (!lit)
+                {
+                    lightVerified = false;
+                    Program.Log($"Bed View: cavity light on '{adapter.Name}' is not verified on; grabbing the snapshot anyway (frame may be dark).");
+                }
             }
             byte[]? bytes;
             try { bytes = await adapter.TryGetSnapshotAsync(ct); }
-            catch { continue; }
-            if (bytes is null) continue;
+            catch
+            {
+                // Adapters return null on failure rather than
+                // throwing; a throw here is unexpected (or a
+                // shutdown cancellation, which rethrows inside
+                // the adapter). Report only when the adapter
+                // recorded a reason and this is not a shutdown.
+                if (!ct.IsCancellationRequested)
+                    await ReportSnapshotFailureAsync(adapter, refreshRequested, lightVerified, ct);
+                continue;
+            }
+            if (bytes is null)
+            {
+                await ReportSnapshotFailureAsync(adapter, refreshRequested, lightVerified, ct);
+                continue;
+            }
             var (ok, status) = await _dashboard.PushBedSnapshotAsync(new CameraSnapshot
             {
                 PrinterName = adapter.Name,
@@ -1124,6 +2108,41 @@ public sealed class Worker
                 Program.Log("Bed View: dashboard bed-snapshot route missing (usually a deploy window). Snapshots paused; retry in 10 minutes.");
             }
         }
+    }
+
+    /// <summary>AUTO BED CHECK (2026.1118.2137, B2): report a
+    /// failed bed snapshot to the dashboard (error_code
+    /// snapshot_failed, source = printer name, detail = the
+    /// SnapshotRules reason code, with ";light_not_verified"
+    /// appended when the light ensure failed — a secondary note
+    /// only, never the reason). Reported only when a fetch was
+    /// actually attempted and returned null AND a refresh was
+    /// requested for this printer OR the reason changed since
+    /// the last report for this printer; the ErrorReporter
+    /// underneath throttles repeats of the same
+    /// error_code+source within 15 minutes, so a stuck camera
+    /// cannot flood the dashboard. KNOWN INTERACTION: a reason
+    /// change inside that 15-minute window is recorded here as
+    /// reported but may be dropped by the ErrorReporter's
+    /// throttle — the dashboard already holds a fresh
+    /// snapshot_failed alert for that printer in that window,
+    /// with the earlier reason. The bridge NEVER sends
+    /// bed_vacant — ReportSafetyAsync is untouched (job_id +
+    /// ams_match only).</summary>
+    private async Task ReportSnapshotFailureAsync(IPrinterAdapter adapter,
+        bool refreshRequested, bool lightVerified, CancellationToken ct)
+    {
+        var reason = adapter.LastSnapshotError ?? SnapshotRules.NoSnapshotSource;
+        if (!refreshRequested &&
+            _lastSnapshotFailureReported.TryGetValue(adapter.Name, out var lastReported) &&
+            string.Equals(reason, lastReported, StringComparison.Ordinal))
+            return;
+        _lastSnapshotFailureReported[adapter.Name] = reason;
+        var detail = lightVerified ? reason : reason + ";" + SnapshotRules.LightNotVerified;
+        var message = $"Snapshot failed for printer '{adapter.Name}': {SnapshotRules.DescribeReason(reason)}.";
+        if (!lightVerified)
+            message += " The printer light was not verified on before the grab, so the frame may have been dark.";
+        await _errorReporter.ReportAsync("snapshot_failed", "error", adapter.Name, message, detail, "", "", ct);
     }
 
     private async Task<byte[]?> TrySnapshotAsync(IPrinterAdapter adapter, CancellationToken ct)
@@ -1170,8 +2189,15 @@ public sealed class Worker
 
     private static string SanitizeFileName(string name)
     {
+        // FARM REWRITE (2026.1117.2136, B5): invalid filename
+        // characters are replaced with a hyphen, never an
+        // underscore (the old '_' replacement could itself
+        // introduce an underscore into a printer-bound name),
+        // and underscores already in the name are hyphenated
+        // too — mirroring FarmPoller's rule.
         foreach (var c in Path.GetInvalidFileNameChars())
-            name = name.Replace(c, '_');
+            name = name.Replace(c, '-');
+        name = FileNames.Hyphenate(name);
         return string.IsNullOrWhiteSpace(name) ? "print-file" : name;
     }
 }

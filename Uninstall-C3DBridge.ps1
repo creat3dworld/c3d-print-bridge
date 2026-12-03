@@ -1,10 +1,10 @@
-# C3D Print Bridge — fresh-start uninstaller (Windows).
+﻿# C3D Print Bridge - fresh-start uninstaller (Windows).
 #
 # Removes everything and does NOT reinstall or restore your config:
 # task, process, install folder, and previous install locations are
 # deleted. Config/key are still copied to Desktop\C3DBridge-backup
 # first as a safety net, but a fresh install will NOT pick them up
-# automatically — start blank, or copy them back by hand if you
+# automatically - start blank, or copy them back by hand if you
 # change your mind. For a repair that keeps your setup, use
 # Uninstall-Repair-Reinstall.ps1 instead.
 # If PowerShell says running scripts is disabled, first run:
@@ -93,7 +93,7 @@ foreach ($pattern in @('C3DBridge-*.ps1', 'c3d-bridge*.zip', 'C3DBridge-preserve
     Get-ChildItem -Path $env:TEMP -Filter $pattern -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# Desktop backup is also a previous bridge file — fresh start removes it.
+# Desktop backup is also a previous bridge file - fresh start removes it.
 $backup = Join-Path ([Environment]::GetFolderPath('Desktop')) 'C3DBridge-backup'
 if (Test-Path $backup) { Remove-Item $backup -Recurse -Force -ErrorAction SilentlyContinue }
 

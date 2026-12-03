@@ -22,6 +22,20 @@ public interface IPrinterAdapter
     string Type { get; }
     string Ip { get; }
 
+    /// <summary>IP AUTO-FIX (2026.1130.1780, CONTRACT.md §F.17):
+    /// the host the printer's live reports actually came from
+    /// last — the address the printer verified by serial at —
+    /// or null when no live report has arrived yet this run.
+    /// It is the address an upload / command must try FIRST:
+    /// the configured Ip may be stale (the printer moved),
+    /// but a live report proves the printer is at this host
+    /// right now. Bambu: the host of the last MQTT pushall
+    /// report (serial topic). Snapmaker: the host of the last
+    /// Moonraker call that answered as this printer. Generic:
+    /// null (no live adapter). Never a guessed address — null
+    /// until a real report proves one.</summary>
+    string? LiveIp { get; }
+
     /// <summary>Stable identity key sent to the dashboard on every
     /// status report (2026.1030.1511-farm-dedupe). Bambu: the factory
     /// serial. Snapmaker: the learned Moonraker hostname when known,
@@ -39,13 +53,84 @@ public interface IPrinterAdapter
 
     /// <summary>Forward a start command for a file already uploaded.
     /// Returns (ok, reason). The caller (Worker) verifies via later
-    /// status polls that the printer actually started printing.</summary>
-    Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null);
+    /// status polls that the printer actually started printing.
+    /// FARM REWRITE (2026.1117.2136, B1): trayIndex is the job's
+    /// AMS tray (0-based tool index, from
+    /// GcodeFileParser.SlotToToolIndex) — the tray the start
+    /// payload must map the plate's used filaments to. Null =
+    /// the job names no tray: a Bambu start REFUSES it, never
+    /// defaults to tray 0 (the Nov 17 P2S incident: job said
+    /// A3, the bridge sent tray 0). Non-Bambu adapters ignore
+    /// it (their start carries no tray); the legacy Worker path
+    /// passes null because DashboardJob carries no slot.</summary>
+    Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null);
+
+    /// <summary>WAKE / AUTO-RECOVERY (2026.1126.1768-wake-
+    /// stale-recovery): UTC time of the last LIVE status report
+    /// this adapter received from the printer (MinValue =
+    /// never). Bambu: the last live MQTT push (LastLivePushUtc).
+    /// Snapmaker: the last successful Moonraker status query.
+    /// Generic: MinValue (no live adapter yet). The wake
+    /// orchestrator (PrinterWake) reads this to say how stale
+    /// a non-idle state is; it never invents a report time.</summary>
+    DateTime LastLiveReportUtc { get; }
+
+    /// <summary>WAKE / AUTO-RECOVERY (2026.1126.1768-wake-
+    /// stale-recovery): send a no-motion wake command — toggle
+    /// the chamber/cavity light — to force the printer to
+    /// publish a fresh status report. Returns (ok, reason).
+    /// Never moves any axis, so it is safe on any state; the
+    /// printer only changes its light. Only the wake
+    /// orchestrator (PrinterWake) calls this. Non-Bambu /
+    /// non-Snapmaker adapters return (false, "not supported").</summary>
+    Task<(bool Ok, string Reason)> WakeLightAsync(CancellationToken ct);
+
+    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery): jog
+    /// the bed 1 mm down and back up (relative Z: G91, G1 Z1,
+    /// G1 Z-1, G90 — the lines in PrinterWake.BedJogLines, down
+    /// first so the bed can never be driven into the nozzle).
+    /// ONLY the wake orchestrator may call this, after it
+    /// confirmed the printer idle with no print on the bed and
+    /// no active job — calling it directly bypasses that gate.
+    /// Returns (ok, reason). Adapters without a bed jog return
+    /// (false, "not supported").</summary>
+    Task<(bool Ok, string Reason)> JogBedAsync(CancellationToken ct);
+
+    /// <summary>WAKE / AUTO-RECOVERY (2026.1126.1768-wake-
+    /// stale-recovery): clear a latched error (Bambu
+    /// clean_print_error). ONLY the wake orchestrator may call
+    /// this, after a fresh report showed the printer in error
+    /// with the same fault signature as before the wake.
+    /// Returns (ok, reason). Non-Bambu adapters return (false,
+    /// "not supported") — they have no latch to clear.</summary>
+    Task<(bool Ok, string Reason)> ClearLatchedErrorAsync(CancellationToken ct);
 
     /// <summary>Capture a still image when one is available, as JPEG
     /// bytes. Returns null when no still can be captured — never a
     /// placeholder, never a stock image.</summary>
     Task<byte[]?> TryGetSnapshotAsync(CancellationToken ct);
+
+    /// <summary>AUTO BED CHECK (2026.1118.2137, B2): the reason
+    /// the last snapshot attempt returned null, as one of the
+    /// SnapshotRules codes (no_snapshot_source / no_access_code /
+    /// ffmpeg_missing / rtsp_failed / http_unreachable /
+    /// non_jpeg_or_bad_size). Set on EVERY null return from
+    /// TryGetSnapshotAsync; null when the last attempt succeeded
+    /// (or none has been attempted). The public byte[]? return
+    /// shape is unchanged — the reason travels here, alongside
+    /// the null, so the Worker can report WHY a snapshot failed
+    /// instead of failing silently. light_not_verified is never
+    /// a primary value here: a failed light ensure alone never
+    /// blocks the grab, so it is only a secondary note on the
+    /// Worker's error report.</summary>
+    string? LastSnapshotError { get; }
+
+    /// <summary>AUTO BED CHECK (2026.1118.2137, B3): true when
+    /// this adapter knows a snapshot URL for this printer right
+    /// now — owner-set, verified in this run, or auto-discovered.
+    /// The Worker re-runs camera discovery only when this is
+    /// false (throttled to once per 10 minutes per printer).</summary>
+    bool HasKnownSnapshotUrl { get; }
 
     /// <summary>Label for the snapshot source sent to the
     /// dashboard: "owner_snapshot_url", or a distinct
@@ -65,14 +150,15 @@ public interface IPrinterAdapter
     /// remain the fallback in those cases.</summary>
     string? FeedUrl { get; }
 
-    /// <summary>Camera auto-discovery (2275). Runs at most once
-    /// per adapter instance (once per Worker startup, which is
-    /// also what happens when a printer is added via Configure,
-    /// since Configure restarts the Worker). Returns the
-    /// discovered snapshot URL, or null when the printer
-    /// already has a URL set, when discovery is not supported
-    /// for this brand, or when nothing valid was found.
-    /// NEVER overwrites an owner-set URL, and NEVER returns a
+    /// <summary>Camera auto-discovery (2275). Runs at startup and,
+    /// AUTO BED CHECK (2026.1118.2137, B3), again when a snapshot
+    /// is requested and no snapshot URL is known — throttled to at
+    /// most once per 10 minutes per printer (the adapter enforces
+    /// that throttle itself, so a repeated call inside the window
+    /// is a cheap no-op). Returns the discovered snapshot URL, or
+    /// null when the printer already has a URL set, when discovery
+    /// is not supported for this brand, or when nothing valid was
+    /// found. NEVER overwrites an owner-set URL, and NEVER returns a
     /// URL that did not validate as a real JPEG. The caller
     /// (Worker) persists a returned URL to the LOCAL bridge
     /// config only; no config or credential is ever sent to

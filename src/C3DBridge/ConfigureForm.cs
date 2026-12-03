@@ -681,11 +681,18 @@ public sealed class ConfigureForm : Form
                 var deviceId = GetAny("deviceId", "serial");
                 var user = GetAny("username", "paxxUser", "loginUser");
                 var pass = GetAny("password", "paxxPassword", "accessCode", "loginPassword");
-                var pr = new PrinterConfig { Name = name.Trim(), Type = type, Ip = ip, Serial = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim(), LoginUser = string.IsNullOrWhiteSpace(user) ? null : user.Trim(), LoginPassword = string.IsNullOrWhiteSpace(pass) ? null : pass, Camera = true, Mac = string.IsNullOrWhiteSpace(GetAny("mac")) ? null : GetAny("mac").Trim() };
+                var pr = new PrinterConfig { Name = name.Trim(), Type = type, Ip = ip, Serial = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim(), LoginUser = string.IsNullOrWhiteSpace(user) ? null : user.Trim(), LoginPassword = string.IsNullOrWhiteSpace(pass) ? null : pass, Camera = true, Mac = string.IsNullOrWhiteSpace(GetAny("mac")) ? null : GetAny("mac").Trim(), SecondAddress = PrinterAddressFallback.NormalizeSecondAddress(Get("second_address"), ip) };
                 if (type == "bambu") pr = pr with { AccessCode = pass, PaxxUser = null, PaxxPassword = null };
                 else if (type == "snapmaker") { if (!string.IsNullOrWhiteSpace(user)) pr = pr with { PaxxUser = user.Trim(), PaxxPassword = pass }; else pr = pr with { AccessCode = pass }; }
                 var existing = _printers.FindIndex(x => string.Equals(x.Ip, ip, StringComparison.OrdinalIgnoreCase));
-                if (existing >= 0) { _printers[existing] = pr with { SnapshotUrl = _printers[existing].SnapshotUrl, SnapshotAutoDiscovered = _printers[existing].SnapshotAutoDiscovered, StreamUrl = _printers[existing].StreamUrl, StreamAutoDiscovered = _printers[existing].StreamAutoDiscovered }; updated++; } else { _printers.Add(pr); added++; }
+                // SECOND-ADDRESS FALLBACK (2026.1129.1775): the
+                // pull carries the dashboard registry's second
+                // address (merged by the dashboard, §K.3). A
+                // blank pulled value never clears a local one
+                // (same empty-never-clobbers rule as the runtime
+                // sync) — clearing a second address is a
+                // Configure edit, not a pull side effect.
+                if (existing >= 0) { _printers[existing] = pr with { SnapshotUrl = _printers[existing].SnapshotUrl, SnapshotAutoDiscovered = _printers[existing].SnapshotAutoDiscovered, StreamUrl = _printers[existing].StreamUrl, StreamAutoDiscovered = _printers[existing].StreamAutoDiscovered, SecondAddress = pr.SecondAddress ?? _printers[existing].SecondAddress }; updated++; } else { _printers.Add(pr); added++; }
             }
             RefreshList();
             SaveToDisk();

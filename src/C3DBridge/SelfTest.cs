@@ -31,6 +31,9 @@
 //   mqtt_push — a Bambu push arrived within the last 10
 //   minutes; `skip` with a detail when there has been no
 //   push window since connect.
+//   slice_service (2026.1128.1774) — the LAN slice-service
+//   listener answers GET /health on 127.0.0.1 within 2 s;
+//   `skip` when disabled in bridge-config.
 //
 // BRIDGE PRIORITY (2026.1111.2142): a printer this bridge
 // does not own (machine-config owned_printers) is
@@ -87,11 +90,17 @@ public sealed class SelfTestRunner
     /// "fail" with the reason, and a report that cannot
     /// reach the dashboard is logged, never fatal.</summary>
     public async Task RunAsync(BridgeConfig cfg, IReadOnlyList<IPrinterAdapter> adapters,
-        DateTime startedUtc, CancellationToken ct)
+        DateTime startedUtc, CancellationToken ct, SliceService? sliceService = null)
     {
         var checks = new List<SelfTestCheck>();
         foreach (var slicer in MachineInfo.KnownSlicers)
             checks.Add(await CheckSlicerAsync(cfg, slicer, ct));
+        // BRIDGE SLICE SERVICE (2026.1128.1774): the LAN
+        // slice-service listener answers its own /health
+        // on loopback. `skip` when disabled in config;
+        // `fail` when it should be running and is not, or
+        // when /health does not answer 200 in 2 s.
+        checks.Add(await CheckSliceServiceAsync(cfg, sliceService, ct));
         foreach (var adapter in adapters)
         {
             // BRIDGE PRIORITY (2026.1111.2142): a deferred
@@ -160,6 +169,37 @@ public sealed class SelfTestRunner
             var key = recovered.Check + "|" + recovered.PrinterIp;
             if (_lastSelfTestState.Remove(key))
                 Program.Log($"[self-test] Recovered: {recovered.Check} ({recovered.PrinterName}) is {recovered.Result} — a later failure will report again.");
+        }
+    }
+
+    /// <summary>BRIDGE SLICE SERVICE (2026.1128.1774):
+    /// the LAN slice-service listener answers GET /health
+    /// on 127.0.0.1 within 2 s. `skip` when disabled in
+    /// config; `fail` when it should be running and is
+    /// not, or when /health does not answer 200. The port
+    /// is the configured one (validated range, else the
+    /// 8092 default the service itself falls back to).</summary>
+    private static async Task<SelfTestCheck> CheckSliceServiceAsync(BridgeConfig cfg, SliceService? service, CancellationToken ct)
+    {
+        const string check = "slice_service";
+        if (!cfg.SliceServiceEnabled)
+            return new SelfTestCheck(check, "", "", "skip", "Slice service is disabled in bridge-config (slice_service_enabled=false).");
+        if (service is null)
+            return new SelfTestCheck(check, "", "", "fail", "Slice service is enabled in bridge-config but the worker did not construct it.");
+        if (service.Status != "running")
+            return new SelfTestCheck(check, "", "", "fail", $"Slice service is enabled but is not running ({service.Status}).");
+        var port = cfg.SliceServicePort is >= 1 and <= 65535 ? cfg.SliceServicePort : 8092;
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+            using var response = await http.GetAsync($"http://127.0.0.1:{port}/health", ct);
+            if (!response.IsSuccessStatusCode)
+                return new SelfTestCheck(check, "", "", "fail", $"Slice service /health answered {(int)response.StatusCode} on 127.0.0.1:{port} instead of 200.");
+            return new SelfTestCheck(check, "", "", "pass", $"Slice service answers /health on 127.0.0.1:{port} ({service.QueuedCount} queued).");
+        }
+        catch (Exception ex)
+        {
+            return new SelfTestCheck(check, "", "", "fail", $"Slice service /health on 127.0.0.1:{port} did not answer within 2 s ({ex.Message}).");
         }
     }
 
@@ -243,20 +283,40 @@ public sealed class SelfTestRunner
         if (port is null)
             return new SelfTestCheck("printer_reachable", ip, adapter.Name, "skip",
                 $"No known probe port for printer type '{adapter.Type}' (no port configured); reachability was not tested.");
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
-        try
+        // SECOND-ADDRESS FALLBACK (2026.1129.1775) + IP AUTO-FIX
+        // (2026.1130.1780, §F.17): a printer reachable on its
+        // live-verified host or its recorded second address
+        // passes — it is reachable, just not on its primary.
+        // The check's printer_ip stays the primary (contract
+        // field); the detail names the address that answered.
+        var printer = cfg.Printers.FirstOrDefault(p =>
+            string.Equals(p.Name, adapter.Name, StringComparison.OrdinalIgnoreCase));
+        var attempts = PrinterAddressFallback.AttemptAddresses(ip, port.Value, printer?.SecondAddress, adapter.LiveIp);
+        string? firstError = null;
+        foreach (var attempt in attempts)
         {
-            using var client = new TcpClient();
-            await client.ConnectAsync(ip, port.Value, timeoutCts.Token);
-            return new SelfTestCheck("printer_reachable", ip, adapter.Name, "pass",
-                $"TCP connect to {ip}:{port.Value} succeeded.");
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+            try
+            {
+                using var client = new TcpClient();
+                await client.ConnectAsync(attempt.Host, attempt.Port, timeoutCts.Token);
+                return new SelfTestCheck("printer_reachable", ip, adapter.Name, "pass",
+                    attempt.IsSecond
+                        ? $"TCP connect to {ip}:{port.Value} failed; reached via second address {attempt.Host}:{attempt.Port}."
+                        : !string.Equals(attempt.Host, ip, StringComparison.OrdinalIgnoreCase)
+                            ? $"TCP connect to {ip}:{port.Value} failed; reached via live address {attempt.Host}:{attempt.Port}."
+                            : $"TCP connect to {ip}:{port.Value} succeeded.");
+            }
+            catch (Exception ex)
+            {
+                firstError ??= ex.Message;
+            }
         }
-        catch (Exception ex)
-        {
-            return new SelfTestCheck("printer_reachable", ip, adapter.Name, "fail",
-                $"TCP connect to {ip}:{port.Value} failed ({ex.Message}).");
-        }
+        return new SelfTestCheck("printer_reachable", ip, adapter.Name, "fail",
+            attempts.Count > 1
+                ? $"TCP connect to {ip}:{port.Value} and {attempts.Count - 1} other address(es) ({string.Join(", ", attempts.Skip(1).Select(a => a.Host + ":" + a.Port))}) all failed ({firstError})."
+                : $"TCP connect to {ip}:{port.Value} failed ({firstError}).");
     }
 
     /// <summary>Probe port: the configured port when set
@@ -287,20 +347,27 @@ public sealed class SelfTestRunner
 
     private static SelfTestCheck CheckMqttPush(BambuAdapter bambu, DateTime startedUtc)
     {
-        var last = bambu.LastPushUtc;
+        // MQTT-PUSH RECOVERY (2026.1119.1748): the check
+        // reads the last LIVE report, not the last raw
+        // message — a feed delivering only bare fragments
+        // must fail this check, or the self-test would
+        // pass while the dashboard starves (P2S, Nov 19,
+        // 2026). Check name and result values are
+        // unchanged (contract §Q.4).
+        var last = bambu.LastLivePushUtc;
         if (last == DateTime.MinValue)
         {
             if (DateTime.UtcNow - startedUtc < TimeSpan.FromMinutes(10))
                 return new SelfTestCheck("mqtt_push", bambu.Ip, bambu.Name, "skip",
-                    "No Bambu push received yet since connect (no push window yet).");
+                    "No live Bambu report received yet since connect (no push window yet).");
             return new SelfTestCheck("mqtt_push", bambu.Ip, bambu.Name, "fail",
-                "No Bambu push has arrived in the last 10 minutes.");
+                "No live Bambu report has arrived in the last 10 minutes.");
         }
         var age = DateTime.UtcNow - last;
         return age <= TimeSpan.FromMinutes(10)
             ? new SelfTestCheck("mqtt_push", bambu.Ip, bambu.Name, "pass",
-                $"Last Bambu push arrived {age.TotalSeconds:0}s ago.")
+                $"Last live Bambu report arrived {age.TotalSeconds:0}s ago.")
             : new SelfTestCheck("mqtt_push", bambu.Ip, bambu.Name, "fail",
-                $"Last Bambu push arrived {age.TotalMinutes:0} minutes ago (over 10 minutes).");
+                $"Last live Bambu report arrived {age.TotalMinutes:0} minutes ago (over 10 minutes).");
     }
 }
