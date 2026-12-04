@@ -19,15 +19,31 @@
 // weighted nearest-color SUGGESTION that feeds the dashboard's
 // ambiguity hold ("ask"), and it stays exactly as it is.
 //
-// Color matching uses ONLY the dashboard-published names
+// Color matching uses the dashboard-published names
 // (CONTRACT.md §F.3, C3D_Watchtower::filament_color_names —
-// an 8-entry exact-hex table). The bridge never invents color
-// names ad hoc: an unmapped hex stays its own hex, never a
-// guessed name. A file red #FF0000 therefore does NOT match a
-// tray red #F72323 (both unmapped, not equal) — the job holds
-// and the hold names the missing color. The table grows as new
-// spools are seen (the dashboard owns it); a hold is the
-// honest behavior until then, never a wrong-color print.
+// an 8-entry exact-hex table: Red, Blue, Black, White) and,
+// since 2026.1203.1794-colormatch, a hue-derived fallback
+// that resolves an UNMAPPED hex to one of those SAME four
+// names when it falls clearly inside that color's hue /
+// lightness range (a red is a red whatever the shade: the
+// Gift Wrap Cutter job declared PLA #C12E1F and the live
+// tray held PLA #FF0000 — both red, refused by 1792's
+// exact-hex table, remapped by 1794). The vocabulary never
+// grows here: hues outside it (green, yellow, orange,
+// purple, pink) stay unmapped and match only an exactly
+// equal hex — never a guessed name, never a nearest color.
+// The table still wins over the hue rule wherever it
+// speaks (its off-white / near-black entries are the
+// canonical shades). Material still matches exactly and
+// separately: PLA never serves PETG of the same color name.
+//
+// Match order is TIERED (Marlena Dec 3, 20:03): FIRST the
+// exact shade (same material + same hex — the head the
+// file specifies), THEN the same color name in any shade
+// (the next best). A claimed tray wins among matches of
+// its own tier, but an exact-shade tray elsewhere beats a
+// same-name claim. NEVER a different color name, NEVER a
+// different material.
 //
 // Pure static, fully harness-testable. No I/O, no logging,
 // no dashboard calls: FarmPoller calls Remap with the plate's
@@ -92,17 +108,23 @@ public static class AutoRemap
     /// <summary>The dashboard's hex→name table, verbatim
     /// mirror of CONTRACT.md §F.3 /
     /// C3D_Watchtower::filament_color_names() — exact hex
-    /// only (uppercase, alpha stripped). Returns the color
-    /// name, or null when the hex is unmapped. A non-hex
-    /// value also returns null. The table is the ONLY color
-    /// vocabulary the bridge may use; it grows on the
-    /// dashboard side as new spools are seen.</summary>
+    /// only (uppercase, alpha stripped) — checked FIRST;
+    /// then, since 2026.1203.1794-colormatch, a hue-derived
+    /// fallback (ColorNameByHue) that resolves an unmapped
+    /// hex to one of the SAME four table names when it falls
+    /// clearly inside that color's hue / lightness range.
+    /// Returns the color name, or null when the hex is
+    /// unmapped AND outside every table color's range. A
+    /// non-hex value also returns null. The table is still
+    /// the ONLY color vocabulary the bridge may use; the hue
+    /// rule only resolves MORE hexes into those four names,
+    /// it never invents a fifth.</summary>
     public static string? ColorNameForHex(string value)
     {
         var hex = TryHex(value);
         if (hex is null)
             return null;
-        return hex switch
+        var table = hex switch
         {
             "1E88E5" => "Blue",
             "000000" => "Black",
@@ -114,6 +136,69 @@ public static class AutoRemap
             "0A2989" => "Blue",
             _ => null,
         };
+        return table ?? ColorNameByHue(hex);
+    }
+
+    /// <summary>Hue-derived color name for a hex the exact
+    /// table does not cover (2026.1203.1794-colormatch).
+    /// Maps ONLY into the dashboard table's four names —
+    /// Red, Blue, Black, White — and returns null for
+    /// everything else, so a green / yellow / orange /
+    /// purple / pink hex stays unmapped (exact-hex match
+    /// only) until the dashboard publishes a name for it.
+    /// Boundaries are deliberately conservative, so a
+    /// shade on the edge stays unmapped rather than
+    /// matching the wrong color:
+    /// - Achromatic (HSV saturation &lt; 0.35): max channel
+    ///   &lt;= 40 is Black, lightness &gt;= 225 is White,
+    ///   anything between is a grey — unmapped.
+    /// - Chromatic (saturation &gt;= 0.35, lightness 15–200):
+    ///   hue &lt;= 15° or &gt;= 345° is Red, 200–260° is Blue.
+    ///   A pale red (lightness &gt; 200) is pink, not red;
+    ///   a near-black red (lightness &lt; 15) is black in
+    ///   all but name — both stay unmapped.</summary>
+    internal static string? ColorNameByHue(string hex)
+    {
+        var r = Convert.ToInt32(hex[..2], 16);
+        var g = Convert.ToInt32(hex.Substring(2, 2), 16);
+        var b = Convert.ToInt32(hex.Substring(4, 2), 16);
+        var max = Math.Max(r, Math.Max(g, b));
+        var min = Math.Min(r, Math.Min(g, b));
+        var delta = max - min;
+        // Achromatic (grey scale): saturation too low for a
+        // hue to mean anything. Black / White by lightness
+        // only; mid greys are unmapped (no "Grey" in the
+        // dashboard vocabulary).
+        if (max == 0 || delta / (double)max < 0.35)
+        {
+            if (max <= 40)
+                return "Black";
+            if ((max + min) / 2.0 >= 225)
+                return "White";
+            return null;
+        }
+        // Chromatic: a hue this pale or this dark is not a
+        // color the table would name — pink at the top,
+        // near-black at the bottom.
+        var lightness = (max + min) / 2.0;
+        if (lightness < 15 || lightness > 200)
+            return null;
+        double hue;
+        if (max == r)
+        {
+            hue = 60 * (((g - b) / (double)delta) % 6);
+            if (hue < 0)
+                hue += 360;
+        }
+        else if (max == g)
+            hue = 60 * (((b - r) / (double)delta) + 2);
+        else
+            hue = 60 * (((r - g) / (double)delta) + 4);
+        if (hue <= 15 || hue >= 345)
+            return "Red";
+        if (hue >= 200 && hue <= 260)
+            return "Blue";
+        return null;
     }
 
     /// <summary>The display form of a color for a hold
@@ -129,16 +214,29 @@ public static class AutoRemap
         return ColorNameForHex(c) ?? c;
     }
 
-    /// <summary>Color match for the remap: two colors match
-    /// when they resolve to the SAME table name, or are
-    /// exactly the same 6-digit hex (alpha stripped), or are
-    /// the same name (case-insensitive), or one side is a
-    /// name that resolves via Safety.ColorHexForName to the
-    /// other side's hex (the 0221 rule, for the job's own
-    /// color name). An empty side never matches. An unmapped
-    /// hex matches only an exactly equal hex — never a
-    /// nearest color, never a guessed name.</summary>
-    public static bool ColorsMatchForRemap(string wanted, string actual)
+    /// <summary>Color match for the remap, either tier:
+    /// exact shade (ColorsMatchExact) OR same color name
+    /// (ColorsMatchByName). The remap itself prefers the
+    /// tiers in order — this predicate only says the two
+    /// colors are comparable at all. An empty side never
+    /// matches. An unmapped hex (a hue outside the table's
+    /// four colors) matches only an exactly equal hex —
+    /// never a nearest color, never a guessed name.</summary>
+    public static bool ColorsMatchForRemap(string wanted, string actual) =>
+        ColorsMatchExact(wanted, actual) || ColorsMatchByName(wanted, actual);
+
+    /// <summary>Tier 1 — exact shade (Marlena Dec 3, 20:03):
+    /// the two colors are the same color in the strong
+    /// sense: the same 6-digit hex (alpha stripped, '#'
+    /// tolerated), the same name (case-insensitive), or
+    /// one side a name that resolves via
+    /// Safety.ColorHexForName to the other side's hex (the
+    /// 0221 rule, for the job's own color name). Two
+    /// different hexes that share only a color NAME
+    /// (slicer black #000000 vs printer black 161616) are
+    /// NOT exact — that is tier 2. An empty side never
+    /// matches.</summary>
+    public static bool ColorsMatchExact(string wanted, string actual)
     {
         var w = (wanted ?? "").Trim();
         var a = (actual ?? "").Trim();
@@ -148,16 +246,6 @@ public static class AutoRemap
             return true;
         var wHex = TryHex(w);
         var aHex = TryHex(a);
-        // Table names FIRST: two different hexes for the same
-        // color (slicer black #000000 vs printer black 161616)
-        // match on the name — an exact-hex check here would
-        // refuse every black/white/red/blue remap before the
-        // table is ever consulted.
-        var wName = wHex is not null ? ColorNameForHex(wHex) : w;
-        var aName = aHex is not null ? ColorNameForHex(aHex) : a;
-        if (wName is not null && aName is not null &&
-            string.Equals(wName, aName, StringComparison.OrdinalIgnoreCase))
-            return true;
         if (wHex is not null && aHex is not null)
             return string.Equals(wHex, aHex, StringComparison.OrdinalIgnoreCase);
         if (wHex is not null && aHex is null)
@@ -175,6 +263,28 @@ public static class AutoRemap
         return false;
     }
 
+    /// <summary>Tier 2 — same color name (Marlena Dec 3,
+    /// 20:03): both sides resolve to the SAME color name —
+    /// the exact table name, or the hue-derived name (1794:
+    /// two reds of different shades match on "Red"). A side
+    /// that is itself a name counts as that name; a hex
+    /// counts as the name ColorNameForHex gives it (null
+    /// when unmapped). An empty side never matches; an
+    /// unmapped hex never matches by name.</summary>
+    public static bool ColorsMatchByName(string wanted, string actual)
+    {
+        var w = (wanted ?? "").Trim();
+        var a = (actual ?? "").Trim();
+        if (w.Length == 0 || a.Length == 0)
+            return false;
+        var wHex = TryHex(w);
+        var aHex = TryHex(a);
+        var wName = wHex is not null ? ColorNameForHex(wHex) : w;
+        var aName = aHex is not null ? ColorNameForHex(aHex) : a;
+        return wName is not null && aName is not null &&
+            string.Equals(wName, aName, StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>Derive the tray map from the live AMS state.
     /// file is the plate's per-position filaments (project
     /// order); usedPositions are the plate's used filament
@@ -183,13 +293,21 @@ public static class AutoRemap
     /// single ams_slot expanded to every used position) —
     /// null entries where the job claims nothing; live is the
     /// printer's live AMS trays in slot-index order.
-    /// Per used position, in order: a claimed tray whose live
-    /// material+color still match the file position is KEPT
-    /// (explicit wins when correct); otherwise the first live
-    /// tray matching the file position's material+color is
-    /// picked (first unit first — that IS the multi-AMS
-    /// fallback: AMS1 out of Red, AMS2 has Red, the job picks
-    /// up from AMS2). A tray already assigned to an earlier
+    /// Per used position, in order, TWO passes (Marlena Dec
+    /// 3, 20:03 — tiered, not flat):
+    /// Pass 1 — exact shade: the head the file specifies.
+    /// The claimed tray wins among exact matches (explicit);
+    /// otherwise the first live tray holding the exact shade
+    /// (same material + same hex).
+    /// Pass 2 — same color name, any shade: the next best.
+    /// The claimed tray wins among same-name matches;
+    /// otherwise the first live tray holding the same
+    /// material in the same color name (first unit first —
+    /// that IS the multi-AMS fallback: AMS1 out of Red,
+    /// AMS2 has Red, the job picks up from AMS2). An
+    /// exact-shade tray elsewhere BEATS a same-name claim.
+    /// NEVER a different color name, NEVER a different
+    /// material. A tray already assigned to an earlier
     /// position is reused only when that position wants the
     /// same filament — two positions on the same spool is
     /// valid; two different filaments never share a tray. A
@@ -239,45 +357,67 @@ public static class AutoRemap
                     $"filament position {pos} (material+color not declared by the plate) has no AMS tray — set its tray (ams_slots) and retry");
             }
             var claim = map[pos];
-            if (claim is not null)
+            // Two passes, tiered (Marlena Dec 3, 20:03):
+            // exact shade first, same color name second.
+            // Within a pass the claimed tray wins (explicit);
+            // an exact-shade tray elsewhere beats a
+            // same-name claim.
+            LiveTray? ClaimIf(Func<string, string, bool> colorMatch)
             {
+                if (claim is null)
+                    return null;
                 var liveClaim = live.FirstOrDefault(t => t.Tray == claim.Value);
-                if (liveClaim is not null &&
-                    Safety.MaterialsMatch(want.Material, liveClaim.Material) &&
-                    ColorsMatchForRemap(want.Color, liveClaim.Color) &&
-                    (!taken.TryGetValue(claim.Value, out var served) || SameFilament(served, want)))
-                {
-                    taken[claim.Value] = (want.Material, want.Color);
-                    lines.Add($"position {pos} ({want.Material} {DisplayColor(want.Color)}): tray {claim.Value} kept (explicit, still correct)");
-                    continue;
-                }
+                if (liveClaim is null || string.IsNullOrWhiteSpace(liveClaim.Material))
+                    return null;
+                if (!Safety.MaterialsMatch(want.Material, liveClaim.Material))
+                    return null;
+                if (!colorMatch(want.Color, liveClaim.Color))
+                    return null;
+                if (taken.TryGetValue(claim.Value, out var served) && !SameFilament(served, want))
+                    return null;
+                return liveClaim;
             }
-            LiveTray? pick = null;
-            foreach (var tray in live)
+
+            LiveTray? ScanFor(Func<string, string, bool> colorMatch)
             {
-                if (string.IsNullOrWhiteSpace(tray.Material))
-                    continue;
-                if (!Safety.MaterialsMatch(want.Material, tray.Material))
-                    continue;
-                if (!ColorsMatchForRemap(want.Color, tray.Color))
-                    continue;
-                if (taken.TryGetValue(tray.Tray, out var served) && !SameFilament(served, want))
-                    continue;
-                pick = tray;
-                break;
+                foreach (var tray in live)
+                {
+                    if (string.IsNullOrWhiteSpace(tray.Material))
+                        continue;
+                    if (!Safety.MaterialsMatch(want.Material, tray.Material))
+                        continue;
+                    if (!colorMatch(want.Color, tray.Color))
+                        continue;
+                    if (taken.TryGetValue(tray.Tray, out var served) && !SameFilament(served, want))
+                        continue;
+                    return tray;
+                }
+                return null;
+            }
+
+            var pick = ClaimIf(ColorsMatchExact) ?? ScanFor(ColorsMatchExact);
+            var pickKind = "exact shade";
+            if (pick is null)
+            {
+                pick = ClaimIf(ColorsMatchByName) ?? ScanFor(ColorsMatchByName);
+                pickKind = "same color name";
             }
             if (pick is null)
             {
                 return new RemapResult(false, map, false, "",
                     $"filament position {pos} ({want.Material} {DisplayColor(want.Color)}) has no live AMS tray holding it — load {want.Material} {DisplayColor(want.Color)} or set the tray, job left queued");
             }
+            var kept = claim is not null && pick.Tray == claim.Value;
             map[pos] = pick.Tray;
             taken[pick.Tray] = (want.Material, want.Color);
-            changed = true;
+            if (!kept)
+                changed = true;
             var unit = pick.AmsId > 0 ? $" (AMS {Char.ConvertFromUtf32('A' + pick.AmsId)})" : "";
-            lines.Add(claim is not null
-                ? $"position {pos} ({want.Material} {DisplayColor(want.Color)}): tray {claim.Value} -> tray {pick.Tray}{unit} (claimed tray no longer holds it)"
-                : $"position {pos} ({want.Material} {DisplayColor(want.Color)}): tray {pick.Tray}{unit} (no tray specified)");
+            lines.Add(kept
+                ? $"position {pos} ({want.Material} {DisplayColor(want.Color)}): tray {claim!.Value} kept (explicit, {pickKind})"
+                : claim is not null
+                    ? $"position {pos} ({want.Material} {DisplayColor(want.Color)}): tray {claim.Value} -> tray {pick.Tray}{unit} (claimed tray no longer holds it; {pickKind})"
+                    : $"position {pos} ({want.Material} {DisplayColor(want.Color)}): tray {pick.Tray}{unit} ({pickKind})");
         }
         var detail = "auto-remap: " + string.Join("; ", lines) + "; file still declares its original trays";
         return new RemapResult(true, map, changed, detail, null);
