@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1203.1792-auto-remap";
+    public const string Version = "2026.1203.1793-bedstate-ip";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

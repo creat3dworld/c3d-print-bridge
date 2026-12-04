@@ -88,9 +88,17 @@ public sealed class SelfTestRunner
     /// <summary>Run the full self-test and report it. Never
     /// throws: a check that cannot run reports "skip" or
     /// "fail" with the reason, and a report that cannot
-    /// reach the dashboard is logged, never fatal.</summary>
+    /// reach the dashboard is logged, never fatal.
+    /// `recordedBySerial` is the bridge's serial-keyed
+    /// recorded printers (the dashboard's live-resolved
+    /// address per serial, from MachineConfigSync) — the
+    /// reachability check tries that address when the
+    /// printer has moved (2026.1203.1793-bedstate-ip).
+    /// Optional; without it the check falls back to the
+    /// live + primary + second addresses only.</summary>
     public async Task RunAsync(BridgeConfig cfg, IReadOnlyList<IPrinterAdapter> adapters,
-        DateTime startedUtc, CancellationToken ct, SliceService? sliceService = null)
+        DateTime startedUtc, CancellationToken ct, SliceService? sliceService = null,
+        IReadOnlyDictionary<string, MachineConfigPrinter>? recordedBySerial = null)
     {
         var checks = new List<SelfTestCheck>();
         foreach (var slicer in MachineInfo.KnownSlicers)
@@ -125,7 +133,7 @@ public sealed class SelfTestRunner
                 checks.Add(new SelfTestCheck("mqtt_push", deferred.Ip, deferred.Name, "skip", detail));
                 continue;
             }
-            checks.Add(await CheckPrinterReachableAsync(cfg, adapter, ct));
+            checks.Add(await CheckPrinterReachableAsync(cfg, adapter, ct, recordedBySerial));
             if (adapter is BambuAdapter bambu)
             {
                 checks.Add(await CheckFtpCacheAsync(bambu, ct));
@@ -276,7 +284,8 @@ public sealed class SelfTestRunner
         }
     }
 
-    private static async Task<SelfTestCheck> CheckPrinterReachableAsync(BridgeConfig cfg, IPrinterAdapter adapter, CancellationToken ct)
+    private static async Task<SelfTestCheck> CheckPrinterReachableAsync(BridgeConfig cfg, IPrinterAdapter adapter, CancellationToken ct,
+        IReadOnlyDictionary<string, MachineConfigPrinter>? recordedBySerial = null)
     {
         var ip = adapter.Ip;
         var port = PortFor(cfg, adapter);
@@ -284,14 +293,23 @@ public sealed class SelfTestRunner
             return new SelfTestCheck("printer_reachable", ip, adapter.Name, "skip",
                 $"No known probe port for printer type '{adapter.Type}' (no port configured); reachability was not tested.");
         // SECOND-ADDRESS FALLBACK (2026.1129.1775) + IP AUTO-FIX
-        // (2026.1130.1780, §F.17): a printer reachable on its
-        // live-verified host or its recorded second address
-        // passes — it is reachable, just not on its primary.
-        // The check's printer_ip stays the primary (contract
-        // field); the detail names the address that answered.
+        // (2026.1130.1780, §F.17) + RECORDED-ADDRESS PROBE
+        // (2026.1203.1793-bedstate-ip): a printer reachable on
+        // its live-verified host, its dashboard-recorded
+        // address, or its recorded second address passes — it
+        // is reachable, just not on its primary. The recorded
+        // address is the machine-config printer_ip, matched
+        // by serial: the live-resolved address the dashboard
+        // last saw the printer on. Dec 3 the P2S moved by
+        // DHCP (stored 10.0.0.127, last seen 10.0.0.125) and
+        // the check kept probing the stale address — 93
+        // failures while the printer showed IDLE. The check's
+        // printer_ip stays the primary (contract field); the
+        // detail names the address that answered.
         var printer = cfg.Printers.FirstOrDefault(p =>
             string.Equals(p.Name, adapter.Name, StringComparison.OrdinalIgnoreCase));
-        var attempts = PrinterAddressFallback.AttemptAddresses(ip, port.Value, printer?.SecondAddress, adapter.LiveIp);
+        var recordedIp = ResolveRecordedIp(adapter, recordedBySerial);
+        var attempts = PrinterAddressFallback.AttemptAddresses(ip, port.Value, printer?.SecondAddress, adapter.LiveIp, recordedIp);
         string? firstError = null;
         foreach (var attempt in attempts)
         {
@@ -302,11 +320,13 @@ public sealed class SelfTestRunner
                 using var client = new TcpClient();
                 await client.ConnectAsync(attempt.Host, attempt.Port, timeoutCts.Token);
                 return new SelfTestCheck("printer_reachable", ip, adapter.Name, "pass",
-                    attempt.IsSecond
-                        ? $"TCP connect to {ip}:{port.Value} failed; reached via second address {attempt.Host}:{attempt.Port}."
-                        : !string.Equals(attempt.Host, ip, StringComparison.OrdinalIgnoreCase)
-                            ? $"TCP connect to {ip}:{port.Value} failed; reached via live address {attempt.Host}:{attempt.Port}."
-                            : $"TCP connect to {ip}:{port.Value} succeeded.");
+                    attempt.IsRecorded
+                        ? $"TCP connect to {ip}:{port.Value} failed; reached via dashboard-recorded address {attempt.Host}:{attempt.Port}."
+                        : attempt.IsSecond
+                            ? $"TCP connect to {ip}:{port.Value} failed; reached via second address {attempt.Host}:{attempt.Port}."
+                            : !string.Equals(attempt.Host, ip, StringComparison.OrdinalIgnoreCase)
+                                ? $"TCP connect to {ip}:{port.Value} failed; reached via live address {attempt.Host}:{attempt.Port}."
+                                : $"TCP connect to {ip}:{port.Value} succeeded.");
             }
             catch (Exception ex)
             {
@@ -317,6 +337,28 @@ public sealed class SelfTestRunner
             attempts.Count > 1
                 ? $"TCP connect to {ip}:{port.Value} and {attempts.Count - 1} other address(es) ({string.Join(", ", attempts.Skip(1).Select(a => a.Host + ":" + a.Port))}) all failed ({firstError})."
                 : $"TCP connect to {ip}:{port.Value} failed ({firstError}).");
+    }
+
+    /// <summary>2026.1203.1793-bedstate-ip: the dashboard's
+    /// live-resolved address for this printer — the
+    /// machine-config printer_ip, matched by the adapter's
+    /// serial key (MachineConfigSync.RecordedPrinters is
+    /// keyed by the dashboard printer's serial, case
+    /// insensitive). Returns null when there is no recorded
+    /// map, no serial, no matching serial, or no recorded
+    /// IP — the caller then probes the live + primary +
+    /// second addresses only. The recorded IP is a bare
+    /// host; it takes the primary port at the call site.
+    /// Public so the harness pins the serial match; pure,
+    /// never throws.</summary>
+    public static string? ResolveRecordedIp(IPrinterAdapter adapter, IReadOnlyDictionary<string, MachineConfigPrinter>? recordedBySerial)
+    {
+        if (recordedBySerial is null) return null;
+        var serial = (adapter.SerialKey ?? "").Trim();
+        if (serial.Length == 0) return null;
+        if (!recordedBySerial.TryGetValue(serial, out var recorded)) return null;
+        var ip = (recorded.PrinterIp ?? "").Trim();
+        return ip.Length == 0 ? null : ip;
     }
 
     /// <summary>Probe port: the configured port when set

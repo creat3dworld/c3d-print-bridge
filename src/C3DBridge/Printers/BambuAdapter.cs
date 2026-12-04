@@ -233,6 +233,29 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// confirm; called by the FarmPoller when the monitor
     /// first sees printing.</summary>
     public void MarkPrintStarted() => MarkBedCleanConfirmed("print_started");
+    /// <summary>2026.1203.1793-bedstate-ip: restore the
+    /// bed-clean hold from the persisted store
+    /// (BedCleanStateStore) after a bridge restart — the
+    /// finish time IS the observed finish time the store
+    /// recorded before the restart, never invented. Only
+    /// "awaiting_confirm" with a real finish time is
+    /// accepted; anything else (including a MinValue time)
+    /// leaves the state untouched. A hold already
+    /// awaiting keeps its ORIGINAL finish time, so a
+    /// re-restore can never push the 30-minute bound
+    /// later. "confirmed" is never restored: the dashboard
+    /// already holds the pass from the confirmed push,
+    /// and the next finish re-marks awaiting_confirm.</summary>
+    public void RestoreBedCleanState(string state, DateTime awaitingSinceUtc)
+    {
+        if (!string.Equals((state ?? "").Trim(), "awaiting_confirm", StringComparison.OrdinalIgnoreCase)) return;
+        if (awaitingSinceUtc == DateTime.MinValue) return;
+        if (_bedCleanState == "awaiting_confirm") return;
+        _bedCleanState = "awaiting_confirm";
+        _bedCleanAwaitingSinceUtc = awaitingSinceUtc;
+        _bedCleanConfirmedUtc = DateTime.MinValue;
+        _bedCleanConfirmedBy = "";
+    }
     // Camera auto-discovery (2275, retry 2026.1118.2137 B3):
     // last attempt time — a re-run is allowed at most once per
     // 10 minutes per printer (SnapshotRules.DiscoveryDue), never

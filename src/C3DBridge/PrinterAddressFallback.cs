@@ -38,9 +38,14 @@ using System.Text.RegularExpressions;
 namespace C3DBridge;
 
 /// <summary>One address to try, in order. IsSecond marks the
-/// recorded second address (the fallback); the first entry is
-/// always the configured primary.</summary>
-public sealed record AttemptAddress(string Host, int Port, bool IsSecond);
+/// recorded second address (the fallback); IsRecorded marks
+/// the dashboard-recorded address (2026.1203.1793-bedstate-ip
+/// — the machine-config printer_ip, serial-matched, i.e. the
+/// live-resolved address the dashboard last saw the printer
+/// on). The first entry is the live host when one is known;
+/// otherwise the recorded address, then the configured
+/// primary, then the second.</summary>
+public sealed record AttemptAddress(string Host, int Port, bool IsSecond, bool IsRecorded = false);
 
 public static class PrinterAddressFallback
 {
@@ -96,18 +101,24 @@ public static class PrinterAddressFallback
     /// address live reports actually came from, proven by the
     /// printer's serial topic / Moonraker hostname, so it outranks
     /// a configured primary the printer has moved away from),
-    /// then the configured primary, then the recorded second
-    /// address when it is a real second address. A host is tried
-    /// at most once: a live host equal to the primary (the normal
-    /// case — nothing moved) adds no entry, and a second address
-    /// equal to the live host or the primary is dropped. The live
-    /// host is a bare host; it takes the primary port (the MQTT /
-    /// Moonraker port the live report arrived on). Always returns
-    /// at least the primary, even when the primary string itself
-    /// is blank (the caller's connect then fails honestly on
-    /// it).</summary>
+    /// then the dashboard-recorded address when one is known
+    /// (2026.1203.1793-bedstate-ip — the machine-config
+    /// printer_ip, serial-matched: the live-resolved address the
+    /// dashboard last saw the printer on, which outranks a stale
+    /// configured primary), then the configured primary, then
+    /// the recorded second address when it is a real second
+    /// address. A host is tried at most once: a live host equal
+    /// to the primary (the normal case — nothing moved) adds no
+    /// entry, and a second address equal to the live host or the
+    /// primary is dropped; the recorded address is dropped when
+    /// it is already covered by the live host, the primary, or
+    /// the second. The live host is a bare host; it takes the
+    /// primary port (the MQTT / Moonraker port the live report
+    /// arrived on). Always returns at least the primary, even
+    /// when the primary string itself is blank (the caller's
+    /// connect then fails honestly on it).</summary>
     public static IReadOnlyList<AttemptAddress> AttemptAddresses(
-        string primaryIp, int primaryPort, string? secondAddress, string? liveHost = null)
+        string primaryIp, int primaryPort, string? secondAddress, string? liveHost = null, string? recordedHost = null)
     {
         var list = new List<AttemptAddress>();
         var (host, port) = ParseHostPort(primaryIp, primaryPort);
@@ -116,6 +127,7 @@ public static class PrinterAddressFallback
             ? ("", primaryPort)
             : ParseHostPort(second, primaryPort);
         var live = HostPart(liveHost);
+        var recorded = HostPart(recordedHost);
         if (!string.IsNullOrWhiteSpace(live) &&
             !string.Equals(live, host, StringComparison.OrdinalIgnoreCase))
         {
@@ -127,6 +139,22 @@ public static class PrinterAddressFallback
                 port2 == primaryPort;
             list.Add(new AttemptAddress(live, primaryPort, liveIsSecond));
         }
+        // 2026.1203.1793-bedstate-ip: the dashboard-recorded
+        // address, after the live host (live proof outranks a
+        // recorded address) and before the configured primary
+        // (the recorded address is the live-resolved one, the
+        // primary may be stale — the Dec 3 P2S case: stored
+        // 10.0.0.127, last seen 10.0.0.125, and the self-test
+        // kept probing the stale address). Dropped when it is
+        // already covered by the live host, the primary, or the
+        // second address.
+        if (!string.IsNullOrWhiteSpace(recorded) &&
+            !string.Equals(recorded, host, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(recorded, live, StringComparison.OrdinalIgnoreCase) &&
+            !(second is not null && string.Equals(recorded, host2, StringComparison.OrdinalIgnoreCase) && port2 == primaryPort))
+        {
+            list.Add(new AttemptAddress(recorded, primaryPort, IsSecond: false, IsRecorded: true));
+        }
         list.Add(new AttemptAddress(host, port, IsSecond: false));
         if (second is null) return list;
         if (string.Equals(host2, host, StringComparison.OrdinalIgnoreCase) && port2 == port)
@@ -134,6 +162,10 @@ public static class PrinterAddressFallback
         if (!string.IsNullOrWhiteSpace(live) &&
             string.Equals(host2, live, StringComparison.OrdinalIgnoreCase) && port2 == primaryPort)
             return list;
+        // A second address equal to the recorded address is
+        // NOT dropped: the recorded entry was skipped above
+        // precisely because it equals the second, so the
+        // second entry is the one attempt for that host.
         list.Add(new AttemptAddress(host2, port2, IsSecond: true));
         return list;
     }

@@ -306,7 +306,7 @@ public sealed class Worker
         ApplyOwnership();
         var afterSetup = await SlicerSetup.EnsureSlicersConfiguredAsync(_errorReporter, ct);
         if (afterSetup is not null) ApplyUpdatedConfig(afterSetup);
-        await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService);
+        await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService, _machineConfigSync.RecordedPrinters);
     }
 
     /// <summary>BRIDGE PRIORITY (2026.1111.2142): push the
@@ -403,7 +403,7 @@ public sealed class Worker
         if (ApplyOwnership())
         {
             Program.Log("[machine-config] Printer ownership changed; running the bridge self-test.");
-            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService);
+            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService, _machineConfigSync.RecordedPrinters);
         }
         // SCRIPT VERSIONS (2026.1116.0211, contract §T.3):
         // the 2-minute recheck is the backstop for a
@@ -1424,7 +1424,7 @@ public sealed class Worker
                         {
                             _heartbeatFailed = false;
                             Program.Log("Heartbeat re-established after a failure; running the bridge self-test.");
-                            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService);
+                            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService, _machineConfigSync.RecordedPrinters);
                         }
                         // First successful heartbeat: fetch the
                         // dashboard-held machine config, auto-

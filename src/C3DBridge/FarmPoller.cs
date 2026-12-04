@@ -195,6 +195,16 @@ public sealed class FarmPoller
     /// is no stale clock to resume from).</summary>
     private readonly Dictionary<string, (DateTime LastRecheckUtc, DateTime FinishedUtc, DateTime PostFinishDoneForUtc)> _bedRecheck = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>2026.1203.1793-bedstate-ip: what the
+    /// bed-clean state store last held, keyed by printer
+    /// name — (state, finish time). PersistBedCleanStates
+    /// writes the store file only when the outstanding
+    /// holds differ from this, so a steady state costs no
+    /// disk write per poll. The store is the bridge's own
+    /// observation (see BedCleanStateStore); the poller
+    /// never invents a hold from it.</summary>
+    private Dictionary<string, BedCleanHoldRecord> _lastPersistedBedClean = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>INSTALL SLICERS (2026.1203.1790-install-
     /// slicers, contract §F.1): the in-flight install
     /// task, if one is running. One install at a time:
@@ -281,6 +291,13 @@ public sealed class FarmPoller
         }
         await ReconcileUnstartedAsync(jobs, statuses, ct);
         await MonitorFarmActiveAsync(statuses, ct);
+        // 2026.1203.1793-bedstate-ip: restore bed-clean
+        // holds that predate this bridge run (persisted
+        // store first, then the live signature) so the
+        // re-check below can engage for them. Runs before
+        // the cadence so a restored hold is re-checked on
+        // this same tick.
+        RestoreBedCleanStates(statuses, jobs);
         // 2026.1203.1787-bed-clear-recheck: the bed-clear
         // re-check cadence — re-evaluate every Bambu
         // printer in awaiting_confirm on Marlena's
@@ -290,6 +307,106 @@ public sealed class FarmPoller
         // finish/start observations this tick are already
         // in. The U1 never enters it (Bambu only).
         await RecheckBedsAsync(jobs, ct);
+        // 2026.1203.1793-bedstate-ip: persist outstanding
+        // holds so the next restart restores them with
+        // their true finish time. Runs last, after every
+        // state change this tick (monitor finishes, the
+        // re-check dismissals, the bed_clean control in
+        // PollControlsAsync) — a hold set anywhere this
+        // tick is on disk before the tick ends. Best
+        // effort: a failed write is logged, never fatal.
+        PersistBedCleanStates();
+    }
+
+    /// <summary>2026.1203.1793-bedstate-ip: restore bed-clean
+    /// holds that predate this bridge run, so the re-check
+    /// can engage for them. Two sources, in order:
+    ///
+    /// (a) THE PERSISTED STORE (BedCleanStateStore) — the
+    /// true finish time the bridge itself observed before
+    /// the restart. Only for adapters still "unknown"
+    /// (a hold already awaiting keeps its original time).
+    /// The re-check clock is seeded from the restored
+    /// finish, like NoteBedFinished does for a live
+    /// finish, so the post-finish trigger is due at once
+    /// for an old finish.
+    ///
+    /// (b) THE LIVE SIGNATURE (BedCleanRestore) — for
+    /// finishes that predate the store (e.g. the X2D's
+    /// Dec 1 finish): the printer's own native word is
+    /// FINISH/FAILED and a queued/pending job is waiting
+    /// for it. The finish time is NOT on the wire
+    /// (farm/jobs never serves done jobs or a finished
+    /// time), so NoteBedFinished measures the 30-minute
+    /// bound from now — conservative, logged plainly —
+    /// and the re-check still needs a real signal to
+    /// dismiss it. Runs on every tick for unknown
+    /// adapters, so a job queued later still triggers
+    /// it; once restored the state is awaiting_confirm
+    /// and it never re-fires. Deferred printers have no
+    /// live row, so they never reach (b).</summary>
+    private void RestoreBedCleanStates(IReadOnlyDictionary<string, PrinterStatus> statuses, List<FarmJob> jobs)
+    {
+        // (a) Persisted holds first — the true finish time.
+        var anyUnknown = _printers.All.OfType<BambuAdapter>()
+            .Any(b => string.Equals(b.BedCleanState, "unknown", StringComparison.OrdinalIgnoreCase));
+        if (anyUnknown)
+        {
+            var stored = BedCleanStateStore.Load();
+            foreach (var bambu in _printers.All.OfType<BambuAdapter>())
+            {
+                if (!string.Equals(bambu.BedCleanState, "unknown", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!stored.TryGetValue(bambu.Name, out var rec)) continue;
+                var awaitingSince = DateTimeOffset.FromUnixTimeSeconds(rec.AwaitingSinceUnix).UtcDateTime;
+                bambu.RestoreBedCleanState(rec.State, awaitingSince);
+                if (!string.Equals(bambu.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase)) continue;
+                _bedRecheck.TryGetValue(bambu.Name, out var prev);
+                _bedRecheck[bambu.Name] = (prev.LastRecheckUtc, awaitingSince, DateTime.MinValue);
+                Program.Log($"[farm] Restored bed-clean hold for '{bambu.Name}' from the persisted store (finish {awaitingSince:u}); the re-check can now engage for it.");
+            }
+        }
+        // (b) Live-signature restore — finishes that predate
+        // the store.
+        foreach (var bambu in _printers.All.OfType<BambuAdapter>())
+        {
+            if (!string.Equals(bambu.BedCleanState, "unknown", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!statuses.TryGetValue(bambu.Name, out var live)) continue;
+            var waiting = jobs.Any(j =>
+                (string.Equals((j.Status ?? "").Trim(), "queued", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals((j.Status ?? "").Trim(), "pending_bridge_confirmation", StringComparison.OrdinalIgnoreCase))
+                && (string.Equals((j.Printer ?? "").Trim(), bambu.Name, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals((j.PrinterIp ?? "").Trim(), bambu.Ip, StringComparison.OrdinalIgnoreCase)));
+            if (!BedCleanRestore.ShouldRestore(bambu.BedCleanState, live.State, live.NativeState, waiting)) continue;
+            NoteBedFinished(bambu);
+            Program.Log($"[farm] Restored pre-restart bed-clean hold for '{bambu.Name}': printer reports {live.NativeState} with a job waiting; the finish time is not on the wire (farm/jobs never serves done jobs or a finished time), so the 30-minute bound is measured from now ({DateTime.UtcNow:u}), not the true finish — the re-check still needs a real signal to dismiss it.");
+        }
+    }
+
+    /// <summary>2026.1203.1793-bedstate-ip: persist the
+    /// outstanding bed-clean holds (awaiting_confirm with
+    /// their true finish times) so the next restart
+    /// restores them. Writes only when the holds differ
+    /// from the last write, so a steady state costs no
+    /// disk write per poll. A "confirmed" bed writes
+    /// nothing (the dashboard already holds the pass);
+    /// an empty hold set writes an empty store. Never
+    /// throws: the store logs a failed write itself.</summary>
+    private void PersistBedCleanStates()
+    {
+        var current = new Dictionary<string, BedCleanHoldRecord>(StringComparer.OrdinalIgnoreCase);
+        foreach (var bambu in _printers.All.OfType<BambuAdapter>())
+        {
+            if (!string.Equals(bambu.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase)) continue;
+            if (bambu.BedCleanAwaitingSinceUtc == DateTime.MinValue) continue;
+            current[bambu.Name] = new BedCleanHoldRecord(
+                "awaiting_confirm",
+                new DateTimeOffset(bambu.BedCleanAwaitingSinceUtc).ToUnixTimeSeconds());
+        }
+        if (current.Count == _lastPersistedBedClean.Count &&
+            current.All(kv => _lastPersistedBedClean.TryGetValue(kv.Key, out var prev) && prev == kv.Value))
+            return;
+        BedCleanStateStore.Save(current);
+        _lastPersistedBedClean = current;
     }
 
     /// <summary>2026.1203.1787-bed-clear-recheck: the
