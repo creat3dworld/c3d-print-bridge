@@ -800,6 +800,91 @@ public sealed class FarmPoller
         return GcodeFileParser.SlotsToToolIndexes(job.AmsSlots);
     }
 
+    /// <summary>AUTO-REMAP (2026.1203.1792-auto-remap): derive
+    /// the tray map for a Bambu job from the packaged plate +
+    /// live AMS state. Returns (Ok, TrayIndex, TrayMap, Note,
+    /// HoldReason). TrayIndex/TrayMap are the map to use from
+    /// here: the single tray index when exactly one position
+    /// is used (the single-tray verifier path), the
+    /// per-position map when the job is multi-tray or the
+    /// remap derived one for a multi-position plate, else the
+    /// caller's map unchanged. Note is the remap detail when
+    /// a tray actually changed, "" otherwise. Ok false
+    /// carries HoldReason naming the missing filament. Never
+    /// throws: a plate that cannot be read keeps the claimed
+    /// map (the verifier decides) or, with no claim, fails
+    /// with the ams-slot-unknown reason. Internal static so
+    /// the harness can call it directly, like
+    /// ResolveTrayMap.</summary>
+    internal static (bool Ok, int? TrayIndex, int?[]? TrayMap, string Note, string? HoldReason) TryAutoRemap(
+        FarmJob job, string platePath, PrinterStatus live, int? trayIdx, int?[]? trayMap)
+    {
+        var (filaments, usedPositions) = BambuPlatePackager.ReadPlateFilaments(platePath);
+        var liveTrays = AutoRemap.LiveTraysFromSlots(live.Ams?.Slots ?? new List<AmsSlot>());
+        // The claimed map: the job's per-position map when it
+        // has one, else the single tray expanded to every used
+        // position, else all-null.
+        int?[]? claimed = trayMap;
+        if (claimed is null && trayIdx is not null)
+        {
+            var size = Math.Max(filaments.Count, 1);
+            foreach (var p in usedPositions)
+                if (p >= 0) size = Math.Max(size, p + 1);
+            claimed = new int?[size];
+            foreach (var p in usedPositions)
+                if (p >= 0 && p < claimed.Length) claimed[p] = trayIdx.Value;
+        }
+        var hasClaim = claimed is not null && claimed.Any(t => t is not null);
+        // No live AMS state at all: nothing can be derived.
+        // A claimed map stands (the verifier decides); with
+        // no claim the deferred hold is due.
+        if (liveTrays.Count == 0)
+        {
+            if (!hasClaim)
+                return (false, trayIdx, trayMap, "",
+                    "no live AMS trays are reported, so the trays cannot be derived — set the job's AMS slot (e.g. A3) and retry once the printer reports its AMS state");
+            return (true, trayIdx, trayMap, "", null);
+        }
+        // The plate header declares no filaments: nothing to
+        // match against. Same rule as above.
+        if (filaments.Count == 0)
+        {
+            if (!hasClaim)
+                return (false, trayIdx, trayMap, "",
+                    "the plate declares no filament material+color, so the trays cannot be derived — set the job's AMS slot (e.g. A3) and retry");
+            return (true, trayIdx, trayMap, "", null);
+        }
+        var file = filaments
+            .Select(f => new AutoRemap.PlateFilament(f.Material, f.Color))
+            .ToList();
+        // Single-filament fallback: exactly one used position
+        // and the header does not declare its filament — the
+        // job's own material+color stand in for it (the
+        // dashboard's job material+color IS the filament for a
+        // 1-filament job).
+        if (usedPositions.Length == 1)
+        {
+            var p = usedPositions[0];
+            if (p >= 0 && p < file.Count &&
+                (string.IsNullOrWhiteSpace(file[p].Material) || string.IsNullOrWhiteSpace(file[p].Color)) &&
+                !string.IsNullOrWhiteSpace(job.Material) && !string.IsNullOrWhiteSpace(job.Color))
+                file[p] = new AutoRemap.PlateFilament(job.Material, job.Color);
+        }
+        var result = AutoRemap.Remap(file, usedPositions, claimed, liveTrays);
+        if (!result.Ok)
+            return (false, trayIdx, trayMap, "", result.MissingDetail);
+        var note = result.Changed ? result.Detail : "";
+        if (trayMap is not null)
+            return (true, trayIdx, result.TrayMap, note, null);
+        if (usedPositions.Length == 1)
+        {
+            var p = usedPositions[0];
+            var single = p >= 0 && p < result.TrayMap.Length ? result.TrayMap[p] : trayIdx;
+            return (true, single, null, note, null);
+        }
+        return (true, null, result.TrayMap, note, null);
+    }
+
     /// <summary>LIVE-COLOR RESLICE (2026.1126.1771-live-color-
     /// reslice): true only for a QUEUED farm job — the only
     /// status a live-color re-slice diagnosis may be computed
@@ -1024,6 +1109,13 @@ public sealed class FarmPoller
         var trayIdx = GcodeFileParser.SlotToToolIndex(job.AmsSlot);
         var trayMap = ResolveTrayMap(job);
         var hasMultiTray = trayMap is not null && trayMap.Any(t => t is not null);
+        // AUTO-REMAP (2026.1203.1792-auto-remap): a deferred
+        // early hold — set when an AMS hold below is deferred
+        // to the remap step after packaging (which derives
+        // the trays from the plate + live AMS). The remap
+        // step clears these keys on success or replaces them
+        // with the auto-remap-missing hold on failure.
+        var remapPending = false;
         if (adapter is BambuAdapter && trayIdx is null && !hasMultiTray)
         {
             // GATE TOGGLE (2026.1126.1770-gate-toggles): with
@@ -1038,12 +1130,16 @@ public sealed class FarmPoller
             }
             else
             {
-                var slotText = job.AmsSlots is { Length: > 0 } && job.AmsSlots.Any(s => !string.IsNullOrWhiteSpace(s))
-                    ? $"AMS slots '{string.Join(",", job.AmsSlots)}' which cannot be mapped to trays"
-                    : $"AMS slot '{job.AmsSlot}' which cannot be mapped to a tray";
-                await ReportHoldAsync(job.JobId, "ams-slot-unknown",
-                    $"[farm] Job {job.JobId} ('{job.Title}') specifies {slotText}. Set a slot like A1-A4 on the job (one per filament position for a multi-filament plate); the bridge never defaults to tray 0. Job left queued.{AmsLog.SlotsSuffix(live)}", ct);
-                return;
+                // AUTO-REMAP (2026.1203.1792-auto-remap): the
+                // job names no mappable tray — do NOT hold
+                // here. The remap step after packaging derives
+                // the trays from the plate's filament list +
+                // the live AMS; it holds there
+                // (auto-remap-missing) when a needed filament
+                // is genuinely not loaded. The bridge never
+                // defaults to tray 0, before or after.
+                remapPending = true;
+                Program.Log($"[farm] Job {job.JobId} names no AMS tray — auto-remap will derive trays from the plate after packaging.");
             }
         }
         ClearHold(job.JobId, "ams-slot-unknown");
@@ -1105,16 +1201,46 @@ public sealed class FarmPoller
                 if (!string.IsNullOrWhiteSpace(job.Material) && !string.IsNullOrWhiteSpace(liveSlot.Material) &&
                     !Safety.MaterialsMatch(job.Material, liveSlot.Material))
                 {
-                    await ReportHoldAsync(job.JobId, "ams-slot-material",
-                        $"[farm] Job {job.JobId}: live AMS slot {job.AmsSlot} reports material '{liveSlot.Material}', job needs '{job.Material}'. Job left queued.{liveHeadNote}{AmsLog.SlotsSuffix(live)}", ct);
-                    return;
+                    // AUTO-REMAP (2026.1203.1792-auto-remap):
+                    // the job's single claimed tray contradicts
+                    // the live tray — a stale slot, not a
+                    // missing filament. For a Bambu job with
+                    // the `ams` gate ON, defer: the remap step
+                    // after packaging re-derives the tray from
+                    // the live AMS (or holds there naming the
+                    // missing filament). Every other case holds
+                    // here, as today.
+                    if (adapter is BambuAdapter && gates.Ams)
+                    {
+                        remapPending = true;
+                        Program.Log($"[farm] Job {job.JobId} claimed tray {job.AmsSlot} contradicts the live tray (material '{liveSlot.Material}' vs job '{job.Material}') — auto-remap will re-derive the tray from the plate after packaging.");
+                    }
+                    else
+                    {
+                        await ReportHoldAsync(job.JobId, "ams-slot-material",
+                            $"[farm] Job {job.JobId}: live AMS slot {job.AmsSlot} reports material '{liveSlot.Material}', job needs '{job.Material}'. Job left queued.{liveHeadNote}{AmsLog.SlotsSuffix(live)}", ct);
+                        return;
+                    }
                 }
                 if (!string.IsNullOrWhiteSpace(job.Color) && !string.IsNullOrWhiteSpace(liveSlot.Color) &&
                     Safety.ColorsContradict(job.Color, liveSlot.Color))
                 {
-                    await ReportHoldAsync(job.JobId, "ams-slot-color",
-                        $"[farm] Job {job.JobId}: live AMS slot {job.AmsSlot} reports color '{liveSlot.Color}', job needs '{job.Color}'. Job left queued.{liveHeadNote}{AmsLog.SlotsSuffix(live)}", ct);
-                    return;
+                    // AUTO-REMAP (2026.1203.1792-auto-remap):
+                    // same deferral as the material
+                    // contradiction above — a stale color on the
+                    // claimed tray is re-derived from the live
+                    // AMS by the remap step, not held here.
+                    if (adapter is BambuAdapter && gates.Ams)
+                    {
+                        remapPending = true;
+                        Program.Log($"[farm] Job {job.JobId} claimed tray {job.AmsSlot} contradicts the live tray (color '{liveSlot.Color}' vs job '{job.Color}') — auto-remap will re-derive the tray from the plate after packaging.");
+                    }
+                    else
+                    {
+                        await ReportHoldAsync(job.JobId, "ams-slot-color",
+                            $"[farm] Job {job.JobId}: live AMS slot {job.AmsSlot} reports color '{liveSlot.Color}', job needs '{job.Color}'. Job left queued.{liveHeadNote}{AmsLog.SlotsSuffix(live)}", ct);
+                        return;
+                    }
                 }
             }
         }
@@ -1521,6 +1647,57 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {job.JobId} plate config normalization failed ({normError}); continuing with the original plate — the remap, pre-send verifier and StartPrint still refuse a mapping that cannot be determined.");
             }
         }
+        // AUTO-REMAP (2026.1203.1792-auto-remap, Marlena Dec 3
+        // 2026): at send time the bridge matches each filament
+        // position in the sliced file to the live AMS tray that
+        // actually holds that material+color, and sends with
+        // that mapping — the file still says A1,A2; the send
+        // remaps to A3,A4. No re-slice, no manual tray picking.
+        // Runs for Bambu jobs with the `ams` gate ON, after
+        // packaging + normalization (startPath is the exact
+        // plate about to be sent) and before the 1778 plate
+        // remap + pre-send verifier, so both see the remapped
+        // trays. A claimed tray that still matches live is
+        // kept (explicit wins when correct); a stale claim is
+        // re-derived from the live AMS; a needed filament on
+        // NO live tray HOLDS (auto-remap-missing), naming the
+        // material+color. `ams` OFF keeps today's bypass (no
+        // remap). A non-Bambu job never reaches this step.
+        string autoRemapNote = "";
+        if (adapter is BambuAdapter && gates.Ams)
+        {
+            var (remapOk, remapTrayIdx, remapTrayMap, remapDetail, remapHoldReason) =
+                TryAutoRemap(job, startPath, live, trayIdx, trayMap);
+            if (!remapOk)
+            {
+                CleanupStartFiles();
+                Program.Log($"[farm] Job {job.JobId} auto-remap refused the send: {remapHoldReason}");
+                await ReportHoldAsync(job.JobId, "auto-remap-missing",
+                    $"[farm] Job {job.JobId} ('{job.Title}') auto-remap refused the send: {remapHoldReason} Job left queued; nothing was uploaded.", ct);
+                await _errors.ReportAsync("auto_remap_missing_filament", "error", "farm",
+                    $"Auto-remap refused farm job {job.JobId}.", remapHoldReason ?? "", job.JobId, "", ct);
+                return;
+            }
+            trayIdx = remapTrayIdx;
+            trayMap = remapTrayMap;
+            // The remap step resolved any deferred early hold:
+            // the trays are now derived from the plate + live
+            // AMS, so a stale-slot contradiction no longer
+            // stands. Clearing a key that was never set is a
+            // no-op.
+            ClearHold(job.JobId, "ams-slot-unknown");
+            ClearHold(job.JobId, "ams-slot-material");
+            ClearHold(job.JobId, "ams-slot-color");
+            if (remapDetail.Length > 0)
+            {
+                autoRemapNote = remapDetail;
+                Program.Log($"[farm] Job {job.JobId} {remapDetail}");
+            }
+            else if (remapPending)
+            {
+                Program.Log($"[farm] Job {job.JobId} auto-remap verified the claimed trays against the plate + live AMS; no change.");
+            }
+        }
         // BAMBU PLATE TOOL REMAP (2026.1129.1778-remap-before-
         // verify): the 1772 remap excluded Bambu plates
         // ("Bambu plates never remap"), so an aux-sliced plate
@@ -1744,9 +1921,18 @@ public sealed class FarmPoller
             // (Bambu) start reports "started" later from the
             // monitor, so it carries no remap note here; the
             // remap itself is already in the bridge log.
-            var startedReason = remapSatisfiedGate
-                ? remapNote + $" Start command forwarded to '{adapter.Name}'. Printing is confirmed by later status polls."
-                : $"Start command forwarded to '{adapter.Name}'. Printing is confirmed by later status polls.";
+            // AUTO-REMAP (2026.1203.1792-auto-remap): the same
+            // pattern — when the dispatch remapped the trays,
+            // the started reason records the actual remap
+            // ("auto-remap: position 0 (PETG White) tray 0 ->
+            // tray 2 ...; file still declares its original
+            // trays"), riding the existing free-text `reason`
+            // field — no new wire field. A bed-delegated
+            // (Bambu) start reports "started" later from the
+            // monitor, so it carries no remap note here either.
+            var startedReason = (remapSatisfiedGate ? remapNote + " " : "")
+                + (autoRemapNote.Length > 0 ? autoRemapNote + " " : "")
+                + $"Start command forwarded to '{adapter.Name}'. Printing is confirmed by later status polls.";
             // 2026.1202.1785-fleet-hub-parity (G1): say when
             // the start skipped the upload (printed_from_cache).
             var reported = await _dashboard.ReportFarmJobAsync(job.JobId, "started",

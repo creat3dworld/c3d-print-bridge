@@ -1266,6 +1266,41 @@ public static class BambuPlatePackager
         }
     }
 
+    /// <summary>AUTO-REMAP (2026.1203.1792-auto-remap): the
+    /// packaged plate's per-position filaments + used
+    /// positions — one (material, color) pair per filament
+    /// position, in project order, from the embedded G-code
+    /// header (filament_type / filament_colour), plus the
+    /// used positions (plate_1.json filament_ids). One zip
+    /// open, read-only. Returns an empty filament list and
+    /// { 0 } used positions when the plate cannot be opened
+    /// or declares no filaments — never throws, never
+    /// guesses. A position the header does not cover reads
+    /// as ("","") — the remap treats it as unknown.</summary>
+    internal static (IReadOnlyList<(string Material, string Color)> Filaments, int[] UsedPositions) ReadPlateFilaments(string platePath)
+    {
+        try
+        {
+            using var zip = ZipFile.OpenRead(platePath);
+            var gcodeEntry = zip.GetEntry("Metadata/plate_1.gcode");
+            if (gcodeEntry is null)
+                return (Array.Empty<(string, string)>(), new[] { 0 });
+            using var gcodeStream = gcodeEntry.Open();
+            var header = ParseGcodeHeader(gcodeStream);
+            var used = PreSendVerifier.ReadUsedPositions(zip);
+            var count = Math.Max(header.FilamentTypes.Count, header.Colours.Count);
+            var list = new List<(string, string)>();
+            for (var i = 0; i < count; i++)
+                list.Add((i < header.FilamentTypes.Count ? header.FilamentTypes[i] : "",
+                          i < header.Colours.Count ? header.Colours[i] : ""));
+            return (list, used);
+        }
+        catch
+        {
+            return (Array.Empty<(string, string)>(), new[] { 0 });
+        }
+    }
+
     private static GcodeHeader ParseGcodeHeader(Stream stream)
     {
         var h = new GcodeHeader();
