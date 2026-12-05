@@ -31,7 +31,8 @@
 //    exit verify: exit code 0, plate_N.gcode present,
 //    not a ZIP, no NUL bytes, at least 5 G/M/T command
 //    lines in the head. Then POST farm/slice-report with
-//    the G-code (base64, 100 MB cap) and the target model
+//    the G-code (base64, 64 MiB cap — the dashboard's
+//    accepted size, CONTRACT.md §E.2) and the target model
 //    as "Sliced for". Any failure reports 'failed' with
 //    the reason and attaches nothing.
 //  - A failed slice is KEPT, not deleted: the work folder
@@ -62,22 +63,29 @@
 //    the STL is fed to the slicer. Bambu Studio and
 //    OrcaSlicer keep the 3MF input; only OrcaSlicer
 //    gets the full flag set.
-//  - SLICE QUANTITY (2026.1123.1763): a slice job carries
-//    a quantity (CONTRACT.md §E.1, dashboard 0256). For
-//    quantity > 1 the bridge writes an assemble list
-//    (one STL, count N, need_arrange, NO assemble_index)
-//    and invokes the slicer with --load-assemble-list
-//    instead of the input file — the slicer arranges N
-//    copies on the one plate. A 3MF input is converted
-//    to STL first on this path (--load-assemble-list
-//    takes STL paths only; a multi-plate 3MF is refused
-//    for quantity > 1). After slicing, the actually-
-//    sliced instance count is verified before 'done':
-//    OrcaSlicer via plate_N.statistics.json, Bambu via
-//    Metadata/plate_N.json bbox_objects in the exported
-//    plate, Snapmaker Orca via the Orca-style object
-//    markers in the G-code. A short count fails honestly
-//    — never a 1-copy plate reported as N. Quantity 1
+//  - SLICE QUANTITY (2026.1123.1763, MULTI-COPY SLICE
+//    2026.1204.1796): a slice job carries a quantity
+//    (CONTRACT.md §E.1, dashboard 0256). For quantity > 1
+//    the bridge writes an assemble list (one STL, count N,
+//    need_arrange, NO assemble_index) and invokes the
+//    slicer with --load-assemble-list instead of the input
+//    file — the slicer arranges N copies on the one plate.
+//    A 3MF input is converted to STL first on this path
+//    (--load-assemble-list takes STL paths only), but the
+//    conversion extracts ONE plate instance
+//    (--item-object-id), never the whole scene: a whole-
+//    scene conversion of a multi-instance plate arranged
+//    N copies of the whole plate and failed arrange
+//    (exit -21). When the chosen plate already carries
+//    exactly the requested instances, the 3MF slices
+//    directly as-is (no conversion, no assemble list).
+//    After slicing, the actually-sliced instance count is
+//    verified before 'done': OrcaSlicer via
+//    plate_N.statistics.json, Bambu via Metadata/plate_N.json
+//    bbox_objects in the exported plate, Snapmaker Orca via
+//    the Orca-style object markers in the G-code. A short
+//    count fails honestly — never a 1-copy plate reported
+//    as N. Quantity 1
 //    is exactly the 1762 invocation, with no count check.
 
 using System.Diagnostics;
@@ -88,7 +96,39 @@ namespace C3DBridge;
 
 public sealed class SlicePoller
 {
-    private const long MaxReportBytes = 100L * 1024 * 1024;
+    // MULTI-COPY SLICE (2026.1204.1796): the report cap is
+    // the DASHBOARD's accepted size — 64 MiB decoded
+    // (CONTRACT.md §E.2, dashboard SLICE_REPORT_MAX_BYTES
+    // = 67,108,864). It was 100 MiB, looser than the
+    // dashboard: a slice of 64–100 MiB passed this check,
+    // left the bridge, and was refused by the dashboard
+    // with 400 c3d_slice_too_large — and the old code
+    // treated that refusal as a transport failure, so the
+    // job stayed pending and the slicer ran again, forever.
+    // The cap is compared against the RAW bytes (the
+    // dashboard decodes the base64 and caps the decoded
+    // size, so the raw length is the quantity that must
+    // fit); the base64 length is logged alongside it on a
+    // cap failure so the next such failure is diagnosable.
+    private const long MaxReportBytes = 64L * 1024 * 1024;
+
+    /// <summary>Base64 length of n raw bytes, without
+    /// building the string: ((n + 2) / 3) * 4.</summary>
+    internal static long Base64Length(long rawBytes) => ((rawBytes + 2) / 3) * 4;
+
+    /// <summary>MULTI-COPY SLICE (2026.1204.1796): a
+    /// dashboard REFUSAL of a slice report — a 4xx the
+    /// bridge cannot fix by retrying (400 too large /
+    /// malformed, 404 unknown job, 409 conflict, 413
+    /// payload too large, 422 unprocessable). 401/403 are
+    /// authorization, not refusal (the key may be
+    /// re-approved and the job retried); 408/429 are
+    /// transient. 0 (never reached the dashboard) and 5xx
+    /// are transport / server failures — retrying may help,
+    /// so the job stays pending.</summary>
+    internal static bool IsDashboardRefusal(int statusCode)
+        => statusCode >= 400 && statusCode < 500
+            && statusCode is not (401 or 403 or 408 or 429);
 
     private readonly DashboardClient _dashboard;
     private readonly BridgeConfig _config;
@@ -271,7 +311,7 @@ public sealed class SlicePoller
         // itself does not reach the dashboard, so a silent
         // report failure is visible in the log instead of
         // leaving the job pending with no explanation.
-        var (reported, reportProblem) = await _dashboard.ReportSliceAsync(job.SliceJobId, "failed", reason, null, null, null, ct);
+        var (reported, reportProblem, _) = await _dashboard.ReportSliceAsync(job.SliceJobId, "failed", reason, null, null, null, ct);
         if (!reported)
             Program.Log($"[slice] Job {job.SliceJobId}: the 'failed' report did not reach the dashboard ({reportProblem}); the slice job stays pending.");
         await _errors.ReportAsync("slice_failed", "error", "slice",
@@ -338,7 +378,7 @@ public sealed class SlicePoller
             // — the Nov 2–6 failure mode that sat unnoticed
             // for 8 days.
             Program.Log($"[slice] Job {job.SliceJobId}: slicer '{slicer}' is not configured (no executable path in bridge-config). Failing honestly, nothing sliced.");
-            var (reported, reportProblem) = await _dashboard.ReportSliceAsync(job.SliceJobId, "failed", $"Slicer '{slicer}' is not configured on this bridge (no executable path). Run the slice pilot to discover and configure it.", null, null, null, ct);
+            var (reported, reportProblem, _) = await _dashboard.ReportSliceAsync(job.SliceJobId, "failed", $"Slicer '{slicer}' is not configured on this bridge (no executable path). Run the slice pilot to discover and configure it.", null, null, null, ct);
             if (!reported)
                 Program.Log($"[slice] Job {job.SliceJobId}: the 'failed' report did not reach the dashboard ({reportProblem}); the slice job stays pending.");
             await _errors.ReportAsync("slicer_not_configured", "error", "slice",
@@ -477,11 +517,16 @@ public sealed class SlicePoller
         // once here — before any STL conversion, which would
         // merge the filaments away — and reuse the inspection
         // for the quantity guard below and the preset list at
-        // the SliceRequest. STL inputs and the Snapmaker path
-        // (which always converts to STL) never reach this: a
-        // single material needs no second preset.
+        // the SliceRequest. STL inputs never reach this: a
+        // single material needs no second preset. MULTI-COPY
+        // SLICE (2026.1204.1796): Snapmaker Orca is inspected
+        // too when the quantity is above 1 — its quantity
+        // path needs the plate's instance count and first
+        // item id just like the Bambu/Orca path (a quantity-1
+        // U1 job still skips inspection, as before).
+        var isSnapmakerOrca = slicer == "snapmaker-orca";
         Inspect3mf.Inspection? sliceInspection = null;
-        if ((slicer == "bambu-studio" || slicer == "orcaslicer") && !isStl)
+        if ((slicer == "bambu-studio" || slicer == "orcaslicer" || (isSnapmakerOrca && quantity > 1)) && !isStl)
         {
             var (inspOk, inspection, inspError) = Inspect3mf.Inspect(inputPath, job.Plate);
             if (!inspOk || inspection is null)
@@ -492,7 +537,23 @@ public sealed class SlicePoller
                 return;
             }
             sliceInspection = inspection;
-            var extruders = job.Plate <= 0 ? inspection.AllPlateExtruders : inspection.ExtrudersOnPlate;
+        }
+
+        // MULTI-COPY SLICE (2026.1204.1796): a plate sliced
+        // as-is — the chosen plate already carries exactly
+        // the requested instances — needs no conversion and
+        // no assemble list, and keeps every filament the
+        // plate declares (the multi-filament refusal below
+        // does not apply to it: the refusal exists because
+        // the assemble-list path converts to a single-
+        // material STL). Snapmaker Orca never slices as-is
+        // (its CLI cannot take a 3MF); it extracts one
+        // instance instead.
+        var sliceAsIs = !isSnapmakerOrca && sliceInspection is not null
+            && SliceQuantity.SlicePlateAsIs(quantity, sliceInspection.PlateInstanceCount);
+        if (sliceInspection is not null && !sliceAsIs)
+        {
+            var extruders = job.Plate <= 0 ? sliceInspection.AllPlateExtruders : sliceInspection.ExtrudersOnPlate;
             var refusal = SliceFilamentResolver.QuantityRefusalReason(extruders.Count, quantity);
             if (refusal is not null)
             {
@@ -510,36 +571,46 @@ public sealed class SlicePoller
         // proven Nov 8, 2026), or (b) the quantity is above 1
         // — --load-assemble-list takes STL paths only (a 3MF
         // path is rejected with exit -2, proven on OrcaSlicer
-        // 2.5.1 on Nov 24, 2026). The conversion merges every
-        // object into one mesh at its placed position, so a
-        // multi-plate 3MF would wrongly merge every plate's
-        // objects onto one plate — for quantity > 1 that is
-        // refused below before converting. Quantity 1 on
+        // 2.5.1 on Nov 24, 2026). MULTI-COPY SLICE
+        // (2026.1204.1796): the conversion no longer merges
+        // the whole scene for a quantity above 1 — it extracts
+        // ONE plate instance (--item-object-id) and the
+        // assemble list arranges N copies of that one
+        // instance. Merging the whole scene was Bug 2: a
+        // 2-instance plate converted whole and arranged twice
+        // is 4 instances that do not fit (exit -21). A
+        // multi-plate 3MF is no longer refused for quantity
+        // > 1: as-is slices one plate directly, and extraction
+        // takes one item from the chosen plate. Quantity 1 on
         // Bambu/Orca keeps the 3MF input exactly as before.
-        var isSnapmakerOrca = slicer == "snapmaker-orca";
         var sliceInputPath = inputPath;
-        if (quantity > 1 && !isStl)
+        var arrangeCopies = quantity;
+        string? extractItemId = null;
+        if (quantity > 1 && !isStl && !sliceAsIs)
         {
-            var (plateCount, plateCountError) = SliceQuantity.CountThreeMfPlates(inputPath);
-            if (plateCountError is not null)
+            if (sliceInspection is null)
             {
-                Program.Log($"[slice] Job {job.SliceJobId}: could not count the plates in the library 3MF ({plateCountError}).");
-                await ReportSliceFailedAsync(job, $"Could not count the plates in the library 3MF: {plateCountError}", ct);
+                Program.Log($"[slice] Job {job.SliceJobId}: quantity {quantity} needs a 3MF inspection to arrange the copies, and this slicer ('{slicer}') was not inspected. Failing honestly.");
+                await ReportSliceFailedAsync(job, $"Slice quantity {quantity} needs the library 3MF inspected to arrange the copies, and this slicer ('{slicer}') was not inspected. Queue the job for a supported slicer instead.", ct);
                 RetainFailedSliceDir(workDir, job.SliceJobId);
                 return;
             }
-            if (plateCount > 1)
+            extractItemId = sliceInspection.FirstPlateItemObjectId;
+            if (string.IsNullOrWhiteSpace(extractItemId))
             {
-                Program.Log($"[slice] Job {job.SliceJobId}: library 3MF carries {plateCount} plates; quantity {quantity} can only be arranged on a single plate. Failing honestly.");
-                await ReportSliceFailedAsync(job, $"Library file carries {plateCount} plates; a quantity of {quantity} can only be arranged on one plate, so this slice job cannot carry a quantity. Queue one slice job per plate instead.", ct);
+                Program.Log($"[slice] Job {job.SliceJobId}: the chosen plate carries {sliceInspection.PlateInstanceCount} instances for a quantity of {quantity}, and the first plate item could not be identified for single-instance extraction. Failing honestly.");
+                await ReportSliceFailedAsync(job, $"The chosen plate carries {sliceInspection.PlateInstanceCount} instances for a quantity of {quantity}, and the first plate item could not be identified (its plate ids are not model object ids), so one instance cannot be extracted to arrange the copies.", ct);
                 RetainFailedSliceDir(workDir, job.SliceJobId);
                 return;
             }
+            Program.Log($"[slice] Job {job.SliceJobId}: plate carries {sliceInspection.PlateInstanceCount} instances for a quantity of {quantity}; extracting one instance (object {extractItemId}) and arranging {quantity} copies of it.");
         }
-        if ((isSnapmakerOrca || quantity > 1) && !isStl)
+        if (sliceAsIs)
+            arrangeCopies = 1;
+        if ((isSnapmakerOrca || quantity > 1) && !isStl && !sliceAsIs)
         {
             var stlPath = Path.Combine(workDir, "input.stl");
-            var (convOk, convReason) = await SliceEngine.Convert3mfToStlAsync(inputPath, stlPath, _config.LithophanePythonPath, _scripts, ct);
+            var (convOk, convReason) = await SliceEngine.Convert3mfToStlAsync(inputPath, stlPath, _config.LithophanePythonPath, _scripts, ct, extractItemId);
             if (!convOk)
             {
                 Program.Log($"[slice] Job {job.SliceJobId}: 3MF-to-STL conversion failed ({convReason}).");
@@ -564,20 +635,25 @@ public sealed class SlicePoller
         if (targetTool != 0 && !isSnapmakerOrca)
             Program.Log($"[slice] Job {job.SliceJobId}: target_tool {targetTool} is a U1 (snapmaker-orca) value and this slicer is '{slicer}'; ignoring it — the slice declares T0 as before.");
         // TWO-FILAMENT SLICE (2026.1203.1788): when the slice
-        // input is still the 3MF (quantity 1 on Bambu/Orca),
-        // load one preset per filament the plate declares, in
-        // slot order — the job's preset for slot 1, the same
-        // preset repeated when the other slots share its
-        // material, else a preset from the presets folder
-        // matching that slot's material. A single filament
-        // reads exactly as before. The 3MF's own filament map
-        // assigns objects to the loaded slots; no
-        // --load-filament-ids forcing is sent for Bambu/Orca.
-        // A quantity above 1 already converted the input to a
-        // single-material STL (and a multi-filament plate was
-        // refused above), so this only runs on the 3MF path.
+        // input is still the 3MF (quantity 1 on Bambu/Orca, or
+        // a plate sliced as-is for quantity N — MULTI-COPY
+        // SLICE 2026.1204.1796: as-is keeps every filament the
+        // plate declares, so it needs the same one-preset-
+        // per-filament resolution a quantity-1 3MF slice
+        // gets), load one preset per filament the plate
+        // declares, in slot order — the job's preset for slot
+        // 1, the same preset repeated when the other slots
+        // share its material, else a preset from the presets
+        // folder matching that slot's material. A single
+        // filament reads exactly as before. The 3MF's own
+        // filament map assigns objects to the loaded slots;
+        // no --load-filament-ids forcing is sent for
+        // Bambu/Orca. A quantity above 1 that is NOT as-is
+        // already converted the input to a single-material
+        // STL (and a multi-filament plate was refused above),
+        // so this only runs on the 3MF path.
         var filamentPresetPaths = new List<string> { filamentJson };
-        if (sliceInspection is not null && quantity == 1)
+        if (sliceInspection is not null && (quantity == 1 || sliceAsIs))
         {
             var extruders = job.Plate <= 0 ? sliceInspection.AllPlateExtruders : sliceInspection.ExtrudersOnPlate;
             var recorded = new List<string>();
@@ -645,7 +721,8 @@ public sealed class SlicePoller
             Timeout: TimeSpan.FromMinutes(_config.SliceTimeoutMinutes <= 0 ? 15 : _config.SliceTimeoutMinutes),
             IsU1Target: isSnapmakerOrca || IsU1Target(job.TargetModel),
             ExpertSettings: null,
-            JobLabel: job.SliceJobId);
+            JobLabel: job.SliceJobId,
+            ArrangeCopies: arrangeCopies);
         var (run, startError) = SliceEngine.Start(request);
         if (run is null)
         {
@@ -656,7 +733,7 @@ public sealed class SlicePoller
         }
         _running = run;
         _runningJob = job;
-        Program.Log($"[slice] Job {job.SliceJobId}: slicing started with '{slicer}' for model '{job.TargetModel}', plate {job.Plate}{(quantity > 1 ? $" (quantity {quantity} copies)" : "")}{(effectiveTargetTool != 0 ? $" (target tool T{effectiveTargetTool})" : "")}{(filamentPresetPaths.Count > 1 ? $" ({filamentPresetPaths.Count} filament presets: {string.Join(", ", filamentPresetPaths.Select(Path.GetFileName))})" : "")} (runs in the background; status polls continue).");
+        Program.Log($"[slice] Job {job.SliceJobId}: slicing started with '{slicer}' for model '{job.TargetModel}', plate {job.Plate}{(quantity > 1 ? $" (quantity {quantity} copies{(sliceAsIs ? ", plate sliced as-is" : "")})" : "")}{(effectiveTargetTool != 0 ? $" (target tool T{effectiveTargetTool})" : "")}{(filamentPresetPaths.Count > 1 ? $" ({filamentPresetPaths.Count} filament presets: {string.Join(", ", filamentPresetPaths.Select(Path.GetFileName))})" : "")} (runs in the background; status polls continue).");
         // MULTI-BRIDGE (2026.1108): claim the job the moment
         // slicing starts, so the dashboard marks it 'slicing'
         // and no second bridge can take it (first claim wins).
@@ -668,7 +745,7 @@ public sealed class SlicePoller
         // machine, so the next poll serves it to this bridge
         // only, and the running slice still reports
         // done/failed when it finishes.
-        var (claimed, claimProblem) = await _dashboard.ReportSliceAsync(job.SliceJobId, "started", "", null, null, null, ct);
+        var (claimed, claimProblem, _) = await _dashboard.ReportSliceAsync(job.SliceJobId, "started", "", null, null, null, ct);
         if (!claimed)
             Program.Log($"[slice] Job {job.SliceJobId}: the 'started' claim did not reach the dashboard ({claimProblem}); the slice is still running locally and will report done/failed when it finishes.");
     }
@@ -746,17 +823,31 @@ public sealed class SlicePoller
         if (bytes.Length > MaxReportBytes)
         {
             var tooBigKept = RetainFailedSliceDir(run.WorkDir, job.SliceJobId);
-            Program.Log($"[slice] Job {job.SliceJobId}: sliced G-code is {bytes.Length} bytes, over the {MaxReportBytes} report cap. Failed; nothing attached.{EvidenceSuffix(tooBigKept)}");
-            await ReportSliceFailedAsync(job, $"Sliced G-code is too large to report to the dashboard.{EvidenceSuffix(tooBigKept)}", ct);
+            Program.Log($"[slice] Job {job.SliceJobId}: sliced G-code is {bytes.Length} bytes raw ({Base64Length(bytes.Length)} bytes base64), over the {MaxReportBytes} report cap. Failed; nothing attached.{EvidenceSuffix(tooBigKept)}");
+            await ReportSliceFailedAsync(job, $"Sliced G-code is too large to report to the dashboard ({bytes.Length} bytes raw, {Base64Length(bytes.Length)} bytes base64; the dashboard accepts {MaxReportBytes} bytes decoded).{EvidenceSuffix(tooBigKept)}", ct);
             return;
         }
         var fileName = $"plate{plate}.gcode";
         var (sliceToolDecl, sliceMaterial, sliceColor) = SliceDeclarationForReport(decl, gramPlan);
-        var (sent, sendProblem) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",
+        var (sent, sendProblem, sendStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",
             SliceDoneReason(job, plate, qty, sliceTool) + OrcaCaveat(job), Convert.ToBase64String(bytes), fileName, job.TargetModel, ct,
             thumbnailPngBase64: thumbnailBase64, gramPlan: gramPlan,
             declaredTool: sliceToolDecl, declaredFilamentMaterial: sliceMaterial,
             declaredFilamentColor: sliceColor, plateType: "gcode");
+        // MULTI-COPY SLICE (2026.1204.1796): a dashboard
+        // REFUSAL (4xx, not auth/transient — see
+        // IsDashboardRefusal) fails the job honestly
+        // instead of leaving it pending for a retry that
+        // can never succeed: the old code re-sliced forever
+        // on every 400 c3d_slice_too_large. A transport /
+        // server failure still stays pending and is retried.
+        if (!sent && IsDashboardRefusal(sendStatus))
+        {
+            var refusedKept = RetainFailedSliceDir(run.WorkDir, job.SliceJobId);
+            Program.Log($"[slice] Job {job.SliceJobId}: the dashboard refused the slice report (HTTP {sendStatus}: {sendProblem}); retrying cannot help, so the job fails honestly instead of staying pending.{EvidenceSuffix(refusedKept)}");
+            await ReportSliceFailedAsync(job, $"The dashboard refused the slice report (HTTP {sendStatus}: {sendProblem}); the slice will not be retried.{EvidenceSuffix(refusedKept)}", ct);
+            return;
+        }
         Program.Log(sent
             ? $"[slice] Job {job.SliceJobId}: G-code verified and reported ({bytes.Length} bytes, {fileName}{(thumbnailBase64 is not null ? ", thumbnail included" : "")})."
             : $"[slice] Job {job.SliceJobId}: G-code verified but the report did not reach the dashboard ({sendProblem}); the slice job stays pending and will be retried (the slicer will run again).");
@@ -917,19 +1008,30 @@ public sealed class SlicePoller
         if (bytes.Length > MaxReportBytes)
         {
             var tooBigKept = RetainFailedSliceDir(run.WorkDir, job.SliceJobId);
-            Program.Log($"[slice] Job {job.SliceJobId}: sliced plate is {bytes.Length} bytes, over the {MaxReportBytes} report cap. Failed; nothing attached.{EvidenceSuffix(tooBigKept)}");
-            await ReportSliceFailedAsync(job, $"Sliced plate is too large to report to the dashboard.{EvidenceSuffix(tooBigKept)}", ct);
+            Program.Log($"[slice] Job {job.SliceJobId}: sliced plate is {bytes.Length} bytes raw ({Base64Length(bytes.Length)} bytes base64), over the {MaxReportBytes} report cap. Failed; nothing attached.{EvidenceSuffix(tooBigKept)}");
+            await ReportSliceFailedAsync(job, $"Sliced plate is too large to report to the dashboard ({bytes.Length} bytes raw, {Base64Length(bytes.Length)} bytes base64; the dashboard accepts {MaxReportBytes} bytes decoded).{EvidenceSuffix(tooBigKept)}", ct);
             return;
         }
         var fileName = $"plate{plate}.gcode.3mf";
         var usedPositions = BambuPlatePackager.TryReadUsedPositions(exportPath);
         var (sliceToolDecl, sliceMaterial, sliceColor) = SliceDeclarationForReport(decl, gramPlan,
             usedPositions.Length > 0 ? usedPositions[0] : null);
-        var (sent, sendProblem) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",
+        var (sent, sendProblem, sendStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",
             $"Sliced for {job.TargetModel}, plate {plate} (real .gcode.3mf plate{(qty > 1 ? $", {qty} copies" : "")}).", null, fileName, job.TargetModel, ct,
             plateBase64: Convert.ToBase64String(bytes), thumbnailPngBase64: thumbnailBase64, gramPlan: gramPlan,
             declaredTool: sliceToolDecl, declaredFilamentMaterial: sliceMaterial,
             declaredFilamentColor: sliceColor, plateType: "plate");
+        // MULTI-COPY SLICE (2026.1204.1796): a dashboard
+        // refusal fails the job honestly instead of leaving
+        // it pending for a retry that can never succeed —
+        // see the G-code path above.
+        if (!sent && IsDashboardRefusal(sendStatus))
+        {
+            var refusedKept = RetainFailedSliceDir(run.WorkDir, job.SliceJobId);
+            Program.Log($"[slice] Job {job.SliceJobId}: the dashboard refused the slice report (HTTP {sendStatus}: {sendProblem}); retrying cannot help, so the job fails honestly instead of staying pending.{EvidenceSuffix(refusedKept)}");
+            await ReportSliceFailedAsync(job, $"The dashboard refused the slice report (HTTP {sendStatus}: {sendProblem}); the slice will not be retried.{EvidenceSuffix(refusedKept)}", ct);
+            return;
+        }
         Program.Log(sent
             ? $"[slice] Job {job.SliceJobId}: plate validated and reported ({bytes.Length} bytes, {fileName}{(thumbnailBase64 is not null ? ", thumbnail included" : "")})."
             : $"[slice] Job {job.SliceJobId}: plate validated but the report did not reach the dashboard ({sendProblem}); the slice job stays pending and will be retried (the slicer will run again).");

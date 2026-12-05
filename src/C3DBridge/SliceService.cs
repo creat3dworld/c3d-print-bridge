@@ -323,6 +323,8 @@ public sealed class SliceService
                     ["layer_toolchanges"] = Inspection.LayerToolchanges,
                     ["skipped_objects"] = Inspection.SkippedObjects,
                     ["config_parse_note"] = Inspection.ConfigParseNote,
+                    ["plate_instance_count"] = Inspection.PlateInstanceCount,
+                    ["first_plate_item_object_id"] = Inspection.FirstPlateItemObjectId,
                 };
             }
             if (ThumbnailSize > 0)
@@ -707,26 +709,54 @@ public sealed class SliceService
             Timeout: timeout,
             IsU1Target: isU1,
             ExpertSettings: job.ExpertSettings.Count > 0 ? job.ExpertSettings : null,
-            JobLabel: job.Id);
+            JobLabel: job.Id,
+            ArrangeCopies: SliceAsIs(job) ? 1 : SliceQuantity.NormalizeQuantity(job.Quantity));
     }
 
     /// <summary>Prepare the engine input: a 3MF becomes an
     /// STL when the slicer cannot take 3MF (snapmaker-orca)
     /// or when the job arranges copies (--load-assemble-list
     /// takes STL paths only). The poller's conversion, shared
-    /// via the engine.</summary>
+    /// via the engine. MULTI-COPY SLICE (2026.1204.1796):
+    /// a plate sliced as-is (SliceAsIs) skips the conversion
+    /// entirely; otherwise the conversion extracts ONE plate
+    /// instance (--item-object-id) and the assemble list
+    /// arranges N copies of it — never the whole scene.</summary>
     private async Task<(bool Ok, string? EngineInput, string? Error)> PrepareEngineInputAsync(ServiceJob job, CancellationToken ct)
     {
+        var quantity = SliceQuantity.NormalizeQuantity(job.Quantity);
+        var sliceAsIs = SliceAsIs(job);
         var needsStl = job.FileType == "3mf"
-            && (string.Equals(job.Slicer, "snapmaker-orca", StringComparison.OrdinalIgnoreCase) || job.Quantity > 1);
+            && (string.Equals(job.Slicer, "snapmaker-orca", StringComparison.OrdinalIgnoreCase) || job.Quantity > 1)
+            && !sliceAsIs;
         if (!needsStl)
             return (true, job.InputPath, null);
+        string? extractItemId = null;
+        if (job.Quantity > 1)
+        {
+            if (job.Inspection is null)
+                return (false, null, $"Slice quantity {quantity} needs the library 3MF inspected to arrange the copies, and this job carries no inspection.");
+            extractItemId = job.Inspection.FirstPlateItemObjectId;
+            if (string.IsNullOrWhiteSpace(extractItemId))
+                return (false, null, $"The chosen plate carries {job.Inspection.PlateInstanceCount} instances for a quantity of {quantity}, and the first plate item could not be identified (its plate ids are not model object ids), so one instance cannot be extracted to arrange the copies.");
+            Program.Log($"[slice-service] Job {job.Id}: plate carries {job.Inspection.PlateInstanceCount} instances for a quantity of {quantity}; extracting one instance (object {extractItemId}) and arranging {quantity} copies of it.");
+        }
         var stlPath = Path.Combine(job.WorkDir, "model.stl");
         try { Directory.CreateDirectory(job.WorkDir); } catch (Exception ex) { return (false, null, ex.Message); }
         var (ok, reason) = await SliceEngine.Convert3mfToStlAsync(
-            job.InputPath, stlPath, _config.LithophanePythonPath, _scripts, ct);
+            job.InputPath, stlPath, _config.LithophanePythonPath, _scripts, ct, extractItemId);
         return ok ? (true, stlPath, null) : (false, null, $"3MF-to-STL conversion failed ({reason}).");
     }
+
+    /// <summary>MULTI-COPY SLICE (2026.1204.1796): a
+    /// quantity-N 3MF job whose chosen plate already carries
+    /// exactly N instances slices the 3MF directly — no
+    /// conversion, no assemble list. Snapmaker Orca never
+    /// slices as-is (its CLI cannot take a 3MF).</summary>
+    private static bool SliceAsIs(ServiceJob job)
+        => !string.Equals(job.Slicer, "snapmaker-orca", StringComparison.OrdinalIgnoreCase)
+            && job.FileType == "3mf" && job.Inspection is not null
+            && SliceQuantity.SlicePlateAsIs(job.Quantity, job.Inspection.PlateInstanceCount);
 
     private async Task FinishGcodePassthroughAsync(ServiceJob job, CancellationToken ct)
     {
@@ -1634,12 +1664,14 @@ public sealed class SliceService
                 return;
             }
             job.Inspection = inspection;
-            if (quantity > 1 && inspection.PlateCount > 1)
-            {
-                try { Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
-                await WriteJsonAsync(ctx, 400, new JsonObject { ["error"] = $"3MF carries {inspection.PlateCount} plates; quantity {quantity} can only be arranged on a single plate" });
-                return;
-            }
+            // MULTI-COPY SLICE (2026.1204.1796): a multi-
+            // plate 3MF is no longer refused for quantity
+            // > 1 — the old refusal existed because the
+            // conversion merged every plate's objects onto
+            // one plate. A plate now slices as-is when it
+            // already carries the requested instances, and
+            // otherwise one instance is extracted from the
+            // chosen plate; neither merges plates.
             // Two-phase mapping: a multi-filament file with
             // no map waits for the caller's map instead of
             // queueing blind.

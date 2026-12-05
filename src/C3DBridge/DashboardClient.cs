@@ -1397,12 +1397,20 @@ public sealed class DashboardClient : IDisposable
     /// (2026.1116.1538): the report rides the 10-minute
     /// client — a "done" report carries the whole G-code
     /// file base64-encoded, and the 30 s client timed out
-    /// on every large report. Returns (ok, reason): the
-    /// failure detail (HTTP status + body, or "Request
-    /// timed out.") on a failed report, so the caller can
-    /// log WHY it failed instead of only that it failed —
-    /// the old bool-only return hid the error by design.</summary>
-    public async Task<(bool Ok, string Reason)> ReportSliceAsync(string sliceJobId, string status, string reason,
+    /// on every large report. Returns (ok, reason, status
+    /// code): the failure detail (HTTP status + body, or
+    /// "Request timed out.") on a failed report, so the caller
+    /// can log WHY it failed instead of only that it failed —
+    /// the old bool-only return hid the error by design. The
+    /// status code is the dashboard's HTTP status (0 = the
+    /// request never reached the dashboard: timeout or
+    /// unreachable). MULTI-COPY SLICE (2026.1204.1796): the
+    /// caller uses it to tell a 4xx dashboard REFUSAL (the
+    /// report is too large, the job is unknown — retrying
+    /// will never help, so the job fails honestly) from a
+    /// transport failure (retrying may help, so the job stays
+    /// pending).</summary>
+    public async Task<(bool Ok, string Reason, int StatusCode)> ReportSliceAsync(string sliceJobId, string status, string reason,
         string? gcodeBase64, string? fileName, string? slicedFor, CancellationToken ct, string? plateBase64 = null,
         string? thumbnailPngBase64 = null, List<Dictionary<string, object?>>? gramPlan = null,
         string? declaredTool = null, string? declaredFilamentMaterial = null,
@@ -1463,7 +1471,7 @@ public sealed class DashboardClient : IDisposable
         };
         if (_machineId is not null) payload["machine_id"] = _machineId;
         var (ok, code, body) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/slice-report", payload, ct, longTimeout: true);
-        return ok ? (true, "") : (false, $"Slice report answered {(int)code}: {Trim(body)}");
+        return ok ? (true, "", (int)code) : (false, $"Slice report answered {(int)code}: {Trim(body)}", (int)code);
     }
 
     /// <summary>THERMAL LABEL PRINTING (2026.1114.2145,

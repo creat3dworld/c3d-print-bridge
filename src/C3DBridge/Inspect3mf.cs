@@ -57,7 +57,18 @@ public static class Inspect3mf
         bool PaintedColors,
         bool LayerToolchanges,
         int SkippedObjects,
-        string ConfigParseNote);
+        string ConfigParseNote,
+        // MULTI-COPY SLICE (2026.1204.1796): the chosen
+        // plate's instance count — every build item on the
+        // plate, duplicates included (ObjectsOnPlate is
+        // distinct NAMES and cannot count two same-named
+        // items) — and the first plate item's model object
+        // id, for single-instance STL extraction. The id is
+        // "" when the plate's ids are not model object ids
+        // (the Metadata/plate_N.json bbox fallback, whose
+        // ids name bounding boxes, not objects).
+        int PlateInstanceCount,
+        string FirstPlateItemObjectId);
 
     /// <summary>Inspect a 3MF file. Plate is 1-based; plate
     /// 0 (slice all) inspects plate 1, the plate the poller
@@ -199,6 +210,29 @@ public static class Inspect3mf
         if (filamentColours.Count == 0 && baseMaterials.Count > 0)
             filamentColours = baseMaterials.Select(b => b.Color).ToList();
 
+        // MULTI-COPY SLICE (2026.1204.1796): the root
+        // 3dmodel.model's <build> item object ids, in order
+        // — the printable instances of a bare model. A bare
+        // model with components would otherwise count every
+        // resource object (assemblies + their parts) as a
+        // plate instance.
+        var buildItemIds = new List<string>();
+        var rootModel = FindEntry(zip, "3D/3dmodel.model");
+        if (rootModel is not null)
+        {
+            try
+            {
+                using var stream = rootModel.Open();
+                ReadBuildItems(stream, buildItemIds);
+            }
+            catch
+            {
+                // An unreadable root model leaves the list
+                // empty; the bare-model path falls back to
+                // resource objects, as before.
+            }
+        }
+
         // Plates from model_settings.config. Absent config =
         // a bare model: one plate, every resource object on
         // it, extruder 1.
@@ -326,7 +360,25 @@ public static class Inspect3mf
         List<(string Id, string Name, int Extruder)> onPlate;
         if (isBareModel)
         {
-            onPlate = resourceObjects.Select(o => (o.Id, o.Name, 1)).ToList();
+            // MULTI-COPY SLICE (2026.1204.1796): a bare
+            // model's plate is its <build> items — the
+            // printable instances — not every resource
+            // object (an assembly's parts are resources
+            // too). No build items found keeps the old
+            // resource-object read, as before.
+            if (buildItemIds.Count > 0)
+            {
+                var names = resourceObjects.ToDictionary(
+                    o => o.Id, o => o.Name, StringComparer.Ordinal);
+                onPlate = buildItemIds.Select(id => (
+                    Id: id,
+                    Name: names.TryGetValue(id, out var n) ? n : id,
+                    Extruder: 1)).ToList();
+            }
+            else
+            {
+                onPlate = resourceObjects.Select(o => (o.Id, o.Name, 1)).ToList();
+            }
         }
         else
         {
@@ -334,6 +386,26 @@ public static class Inspect3mf
         }
         if (onPlate.Count == 0)
             return (false, null, $"3MF plate {selected} carries no objects.");
+
+        // MULTI-COPY SLICE (2026.1204.1796): the plate's
+        // instance count is every item on it, duplicates
+        // included; the first item's object id is usable
+        // for single-instance extraction only when it names
+        // a model resource object. The plate_N.json bbox
+        // fallback ids (e.g. 164/165) match no resource and
+        // come back "" — the caller must fail honestly
+        // rather than extract the wrong object.
+        var plateInstanceCount = onPlate.Count;
+        var firstPlateItemObjectId = "";
+        var resourceIds = resourceObjects.Select(o => o.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (var item in onPlate)
+        {
+            if (resourceIds.Contains(item.Id))
+            {
+                firstPlateItemObjectId = item.Id;
+                break;
+            }
+        }
 
         var extruders = onPlate.Select(o => o.Extruder).Distinct().OrderBy(v => v).ToList();
         var objectNames = onPlate.Select(o => o.Name).Distinct().ToList();
@@ -393,7 +465,9 @@ public static class Inspect3mf
             PaintedColors: paintedColors,
             LayerToolchanges: layerToolchanges,
             SkippedObjects: skipped,
-            ConfigParseNote: note);
+            ConfigParseNote: note,
+            PlateInstanceCount: plateInstanceCount,
+            FirstPlateItemObjectId: firstPlateItemObjectId);
         return (true, record, null);
     }
 
@@ -486,6 +560,36 @@ public static class Inspect3mf
             if (chunk.Contains("paint_color=", StringComparison.Ordinal)) paintedColors = true;
             if (chunk.Contains("mmu_segmentation=", StringComparison.Ordinal)) layerToolchanges = true;
             tail = chunk.Length > 64 ? chunk[^64..] : chunk;
+        }
+    }
+
+    /// <summary>Stream the root 3dmodel.model with a
+    /// forward-only XmlReader and collect the <build>
+    /// <item> object ids in order. `<object>` elements are
+    /// resources, not build items, and are skipped here
+    /// (ReadResourceObjects collects those). Never loads the
+    /// entry whole.</summary>
+    private static void ReadBuildItems(Stream stream, List<string> buildItemIds)
+    {
+        var settings = new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            IgnoreComments = true,
+            IgnoreWhitespace = true,
+        };
+        using var reader = XmlReader.Create(stream, settings);
+        var inBuild = false;
+        while (reader.Read())
+        {
+            if (reader.NodeType == XmlNodeType.Element && reader.Name == "build")
+                inBuild = true;
+            if (reader.NodeType == XmlNodeType.EndElement && reader.Name == "build")
+                inBuild = false;
+            if (!inBuild || reader.NodeType != XmlNodeType.Element || reader.Name != "item")
+                continue;
+            var id = reader.GetAttribute("objectid") ?? "";
+            if (id.Length > 0)
+                buildItemIds.Add(id);
         }
     }
 

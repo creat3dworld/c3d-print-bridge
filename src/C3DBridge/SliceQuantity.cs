@@ -25,12 +25,19 @@
 //    single object an assemble_index merges the copies into one
 //    composed model and only ONE copy prints — silently. The list
 //    this code writes never carries assemble_index.
-//  - A 3MF library file is converted to STL first with the bridge's
-//    existing 3mf-to-stl.py (trimesh merges every object into one
-//    mesh at its placed position), the same conversion the Snapmaker
-//    path already uses. A multi-plate 3MF is refused for quantity
-//    > 1 (the conversion would merge every plate's objects onto
-//    one plate); quantity 1 keeps today's behavior exactly.
+//  - A 3MF library file is converted to STL first with
+//    the bridge's 3mf-to-stl.py (MULTI-COPY SLICE
+//    2026.1204.1796: the converter parses the 3MF XML
+//    directly — the old trimesh scene merge double-applied
+//    nested component transforms and produced ghost copies
+//    — and --item-object-id extracts ONE plate instance, so
+//    the assemble list arranges N copies of one instance,
+//    never N copies of a whole multi-instance plate). When
+//    the chosen plate already carries exactly the requested
+//    instances, the 3MF slices directly as-is instead
+//    (SlicePlateAsIs). A multi-plate 3MF is no longer
+//    refused for quantity > 1: as-is slices one plate, and
+//    extraction takes one item from the chosen plate.
 //  - --load-assemble-list takes STL paths only (proven: a 3MF path
 //    is rejected with -2 on OrcaSlicer 2.5.1), so the conversion
 //    above is what makes 3MF library files work on this path.
@@ -76,6 +83,23 @@ internal static class SliceQuantity
     /// missing, zero or negative quantity reads as 1 (legacy jobs
     /// carry no quantity field at all).</summary>
     internal static int NormalizeQuantity(int quantity) => Math.Max(1, quantity);
+
+    /// <summary>Plate-as-is decision (2026.1204.1796): a
+    /// quantity-N 3MF job whose chosen plate already carries
+    /// exactly N instances slices the 3MF directly — no
+    /// conversion to STL, no assemble list, ArrangeCopies 1.
+    /// The concrete case: a 2-instance collar plate asked for
+    /// quantity 2. Quantity 1 never takes this path (it keeps
+    /// today's behavior exactly), and a plate whose instance
+    /// count differs from the quantity does not either — that
+    /// case extracts one instance and arranges N copies of
+    /// it instead. A plate instance count of 0 or below never
+    /// slices as-is (the inspection already failed the job).</summary>
+    internal static bool SlicePlateAsIs(int quantity, int plateInstanceCount)
+    {
+        var q = NormalizeQuantity(quantity);
+        return q > 1 && plateInstanceCount == q;
+    }
 
     /// <summary>True when a quantity needs one specific plate: the
     /// assemble-list path defines a single plate, so a job that

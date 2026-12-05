@@ -49,7 +49,14 @@ public static class SliceEngine
     /// in order; FilamentIds is the optional 1-based mapping
     /// the CLI takes ("2", "1,2"). ExpertSettings are the
     /// validated x_ params (unknown keys already dropped).
-    /// JobLabel is the id used in log lines.</summary>
+    /// JobLabel is the id used in log lines. ArrangeCopies
+    /// is how many copies the assemble list arranges:
+    /// the full Quantity, except when a plate is sliced
+    /// as-is (2026.1204.1796 — the plate already carries
+    /// the requested instances), where it is 1. 0 means
+    /// "unset": the full Quantity. VerifyOutputAsync still
+    /// checks the sliced instance count against Quantity,
+    /// never against ArrangeCopies.</summary>
     public sealed record SliceRequest(
         string InputPath,
         string Slicer,
@@ -66,7 +73,19 @@ public static class SliceEngine
         TimeSpan Timeout,
         bool IsU1Target,
         IReadOnlyDictionary<string, string>? ExpertSettings,
-        string JobLabel);
+        string JobLabel,
+        int ArrangeCopies = 0);
+
+    /// <summary>The assemble-list copy count for a request:
+    /// ArrangeCopies when set (clamped to 1..Quantity),
+    /// else the full Quantity.</summary>
+    internal static int ArrangeCopiesFor(SliceRequest req)
+    {
+        var qty = SliceQuantity.NormalizeQuantity(req.Quantity);
+        if (req.ArrangeCopies <= 0)
+            return qty;
+        return Math.Clamp(req.ArrangeCopies, 1, qty);
+    }
 
     /// <summary>The result of a finished slice. GcodePath is
     /// set for plain-G-code slicers, PlatePath for Bambu
@@ -287,7 +306,8 @@ public static class SliceEngine
     public static string BuildArguments(SliceRequest req, string processPresetCopyPath, string? assembleListPath)
     {
         var (filamentArg, filamentIdsArg) = BuildToolFilamentArgs(req.FilamentPresetPaths, req.TargetTool, req.FilamentIds);
-        var args = req.Quantity > 1
+        var arrange = ArrangeCopiesFor(req);
+        var args = arrange > 1
             ? $"--load-assemble-list \"{assembleListPath}\" --load-settings \"{req.PrinterPresetPath};{processPresetCopyPath}\" " +
               $"{filamentArg} --slice {req.Plate} " +
               $"--outputdir \"{req.OutDir}\""
@@ -385,13 +405,14 @@ public static class SliceEngine
         if (prepError is not null || copyPath is null)
             return (null, prepError ?? "Process preset copy failed.");
         string? assembleListPath = null;
-        if (req.Quantity > 1)
+        var arrange = ArrangeCopiesFor(req);
+        if (arrange > 1)
         {
             assembleListPath = Path.Combine(req.WorkDir, "assemble.json");
             try
             {
                 File.WriteAllText(assembleListPath,
-                    SliceQuantity.BuildAssembleList(req.InputPath, req.Quantity, req.Plate, req.TargetTool + 1));
+                    SliceQuantity.BuildAssembleList(req.InputPath, arrange, req.Plate, req.TargetTool + 1));
             }
             catch (Exception ex)
             {
@@ -506,7 +527,9 @@ public static class SliceEngine
                 }
                 Program.Log($"[slice] Job {req.JobLabel}: retry could not start ({retryError}); the original error stands.");
             }
-            var (kind, reason) = ClassifyError(stdout, stderr, exitCode);
+            var (kind, reason) = ClassifyError(stdout, stderr, exitCode,
+                logText: ReadLogText(run), quantity: req.Quantity, plate: req.Plate,
+                printerPresetPath: req.PrinterPresetPath);
             return (true, new SliceOutcome(false, reason, kind, exitCode, null, null,
                 stdout, stderr, run.PlateTempFilled, run.PlateTempNote, run.LogPath));
         }
@@ -579,6 +602,16 @@ public static class SliceEngine
         }
     }
 
+    /// <summary>The slicer's --logfile text (slice.log, Orca
+    /// only), best-effort — the arrange-failure line lives
+    /// there, not in stdout/stderr. Null when there is no
+    /// log file.</summary>
+    private static string? ReadLogText(RunningSlice run)
+    {
+        if (run.LogPath is null || !File.Exists(run.LogPath)) return null;
+        try { return File.ReadAllText(run.LogPath); } catch { return null; }
+    }
+
     private static readonly Regex OutOfRangeLine =
         new(@"([A-Za-z_][A-Za-z0-9_]*)\D*?not in range\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -636,12 +669,30 @@ public static class SliceEngine
     /// inside" error is a bed error; an "overflow" or
     /// "partially outside the printable area" / "prime tower
     /// is partially outside" is a fit error (how many of how
-    /// many parts fit, when the log says so); anything else
-    /// is a generic error carrying the slicer's last line.</summary>
-    public static (string Kind, string Reason) ClassifyError(string stdout, string stderr, int exitCode)
+    /// many parts fit, when the log says so); an Orca
+    /// "arrange failed" line (MULTI-COPY SLICE 2026.1204.1796:
+    /// exit -21, the arranger overflowed a copy onto a second
+    /// bed) is a fit error naming the requested copies, the
+    /// plate, and the bed size from the printer preset —
+    /// never the cryptic arrange line alone. The arrange line
+    /// lives in the slicer's --logfile (slice.log), not in
+    /// stdout/stderr, so the caller passes the log text when
+    /// it has it; anything else is a generic error carrying
+    /// the slicer's last line.</summary>
+    public static (string Kind, string Reason) ClassifyError(string stdout, string stderr, int exitCode,
+        string? logText = null, int quantity = 1, int plate = 1, string? printerPresetPath = null)
     {
-        var combined = (stderr + "\n" + stdout).Trim();
+        var combined = (stderr + "\n" + stdout + "\n" + (logText ?? "")).Trim();
         var lower = combined.ToLowerInvariant();
+        if (lower.Contains("arrange failed"))
+        {
+            var arrangeLine = FindArrangeLine(combined);
+            var dims = TryBedDimensions(printerPresetPath);
+            var bed = dims is null ? "the printer's bed" : $"a {dims} bed";
+            return ("fit", $"Could not arrange {SliceQuantity.NormalizeQuantity(quantity)} copies on plate {plate} ({bed}): " +
+                $"the copies do not all fit the plate." +
+                (arrangeLine is null ? "" : $" Slicer: {TrimReason(arrangeLine)}"));
+        }
         if (lower.Contains("plate is empty") || lower.Contains("no object fully inside"))
             return ("bed", "The slicer reports the plate is empty (no object fully inside the printable area).");
         if (lower.Contains("partially outside the printable area") || lower.Contains("prime tower is partially outside")
@@ -656,6 +707,54 @@ public static class SliceEngine
         return ("error", string.IsNullOrWhiteSpace(tail)
             ? $"Slicer exited with code {exitCode}."
             : $"Slicer exited with code {exitCode}: {TrimReason(tail)}");
+    }
+
+    private static readonly Regex ArrangeFailedLine =
+        new(@"arrange failed[^\r\n]*", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>The "arrange failed: ..." line from the
+    /// slicer output or its log, trimmed — the arranger's
+    /// own words (copy name, bed index, plate index).</summary>
+    internal static string? FindArrangeLine(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var m = ArrangeFailedLine.Match(text);
+        return m.Success ? m.Value.Trim() : null;
+    }
+
+    /// <summary>Bed size from a printer preset's
+    /// printable_area ([[x,y], ...] corners): "256 x 256
+    /// mm". Best-effort — null when the preset cannot be
+    /// read or carries no usable area. Never throws.</summary>
+    internal static string? TryBedDimensions(string? printerPresetPath)
+    {
+        if (string.IsNullOrWhiteSpace(printerPresetPath) || !File.Exists(printerPresetPath!))
+            return null;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(printerPresetPath!));
+            if (!doc.RootElement.TryGetProperty("printable_area", out var area)
+                || area.ValueKind != System.Text.Json.JsonValueKind.Array)
+                return null;
+            double maxX = 0, maxY = 0;
+            var points = 0;
+            foreach (var p in area.EnumerateArray())
+            {
+                if (p.ValueKind != System.Text.Json.JsonValueKind.Array || p.GetArrayLength() < 2) continue;
+                var x = p[0].ValueKind == System.Text.Json.JsonValueKind.Number ? p[0].GetDouble() : double.NaN;
+                var y = p[1].ValueKind == System.Text.Json.JsonValueKind.Number ? p[1].GetDouble() : double.NaN;
+                if (double.IsNaN(x) || double.IsNaN(y)) continue;
+                maxX = Math.Max(maxX, x);
+                maxY = Math.Max(maxY, y);
+                points++;
+            }
+            if (points < 2 || maxX <= 0 || maxY <= 0) return null;
+            return $"{maxX:0.#} x {maxY:0.#} mm";
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string LastNonBlankLine(string text)
@@ -685,28 +784,35 @@ public static class SliceEngine
     // ---- 3MF -> STL conversion (shared by both front-ends) ----
 
     /// <summary>Convert a 3MF model to STL with the bundled
-    /// Python script (tools\3mf-to-stl.py, trimesh) — the
-    /// Snapmaker Orca slice path, and the slice-quantity
-    /// path (--load-assemble-list takes STL paths only).
-    /// Returns (ok, reason); a failure means the slice must
-    /// not start. Moved here from SlicePoller so the service
-    /// uses the same conversion, never its own copy.</summary>
+    /// Python script (tools\3mf-to-stl.py) — the Snapmaker
+    /// Orca slice path, and the slice-quantity path
+    /// (--load-assemble-list takes STL paths only).
+    /// `itemObjectId` extracts one build item only
+    /// (MULTI-COPY SLICE 2026.1204.1796: the assemble list
+    /// arranges N copies of ONE instance, never N copies of
+    /// a whole multi-instance plate); null converts the
+    /// whole scene. Returns (ok, reason); a failure means
+    /// the slice must not start. Moved here from SlicePoller
+    /// so the service uses the same conversion, never its
+    /// own copy.</summary>
     public static async Task<(bool Ok, string Reason)> Convert3mfToStlAsync(
-        string input3mf, string outputStl, string? pythonPath, BridgeScriptsSync? scripts, CancellationToken ct)
+        string input3mf, string outputStl, string? pythonPath, BridgeScriptsSync? scripts, CancellationToken ct,
+        string? itemObjectId = null)
     {
         // Python: the bridge's shared install, the same one
         // the lithophane mesh step uses (lithophane_python_
         // path in bridge-config.json, default "python" from
-        // PATH). trimesh AND networkx must be installed
-        // (pip install trimesh networkx) — trimesh's 3MF
-        // loader needs networkx for its scene graph.
+        // PATH). The converter needs numpy only (2026.1204.
+        // 1796: it parses the 3MF XML directly and writes
+        // the STL itself; trimesh/networkx are no longer
+        // required).
         var python = string.IsNullOrWhiteSpace(pythonPath) ? "python" : pythonPath!.Trim();
         var pythonExe = python.Contains(Path.DirectorySeparatorChar) || python.Contains(Path.AltDirectorySeparatorChar)
             ? (File.Exists(python) ? python : null)
             : FindOnPath(python.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? python : python + ".exe")
               ?? FindOnPath(python);
         if (pythonExe is null)
-            return (false, "Python is not installed on the shop PC, so the 3MF model could not be converted to STL for Snapmaker Orca. Install Python 3.10+ with trimesh and networkx (pip install trimesh networkx) and make python available on PATH.");
+            return (false, "Python is not installed on the shop PC, so the 3MF model could not be converted to STL for Snapmaker Orca. Install Python 3.10+ with numpy (pip install numpy) and make python available on PATH.");
         var script = Path.Combine(Config.AppDir, "tools", "3mf-to-stl.py");
         // BRIDGE SCRIPT PULL (2026.1116.0210, contract §T):
         // a wiped tools/ folder heals itself — fetch the
@@ -716,8 +822,13 @@ public static class SliceEngine
             return (false, "The 3MF-to-STL script is missing on the shop PC (tools\\3mf-to-stl.py). Redeploy the bridge.");
         if (!File.Exists(script))
             return (false, "The 3MF-to-STL script is missing on the shop PC (tools\\3mf-to-stl.py). Redeploy the bridge.");
+        var itemArg = string.IsNullOrWhiteSpace(itemObjectId)
+            ? ""
+            : $" --item-object-id \"{itemObjectId!.Trim()}\"";
         var (ok, text, reason) = await RunToolWithOutputAsync(
-            pythonExe, $"\"{script}\" --in \"{input3mf}\" --out \"{outputStl}\"", TimeSpan.FromMinutes(5), ct);
+            pythonExe, $"\"{script}\" --in \"{input3mf}\" --out \"{outputStl}\"{itemArg}", TimeSpan.FromMinutes(5), ct);
+        if (!ok && itemArg.Length > 0 && (reason ?? "").Contains("unrecognized arguments", StringComparison.OrdinalIgnoreCase))
+            return (false, "the 3MF-to-STL script on this bridge predates single-instance extraction (--item-object-id); update the bridge scripts from the dashboard or redeploy the bridge.");
         if (!ok)
             return (false, string.IsNullOrWhiteSpace(reason) ? "the converter failed." : reason);
         if (!File.Exists(outputStl) || new FileInfo(outputStl).Length == 0)
