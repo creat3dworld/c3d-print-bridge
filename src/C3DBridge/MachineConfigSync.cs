@@ -179,6 +179,7 @@ public sealed class MachineConfigSync
                     Type = p.PrinterType.Trim(),
                     Ip = p.PrinterIp.Trim(),
                     Serial = string.IsNullOrWhiteSpace(p.Serial) ? null : p.Serial.Trim(),
+                    AmsNozzleMap = p.AmsNozzleMap ?? new Dictionary<string, int>(),
                 })
                 .ToList();
             if (printers.Count > 0)
@@ -224,6 +225,37 @@ public sealed class MachineConfigSync
             cfg = cfg with { Printers = updated };
             changed = true;
             Program.Log($"[machine-config] Printer '{local.Name}': dashboard reports it at {remoteIp} (local primary {local.Ip}) — recorded as second address; the re-scan promotes it after serial verification.");
+        }
+
+        // AUX-REACH PLUMBING (2026.1204.1798-aux-reach,
+        // CONTRACT.md Sec. Q.1): the dashboard publishes
+        // the per-printer AMS-unit -> nozzle map
+        // (ams_nozzle_map) on the printer record — sync it
+        // onto the serial-matched local printer. Only a
+        // non-empty served map is ever applied: an absent
+        // map (old dashboard) never clobbers a map the
+        // bridge already knows, so the X2D default keeps
+        // working against the old dashboard. Takes effect
+        // at the next bridge restart (adapters are built
+        // from the local list at startup; the registry
+        // only rebuilds on an empty list).
+        foreach (var remotePrinter in remote.Printers ?? new List<MachineConfigPrinter>())
+        {
+            if (string.IsNullOrWhiteSpace(remotePrinter.Serial)) continue;
+            var served = remotePrinter.AmsNozzleMap;
+            if (served is null || served.Count == 0) continue;
+            if (AuxReach.ParseServedMap(served).Count == 0) continue;
+            var localIdx = cfg.Printers.FindIndex(p =>
+                !string.IsNullOrWhiteSpace(p.Serial) &&
+                string.Equals(p.Serial.Trim(), remotePrinter.Serial.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (localIdx < 0) continue;
+            var local = cfg.Printers[localIdx];
+            if (MapsEqual(local.AmsNozzleMap, served)) continue;
+            var updated = cfg.Printers.ToList();
+            updated[localIdx] = local with { AmsNozzleMap = new Dictionary<string, int>(served) };
+            cfg = cfg with { Printers = updated };
+            changed = true;
+            Program.Log($"[machine-config] Printer '{local.Name}': AMS-unit -> nozzle map updated from the dashboard ({string.Join(", ", served.OrderBy(kv => kv.Key).Select(kv => $"AMS{kv.Key}->{kv.Value}"))}).");
         }
 
         if (!string.IsNullOrWhiteSpace(remote.BridgeVersionLatest) &&
@@ -285,5 +317,18 @@ public sealed class MachineConfigSync
         }
         LastAppliedVersion = remote.MachineConfigVersion;
         return changed ? cfg : null;
+    }
+
+    /// <summary>Content equality for an ams_nozzle_map
+    /// (2026.1204.1798-aux-reach): same keys and values,
+    /// keyed by the JSON string form. A served map with
+    /// the same content is no change (no save, no log).</summary>
+    private static bool MapsEqual(Dictionary<string, int>? left, Dictionary<string, int>? right)
+    {
+        if (left is null || right is null) return left is null && right is null;
+        if (left.Count != right.Count) return false;
+        foreach (var (key, value) in left)
+            if (!right.TryGetValue(key, out var other) || other != value) return false;
+        return true;
     }
 }

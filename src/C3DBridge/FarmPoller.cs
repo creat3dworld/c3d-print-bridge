@@ -1539,8 +1539,24 @@ public sealed class FarmPoller
                 // (header). Slicer estimates, never measured
                 // use; the dashboard stores only a positive
                 // figure and never clears the dispatch for it.
+                // AUX-REACH (2026.1204.1798-aux-reach): the
+                // same report carries the file's extrusion
+                // extents + used tools (no nozzle map: a plain
+                // G-code file carries no config maps to read
+                // one from — the dashboard gate fails closed
+                // on the missing datum, never on a guess).
+                var (gMinX, gMaxX, gMinY, gMaxY, gMaxZ) = AuxReach.ReadFileExtentsUnion(tempPath);
+                var usedIds = decl.ToolsInOrder
+                    .Select(t => (t ?? "").Trim().TrimStart('T', 't'))
+                    .Where(s => int.TryParse(s, System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out var n)
+                        && GcodeFileParser.IsRealToolIndex(n))
+                    .Select(int.Parse)
+                    .Distinct().OrderBy(n => n)
+                    .Select(n => n.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 await _dashboard.ReportFileParseAsync(job.JobId, decl, ct,
-                    decl.TotalGrams, decl.TotalGramsBasis, decl.TotalMinutes, decl.TotalMinutesBasis);
+                    decl.TotalGrams, decl.TotalGramsBasis, decl.TotalMinutes, decl.TotalMinutesBasis,
+                    gMinX, gMaxX, gMinY, gMaxY, gMaxZ, null, string.Join(",", usedIds));
             }
             if (!decl.ParseOk)
             {
@@ -1909,15 +1925,26 @@ public sealed class FarmPoller
         // report the plain-G-code path uses. A missing /
         // unreadable total is simply not reported (nulls);
         // the report is informational only and never holds
-        // the job.
+        // the job. AUX-REACH (2026.1204.1798-aux-reach):
+        // the same report carries the plate geometry the
+        // dashboard's aux-reach gate reads (union extrusion
+        // extents, nozzle per project filament position,
+        // used filament positions — PreSendVerifier.
+        // ReadPlateGeometry, from the exact bytes about to
+        // be sent). The report goes out when totals OR
+        // geometry exist; a plate with neither reports
+        // nothing, exactly as before.
         if (adapter is BambuAdapter)
         {
             var (plateGrams, plateMinutes) = BambuPlatePackager.TryReadPlateTotals(startPath);
-            if (plateGrams is not null || plateMinutes is not null)
+            var geo = PreSendVerifier.ReadPlateGeometry(startPath, 1);
+            var hasGeo = geo.MinX.HasValue || geo.NozzleMapCsv is not null || geo.UsedIdsCsv is not null;
+            if (plateGrams is not null || plateMinutes is not null || hasGeo)
             {
                 await _dashboard.ReportFileParseAsync(job.JobId, decl, ct,
                     plateGrams, plateGrams is not null ? "header" : null,
-                    plateMinutes, plateMinutes is not null ? "header" : null);
+                    plateMinutes, plateMinutes is not null ? "header" : null,
+                    geo.MinX, geo.MaxX, geo.MinY, geo.MaxY, geo.MaxZ, geo.NozzleMapCsv, geo.UsedIdsCsv);
             }
         }
         // PRE-SEND VERIFICATION (2026.1117.2136-farm-rewrite,
@@ -1950,7 +1977,17 @@ public sealed class FarmPoller
             }
             else
             {
-                var verdict = PreSendVerifier.Verify(startPath, bambuVerify.IsDualNozzle, trayIdx, job.Material, job.Color, live, enforceAms: gates.Ams, trayMap: trayMap);
+                // AUX-REACH (2026.1204.1798-aux-reach): the
+                // routing check reads the job's own map when
+                // the dashboard served one (the freshest map —
+                // a plumbing change needs no bridge restart),
+                // else the adapter's map (machine-config, or
+                // the X2D default).
+                var jobMap = AuxReach.ParseServedMap(job.AmsNozzleMap);
+                var verifyMap = jobMap.Count > 0
+                    ? (IReadOnlyDictionary<int, int>)jobMap
+                    : bambuVerify.AmsNozzleMap;
+                var verdict = PreSendVerifier.Verify(startPath, bambuVerify.IsDualNozzle, trayIdx, job.Material, job.Color, live, enforceAms: gates.Ams, trayMap: trayMap, amsNozzleMap: verifyMap);
                 if (!verdict.Ok)
                 {
                     CleanupStartFiles();

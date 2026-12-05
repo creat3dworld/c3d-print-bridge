@@ -241,6 +241,17 @@ public sealed class SliceService
         public int Plate { get; set; }
         public int Quantity { get; set; } = 1;
         public int TargetTool { get; set; }
+        /// <summary>Aux-reach constraint (2026.1204.1798-
+        /// aux-reach, CONTRACT.md Sec. E.5): the dashboard's
+        /// arrange_min_x_mm query param on the create
+        /// endpoint, in mm. Null / <= 0 = no constraint
+        /// (today's behavior, unshifted); otherwise the
+        /// engine clamps it UP to the 21.0 mm gate and
+        /// shifts the printer preset's printable_area so
+        /// the arranger places every copy at or right of
+        /// it, then re-verifies the arranged extents
+        /// before reporting the slice back.</summary>
+        public double? ArrangeMinXMm { get; set; }
         public Dictionary<string, string> ExpertSettings { get; set; } = new();
         public List<string> XDropped { get; set; } = new();
         public bool PlateTempFilled { get; set; }
@@ -280,6 +291,7 @@ public sealed class SliceService
                 ["plate"] = Plate,
                 ["quantity"] = Quantity,
                 ["target_tool"] = TargetTool,
+                ["arrange_min_x_mm"] = ArrangeMinXMm,
                 ["filament_ids"] = FilamentIds,
                 ["x_dropped"] = new JsonArray(XDropped.Select(s => (JsonNode?)s).ToArray()),
                 ["plate_temp_filled"] = PlateTempFilled,
@@ -437,6 +449,7 @@ public sealed class SliceService
                 Plate = json["plate"]?.GetValue<int>() ?? 0,
                 Quantity = json["quantity"]?.GetValue<int>() ?? 1,
                 TargetTool = json["target_tool"]?.GetValue<int>() ?? 0,
+                ArrangeMinXMm = json["arrange_min_x_mm"]?.GetValue<double?>(),
                 FilamentIds = json["filament_ids"]?.GetValue<string>() ?? "",
                 InputPath = Path.Combine(dir, "input"),
                 WorkDir = Path.Combine(dir, "work"),
@@ -710,7 +723,8 @@ public sealed class SliceService
             IsU1Target: isU1,
             ExpertSettings: job.ExpertSettings.Count > 0 ? job.ExpertSettings : null,
             JobLabel: job.Id,
-            ArrangeCopies: SliceAsIs(job) ? 1 : SliceQuantity.NormalizeQuantity(job.Quantity));
+            ArrangeCopies: SliceAsIs(job) ? 1 : SliceQuantity.NormalizeQuantity(job.Quantity),
+            ArrangeMinXMm: job.ArrangeMinXMm);
     }
 
     /// <summary>Prepare the engine input: a 3MF becomes an
@@ -1549,6 +1563,27 @@ public sealed class SliceService
             await WriteJsonAsync(ctx, 400, new JsonObject { ["error"] = "target_tool must be 0-3" });
             return;
         }
+        // AUX-REACH (2026.1204.1798-aux-reach, CONTRACT.md
+        // Sec. E.5): arrange_min_x_mm, in mm — the minimum X
+        // every arranged copy must satisfy, so a job sliced
+        // for the aux nozzle lands inside the aux-reachable
+        // area. Absent = no constraint. A non-numeric value
+        // is a 400 (fail fast, before anything is queued);
+        // <= 0 reads as unset (the engine treats it as no
+        // constraint); a value below the 21.0 mm gate is
+        // clamped UP by the engine, never refused.
+        double? arrangeMinXMm = null;
+        var arrangeMinXRaw = QueryFirst(query, "arrange_min_x_mm");
+        if (!string.IsNullOrWhiteSpace(arrangeMinXRaw))
+        {
+            if (!double.TryParse(arrangeMinXRaw.Trim(), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var parsedMinX))
+            {
+                await WriteJsonAsync(ctx, 400, new JsonObject { ["error"] = "arrange_min_x_mm must be a number (mm)" });
+                return;
+            }
+            arrangeMinXMm = parsedMinX;
+        }
         if (!string.IsNullOrWhiteSpace(filamentIds) && (!TryParseFilamentIds(filamentIds, out _) ))
         {
             await WriteJsonAsync(ctx, 400, new JsonObject { ["error"] = "filament_ids must be comma-separated positions (1-4)" });
@@ -1646,6 +1681,7 @@ public sealed class SliceService
             Plate = plate,
             Quantity = quantity,
             TargetTool = targetTool,
+            ArrangeMinXMm = arrangeMinXMm,
             ExpertSettings = expertSettings,
             DashboardSliceJobId = string.IsNullOrWhiteSpace(dashboardSliceJobId) ? null : dashboardSliceJobId,
             InputPath = inputPath,
@@ -1694,7 +1730,7 @@ public sealed class SliceService
         lock (_jobsLock)
             _jobs[job.Id] = job;
         SaveJob(job);
-        Program.Log($"[slice-service] Job {job.Id}: created ({fileType}, {FormatBytes(fileBytes)}, {slicer}, plate {plate}, {job.Status}).");
+        Program.Log($"[slice-service] Job {job.Id}: created ({fileType}, {FormatBytes(fileBytes)}, {slicer}, plate {plate}, {job.Status}{(AuxReach.EffectiveArrangeMinX(job.ArrangeMinXMm) is { } arrangeMinX ? $", aux-reach: arrange min X {AuxReach.FormatCoord(arrangeMinX)} mm" : "")}).");
         var response = new JsonObject
         {
             ["slice_job_id"] = job.Id,

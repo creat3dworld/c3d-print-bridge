@@ -488,12 +488,19 @@ public sealed class BambuAdapter : IPrinterAdapter
                             hmsFullCodes.Add(full);
                     }
                 }
-        // FARM REWRITE (2026.1117.2136, B2/B3): the aux-nozzle
-        // feed, from print.vt_tray (the external spool, tray
-        // 254). The X2D's aux nozzle has no AMS by default, so
-        // the pre-send verifier refuses a nozzle-2 job unless
-        // this reports a loaded spool.
-        var (auxVerified, auxMaterial, auxColor) = ParseAuxFeed(print);
+        // FARM REWRITE (2026.1117.2136, B2/B3) as extended by
+        // 2026.1204.1798-aux-reach: the aux-nozzle feed — the
+        // external spool (print.vt_tray, tray 254) OR a
+        // populated AMS tray on the unit plumbed to the aux
+        // nozzle (AMS2 on the shop X2D, per ams_nozzle_map).
+        // The X2D's aux nozzle has no AMS by default, so the
+        // pre-send verifier refuses a nozzle-2 job unless
+        // this reports a loaded spool. ParseAms runs first
+        // here so the same parsed AMS state feeds both this
+        // verdict and the status record below (one traversal,
+        // never two).
+        var amsState = ParseAms(print);
+        var (auxVerified, auxMaterial, auxColor) = ParseAuxFeed(print, AuxFeedAmsUnit(), amsState);
         var pushSummary = $"gcode_state={gcodeState} subtask_id={subtaskId}"
             + (printError != 0 ? $" print_error={printError}" : "")
             + (hmsText.Length > 0 ? $" hms=[{hmsText}]" : "");
@@ -573,7 +580,7 @@ public sealed class BambuAdapter : IPrinterAdapter
                 AuxFeedVerified = auxVerified,
                 AuxFeedMaterial = auxMaterial,
                 AuxFeedColor = auxColor,
-                Ams = ParseAms(print),
+                Ams = amsState,
                 CameraAvailable = _cfg.Camera, // camera_available means the printer HAS a camera, not that a still URL is configured; snapshot fetching still needs SnapshotUrl separately
                 // 2026.1105-gate-light: printer-confirmed light
                 // mode + observation time (see fields above).
@@ -2016,6 +2023,28 @@ public sealed class BambuAdapter : IPrinterAdapter
     public bool IsDualNozzle =>
         (_cfg.Serial ?? "").StartsWith("20P", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(_cfg.Type, "x2d", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>X2D AUX-REACH PLUMBING (2026.1204.1798-aux-
+    /// reach, CONTRACT.md Sec. Q.1): the effective AMS-unit
+    /// -> nozzle map for this printer — the served
+    /// `ams_nozzle_map` from the local config when it has
+    /// any usable entry, else the X2D default (AMS 0 ->
+    /// nozzle 1, AMS 1 -> nozzle 2) on a dual-nozzle
+    /// printer, else empty. Construction-time: the config
+    /// record is read at adapter build, and a map the
+    /// dashboard publishes later takes effect at the next
+    /// bridge restart (the registry only rebuilds on an
+    /// empty list). The FarmPoller passes this to the
+    /// pre-send verifier's routing check.</summary>
+    public IReadOnlyDictionary<int, int> AmsNozzleMap =>
+        AuxReach.EffectiveMap(_cfg.AmsNozzleMap, IsDualNozzle);
+
+    /// <summary>The AMS unit feeding the aux nozzle (2)
+    /// per the effective map, or null when no unit feeds
+    /// it (single-nozzle printer, or a map that names no
+    /// aux unit) — then only the external spool can feed
+    /// the aux, as before.</summary>
+    public int? AuxFeedAmsUnit() => AuxReach.UnitForNozzle(AmsNozzleMap, AuxReach.AuxLogicalExtruder);
 
     /// <summary>2026.1202.0319-watchtower-phase2 (gap #21):
     /// printer model from the factory serial prefix — the
@@ -3641,27 +3670,81 @@ public sealed class BambuAdapter : IPrinterAdapter
         return uint.TryParse(t, out value);
     }
 
-    /// <summary>FARM REWRITE (2026.1117.2136, B2): the
-    /// aux-nozzle feed from the live report's print.vt_tray
-    /// (the external spool, tray 254). Verified only when
-    /// vt_tray carries a tray type or a color — an absent or
-    /// empty vt_tray means no aux feed is loaded, never a
-    /// guess. Material/color are the tray's own values
-    /// (color normalized RRGGBBAA → RRGGBB like AMS trays).
-    /// DEPLOY CHECK: confirm vt_tray semantics on the live
-    /// X2D report — the field is documented (OpenBambuAPI /
-    /// P2S PROTOCOL.md: vt_tray = external spool, 254), but
+    /// <summary>FARM REWRITE (2026.1117.2136, B2) as
+    /// extended by 2026.1204.1798-aux-reach: the aux-nozzle
+    /// feed from the live report. TWO FEEDS count — the
+    /// external spool (print.vt_tray, tray 254) OR a
+    /// populated AMS tray on the unit plumbed to the aux
+    /// nozzle (auxAmsUnit, from ams_nozzle_map; null =
+    /// vt_tray only, as before). Priority: vt_tray first
+    /// (the external spool is the feed the printer is
+    /// actually using when loaded), then the tray_now
+    /// tray when it sits on the aux unit, then a single
+    /// populated tray on the aux unit (its material/color
+    /// are unambiguous), then several populated trays on
+    /// the unit (verified, material/color "" — the
+    /// verifier's material/color checks skip, and its
+    /// per-tray check in step (4) decides which tray
+    /// matches). Verified only when the source carries a
+    /// tray type or a color — an absent or empty source
+    /// means no aux feed is loaded, never a guess.
+    /// Material/color are the source tray's own values
+    /// (color normalized RRGGBBAA -&gt; RRGGBB like AMS
+    /// trays). Never throws: an unreadable report reads
+    /// as no feed. DEPLOY CHECK (carried from 2136):
+    /// confirm vt_tray semantics on the live X2D report
+    /// — the field is documented (OpenBambuAPI / P2S
+    /// PROTOCOL.md: vt_tray = external spool, 254), but
     /// no live X2D vt_tray has been captured yet.</summary>
-    private static (bool Verified, string Material, string Color) ParseAuxFeed(JsonElement print)
+    internal static (bool Verified, string Material, string Color) ParseAuxFeed(JsonElement print, int? auxAmsUnit, AmsState ams)
     {
         try
         {
-            if (!print.TryGetProperty("vt_tray", out var vt) || vt.ValueKind != JsonValueKind.Object)
-                return (false, "", "");
-            var type = (vt.TryGetProperty("tray_type", out var t) ? t.GetString() ?? "" : "").Trim();
-            var color = (vt.TryGetProperty("tray_color", out var c) ? c.GetString() ?? "" : "").Trim();
-            var verified = !string.IsNullOrWhiteSpace(type) || !string.IsNullOrWhiteSpace(color);
-            return (verified, type, NormalizeColor(color));
+            // 1) External spool (vt_tray, tray 254).
+            if (print.TryGetProperty("vt_tray", out var vt) && vt.ValueKind == JsonValueKind.Object)
+            {
+                var type = (vt.TryGetProperty("tray_type", out var t) ? t.GetString() ?? "" : "").Trim();
+                var color = (vt.TryGetProperty("tray_color", out var c) ? c.GetString() ?? "" : "").Trim();
+                if (!string.IsNullOrWhiteSpace(type) || !string.IsNullOrWhiteSpace(color))
+                    return (true, type, NormalizeColor(color));
+            }
+            // 2) A populated AMS tray on the aux-plumbed
+            // unit. No aux unit in the map = vt_tray only.
+            if (auxAmsUnit is null || ams is null) return (false, "", "");
+            var unitSlots = ams.Slots
+                .Where(s => s is not null && s.AmsId == auxAmsUnit.Value
+                    && (!string.IsNullOrWhiteSpace(s.Material) || !string.IsNullOrWhiteSpace(s.Color)))
+                .ToList();
+            if (unitSlots.Count == 0) return (false, "", "");
+            // The tray_now tray first when it sits on the
+            // aux unit: it is the tray the printer is
+            // actually using right now.
+            var now = ams.ActiveTrayNow;
+            if (now.HasValue)
+            {
+                // tray_now IS the global tray number, and
+                // Slot carries the same global number (the
+                // 1797 fixture proves it: unit 1's tray id
+                // is "4", tray_now "5" = unit 1 slot 1) —
+                // compare directly, never recompute it from
+                // AmsId + an in-unit index.
+                var nowSlot = unitSlots.FirstOrDefault(s =>
+                    int.TryParse((s.Slot ?? "").Trim(), System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out var slotNum)
+                    && slotNum == now.Value);
+                if (nowSlot is not null)
+                    return (true, (nowSlot.Material ?? "").Trim(), NormalizeColor(nowSlot.Color ?? ""));
+            }
+            if (unitSlots.Count == 1)
+            {
+                var only = unitSlots[0];
+                return (true, (only.Material ?? "").Trim(), NormalizeColor(only.Color ?? ""));
+            }
+            // Several populated trays on the aux unit: the
+            // feed is verified, but no single material/color
+            // can be named — the verifier's per-tray check
+            // decides which tray matches the job.
+            return (true, "", "");
         }
         catch
         {

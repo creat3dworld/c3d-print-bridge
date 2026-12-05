@@ -56,7 +56,16 @@ public static class SliceEngine
     /// the requested instances), where it is 1. 0 means
     /// "unset": the full Quantity. VerifyOutputAsync still
     /// checks the sliced instance count against Quantity,
-    /// never against ArrangeCopies.</summary>
+    /// never against ArrangeCopies. ArrangeMinXMm is the
+    /// aux-reach constraint (2026.1204.1798-aux-reach):
+    /// the dashboard's arrange_min_x_mm, clamped UP to
+    /// the 21.0 mm gate by AuxReach.EffectiveArrangeMinX —
+    /// null = no constraint (today's behavior, unshifted);
+    /// set = the printer preset is copied with its
+    /// printable_area shifted so the arranger places every
+    /// copy at or right of it, and the output is re-
+    /// verified against the same constraint before the
+    /// slice is reported back.</summary>
     public sealed record SliceRequest(
         string InputPath,
         string Slicer,
@@ -74,7 +83,8 @@ public static class SliceEngine
         bool IsU1Target,
         IReadOnlyDictionary<string, string>? ExpertSettings,
         string JobLabel,
-        int ArrangeCopies = 0);
+        int ArrangeCopies = 0,
+        double? ArrangeMinXMm = null);
 
     /// <summary>The assemble-list copy count for a request:
     /// ArrangeCopies when set (clamped to 1..Quantity),
@@ -387,6 +397,33 @@ public static class SliceEngine
         return (copyPath, filled, note, dropped, null);
     }
 
+    /// <summary>AUX-REACH (2026.1204.1798-aux-reach): copy
+    /// the printer preset to WorkDir/printer.json with its
+    /// printable_area shifted so its left edge is minXmm
+    /// (AuxReach.ShiftPrintableArea — the slicer's arrange
+    /// origin moves +X, proven on real OrcaSlicer slices).
+    /// Returns (CopyPath, Error); Error is set when the
+    /// preset cannot be read, shifted, or written — then
+    /// the slice must not start unshifted.</summary>
+    private static (string? CopyPath, string? Error) ShiftPrinterPreset(SliceRequest req, double minXmm)
+    {
+        var copyPath = Path.Combine(req.WorkDir, "printer.json");
+        try
+        {
+            Directory.CreateDirectory(req.WorkDir);
+            var presetJson = File.ReadAllText(req.PrinterPresetPath);
+            var (shifted, shiftError) = AuxReach.ShiftPrintableArea(presetJson, minXmm);
+            if (shiftError is not null || shifted is null)
+                return (null, $"Could not shift the printer preset into the aux-reachable area: {shiftError}");
+            File.WriteAllText(copyPath, shifted);
+            return (copyPath, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"Could not shift the printer preset into the aux-reachable area: {ex.Message}");
+        }
+    }
+
     private static string AppendNote(string note, string extra)
         => string.IsNullOrWhiteSpace(note) ? extra : note + " " + extra;
 
@@ -419,7 +456,33 @@ public static class SliceEngine
                 return (null, $"Could not write the copy-arrangement file: {ex.Message}");
             }
         }
-        var args = BuildArguments(req, copyPath, assembleListPath);
+        // AUX-REACH (2026.1204.1798-aux-reach): when the
+        // request carries an arrange_min_x_mm constraint,
+        // the printer preset is copied with its
+        // printable_area shifted so the arranger places
+        // every copy at or right of the effective minimum
+        // (the requested value clamped UP to the 21.0 mm
+        // gate — a dashboard value below the gate would
+        // arrange a plate the pre-send gate then refuses).
+        // The shifted copy (WorkDir/printer.json) is the
+        // preset the slicer sees, on this attempt AND on
+        // the retry (the RunningSlice carries the shifted
+        // request). A shift that cannot be applied fails
+        // the slice honestly here, before the slicer ever
+        // runs — never silently unshifted.
+        var effectiveReq = req;
+        var arrangeMinX = AuxReach.EffectiveArrangeMinX(req.ArrangeMinXMm);
+        if (arrangeMinX.HasValue)
+        {
+            if (req.ArrangeMinXMm.HasValue && req.ArrangeMinXMm.Value < arrangeMinX.Value)
+                Program.Log($"[slice] Job {req.JobLabel}: arrange_min_x_mm {req.ArrangeMinXMm.Value} mm is below the aux-reach gate — clamped up to {arrangeMinX.Value} mm.");
+            var (shiftedPath, shiftError) = ShiftPrinterPreset(req, arrangeMinX.Value);
+            if (shiftError is not null || shiftedPath is null)
+                return (null, shiftError ?? "Could not shift the printer preset into the aux-reachable area.");
+            effectiveReq = req with { PrinterPresetPath = shiftedPath };
+            Program.Log($"[slice] Job {req.JobLabel}: aux-reach constraint — arrange min X {arrangeMinX.Value} mm (printer preset shifted to the aux-reachable area).");
+        }
+        var args = BuildArguments(effectiveReq, copyPath, assembleListPath);
         var logPath = (req.Slicer ?? "").Trim().Equals("orcaslicer", StringComparison.OrdinalIgnoreCase)
             ? Path.Combine(req.WorkDir, "slice.log")
             : null;
@@ -455,7 +518,7 @@ public static class SliceEngine
         }
         var run = new RunningSlice
         {
-            Request = req,
+            Request = effectiveReq,
             Process = proc,
             WorkDir = req.WorkDir,
             OutDir = req.OutDir,
@@ -529,7 +592,8 @@ public static class SliceEngine
             }
             var (kind, reason) = ClassifyError(stdout, stderr, exitCode,
                 logText: ReadLogText(run), quantity: req.Quantity, plate: req.Plate,
-                printerPresetPath: req.PrinterPresetPath);
+                printerPresetPath: req.PrinterPresetPath,
+                arrangeMinX: AuxReach.EffectiveArrangeMinX(req.ArrangeMinXMm));
             return (true, new SliceOutcome(false, reason, kind, exitCode, null, null,
                 stdout, stderr, run.PlateTempFilled, run.PlateTempNote, run.LogPath));
         }
@@ -678,15 +742,30 @@ public static class SliceEngine
     /// lives in the slicer's --logfile (slice.log), not in
     /// stdout/stderr, so the caller passes the log text when
     /// it has it; anything else is a generic error carrying
-    /// the slicer's last line.</summary>
+    /// the slicer's last line. AUX-REACH (2026.1204.1798):
+    /// when arrangeMinX is set, the two failures above are
+    /// named against the aux-reachable area instead of the
+    /// whole bed — "arrange failed" means the model is wider
+    /// than the reachable width and cannot fit even shifted,
+    /// and "plate is empty" means the placed model is not
+    /// fully inside the reachable area (a placed project
+    /// keeps its positions; the slicer does not shift it).</summary>
     public static (string Kind, string Reason) ClassifyError(string stdout, string stderr, int exitCode,
-        string? logText = null, int quantity = 1, int plate = 1, string? printerPresetPath = null)
+        string? logText = null, int quantity = 1, int plate = 1, string? printerPresetPath = null,
+        double? arrangeMinX = null)
     {
         var combined = (stderr + "\n" + stdout + "\n" + (logText ?? "")).Trim();
         var lower = combined.ToLowerInvariant();
         if (lower.Contains("arrange failed"))
         {
             var arrangeLine = FindArrangeLine(combined);
+            if (arrangeMinX.HasValue)
+            {
+                var width = TryReachableWidth(printerPresetPath, arrangeMinX.Value);
+                return ("fit", $"Could not arrange {SliceQuantity.NormalizeQuantity(quantity)} copies on plate {plate} in the aux-reachable area (X >= {AuxReach.FormatCoord(arrangeMinX.Value)} mm, {AuxReach.FormatCoord(width)} mm wide): " +
+                    "the model is wider than the aux nozzle can reach — it cannot fit even shifted. Re-slice for the main nozzle or use a smaller model." +
+                    (arrangeLine is null ? "" : $" Slicer: {TrimReason(arrangeLine)}"));
+            }
             var dims = TryBedDimensions(printerPresetPath);
             var bed = dims is null ? "the printer's bed" : $"a {dims} bed";
             return ("fit", $"Could not arrange {SliceQuantity.NormalizeQuantity(quantity)} copies on plate {plate} ({bed}): " +
@@ -694,7 +773,11 @@ public static class SliceEngine
                 (arrangeLine is null ? "" : $" Slicer: {TrimReason(arrangeLine)}"));
         }
         if (lower.Contains("plate is empty") || lower.Contains("no object fully inside"))
+        {
+            if (arrangeMinX.HasValue)
+                return ("bed", $"The slicer reports the plate is empty: the placed model is not fully inside the aux-reachable area (X >= {AuxReach.FormatCoord(arrangeMinX.Value)} mm). A placed project keeps its positions and is not shifted into the area — move the model into the reachable area in Bambu Studio and retry, or re-slice for the main nozzle.");
             return ("bed", "The slicer reports the plate is empty (no object fully inside the printable area).");
+        }
         if (lower.Contains("partially outside the printable area") || lower.Contains("prime tower is partially outside")
             || lower.Contains("unprintable area") || lower.Contains("overflow"))
         {
@@ -755,6 +838,32 @@ public static class SliceEngine
         {
             return null;
         }
+    }
+
+    /// <summary>AUX-REACH (2026.1204.1798-aux-reach): the
+    /// width of the aux-reachable area (mm) from a printer
+    /// preset's printable_area (either form — string or
+    /// [x, y] arrays — via AuxReach.TryReadPrintableArea).
+    /// The preset passed here is the SHIFTED copy, so its
+    /// width already is the reachable width; when the
+    /// preset cannot be read, the X2D constant stands in
+    /// (235.5 mm). Never throws.</summary>
+    internal static double TryReachableWidth(string? printerPresetPath, double arrangeMinX)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(printerPresetPath) && File.Exists(printerPresetPath!))
+            {
+                var area = AuxReach.TryReadPrintableArea(File.ReadAllText(printerPresetPath!));
+                if (area.HasValue && area.Value.MaxX > area.Value.MinX)
+                    return area.Value.MaxX - area.Value.MinX;
+            }
+        }
+        catch
+        {
+            // Preset unreadable: the constant stands in.
+        }
+        return AuxReach.AuxReachableWidthMm;
     }
 
     private static string LastNonBlankLine(string text)
@@ -950,6 +1059,16 @@ public static class SliceEngine
                     return new SliceOutcome(false, qtyMismatch, "error", exitCode, null, null,
                         stdout, stderr, filled, note, run.LogPath);
             }
+            // AUX-REACH (2026.1204.1798-aux-reach): when the
+            // request carried an arrange_min_x_mm constraint,
+            // the arranged extents are re-verified from the
+            // OUTPUT plate before the slice is reported back
+            // — a slice is never reported done with an
+            // unverified reach.
+            var reach = VerifyAuxReachPlate(exportPath, plate, req.ArrangeMinXMm);
+            if (reach.Error is not null)
+                return new SliceOutcome(false, reach.Error, reach.Kind ?? "error", exitCode, null, null,
+                    stdout, stderr, filled, note, run.LogPath);
             return new SliceOutcome(true, null, null, exitCode, null, exportPath, stdout, stderr, filled, note, run.LogPath);
         }
         // Find plate_N.gcode in the output dir; if the slicer
@@ -1015,6 +1134,77 @@ public static class SliceEngine
                     stdout, stderr, filled, note, run.LogPath);
             Program.Log($"[slice] Job {req.JobLabel}: sliced output declares T{sliceTool} as requested.");
         }
+        // AUX-REACH (2026.1204.1798-aux-reach): the same
+        // post-slice reach verification for plain G-code —
+        // every tool in the file counts as aux (a
+        // single-nozzle slicer has no other nozzle to
+        // attribute it to).
+        var reachGcode = VerifyAuxReachGcode(gcodePath, req.ArrangeMinXMm);
+        if (reachGcode.Error is not null)
+            return new SliceOutcome(false, reachGcode.Error, reachGcode.Kind ?? "error", exitCode, null, null,
+                stdout, stderr, filled, note, run.LogPath);
         return new SliceOutcome(true, null, null, exitCode, gcodePath, null, stdout, stderr, filled, note, run.LogPath);
+    }
+
+    /// <summary>AUX-REACH (2026.1204.1798-aux-reach): verify
+    /// a sliced Bambu plate satisfies the arrange_min_x_mm
+    /// constraint, from the OUTPUT plate's own maps and
+    /// G-code extents (the same shared rule as the
+    /// pre-send verifier's step (2e) — one rule, never two
+    /// copies). Null constraint = no check (today's
+    /// behavior). Returns (Error, Kind): null Error = the
+    /// reach is verified. A reach violation is a "fit"
+    /// failure (the model does not fit the reachable area);
+    /// unreadable extents are an "error" (the slice is not
+    /// reported as done without a verified reach).</summary>
+    internal static (string? Error, string? Kind) VerifyAuxReachPlate(string platePath, int plate, double? arrangeMinXMm)
+    {
+        var effective = AuxReach.EffectiveArrangeMinX(arrangeMinXMm);
+        if (effective is null) return (null, null);
+        var (posPhysical, usedCount, posError) = PreSendVerifier.ReadPlateAuxPositions(platePath, plate);
+        if (posError is not null || posPhysical is null)
+            return ($"Reach-constrained slice (arrange_min_x_mm {AuxReach.FormatCoord(effective.Value)} mm) produced a plate whose filament positions cannot be read ({posError ?? "unknown error"}) — the slice is not reported as done without a verified reach.", "error");
+        IReadOnlyDictionary<int, AuxReach.ToolExtents>? extents;
+        (double MinX, double MaxX, double MinY, double MaxY, double? MaxZ)? bounds;
+        try
+        {
+            using var zip = ZipFile.OpenRead(platePath);
+            extents = AuxReach.ReadToolExtentsFromPlateZip(zip, plate);
+            bounds = AuxReach.ReadPlateBounds(zip, plate);
+        }
+        catch (Exception ex)
+        {
+            return ($"Reach-constrained slice (arrange_min_x_mm {AuxReach.FormatCoord(effective.Value)} mm) produced a plate whose G-code cannot be read ({ex.GetType().Name}: {ex.Message}) — the slice is not reported as done without a verified reach.", "error");
+        }
+        var (ok, code, reason) = AuxReach.CheckAuxPositionsReach(posPhysical, extents, bounds, usedCount == 1);
+        if (ok) return (null, null);
+        return ($"Reach-constrained slice failed verification: {reason}", code == "aux-reach" ? "fit" : "error");
+    }
+
+    /// <summary>AUX-REACH (2026.1204.1798-aux-reach): the
+    /// same post-slice reach verification for a plain
+    /// sliced G-code file — every tool in the file counts
+    /// as aux (a single-nozzle slicer has no other nozzle
+    /// to attribute it to). Null constraint = no check.</summary>
+    internal static (string? Error, string? Kind) VerifyAuxReachGcode(string gcodePath, double? arrangeMinXMm)
+    {
+        var effective = AuxReach.EffectiveArrangeMinX(arrangeMinXMm);
+        if (effective is null) return (null, null);
+        IReadOnlyDictionary<int, AuxReach.ToolExtents>? extents;
+        try
+        {
+            using var reader = new StreamReader(gcodePath);
+            extents = AuxReach.ReadToolExtents(reader);
+        }
+        catch (Exception ex)
+        {
+            return ($"Reach-constrained slice (arrange_min_x_mm {AuxReach.FormatCoord(effective.Value)} mm) produced G-code that cannot be read ({ex.GetType().Name}: {ex.Message}) — the slice is not reported as done without a verified reach.", "error");
+        }
+        if (extents is null || extents.Count == 0)
+            return ($"Reach-constrained slice (arrange_min_x_mm {AuxReach.FormatCoord(effective.Value)} mm) produced G-code with no readable extrusion moves — the slice is not reported as done without a verified reach.", "error");
+        var posPhysical = extents.Keys.ToDictionary(k => k, _ => AuxReach.AuxPhysicalNozzle);
+        var (ok, code, reason) = AuxReach.CheckAuxPositionsReach(posPhysical, extents, null, posPhysical.Count == 1);
+        if (ok) return (null, null);
+        return ($"Reach-constrained slice failed verification: {reason}", code == "aux-reach" ? "fit" : "error");
     }
 }

@@ -1337,8 +1337,23 @@ public sealed class DashboardClient : IDisposable
     /// estimates, never measured use: they are never sent
     /// as filament_used_g. Null totals are sent as null;
     /// the dashboard stores only a positive figure.</summary>
+    /// <summary>2026.1204.1798-aux-reach (CONTRACT.md §C.1):
+    /// the plate geometry rides the same file_parsed report
+    /// — the union extrusion extents in mm (plateMin/Max
+    /// X/Y, plateMaxZ), the logical nozzle per project
+    /// filament position (plateNozzleMap, comma-joined "1,2"),
+    /// and the used filament positions (plateUsedFilamentIds,
+    /// comma-joined, as recorded). Null = undeterminable:
+    /// the dashboard stores only what the report carries
+    /// and never blanks values already stored. A plain
+    /// G-code file carries extents + used ids but no nozzle
+    /// map (no config maps to read it from) — the dashboard
+    /// gate fails closed on the missing datum, never on a
+    /// guess.</summary>
     public async Task<bool> ReportFileParseAsync(string jobId, GcodeDeclaration decl, CancellationToken ct,
-        double? fileTotalG = null, string? fileTotalGBasis = null, double? fileTotalMinutes = null, string? fileTotalMinutesBasis = null)
+        double? fileTotalG = null, string? fileTotalGBasis = null, double? fileTotalMinutes = null, string? fileTotalMinutesBasis = null,
+        double? plateMinX = null, double? plateMaxX = null, double? plateMinY = null, double? plateMaxY = null, double? plateMaxZ = null,
+        string? plateNozzleMap = null, string? plateUsedFilamentIds = null)
     {
         var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report",
             new
@@ -1355,6 +1370,13 @@ public sealed class DashboardClient : IDisposable
                 file_total_g_basis = fileTotalGBasis,
                 file_total_minutes = fileTotalMinutes,
                 file_total_minutes_basis = fileTotalMinutesBasis,
+                plate_min_x_mm = plateMinX,
+                plate_max_x_mm = plateMaxX,
+                plate_min_y_mm = plateMinY,
+                plate_max_y_mm = plateMaxY,
+                plate_max_z_mm = plateMaxZ,
+                plate_nozzle_map = plateNozzleMap,
+                plate_used_filament_ids = plateUsedFilamentIds,
             }, ct);
         return ok;
     }

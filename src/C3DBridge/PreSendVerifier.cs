@@ -67,24 +67,36 @@ public static class PreSendVerifier
     /// (2c) and the mapped-tray checks in (4) — while the
     /// plate-integrity checks (1), (2a), (2b), (3) still run. The
     /// caller logs the bypass line; this method never logs it.
+    /// amsNozzleMap (2026.1204.1798-aux-reach) is the printer's
+    /// effective AMS-unit -> nozzle map (BambuAdapter.
+    /// AmsNozzleMap — the served map, or the X2D default on a
+    /// dual-nozzle printer); null reads as the default on a
+    /// dual-nozzle printer, empty elsewhere. It drives the
+    /// routing check (2d) only.
     /// Checks, in order: (1) real ZIP plate with plate G-code +
     /// readable config maps; (2) G-code header filament_map present,
     /// every used filament's nozzle FED, and the plate single-filament
     /// for a single-tray job — or, for a multi-tray job, every used
-    /// position carrying a tray; (3) mapping length == project
-    /// filament count (the 0x07008012 guard); (4) the mapped tray(s)
-    /// exist in live AMS state with matching material (+ color on
-    /// the single-tray path; a multi-tray plate carries one color
-    /// per position and the job only one color, so the per-position
-    /// color is the dashboard's slot assignment, not a bridge
-    /// comparison — the tray check there is existence + material).</summary>
+    /// position carrying a tray; (2d) routing consistency (aux-reach,
+    /// dual-nozzle only, ALWAYS ON — not gated by enforceAms): the
+    /// tray's AMS unit must feed the nozzle the plate sliced for;
+    /// (2e) aux reach (aux-reach, dual-nozzle only, ALWAYS ON):
+    /// any position on nozzle 2 must have toolpath extents inside
+    /// the aux-reachable area (X >= 21.0 mm, Z <= 256 mm); (3)
+    /// mapping length == project filament count (the 0x07008012
+    /// guard); (4) the mapped tray(s) exist in live AMS state with
+    /// matching material (+ color on the single-tray path; a
+    /// multi-tray plate carries one color per position and the job
+    /// only one color, so the per-position color is the dashboard's
+    /// slot assignment, not a bridge comparison — the tray check
+    /// there is existence + material).</summary>
     public static PreSendVerdict Verify(string platePath, bool dualNozzle, int? trayIndex,
         string? jobMaterial, string? jobColor, PrinterStatus live, bool enforceAms = true,
-        int?[]? trayMap = null)
+        int?[]? trayMap = null, IReadOnlyDictionary<int, int>? amsNozzleMap = null)
     {
         try
         {
-            return VerifyCore(platePath, dualNozzle, trayIndex, jobMaterial, jobColor, live, enforceAms, trayMap);
+            return VerifyCore(platePath, dualNozzle, trayIndex, jobMaterial, jobColor, live, enforceAms, trayMap, amsNozzleMap);
         }
         catch (Exception ex)
         {
@@ -101,8 +113,17 @@ public static class PreSendVerifier
 
     private static PreSendVerdict VerifyCore(string platePath, bool dualNozzle, int? trayIndex,
         string? jobMaterial, string? jobColor, PrinterStatus live, bool enforceAms,
-        int?[]? trayMap)
+        int?[]? trayMap, IReadOnlyDictionary<int, int>? amsNozzleMap)
     {
+        // AUX-REACH PLUMBING (2026.1204.1798-aux-reach): the
+        // effective AMS-unit -> nozzle map for the routing
+        // check (2d) and the aux-feed reason in (2c). Null
+        // reads as the X2D default on a dual-nozzle printer
+        // (the adapter already applies the default, so null
+        // only arrives from direct callers / the harness).
+        var plumbing = amsNozzleMap ?? (dualNozzle
+            ? AuxReach.DefaultDualNozzleMap
+            : new Dictionary<int, int>());
         // -- (1) Real ZIP plate -------------------------------------
         if (string.IsNullOrWhiteSpace(platePath) || !File.Exists(platePath))
             return Fail("plate-missing", "Plate file does not exist on the shop PC; nothing was uploaded.");
@@ -202,6 +223,10 @@ public static class PreSendVerifier
             }
 
             // -- (2c) Every used filament's nozzle is FED ----------
+            // positionPhysical (aux-reach, 2026.1204.1798): the
+            // physical nozzle per used position, kept for the
+            // routing check (2d) and the reach check (2e) below.
+            var positionPhysical = new Dictionary<int, int>();
             foreach (var pos in usedPositions)
             {
                 if (pos < 0 || pos >= headerMap.Count)
@@ -215,24 +240,34 @@ public static class PreSendVerifier
                 if (physical < 0 || physical > 1)
                     return Fail("nozzle-map-invalid",
                         $"Plate filament position {pos} maps to physical nozzle {physical}, which is not a nozzle on this printer. Re-slice and retry.");
+                positionPhysical[pos] = physical;
                 if (!dualNozzle)
                     continue; // P2S: one nozzle — the tray check below covers the filament.
                 if (physical == 1)
                     continue; // Nozzle 1 / main (left): fed by the AMS — the tray check below proves it.
                 // Physical 0 on a dual-nozzle printer is nozzle 2 /
-                // aux (right). The aux has no AMS by default, so a
-                // nozzle-2 filament without a verified aux feed is
-                // refused — Auto grouping at slice time can silently
-                // assign a job to the unfed aux nozzle. GATE TOGGLE
-                // (2026.1126.1770-gate-toggles): with enforceAms
-                // false the aux-feed checks are skipped — the
-                // operator bypassed the AMS gate, so an unverified
-                // aux feed does not refuse the send.
+                // aux (right). The aux feed is the external spool
+                // OR a populated AMS tray on the unit plumbed to
+                // the aux nozzle (AMS2 on the shop X2D — 1798),
+                // so a nozzle-2 filament without a verified aux
+                // feed is refused — Auto grouping at slice time
+                // can silently assign a job to the unfed aux
+                // nozzle. GATE TOGGLE (2026.1126.1770-gate-
+                // toggles): with enforceAms false the aux-feed
+                // checks are skipped — the operator bypassed the
+                // AMS gate, so an unverified aux feed does not
+                // refuse the send.
                 if (!enforceAms)
                     continue;
                 if (!live.AuxFeedVerified)
+                {
+                    var auxUnit = AuxReach.UnitForNozzle(plumbing, AuxReach.AuxLogicalExtruder);
+                    var auxFeedNote = auxUnit is null
+                        ? "no external spool in vt_tray and no AMS unit is plumbed to the aux nozzle"
+                        : $"no external spool in vt_tray and no populated tray on {AuxReach.AmsUnitLabel(auxUnit.Value)} (the AMS unit plumbed to the aux nozzle)";
                     return Fail("nozzle-aux-unfed",
-                        $"Plate filament position {pos} was sliced for nozzle 2 (aux), but the printer reports no aux feed loaded (no external spool in vt_tray). The aux nozzle has no AMS by default. Load the aux feed or re-slice for the main nozzle.");
+                        $"Plate filament position {pos} was sliced for nozzle 2 (aux), but the printer reports no aux feed loaded ({auxFeedNote}). Load the aux feed or re-slice for the main nozzle.");
+                }
                 if (!string.IsNullOrWhiteSpace(jobMaterial) && !string.IsNullOrWhiteSpace(live.AuxFeedMaterial) &&
                     !Safety.MaterialsMatch(jobMaterial, live.AuxFeedMaterial))
                     return Fail("aux-material-mismatch",
@@ -241,6 +276,78 @@ public static class PreSendVerifier
                     Safety.ColorsContradict(jobColor, live.AuxFeedColor))
                     return Fail("aux-color-mismatch",
                         $"Plate filament position {pos} was sliced for nozzle 2 (aux), but the aux feed reports color '{live.AuxFeedColor}' and the job needs '{jobColor}'.");
+            }
+
+            // -- (2d) Routing consistency (aux-reach) --------------
+            // (2026.1204.1798-aux-reach, dual-nozzle only, ALWAYS
+            // ON — a safety gate, not an AMS-gate check, so
+            // enforceAms never skips it.) The tray's AMS unit
+            // (tray/4) must feed the nozzle the plate sliced
+            // for. The live case: a main-sliced plate + an AMS B
+            // tray (or aux-sliced + AMS A) passed every gate
+            // before this step — the plate would print from a
+            // nozzle its filament cannot reach. Positions with
+            // no known tray are skipped: (2b)/(4) already fail
+            // closed on those. A tray the map names no nozzle
+            // for fails closed too, never assumed.
+            if (dualNozzle)
+            {
+                foreach (var pos in usedPositions)
+                {
+                    if (!positionPhysical.TryGetValue(pos, out var physical)) continue;
+                    var plateNozzle = physical == AuxReach.AuxPhysicalNozzle
+                        ? AuxReach.AuxLogicalExtruder : AuxReach.MainLogicalExtruder;
+                    int? tray = trayMap is not null
+                        ? (pos >= 0 && pos < trayMap.Length ? trayMap[pos] : null)
+                        : trayIndex;
+                    if (tray is null) continue;
+                    if (tray.Value == AuxReach.NoTray) continue;
+                    if (tray.Value == AuxReach.ExternalSpoolTray)
+                    {
+                        // The external spool feeds the aux nozzle.
+                        if (plateNozzle != AuxReach.AuxLogicalExtruder)
+                            return Fail("aux-route-mismatch",
+                                $"Plate filament position {pos} was sliced for {AuxReach.NozzleName(plateNozzle)}, but its tray is the external spool, which feeds the aux nozzle. Re-slice with the filament on the aux nozzle, or load the spool into AMS A (main nozzle).");
+                        continue;
+                    }
+                    var unit = AuxReach.AmsIdForTray(tray.Value);
+                    if (unit is null) continue;
+                    var expected = AuxReach.NozzleForUnit(plumbing, unit.Value);
+                    if (expected is null)
+                        return Fail("aux-route-mismatch",
+                            $"Plate filament position {pos} was sliced for {AuxReach.NozzleName(plateNozzle)}, but its tray {AuxReach.TrayLabel(tray.Value)} is on {AuxReach.AmsUnitLabel(unit.Value)} and the plumbing map (ams_nozzle_map) names no nozzle for that unit, so the routing cannot be verified. The send is refused rather than made blind.");
+                    if (expected.Value != plateNozzle)
+                    {
+                        var moveUnit = AuxReach.UnitForNozzle(plumbing, plateNozzle);
+                        var moveHint = moveUnit is null ? "" : $" or move the spool to {AuxReach.AmsUnitLabel(moveUnit.Value)}";
+                        return Fail("aux-route-mismatch",
+                            $"Plate filament position {pos} was sliced for {AuxReach.NozzleName(plateNozzle)}, but its tray {AuxReach.TrayLabel(tray.Value)} is on {AuxReach.AmsUnitLabel(unit.Value)}, which feeds {AuxReach.NozzleName(expected.Value)}. Re-slice with the filament on {AuxReach.NozzleName(expected.Value)}{moveHint}.");
+                    }
+                }
+            }
+
+            // -- (2e) Aux reach (aux-reach) ------------------------
+            // (2026.1204.1798-aux-reach, dual-nozzle only, ALWAYS
+            // ON — same safety gate as (2d).) Any used position
+            // on nozzle 2 (aux) must have toolpath extents
+            // inside the aux-reachable area (X >= 21.0 mm, Z <=
+            // 256 mm). The extents come from the plate's own
+            // G-code per tool, falling back to the plate's
+            // recorded bounds for a single-position plate; when
+            // neither can be determined the send fails closed
+            // ("aux-reach-unknown"), never blind. Main-nozzle
+            // positions are unaffected (full 256x256x260).
+            // Read lazily: only when an aux position exists, so
+            // a main-only plate never pays for a second G-code
+            // read.
+            if (dualNozzle && positionPhysical.Values.Any(p => p == AuxReach.AuxPhysicalNozzle))
+            {
+                var toolExtents = AuxReach.ReadToolExtentsFromPlateZip(zip, 1);
+                var plateBounds = AuxReach.ReadPlateBounds(zip, 1);
+                var (reachOk, reachCode, reachReason) = AuxReach.CheckAuxPositionsReach(
+                    positionPhysical, toolExtents, plateBounds, usedPositions.Length == 1);
+                if (!reachOk)
+                    return Fail(reachCode, reachReason);
             }
 
             // -- (3) Mapping length == project filament count ------
@@ -444,6 +551,136 @@ public static class PreSendVerifier
         try
         {
             var jsonEntry = zip.GetEntry("Metadata/plate_1.json");
+            if (jsonEntry is null) return new[] { 0 };
+            using var reader = new StreamReader(jsonEntry.Open());
+            using var doc = JsonDocument.Parse(reader.ReadToEnd());
+            if (!doc.RootElement.TryGetProperty("filament_ids", out var idsEl) || idsEl.ValueKind != JsonValueKind.Array)
+                return new[] { 0 };
+            var ids = idsEl.EnumerateArray()
+                .Where(e => e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out _))
+                .Select(e => e.GetInt32())
+                .Where(i => i >= 0)
+                .Distinct()
+                .ToArray();
+            return ids.Length > 0 ? ids : new[] { 0 };
+        }
+        catch
+        {
+            return new[] { 0 };
+        }
+    }
+
+    /// <summary>AUX-REACH (2026.1204.1798-aux-reach): the
+    /// used filament positions of a plate and the physical
+    /// nozzle each was sliced for — the slice engine's
+    /// post-slice reach verification reads this from the
+    /// OUTPUT plate (never from the request: the plate's
+    /// own maps are the truth). Returns
+    /// (PositionPhysical, UsedCount, Error): Error is set
+    /// when the plate cannot be opened or its config maps
+    /// cannot be read — then the reach cannot be verified
+    /// and the slice must not be reported as done. Used
+    /// positions come from Metadata/plate_N.json
+    /// filament_ids (default {0} when the plate carries no
+    /// usable record, matching ReadUsedPositions); the
+    /// physical nozzle per position comes from the config
+    /// filament_map + physical_extruder_map chain (the same
+    /// chain as step (2c)). A position the maps do not
+    /// cover is an Error, never a guess.</summary>
+    internal static (Dictionary<int, int>? PositionPhysical, int UsedCount, string? Error) ReadPlateAuxPositions(string platePath, int plate)
+    {
+        try
+        {
+            using var zip = ZipFile.OpenRead(platePath);
+            var configEntry = zip.GetEntry("Metadata/project_settings.config") ?? zip.GetEntry("project_settings.config");
+            if (configEntry is null)
+                return (null, 0, "plate carries no project_settings.config");
+            var (configMap, physicalMap, mapError) = ReadConfigMaps(configEntry);
+            if (mapError is not null)
+                return (null, 0, mapError);
+            if (configMap.Length == 0 || physicalMap.Length == 0)
+                return (null, 0, "project_settings.config carries an empty filament_map or physical_extruder_map");
+            var used = ReadUsedPositionsForPlate(zip, plate);
+            var positionPhysical = new Dictionary<int, int>();
+            foreach (var pos in used)
+            {
+                if (pos < 0 || pos >= configMap.Length)
+                    return (null, 0, $"plate uses filament position {pos}, which the config filament_map does not cover");
+                var logical = configMap[pos];
+                if (logical < 1 || logical > 2 || logical - 1 >= physicalMap.Length)
+                    return (null, 0, $"plate filament position {pos} maps to logical extruder {logical}, which the physical_extruder_map does not cover");
+                var physical = physicalMap[logical - 1];
+                if (physical < 0 || physical > 1)
+                    return (null, 0, $"plate filament position {pos} maps to physical nozzle {physical}, which is not a nozzle on this printer");
+                positionPhysical[pos] = physical;
+            }
+            return (positionPhysical, used.Length, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, 0, $"plate could not be opened ({ex.GetType().Name}: {ex.Message})");
+        }
+    }
+
+    /// <summary>AUX-REACH (2026.1204.1798-aux-reach): the
+    /// plate geometry the bridge reports on the file_parsed
+    /// report (CONTRACT.md §C.1) so the dashboard's
+    /// aux-reach gate can decide from the bridge's own read
+    /// of the exact bytes about to be sent: the union
+    /// extrusion extents over all tools (G-code per-tool
+    /// extents, falling back to the plate's recorded bounds
+    /// when no tool carries readable extents), the logical
+    /// nozzle per project filament position (the config
+    /// filament_map, comma-joined "1,2" — 1 = main, 2 =
+    /// aux, one entry per project position, matching the
+    /// dashboard's plate_meta nozzle_map), and the used
+    /// filament positions (plate_N.json filament_ids,
+    /// comma-joined, as recorded — 0-based, e.g. "1" for a
+    /// 1-color plate out of a 4-slot project). Any datum
+    /// that cannot be determined reads null — the dashboard
+    /// stores only what the report carries and never blanks
+    /// values already stored. Never throws.</summary>
+    internal static (double? MinX, double? MaxX, double? MinY, double? MaxY, double? MaxZ, string? NozzleMapCsv, string? UsedIdsCsv) ReadPlateGeometry(string platePath, int plate)
+    {
+        try
+        {
+            using var zip = ZipFile.OpenRead(platePath);
+            var configEntry = zip.GetEntry("Metadata/project_settings.config") ?? zip.GetEntry("project_settings.config");
+            string? nozzleMapCsv = null;
+            if (configEntry is not null)
+            {
+                var (configMap, _, mapError) = ReadConfigMaps(configEntry);
+                if (mapError is null && configMap.Length > 0)
+                    nozzleMapCsv = string.Join(",", configMap);
+            }
+            var used = ReadUsedPositionsForPlate(zip, plate);
+            var usedIdsCsv = used.Length > 0 ? string.Join(",", used) : null;
+            var extents = AuxReach.ReadToolExtentsFromPlateZip(zip, plate);
+            var union = AuxReach.PlateExtentsUnion(extents);
+            if (union.MinX is null)
+            {
+                var bounds = AuxReach.ReadPlateBounds(zip, plate);
+                if (bounds.HasValue)
+                    union = (bounds.Value.MinX, bounds.Value.MaxX, bounds.Value.MinY, bounds.Value.MaxY, bounds.Value.MaxZ);
+            }
+            return (union.MinX, union.MaxX, union.MinY, union.MaxY, union.MaxZ, nozzleMapCsv, usedIdsCsv);
+        }
+        catch
+        {
+            return (null, null, null, null, null, null, null);
+        }
+    }
+
+    /// <summary>Used filament positions for one plate
+    /// number (Metadata/plate_N.json filament_ids),
+    /// defaulting to {0} when the plate carries no usable
+    /// record — the same default as ReadUsedPositions
+    /// (plate 1).</summary>
+    private static int[] ReadUsedPositionsForPlate(ZipArchive zip, int plate)
+    {
+        try
+        {
+            var jsonEntry = zip.GetEntry($"Metadata/plate_{plate}.json");
             if (jsonEntry is null) return new[] { 0 };
             using var reader = new StreamReader(jsonEntry.Open());
             using var doc = JsonDocument.Parse(reader.ReadToEnd());

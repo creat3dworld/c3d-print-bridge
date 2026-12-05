@@ -722,7 +722,8 @@ public sealed class SlicePoller
             IsU1Target: isSnapmakerOrca || IsU1Target(job.TargetModel),
             ExpertSettings: null,
             JobLabel: job.SliceJobId,
-            ArrangeCopies: arrangeCopies);
+            ArrangeCopies: arrangeCopies,
+            ArrangeMinXMm: job.ArrangeMinXMm);
         var (run, startError) = SliceEngine.Start(request);
         if (run is null)
         {
@@ -733,7 +734,7 @@ public sealed class SlicePoller
         }
         _running = run;
         _runningJob = job;
-        Program.Log($"[slice] Job {job.SliceJobId}: slicing started with '{slicer}' for model '{job.TargetModel}', plate {job.Plate}{(quantity > 1 ? $" (quantity {quantity} copies{(sliceAsIs ? ", plate sliced as-is" : "")})" : "")}{(effectiveTargetTool != 0 ? $" (target tool T{effectiveTargetTool})" : "")}{(filamentPresetPaths.Count > 1 ? $" ({filamentPresetPaths.Count} filament presets: {string.Join(", ", filamentPresetPaths.Select(Path.GetFileName))})" : "")} (runs in the background; status polls continue).");
+        Program.Log($"[slice] Job {job.SliceJobId}: slicing started with '{slicer}' for model '{job.TargetModel}', plate {job.Plate}{(quantity > 1 ? $" (quantity {quantity} copies{(sliceAsIs ? ", plate sliced as-is" : "")})" : "")}{(effectiveTargetTool != 0 ? $" (target tool T{effectiveTargetTool})" : "")}{(AuxReach.EffectiveArrangeMinX(job.ArrangeMinXMm) is { } arrangeMinX ? $" (aux-reach: arrange min X {AuxReach.FormatCoord(arrangeMinX)} mm)" : "")}{(filamentPresetPaths.Count > 1 ? $" ({filamentPresetPaths.Count} filament presets: {string.Join(", ", filamentPresetPaths.Select(Path.GetFileName))})" : "")} (runs in the background; status polls continue).");
         // MULTI-BRIDGE (2026.1108): claim the job the moment
         // slicing starts, so the dashboard marks it 'slicing'
         // and no second bridge can take it (first claim wins).

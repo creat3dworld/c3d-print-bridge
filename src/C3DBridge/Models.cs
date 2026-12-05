@@ -94,6 +94,27 @@ public sealed record PrinterConfig
     /// Snapmaker only: Moonraker/API key if the printer requires one.
     /// Stored ONLY in the local config file on the PC. Never committed.</summary>
     [JsonPropertyName("access_code")] public string? AccessCode { get; init; }
+    /// <summary>X2D AUX-REACH PLUMBING (2026.1204.1798-aux-
+    /// reach, CONTRACT.md Sec. Q.1): the AMS-unit -> nozzle
+    /// map for this printer, as published by the dashboard
+    /// on the printer record in machine-config and synced
+    /// here by MachineConfigSync (bootstrap + serial-
+    /// matched update). Wire shape: object keyed by AMS
+    /// unit id (string keys), values are nozzle numbers
+    /// (1 = main, 2 = aux): {"0": 1, "1": 2} on the shop
+    /// X2D (AMS A feeds main, AMS B feeds aux). Absent /
+    /// empty = the X2D default on a dual-nozzle printer
+    /// (AuxReach.EffectiveMap), never a guess about a
+    /// Filament Track Switch — if one ever appears, the
+    /// dashboard publishes the changed map and the sync
+    /// picks it up (effective at the next bridge restart:
+    /// adapters are built from this record at startup and
+    /// the registry only rebuilds on an empty list). The
+    /// BambuAdapter reads it for the aux-feed verdict and
+    /// the pre-send routing check; a served map always
+    /// wins over the default, whole (a partial served map
+    /// is never merged with the default).</summary>
+    [JsonPropertyName("ams_nozzle_map")] public Dictionary<string, int> AmsNozzleMap { get; init; } = new();
     /// <summary>Snapmaker Paxx API username, when created on the printer.
     /// Stored ONLY in the local config file on the PC. Never committed.</summary>
     [JsonPropertyName("paxx_user")] public string? PaxxUser { get; init; }
@@ -524,6 +545,21 @@ public sealed record FarmJob
     /// has no tray — the pre-send verifier refuses naming the
     /// missing positions, never defaults to a tray.</summary>
     [JsonPropertyName("ams_slots")] public string[] AmsSlots { get; init; } = Array.Empty<string>();
+    /// <summary>X2D AUX-REACH PLUMBING (2026.1204.1798-aux-
+    /// reach, CONTRACT.md Sec. Q.1, dashboard 0353): the
+    /// AMS-unit -> nozzle map for THIS job's printer,
+    /// served with every farm job — object keyed by AMS
+    /// unit id (string keys), values are nozzle numbers
+    /// (1 = main, 2 = aux): {"0": 1, "1": 2} on the shop
+    /// X2D. The FarmPoller passes it to the pre-send
+    /// verifier's routing check when it carries any usable
+    /// entry (the freshest map — no bridge restart needed
+    /// for a map change); otherwise the adapter's map
+    /// (machine-config, or the X2D default) stands. The
+    /// adapter's own aux-feed verdict still reads the
+    /// machine-config map, which is built at status time,
+    /// not per job.</summary>
+    [JsonPropertyName("ams_nozzle_map")] public Dictionary<string, int> AmsNozzleMap { get; init; } = new();
     [JsonPropertyName("library_file_id")] public string LibraryFileId { get; init; } = "";
     /// <summary>Printer model the sliced file was recorded
     /// for ("" = not recorded, never guessed). A known
@@ -634,6 +670,19 @@ public sealed record SliceJob
     /// it — other slicers ignore it. A value outside 0-3 fails
     /// the slice honestly, never clamped or guessed.</summary>
     [JsonPropertyName("target_tool")] public int TargetTool { get; init; } = 0;
+    /// <summary>Aux-reach constraint (2026.1204.1798-aux-
+    /// reach, contract §E.1): minimum X (mm) every
+    /// arranged copy must satisfy, so a job sliced for
+    /// the aux nozzle lands inside the aux-reachable
+    /// area (X >= 20.5 mm on the X2D, gate 21.0 mm).
+    /// The slice engine clamps the value UP to
+    /// AuxReach.AuxGateMinXmm and narrows the printer
+    /// preset's printable_area so the arranger places
+    /// every copy at or right of it. Absent / <= 0 = no
+    /// constraint (today's behavior, unshifted). Only
+    /// the dashboard sets this; the bridge never
+    /// invents a constraint for a job.</summary>
+    [JsonPropertyName("arrange_min_x_mm")] public double? ArrangeMinXMm { get; init; }
 }
 
 /// <summary>One thermal print job from GET farm/print-jobs
@@ -728,6 +777,20 @@ public sealed record MachineConfigPrinter
     [JsonPropertyName("printer_ip")] public string PrinterIp { get; init; } = "";
     [JsonPropertyName("printer_type")] public string PrinterType { get; init; } = "";
     [JsonPropertyName("serial")] public string Serial { get; init; } = "";
+    /// <summary>X2D AUX-REACH PLUMBING (2026.1204.1798-
+    /// aux-reach, CONTRACT.md Sec. Q.1): the AMS-unit ->
+    /// nozzle map the dashboard publishes for this
+    /// printer — object keyed by AMS unit id, values are
+    /// nozzle numbers (1 = main, 2 = aux): {"0": 1,
+    /// "1": 2} on the shop X2D. Absent / empty = the X2D
+    /// default on a dual-nozzle printer. The bridge
+    /// syncs it into the local PrinterConfig
+    /// (MachineConfigSync) and the BambuAdapter reads it
+    /// for the aux-feed verdict and the pre-send routing
+    /// check. PHP TRAP: a PHP array(0 => 1, 1 => 2)
+    /// json_encodes as the LIST [1, 2], not the object
+    /// — the dashboard must force the object form.</summary>
+    [JsonPropertyName("ams_nozzle_map")] public Dictionary<string, int> AmsNozzleMap { get; init; } = new();
 }
 
 /// <summary>One printer row from GET bridge/device-config
@@ -1126,21 +1189,31 @@ public sealed record PrinterStatus
     [JsonPropertyName("print_error_description")] public string? PrintErrorDescription { get; init; }
     /// <summary>FARM REWRITE (2026.1117.2136, B2/B3): whether
     /// the printer's live report proves an aux-nozzle feed is
-    /// loaded — Bambu only, from print.vt_tray (the external
-    /// spool, tray 254). The X2D's aux nozzle has no AMS by
+    /// loaded — Bambu only. TWO FEEDS count (2026.1204.1798-
+    /// aux-reach): the external spool (print.vt_tray, tray
+    /// 254) OR a populated AMS tray on the unit plumbed to
+    /// the aux nozzle (AMS2 on the shop X2D, per
+    /// ams_nozzle_map). The X2D's aux nozzle has no AMS by
     /// default, so a nozzle-2 job is refused without this.
     /// NEW BRIDGE FIELD — needs a contract entry (dashboard
     /// side); see the 2136 changes file.</summary>
     [JsonPropertyName("aux_feed_verified")] public bool AuxFeedVerified { get; init; }
     /// <summary>FARM REWRITE (2026.1117.2136, B2): material
-    /// the aux feed reports (vt_tray tray_type), "" when
-    /// none. NEW BRIDGE FIELD — needs a contract entry
-    /// (dashboard side); see the 2136 changes file.</summary>
+    /// the aux feed reports (vt_tray tray_type, or the
+    /// matching AMS tray's tray_type when the feed is an
+    /// AMS tray — 2026.1204.1798-aux-reach), "" when none
+    /// or when several AMS trays feed the aux and no single
+    /// material can be named. NEW BRIDGE FIELD — needs a
+    /// contract entry (dashboard side); see the 2136
+    /// changes file.</summary>
     [JsonPropertyName("aux_feed_material")] public string AuxFeedMaterial { get; init; } = "";
     /// <summary>FARM REWRITE (2026.1117.2136, B2): color the
-    /// aux feed reports (vt_tray tray_color, RRGGBB), "" when
-    /// none. NEW BRIDGE FIELD — needs a contract entry
-    /// (dashboard side); see the 2136 changes file.</summary>
+    /// aux feed reports (vt_tray tray_color, RRGGBB, or the
+    /// matching AMS tray's color — 2026.1204.1798-aux-
+    /// reach), "" when none or when several AMS trays feed
+    /// the aux and no single color can be named. NEW
+    /// BRIDGE FIELD — needs a contract entry (dashboard
+    /// side); see the 2136 changes file.</summary>
     [JsonPropertyName("aux_feed_color")] public string AuxFeedColor { get; init; } = "";
     [JsonPropertyName("ams")] public AmsState Ams { get; init; } = new();
     [JsonPropertyName("camera_available")] public bool CameraAvailable { get; init; }
