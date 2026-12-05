@@ -149,6 +149,21 @@ public static class AutoRemap
     /// Boundaries are deliberately conservative, so a
     /// shade on the edge stays unmapped rather than
     /// matching the wrong color:
+    /// - Near-black by absolute spread (2026.1204.1797-
+    ///   remap-black): max channel &lt;= 40 AND channel
+    ///   spread &lt;= 12 is Black, whatever the relative
+    ///   saturation says. The relative delta/max ratio is
+    ///   meaningless this close to zero — a black
+    ///   filament's reported hex with a slight cast
+    ///   (#080A0D, RGB 8,10,13: delta 5 on a max of 13,
+    ///   ratio 0.38) read as "chromatic" and then fell
+    ///   under the lightness floor, so it resolved to NO
+    ///   name and the remap refused it against a live
+    ///   Black tray. A spread of 12 or less on a max of
+    ///   40 is tint, not a color; a genuinely dark color
+    ///   (a dark red at delta 32, a dark navy at delta
+    ///   30) keeps its hue name or stays unmapped exactly
+    ///   as before.
     /// - Achromatic (HSV saturation &lt; 0.35): max channel
     ///   &lt;= 40 is Black, lightness &gt;= 225 is White,
     ///   anything between is a grey — unmapped.
@@ -165,6 +180,15 @@ public static class AutoRemap
         var max = Math.Max(r, Math.Max(g, b));
         var min = Math.Min(r, Math.Min(g, b));
         var delta = max - min;
+        // Near-black by absolute spread (2026.1204.1797-
+        // remap-black): this dark AND this close to grey
+        // is black — the relative delta/max ratio below
+        // cannot be trusted this close to zero (a 5-unit
+        // spread on a 13-unit max is tint, not a hue).
+        // Checked FIRST so a tinted near-black never
+        // reaches the chromatic lightness floor.
+        if (max <= 40 && delta <= 12)
+            return "Black";
         // Achromatic (grey scale): saturation too low for a
         // hue to mean anything. Black / White by lightness
         // only; mid greys are unmapped (no "Grey" in the

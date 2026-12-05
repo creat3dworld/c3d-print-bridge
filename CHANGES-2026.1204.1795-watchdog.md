@@ -246,3 +246,26 @@ repo-wide (42 files checked). New 1795 zip SHA:
 (SHA 7a6131b1a593a8321d556767e942ed8dc259ac312cca705f09525dba3115ae81).
 DEPLOY STILL ON HOLD until the PS decision tests go GREEN
 on 3d1PC with this fixed zip (separate step, not this build).
+
+AMENDMENT — Dec 4, 21:16 EST: auto-remap refused a near-black file colour (shared remap code)
+-----------------------------------------------------------------------------------------------
+The live bridge (1794-colormatch) refused both 1-copy Ryobi Stick Collar jobs on the X2D
+(farm_1796434948_3279, farm_1796435019_9092): "filament position 0 (PETG #080A0D) has no live
+AMS tray" — while A1 held PETG Black. Root cause in AutoRemap.ColorNameByHue: #080A0D (RGB
+8,10,13) has delta/max 5/13 = 0.38, so it read as chromatic, then fell under the lightness
+floor (10.5 < 15) and resolved to NO name — neither remap tier could match it against the
+live Black tray. Fix (src/C3DBridge/AutoRemap.cs only): a near-black hex by ABSOLUTE spread
+(max <= 40 AND channel spread <= 12) is Black before the saturation test — the relative
+delta/max ratio is meaningless this close to zero (a 5-unit spread on a 13-unit max is tint,
+not a hue). Genuinely dark colours keep their names: dark red #200000 (delta 32) is still
+Red, dark navy #0A0A28 (delta 30) is still Blue, dark grey #333333 still does not match
+black. Tiered rule unchanged (exact shade first, same colour name second; never a different
+name or material). Regression: 11 new cases in harness/auto-remap-harness (section F),
+including the exact live case end-to-end (collar plate PETG #080A0D vs X2D A1 PETG Black ->
+tray 0). Re-verified with this build: dotnet build 0 warnings / 0 errors; auto-remap
+harness 85/85; contract check 32/32 vs dashboard 0349; C# watchdog harness 10/10;
+slice-quantity harness 136/136. New 1795 zip SHA:
+6bc8b2c329b67f77a0fcbd9bc9018779979e1ab7afb29ef5502085f8807f16b4
+(938,042 bytes). The same fix ships in the 1796 zip
+(SHA 36d0b0f339909cb74138b92c93f7a9f599ff423be8266ebcd50b72d5856704df).
+DEPLOY STILL ON HOLD until the PS decision tests go GREEN on 3d1PC.
