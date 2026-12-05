@@ -29,17 +29,37 @@
 #   - loop alive but no work: last_tick_utc advances while a
 #     section stamp goes stale.
 #
-# THRESHOLDS (PROVISIONAL — Dec 4, 2026: do not treat these as
-# final until the stall diagnosis from the live bridge lands;
-# the diagnosis names which section actually stopped, and the
-# thresholds/logic must be re-checked against it before this
-# ships): StaleMinutes 10 (a healthy bridge completes a job
+# THRESHOLDS (FINAL — Dec 4, 2026: confirmed against the
+# stall diagnosis from the live bridge, Dec 4, 19:36-19:52
+# EST): StaleMinutes 10 (a healthy bridge completes a job
 # poll every 30 s, so 10 min is 20 missed polls; it matches
 # the dashboard's "heartbeat older than 10 min is stale"
-# convention). ActivePrintStaleMinutes 30 (a print that is
-# actively progressing — progress moved recently — gets more
-# patience, because a restart mid-print loses monitoring
-# state). MaxRestartsPerHour 3.
+# convention). Real poll intervals, from the bridge source
+# (Models.cs defaults + the worker tick): job poll 30 s,
+# heartbeat 60 s, farm poll every tick (~5 s + work time),
+# status poll expected every 30 s. ActivePrintStaleMinutes 30
+# (a print that is actively progressing — progress moved
+# recently — gets more patience, because a restart mid-print
+# loses monitoring state). MaxRestartsPerHour 3.
+#
+# WHAT A STALE SECTION MEANS: the diagnosis proved the loop
+# can tick (last_tick_utc fresh, heartbeat fresh) while the
+# job poll never completes — the dashboard rejected the API
+# key and the job-poll block (jobs + thermal, same block) and
+# the farm poll were skipped on every tick. So the watchdog
+# restarts on a stale JOB or FARM stamp with a fresh tick,
+# not only on a dead loop. last_thermal_poll_utc is stamped
+# in the same block as the job poll, so the job-poll check
+# covers thermal. last_status_poll_utc is deliberately NOT a
+# trigger: per-printer status stalls (offline U1, Bambu FTP
+# SEC_E_INVALID_TOKEN) persisted after the Dec 4 restart and
+# are not fixed by one — the bridge's own [stall] warnings
+# already report them. The health file also carries
+# last_key_rejected_utc: when a restart is decided (or the
+# loop guard trips) while the key is rejected, the reason
+# names it and tells the operator to re-copy the key from
+# the dashboard settings — a restart cannot fix a genuinely
+# revoked/rotated key.
 #
 # SAFETY RULES:
 # - Restart ONLY via schtasks /End + /Run on "C3D Print
@@ -255,17 +275,83 @@ function Test-ShouldRestart {
     $threshold = $StaleMinutes
     $patient = Test-ActivelyProgressing -Health $Health -Now $Now -WindowMinutes $ActivePrintStaleMinutes
     if ($patient) { $threshold = $ActivePrintStaleMinutes }
-    if ($stale -le $threshold) {
-        $staleText = [math]::Floor($stale)
-        if ($patient) {
-            return @{ Decision = 'ok'; Reason = "last tick $staleText minute(s) ago (threshold $threshold minutes — a print is actively progressing, so the watchdog is more patient)" }
+    if ($stale -gt $threshold) {
+        if ($RestartsLastHour -ge $MaxRestartsPerHour) {
+            return @{ Decision = 'needs-human'; Reason = "no successful poll in $([math]::Floor($stale)) minute(s) (threshold $threshold minutes) and $RestartsLastHour restart(s) already used in the last hour (max $MaxRestartsPerHour)" }
         }
-        return @{ Decision = 'ok'; Reason = "last tick $staleText minute(s) ago (threshold $threshold minutes)" }
+        return @{ Decision = 'restart'; Reason = "no successful poll in $([math]::Floor($stale)) minute(s) (threshold $threshold minutes)" }
     }
-    if ($RestartsLastHour -ge $MaxRestartsPerHour) {
-        return @{ Decision = 'needs-human'; Reason = "no successful poll in $([math]::Floor($stale)) minute(s) (threshold $threshold minutes) and $RestartsLastHour restart(s) already used in the last hour (max $MaxRestartsPerHour)" }
+
+    # The tick is fresh. The Dec 4 stall proved that is not
+    # enough: the loop ticked while the job poll never
+    # completed — the dashboard rejected the API key, so the
+    # job-poll block (jobs + thermal, same block) and the farm
+    # poll were skipped on every tick, while the heartbeat
+    # stayed fresh. A stale section stamp with a fresh tick
+    # is the tripwire. last_thermal_poll_utc rides in the same
+    # block as the job poll, so the job-poll check covers
+    # thermal. last_status_poll_utc is NOT checked here on
+    # purpose: per-printer status stalls (offline printer,
+    # Bambu FTP failures) persist across restarts and are not
+    # fixed by one; the bridge's own [stall] warnings report
+    # them.
+    $keyNote = ''
+    $keyRejectedAt = ConvertFrom-IsoUtc $Health.last_key_rejected_utc
+    if ($null -ne $keyRejectedAt -and ($Now - $keyRejectedAt).TotalMinutes -le $StaleMinutes) {
+        $keyNote = '; the dashboard rejected the bridge API key — re-copy the key from the dashboard settings (see SETUP.md); a restart cannot fix a genuinely revoked/rotated key'
     }
-    return @{ Decision = 'restart'; Reason = "no successful poll in $([math]::Floor($stale)) minute(s) (threshold $threshold minutes)" }
+
+    # A bridge with no API key configured never runs the
+    # job/farm poll blocks by design, so its section stamps
+    # stay null forever. Restarting it cannot help — the
+    # owner must run bridge setup. (A health file from before
+    # this field existed has no has_api_key at all; a missing
+    # field is treated as "key present" and the bridge is
+    # judged by its stamps.)
+    if ($null -ne $Health.has_api_key -and $Health.has_api_key -eq $false) {
+        return @{ Decision = 'skip'; Reason = 'bridge has no API key configured — run bridge setup; restarting cannot help' }
+    }
+
+    $lastJob = ConvertFrom-IsoUtc $Health.last_job_poll_utc
+    if ($null -eq $lastJob) {
+        if ($RestartsLastHour -ge $MaxRestartsPerHour) {
+            return @{ Decision = 'needs-human'; Reason = "bridge has never completed a job poll and $RestartsLastHour restart(s) already used in the last hour (max $MaxRestartsPerHour)$keyNote" }
+        }
+        return @{ Decision = 'restart'; Reason = "bridge has never completed a job poll$keyNote" }
+    }
+    $jobStale = ($Now - $lastJob).TotalMinutes
+    if ($jobStale -gt $threshold) {
+        if ($RestartsLastHour -ge $MaxRestartsPerHour) {
+            return @{ Decision = 'needs-human'; Reason = "no completed job poll in $([math]::Floor($jobStale)) minute(s) (threshold $threshold minutes) and $RestartsLastHour restart(s) already used in the last hour (max $MaxRestartsPerHour)$keyNote" }
+        }
+        return @{ Decision = 'restart'; Reason = "no completed job poll in $([math]::Floor($jobStale)) minute(s) (threshold $threshold minutes)$keyNote" }
+    }
+
+    # The farm poller runs on EVERY tick and is the single
+    # starter for farm jobs: a dispatch the farm poller never
+    # picks up never starts a print. A stale farm stamp with
+    # a fresh tick and a fresh job poll means the farm poller
+    # itself is throwing every tick.
+    $lastFarm = ConvertFrom-IsoUtc $Health.last_farm_poll_utc
+    if ($null -eq $lastFarm) {
+        if ($RestartsLastHour -ge $MaxRestartsPerHour) {
+            return @{ Decision = 'needs-human'; Reason = "bridge has never completed a farm poll and $RestartsLastHour restart(s) already used in the last hour (max $MaxRestartsPerHour)$keyNote" }
+        }
+        return @{ Decision = 'restart'; Reason = "bridge has never completed a farm poll$keyNote" }
+    }
+    $farmStale = ($Now - $lastFarm).TotalMinutes
+    if ($farmStale -gt $threshold) {
+        if ($RestartsLastHour -ge $MaxRestartsPerHour) {
+            return @{ Decision = 'needs-human'; Reason = "no completed farm poll in $([math]::Floor($farmStale)) minute(s) (threshold $threshold minutes) and $RestartsLastHour restart(s) already used in the last hour (max $MaxRestartsPerHour)$keyNote" }
+        }
+        return @{ Decision = 'restart'; Reason = "no completed farm poll in $([math]::Floor($farmStale)) minute(s) (threshold $threshold minutes)$keyNote" }
+    }
+
+    $staleText = [math]::Floor($stale)
+    if ($patient) {
+        return @{ Decision = 'ok'; Reason = "last tick $staleText minute(s) ago (threshold $threshold minutes — a print is actively progressing, so the watchdog is more patient)" }
+    }
+    return @{ Decision = 'ok'; Reason = "last tick $staleText minute(s) ago (threshold $threshold minutes)" }
 }
 
 function Restart-Bridge {

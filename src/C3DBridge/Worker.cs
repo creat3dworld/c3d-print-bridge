@@ -1096,6 +1096,8 @@ public sealed class Worker
         // and never throws).
         _health.Status = "starting";
         _health.StartedUtc = _startedUtc;
+        _health.HasApiKey = _dashboard.HasKey;
+        _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
         _health.Printers = BuildHealthPrinters(_lastStatuses);
         BridgeHealth.Write(_health);
         _ = BridgeWatchdog.EnsureAsync();
@@ -1708,6 +1710,8 @@ public sealed class Worker
                 _health.LastTickUtc = DateTime.UtcNow;
                 _health.LastTickMs = (long)(DateTime.UtcNow - now).TotalMilliseconds;
                 _health.TickCount++;
+                _health.HasApiKey = _dashboard.HasKey;
+                _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
                 _health.Printers = BuildHealthPrinters(statuses);
                 BridgeHealth.Write(_health);
             }
@@ -1728,6 +1732,8 @@ public sealed class Worker
                 _health.LastLoopErrorUtc = DateTime.UtcNow;
                 _health.LastTickUtc = DateTime.UtcNow;
                 _health.TickCount++;
+                _health.HasApiKey = _dashboard.HasKey;
+                _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
                 _health.Printers = BuildHealthPrinters(_lastStatuses);
                 BridgeHealth.Write(_health);
             }

@@ -3,12 +3,58 @@ CHANGES — C3D Bridge 2026.1204.1795-watchdog
 Date: 2026-12-04
 Base: 2026.1203.1794-colormatch (src/C3DBridge tree at 1794)
 Version bump: Program.cs 2026.1203.1794-colormatch -> 2026.1204.1795-watchdog
-Deploy: HELD — do NOT deploy yet. The stall diagnosis from
-the live bridge (Dec 4 restart task) was still pending when
-this build was written, and the thresholds/logic must be
-re-checked against it before this ships (see SPEC). No print
-started. No printer touched. No dashboard contacted. No
-dashboard change of any kind.
+Deploy: HELD — do NOT deploy yet. The PowerShell decision
+tests (Test-WatchdogDecisions.ps1) must run GREEN on 3d1PC
+in Windows PowerShell 5.1 first (separate step, not this
+build). No print started. No printer touched. No dashboard
+contacted. No dashboard change of any kind.
+
+AMENDMENT — stall diagnosis incorporated (Dec 4, 19:36-19:52
+EST; same version — the build had not shipped yet)
+------------------------------------------------------------
+The restart task's diagnosis changed the design:
+- PRIMARY CAUSE: the dashboard rejected the bridge API key
+  all day Dec 4 (first 07:30:53, then ~every 10 min, last
+  19:33:51 — "revoked or rotated"); job polling paused,
+  heartbeat kept going. The loop TICKED; the job-poll
+  block (jobs + thermal) and the farm poll were skipped on
+  every tick. THE ORIGINAL DESIGN WOULD NOT HAVE CAUGHT
+  THIS: it checked only last_tick_utc, which was fresh all
+  day. Added the per-section tripwire: a stale
+  last_job_poll_utc / last_farm_poll_utc with a fresh tick
+  now restarts the bridge (decision steps 8-9), with the
+  patient 30-min threshold applying while a print is
+  actively progressing.
+- New health fields: last_key_rejected_utc (stamped every
+  tick while DashboardClient.KeyRejected is true — sticky
+  within a session, cleared only by key rotation or a
+  restart — and cleared the tick the key is accepted
+  again) and has_api_key (a bridge with no key never runs
+  the poll blocks by design, so the watchdog SKIPs it —
+  run setup — instead of restart-looping it). When a
+  restart (or NEEDS-HUMAN) is decided while the key is
+  rejected, the reason names the key and tells the
+  operator to re-copy it from the dashboard settings; a
+  restart cannot fix a genuinely revoked/rotated key.
+- Recovery confirmed by the diagnosis: the 19:36-19:37
+  restart (PID 4200 -> 4260) cleared the rejection, farm
+  polling resumed 19:40:27, both pending thermal jobs
+  printed 19:40:21/19:40:23. A restart IS the recovery for
+  the transient case; the loop guard (max 3/hour) +
+  NEEDS-HUMAN marker is the right outcome for a genuinely
+  revoked key.
+- SECONDARY: status-poll stalls (151 s gaps, expected
+  30 s) + Bambu FTP SEC_E_INVALID_TOKEN failures PERSIST
+  after restart. last_status_poll_utc is recorded for
+  diagnosis but is deliberately NOT a restart trigger.
+- Thresholds are FINAL (job poll 30 s, heartbeat 60 s,
+  farm poll every tick ~5 s, status poll expected 30 s;
+  StaleMinutes 10, ActivePrintStaleMinutes 30).
+- OUT OF SCOPE (noted, not fixed here): the 2-copy collar
+  slice report-cap refusal (16,026,697-byte G-code refused
+  as "over the 104857600 cap") and 2-copy arrange failures
+  (slicer exit -21) — a separate multi-copy fix covers
+  those.
 
 THE FAILURE (Dec 4, 2026, ~19:16-19:19 EST)
 ---------------------------------------------
@@ -63,7 +109,7 @@ and the repo gains the watchdog that reads them.
   Every 5 minutes it reads bridge-health.json and restarts
   the bridge (schtasks /End + /Run on "C3D Print Bridge"
   only — the exe is never started directly) when no real
-  work has happened. Thresholds PROVISIONAL: 10 min
+  work has happened. Thresholds FINAL (see AMENDMENT): 10 min
   (30 min while a print is actively progressing). Loop
   guard: max 3 restarts per rolling hour, then a
   NEEDS-HUMAN marker and no more restarts until the bridge
@@ -82,7 +128,12 @@ and the repo gains the watchdog that reads them.
   harness for BridgeHealth + PowerShell decision tests
   (Test-WatchdogDecisions.ps1 — runs on 3d1PC, not in this
   VM; the file also ships inside the version tree so the
-  deploy run can run it on the PC).
+  deploy run can run it on the PC). Diagnosis amendment:
+  20 decision cases + 3 reason assertions + 4 dry-run
+  assertions, including the Dec 4 shape (fresh tick +
+  stale job/farm poll + rejected key -> restart, reason
+  names the key and the re-copy action) and the
+  status-staleness-alone-is-ok case.
 
 VERIFICATION (this build, Linux VM)
 -----------------------------------
@@ -104,26 +155,24 @@ VERIFICATION (this build, Linux VM)
 
 NOT VERIFIED (needs the deploy, on 3d1PC)
 -----------------------------------------
-- Test-WatchdogDecisions.ps1 (12 decision cases + 2 dry-run
-  end-to-end cases) — must run GREEN on 3d1PC in Windows
-  PowerShell 5.1 BEFORE the bridge is restarted onto this
-  build.
+- Test-WatchdogDecisions.ps1 (20 decision cases + 3 reason
+  assertions + 4 dry-run assertions) — must run GREEN on
+  3d1PC in Windows PowerShell 5.1 BEFORE the bridge is
+  restarted onto this build.
 - The watchdog task exists after the update, the health file
   appears in the app dir within ~1 minute of the new bridge
   starting, and a -DryRun against the live install logs OK.
 - A real stall recovery — must NOT be staged by hand; it is
   proven by the next real stall, or by a controlled stop of
   the bridge process with a stale health file, owner-present.
-- The thresholds/logic against the live stall diagnosis
-  (still pending) — see SPEC "Open: stall diagnosis". Do NOT
-  ship on the provisional thresholds until that diagnosis is
-  incorporated.
+- The thresholds/logic against the live stall diagnosis —
+  DONE (see AMENDMENT above); thresholds are FINAL.
 
 PRE-DEPLOY CHECKLIST (for the deploy run)
 -----------------------------------------
-1. Incorporate the stall diagnosis (see SPEC); adjust
-   thresholds/logic if it says otherwise, rebuild, re-run
-   the harness + contract check.
+1. Incorporate the stall diagnosis — DONE (see AMENDMENT).
+   Thresholds are FINAL; the per-section tripwire and the
+   key-rejection field are in, harness + contract re-run.
 2. Upload this source zip to Drive "source code 3d" (done by
    the build — see the build report for the Drive ID).
 3. On 3d1PC, run Test-WatchdogDecisions.ps1 from the

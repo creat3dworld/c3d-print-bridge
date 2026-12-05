@@ -7,10 +7,18 @@
 //   - loop dead: last_tick_utc stops advancing (the worker loop
 //     itself is hung — e.g. stuck in an await with no timeout).
 //   - loop alive but no work: last_tick_utc advances while a
-//     section stamp (last_job_poll_utc, last_thermal_poll_utc)
-//     goes stale — the Dec 4, 2026 failure: the bridge
-//     heartbeated fresh at 19:18:30 while thermal jobs sat
-//     Pending and an X2D dispatch was never confirmed.
+//     section stamp (last_job_poll_utc, last_thermal_poll_utc,
+//     last_farm_poll_utc) goes stale — the Dec 4, 2026 failure,
+//     diagnosed Dec 4, 19:36-19:52: the dashboard rejected the
+//     bridge API key all day ("revoked or rotated"), the
+//     job-poll block (jobs + thermal, same block) and the farm
+//     poll were skipped on every tick, while the loop kept
+//     ticking and the heartbeat stayed fresh. A restart
+//     re-reading the key cleared it (PID 4200 -> 4260;
+//     polling resumed 19:40:27; both pending thermal jobs
+//     printed 19:40:21/19:40:23). The watchdog restarts on a
+//     stale job/farm stamp with a fresh tick — that shape is
+//     the tripwire, not the heartbeat.
 //   - bridge down: no process at all (the health file is stale
 //     or says "stopped").
 //
@@ -71,6 +79,33 @@ public sealed class BridgeHealthSnapshot
     // reason is what the watchdog reads).
     public string LastThermalPoll { get; set; } = "";
     public DateTime? LastFarmPollUtc { get; set; }
+    // 2026.1204.1795-watchdog, diagnosis amendment: whether
+    // the bridge has an API key configured at all. A bridge
+    // with NO key never runs the job/farm poll blocks by
+    // design, so its section stamps stay null forever — the
+    // watchdog must SKIP such a bridge (run setup; a restart
+    // cannot help), never restart-loop it. The Worker sets
+    // this from DashboardClient.HasKey on every health
+    // write. Named HasApiKey (not HasKey) so the
+    // duplicate-definition scan stays clean — DashboardClient
+    // already owns a HasKey member.
+    public bool HasApiKey { get; set; }
+    // 2026.1204.1795-watchdog, diagnosis amendment: the most
+    // recent tick on which the dashboard API key was
+    // REJECTED (DashboardClient.KeyRejected — sticky within
+    // a session: set on any plain 401, cleared only by a key
+    // rotation adoption or a restart). Null = the key is not
+    // currently rejected. The Worker stamps this on every
+    // tick while rejected and clears it the tick the key is
+    // accepted again, so the watchdog can tell the operator
+    // the likely cause ("re-copy the key from the dashboard
+    // settings") instead of restarting blind. A restart
+    // re-reads the key and clears a TRANSIENT rejection
+    // (Dec 4: restart cleared it, polling resumed); a
+    // genuinely revoked/rotated key survives a restart, and
+    // the watchdog's loop guard + NEEDS-HUMAN marker is the
+    // right outcome there — never a restart loop.
+    public DateTime? LastKeyRejectedUtc { get; set; }
     public string? LastLoopError { get; set; }
     public DateTime? LastLoopErrorUtc { get; set; }
     public List<BridgeHealthPrinter> Printers { get; set; } = new();
@@ -138,6 +173,8 @@ public static class BridgeHealth
             ["last_thermal_poll_utc"] = Iso(s.LastThermalPollUtc),
             ["last_thermal_poll"] = s.LastThermalPoll,
             ["last_farm_poll_utc"] = Iso(s.LastFarmPollUtc),
+            ["has_api_key"] = s.HasApiKey,
+            ["last_key_rejected_utc"] = Iso(s.LastKeyRejectedUtc),
             ["last_loop_error"] = s.LastLoopError,
             ["last_loop_error_utc"] = Iso(s.LastLoopErrorUtc),
             ["printers"] = printers,
