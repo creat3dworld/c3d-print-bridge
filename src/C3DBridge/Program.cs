@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1204.1796-multi-copy";
+    public const string Version = "2026.1204.1797-per-unit-dryer";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

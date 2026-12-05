@@ -885,7 +885,11 @@ public sealed record OcrJob
 /// none of the three. The bridge resolves the temperature
 /// from DryMaterial and the filament code from the live
 /// tray — the dashboard never sends a temperature or a
-/// filament code (see CONTRACT.md §F.1).</summary>
+/// filament code (see CONTRACT.md §F.1).
+/// 2026.1204.1797-per-unit-dryer: ams_dry_start (and
+/// ams_dry_stop) may carry DryAmsId — the AMS unit to
+/// dry / stop; null = the bridge picks by material
+/// alone, as before.</summary>
 public sealed record FarmControl
 {
     [JsonPropertyName("printer_ip")] public string PrinterIp { get; init; } = "";
@@ -900,6 +904,21 @@ public sealed record FarmControl
     [JsonPropertyName("dry_material")] public string DryMaterial { get; init; } = "";
     [JsonPropertyName("dry_duration_hours")] public int DryDurationHours { get; init; }
     [JsonPropertyName("dry_rotate")] public bool DryRotate { get; init; }
+    /// <summary>2026.1204.1797-per-unit-dryer (CONTRACT.md
+    /// §F.1): the AMS unit the drying run targets
+    /// (`ams_id`, 0 = first unit), served by the dashboard
+    /// with `ams_dry_start` (and with `ams_dry_stop`, to
+    /// name the unit to stop). Null when the dashboard
+    /// sent none — an older dashboard record, or a
+    /// dashboard that lets the bridge pick: the bridge
+    /// then resolves the tray by material alone (first
+    /// match, as before). When set, ResolveDryTray
+    /// prefers a tray on that unit and only falls back
+    /// to another unit when the requested unit has no
+    /// matching tray with a filament code; the per-unit
+    /// dry-start gate refuses when the print feeds from
+    /// the unit actually resolved.</summary>
+    [JsonPropertyName("dry_ams_id")] public int? DryAmsId { get; init; }
     /// <summary>2026.1122.1759-printer-controls (CONTRACT.md
     /// §F.1): `set_temp` — heater name (`nozzle` / `bed` /
     /// `chamber` on Bambu; `extruder` / `extruder1`–`extruder3`
@@ -1362,13 +1381,61 @@ public sealed record JobHistoryEntry
     [JsonPropertyName("started")] public long? Started { get; init; }
 }
 
+/// <summary>One AMS unit's drying block (2026.1204.1797-
+/// per-unit-dryer): the decoded `ams.ams[n]` drying datum
+/// for ONE unit, with its unit id — so a printer with two
+/// heated units (X2D: AMS-A + AMS-B) reports each unit's
+/// heater separately instead of collapsing to the first
+/// unit with data. Field meanings are the ParseDryBlock
+/// decode (CONTRACT.md §D.2 / §E): State is `info` bits
+/// 4-7 (`off` / `checking` / `drying` / `cooling` /
+/// `stopping` / `error` / `heat_ooc` / `product_test`,
+/// "" when unmapped/absent); SubStatus bits 22-25
+/// (`off` / `heating` / `dehumidify`); Temp the measured
+/// `temp` (°C); Humidity `humidity_raw` (percent);
+/// RemainingMinutes `dry_time` (minutes left); Refusals
+/// `dry_sf_reason` ([] = a dry can start, null = no list
+/// reported). A unit with no drying datum at all is
+/// absent from the list, never an invented entry. The
+/// decode is protocol-verified (BambuStudio
+/// DevFilaSystem.cpp ParseAmsInfo() + bambu-printer-
+/// manager) but not yet live-verified on Marlena's AMS
+/// 2 Pro — first-use verification is owed after deploy.
+/// Serialized on the status push as `dry_units` (one
+/// entry per unit, in printer order); the flat `dry_*`
+/// fields stay beside it for old-dashboard compat.</summary>
+public sealed record AmsDryUnit
+{
+    [JsonPropertyName("ams_id")] public int AmsId { get; init; }
+    [JsonPropertyName("state")] public string State { get; init; } = "";
+    [JsonPropertyName("sub_status")] public string SubStatus { get; init; } = "";
+    [JsonPropertyName("temp")] public double? Temp { get; init; }
+    [JsonPropertyName("humidity")] public int? Humidity { get; init; }
+    [JsonPropertyName("remaining_minutes")] public int? RemainingMinutes { get; init; }
+    [JsonPropertyName("refusals")] public List<int>? Refusals { get; init; }
+}
+
 /// <summary>What the printer reports as loaded, if anything.
 /// Known=false means the printer did not report usable AMS data, so
 /// the dashboard must treat material/color as unverifiable.
 /// AUTO-START BUILD: Slots carries every populated tray the
 /// printer reported (Bambu AMS), so the dashboard can show
 /// per-slot material/color even when no single loaded
-/// filament can be picked (several trays populated).</summary>
+/// filament can be picked (several trays populated).
+/// PER-UNIT DRYER (2026.1204.1797): DryUnits carries one
+/// decoded drying block per AMS unit that reports a drying
+/// datum (see AmsDryUnit). The flat `dry_*` fields below
+/// still carry the FIRST unit with drying data, for
+/// old-dashboard compat — the dashboard's per-unit
+/// assignment gate reads DryUnits, never the flat fields,
+/// so a dry on AMS-B no longer blocks a job that needs
+/// AMS-A (X2D, Dec 4, 2026: two independent heated units).
+/// ActiveTrayNow is the raw `print.ams.tray_now` the
+/// printer reports (the tray feeding the print, numbered
+/// `ams_id * 4 + slot` on a regular AMS; 254/255 =
+/// external spool / none) — internal only, used by the
+/// per-unit dry-start gate (DryStartGate); null when the
+/// report carries none, never guessed.</summary>
 public sealed record AmsState
 {
     [JsonPropertyName("known")] public bool Known { get; init; }
@@ -1412,17 +1479,48 @@ public sealed record AmsState
     /// null = the unit reported no refusal list). All six
     /// come from the first unit reporting any drying
     /// datum; null/"" = the printer reported nothing for
-    /// that field, never a guess. First-use verification
-    /// owed: no drying command has ever run from this
-    /// bridge, so the decode is protocol-verified
-    /// (BambuStudio + bambu-printer-manager agree) but
-    /// not yet live-verified on Marlena's AMS 2 Pro.</summary>
+    /// that field, never a guess. PER-UNIT DRYER
+    /// (2026.1204.1797): these six are kept ONLY for
+    /// old-dashboard compat — the per-unit list DryUnits
+    /// below is authoritative, and the dashboard's
+    /// per-unit assignment gate reads that, never these.
+    /// First-use verification owed: no drying command
+    /// has ever run from this bridge, so the decode is
+    /// protocol-verified (BambuStudio + bambu-printer-
+    /// manager agree) but not yet live-verified on
+    /// Marlena's AMS 2 Pro.</summary>
     [JsonPropertyName("dry_state")] public string DryState { get; init; } = "";
     [JsonPropertyName("dry_sub_status")] public string DrySubStatus { get; init; } = "";
     [JsonPropertyName("dry_temp")] public double? DryTemp { get; init; }
     [JsonPropertyName("dry_humidity")] public int? DryHumidity { get; init; }
     [JsonPropertyName("dry_remaining_minutes")] public int? DryRemainingMinutes { get; init; }
     [JsonPropertyName("dry_refusals")] public List<int>? DryRefusals { get; init; }
+    /// <summary>AMS DRYING, PER UNIT (2026.1204.1797-
+    /// per-unit-dryer, CONTRACT.md §E): one decoded
+    /// drying block per AMS unit that reports any drying
+    /// datum, in printer order — (AmsId, State,
+    /// SubStatus, Temp, Humidity, RemainingMinutes,
+    /// Refusals), same decode as the flat fields above.
+    /// A unit with no drying datum is absent, never an
+    /// invented entry; empty when no unit reports one.
+    /// The dashboard's per-unit assignment gate reads
+    /// this list (a dry on one unit blocks only jobs
+    /// that need that unit); the flat fields above are
+    /// old-dashboard compat only.</summary>
+    [JsonPropertyName("dry_units")] public List<AmsDryUnit> DryUnits { get; init; } = new();
+    /// <summary>PER-UNIT DRYER (2026.1204.1797): the raw
+    /// `print.ams.tray_now` the printer reports in this
+    /// push — the tray feeding the print, numbered
+    /// `ams_id * 4 + slot` on a regular AMS (tray_now 5
+    /// = AMS 1, tray 1), an AMS-HT unit id (128+) on an
+    /// AMS-HT, 254/255 = external spool / none. Internal
+    /// only — the status push does NOT send it; the
+    /// per-unit dry-start gate (DryStartGate) reads it
+    /// to tell which unit a running print feeds from.
+    /// Null when the report carries no tray_now, never
+    /// guessed.</summary>
+    [JsonIgnore]
+    public int? ActiveTrayNow { get; init; }
     /// <summary>GATE-AMS BUILD (2026.1105): unix time this AMS
     /// reading was observed from the printer's own report. The
     /// dashboard can show the age instead of presenting a stale

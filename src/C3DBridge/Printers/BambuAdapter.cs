@@ -976,8 +976,10 @@ public sealed class BambuAdapter : IPrinterAdapter
         // its Bambu filament code (tray_info_idx) and the id
         // of the AMS unit it belongs to, so a drying start can
         // resolve the live tray's code without guessing; and
-        // each unit's `info` is kept verbatim as the live
-        // drying state (first non-empty one wins).
+        // each unit's drying datum is kept PER UNIT (1797:
+        // DryUnits — one decoded block per unit reporting
+        // one), with the flat dry_* fields still carrying
+        // the first unit with data for old-dashboard compat.
         var trays = new List<(string Type, string Color, string Id, string TrayInfoIdx, int AmsId, string TagUid)>();
         // 2026.1202.1786-manual-filament-sync: the live AMS
         // unit ids in this push, so a set_filament for a tray
@@ -991,12 +993,35 @@ public sealed class BambuAdapter : IPrinterAdapter
         // drying block, from the first unit reporting ANY
         // drying datum (info / temp / humidity / dry_time /
         // refusal list). dry_status above stays verbatim
-        // (first non-empty info); the decoded fields come
-        // from the same first-with-data unit.
+        // (first non-empty info); the decoded flat fields
+        // come from the same first-with-data unit.
+        // 2026.1204.1797-per-unit-dryer: the SAME decode,
+        // kept per unit — DryUnits carries one entry per
+        // unit reporting a datum, in printer order, so a
+        // dry on one unit no longer hides or blocks the
+        // other unit's state. The flat fields are
+        // old-dashboard compat only.
         (string State, string SubStatus, double? Temp, int? Humidity, int? RemainingMinutes, List<int>? Refusals)? dryBlock = null;
+        var dryUnits = new List<AmsDryUnit>();
+        // 2026.1204.1797-per-unit-dryer: the tray feeding
+        // the print, from `print.ams.tray_now` (Bambu
+        // numbers it `ams_id * 4 + slot` on a regular AMS;
+        // 254/255 = external spool / none; an AMS-HT unit
+        // id, 128+, on an AMS-HT). The per-unit dry-start
+        // gate (DryStartGate) reads it to tell which unit
+        // a running print feeds from. Null when the report
+        // carries none — never guessed.
+        int? activeTrayNow = null;
         if (print.TryGetProperty("ams", out var ams) && ams.TryGetProperty("ams", out var units) &&
             units.ValueKind == JsonValueKind.Array)
         {
+            if (ams.TryGetProperty("tray_now", out var tn))
+            {
+                if (tn.ValueKind == JsonValueKind.Number && tn.TryGetInt32(out var tnNum))
+                    activeTrayNow = tnNum;
+                else if (tn.ValueKind == JsonValueKind.String && int.TryParse(tn.GetString(), out var tnStr))
+                    activeTrayNow = tnStr;
+            }
             var unitIndex = 0;
             foreach (var unit in units.EnumerateArray())
             {
@@ -1004,8 +1029,20 @@ public sealed class BambuAdapter : IPrinterAdapter
                 unitIds.Add(amsId);
                 if (dryStatus.Length == 0)
                     dryStatus = ReadAmsInfo(unit);
+                var unitDry = ParseDryBlock(unit);
                 if (dryBlock is null)
-                    dryBlock = ParseDryBlock(unit);
+                    dryBlock = unitDry;
+                if (unitDry is not null)
+                    dryUnits.Add(new AmsDryUnit
+                    {
+                        AmsId = amsId,
+                        State = unitDry.Value.State,
+                        SubStatus = unitDry.Value.SubStatus,
+                        Temp = unitDry.Value.Temp,
+                        Humidity = unitDry.Value.Humidity,
+                        RemainingMinutes = unitDry.Value.RemainingMinutes,
+                        Refusals = unitDry.Value.Refusals,
+                    });
                 if (!unit.TryGetProperty("tray", out var trayArr) || trayArr.ValueKind != JsonValueKind.Array)
                 {
                     unitIndex++;
@@ -1047,11 +1084,11 @@ public sealed class BambuAdapter : IPrinterAdapter
             TagUid = t.TagUid,
         }).ToList();
         if (trays.Count == 0)
-            return new AmsState { Known = false, Detail = "No populated AMS tray reported by the printer.", Slots = slots, DryStatus = dryStatus, DryState = dryBlock?.State ?? "", DrySubStatus = dryBlock?.SubStatus ?? "", DryTemp = dryBlock?.Temp, DryHumidity = dryBlock?.Humidity, DryRemainingMinutes = dryBlock?.RemainingMinutes, DryRefusals = dryBlock?.Refusals, AmsObservedUnix = observedUnix, UnitIds = unitIds };
+            return new AmsState { Known = false, Detail = "No populated AMS tray reported by the printer.", Slots = slots, DryStatus = dryStatus, DryState = dryBlock?.State ?? "", DrySubStatus = dryBlock?.SubStatus ?? "", DryTemp = dryBlock?.Temp, DryHumidity = dryBlock?.Humidity, DryRemainingMinutes = dryBlock?.RemainingMinutes, DryRefusals = dryBlock?.Refusals, DryUnits = dryUnits, ActiveTrayNow = activeTrayNow, AmsObservedUnix = observedUnix, UnitIds = unitIds };
         if (trays.Count > 1)
-            return new AmsState { Known = false, Detail = $"Multiple AMS trays populated ({trays.Count}); the active tray cannot be determined from this data, so AMS is reported as unknown rather than guessed.", Slots = slots, DryStatus = dryStatus, DryState = dryBlock?.State ?? "", DrySubStatus = dryBlock?.SubStatus ?? "", DryTemp = dryBlock?.Temp, DryHumidity = dryBlock?.Humidity, DryRemainingMinutes = dryBlock?.RemainingMinutes, DryRefusals = dryBlock?.Refusals, AmsObservedUnix = observedUnix, UnitIds = unitIds };
+            return new AmsState { Known = false, Detail = $"Multiple AMS trays populated ({trays.Count}); the active tray cannot be determined from this data, so AMS is reported as unknown rather than guessed.", Slots = slots, DryStatus = dryStatus, DryState = dryBlock?.State ?? "", DrySubStatus = dryBlock?.SubStatus ?? "", DryTemp = dryBlock?.Temp, DryHumidity = dryBlock?.Humidity, DryRemainingMinutes = dryBlock?.RemainingMinutes, DryRefusals = dryBlock?.Refusals, DryUnits = dryUnits, ActiveTrayNow = activeTrayNow, AmsObservedUnix = observedUnix, UnitIds = unitIds };
         var only = trays[0];
-        return new AmsState { Known = true, Material = only.Type, Color = NormalizeColor(only.Color), Detail = $"AMS tray {only.Id}.", Slots = slots, DryStatus = dryStatus, DryState = dryBlock?.State ?? "", DrySubStatus = dryBlock?.SubStatus ?? "", DryTemp = dryBlock?.Temp, DryHumidity = dryBlock?.Humidity, DryRemainingMinutes = dryBlock?.RemainingMinutes, DryRefusals = dryBlock?.Refusals, AmsObservedUnix = observedUnix, UnitIds = unitIds };
+        return new AmsState { Known = true, Material = only.Type, Color = NormalizeColor(only.Color), Detail = $"AMS tray {only.Id}.", Slots = slots, DryStatus = dryStatus, DryState = dryBlock?.State ?? "", DrySubStatus = dryBlock?.SubStatus ?? "", DryTemp = dryBlock?.Temp, DryHumidity = dryBlock?.Humidity, DryRemainingMinutes = dryBlock?.RemainingMinutes, DryRefusals = dryBlock?.Refusals, DryUnits = dryUnits, ActiveTrayNow = activeTrayNow, AmsObservedUnix = observedUnix, UnitIds = unitIds };
     }
 
     /// <summary>An id field as text, whatever JSON kind the
@@ -3151,6 +3188,73 @@ public sealed class BambuAdapter : IPrinterAdapter
         };
     }
 
+    /// <summary>AMS DRYING, PER UNIT (2026.1204.1797-
+    /// per-unit-dryer): the AMS unit a running print is
+    /// feeding from, from the live `tray_now` the printer
+    /// reports (`print.ams.tray_now`, numbered
+    /// `ams_id * 4 + slot` on a regular AMS — tray_now 5
+    /// is AMS 1, tray 1; an AMS-HT unit id, 128+, on an
+    /// AMS-HT; 254/255 = external spool / none). Returns
+    /// the unit id, or null when the feeding unit cannot
+    /// be determined: no tray_now reported, or the print
+    /// feeds from the external spool (254/255 — no AMS
+    /// unit is in use at all, so the caller treats that
+    /// as "not printing from any AMS unit" rather than
+    /// unknown). Never throws; never guesses a unit from
+    /// slot order. Internal static so the harness can pin
+    /// the mapping, including the 254/255 case.</summary>
+    internal static int? PrintingAmsUnit(AmsState ams)
+    {
+        var trayNow = ams.ActiveTrayNow;
+        if (trayNow is null) return null;
+        if (trayNow is 254 or 255) return null;
+        if (trayNow < 0) return null;
+        if (trayNow < 128) return trayNow.Value / 4;
+        return trayNow.Value;
+    }
+
+    /// <summary>AMS DRYING, PER UNIT (2026.1204.1797-
+    /// per-unit-dryer): the dry-start gate, now per unit
+    /// instead of printer-wide (CONTRACT.md §F.1). The old
+    /// rule refused every dry start while the printer was
+    /// anything but idle — which blocked drying AMS-B
+    /// while AMS-A printed, even though the two units
+    /// heat independently. The new rule refuses ONLY
+    /// when the printer is actively printing/paused AND
+    /// the print feeds from the target unit (the heater
+    /// would soften the filament the print is about to
+    /// pull); a print feeding from the OTHER unit, or
+    /// from the external spool, does not block a dry on
+    /// this one. When the printer prints/pauses but
+    /// reports no tray_now, the feeding unit cannot be
+    /// proven — the start is refused rather than guessed
+    /// (fail closed, same as the old printer-wide gate).
+    /// Idle / error / finished states allow the start:
+    /// no live print feeds any tray. Caveat, stated
+    /// plainly: the gate reads the tray feeding AT
+    /// EXECUTION TIME — a multi-unit print that later
+    /// switches to the drying unit is not covered; the
+    /// dashboard's assignment gate (dry_units) is the
+    /// layer that keeps jobs off a drying unit. Returns
+    /// (Allowed, Reason); Reason is "" when allowed.
+    /// Internal static so the harness can pin every
+    /// branch without a live printer.</summary>
+    internal static (bool Allowed, string Reason) DryStartGate(string? state, AmsState ams, int targetAmsId)
+    {
+        var s = (state ?? "").Trim().ToLowerInvariant();
+        if (s is not ("printing" or "paused")) return (true, "");
+        var trayNow = ams.ActiveTrayNow;
+        if (trayNow is null)
+            return (false, $"Drying refused: the printer is {s} but its report carries no tray_now, so the AMS unit the print feeds from cannot be determined — refusing rather than heating a unit the print may be using.");
+        if (trayNow is 254 or 255) return (true, "");
+        var feedingUnit = PrintingAmsUnit(ams);
+        if (feedingUnit is null)
+            return (false, $"Drying refused: the printer is {s} but its report names an unrecognized feeding tray ({trayNow.Value}), so the AMS unit the print feeds from cannot be determined — refusing rather than heating a unit the print may be using.");
+        if (feedingUnit.Value == targetAmsId)
+            return (false, $"Drying refused: the printer is {s} and the print is feeding from AMS {targetAmsId} — the heater only starts on a unit the running print is not using.");
+        return (true, "");
+    }
+
     /// <summary>AMS DRYING (2026.1120.1758): pick the tray
     /// a drying run uses, from the LIVE AMS state (never
     /// from a stored record). With a material: the first
@@ -3162,27 +3266,48 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// heater-real-state: the old code returned null on
     /// the first code-less match, refusing the start even
     /// when a later tray carried the same material with a
-    /// code). Returns null when no populated tray matches,
-    /// or when no matching tray reports a code — the
-    /// `filament` field is load-bearing, so the caller
-    /// refuses honestly instead of sending a command the
-    /// printer will silently ignore.
-    /// Internal static so the harness can pin the
-    /// resolution.</summary>
-    internal static (int AmsId, string Filament)? ResolveDryTray(AmsState ams, string? material)
+    /// code). PER-UNIT DRYER (2026.1204.1797): with a
+    /// target unit, the first pass considers ONLY trays
+    /// on that unit; the second pass falls back to the
+    /// first match on any unit, so a requested unit with
+    /// no matching coded tray still dries the material
+    /// elsewhere instead of refusing outright. With no
+    /// target unit (null), the single pass is the old
+    /// first-match behaviour. Returns null when no
+    /// populated tray matches, or when no matching tray
+    /// reports a code — the `filament` field is
+    /// load-bearing, so the caller refuses honestly
+    /// instead of sending a command the printer will
+    /// silently ignore. Internal static so the harness
+    /// can pin the resolution.</summary>
+    internal static (int AmsId, string Filament)? ResolveDryTray(AmsState ams, string? material, int? targetAmsId)
     {
         var wanted = (material ?? "").Trim();
-        foreach (var slot in ams.Slots)
+        bool Matches(AmsSlot slot)
         {
             var trayType = (slot.Material ?? "").Trim();
             if (trayType.Length == 0 && wanted.Length == 0)
-                continue;
+                return false;
             var matches = wanted.Length == 0
                 || string.Equals(trayType, wanted, StringComparison.OrdinalIgnoreCase)
                 || trayType.Contains(wanted, StringComparison.OrdinalIgnoreCase)
                 || wanted.Contains(trayType, StringComparison.OrdinalIgnoreCase);
-            if (!matches) continue;
-            if (string.IsNullOrWhiteSpace(slot.TrayInfoIdx)) continue;
+            if (!matches) return false;
+            if (string.IsNullOrWhiteSpace(slot.TrayInfoIdx)) return false;
+            return true;
+        }
+        if (targetAmsId is not null)
+        {
+            foreach (var slot in ams.Slots)
+            {
+                if (slot.AmsId != targetAmsId.Value) continue;
+                if (!Matches(slot)) continue;
+                return (slot.AmsId, slot.TrayInfoIdx.Trim());
+            }
+        }
+        foreach (var slot in ams.Slots)
+        {
+            if (!Matches(slot)) continue;
             return (slot.AmsId, slot.TrayInfoIdx.Trim());
         }
         return null;
@@ -3190,39 +3315,47 @@ public sealed class BambuAdapter : IPrinterAdapter
 
     /// <summary>AMS DRYING (2026.1120.1758): start drying
     /// the named material on this printer (CONTRACT.md
-    /// §F.1). Reads the LIVE state at execution time and
-    /// proceeds only for an idle printer — the dashboard
-    /// shows Start whenever the bridge is connected, but
-    /// the page can be stale, and heating the whole AMS
-    /// chamber to 65 °C while another tray feeds a print
-    /// risks softening that filament, so the bridge is
-    /// the final gate (same shape as load/unload). The
-    /// tray is resolved live (ResolveDryTray): no
-    /// matching loaded tray, or a tray with no filament
-    /// code, refuses honestly. Duration is clamped to
-    /// 1-24 h (12 when out of range). Only FarmPoller may
-    /// call this. First real use on P2S/X2D is a first-use
-    /// verification — see BuildAmsDryingCommand.</summary>
-    public async Task<(bool Ok, string Reason)> StartAmsDryingAsync(string? material, int durationHours, bool rotate, CancellationToken ct)
+    /// §F.1). Reads the LIVE state at execution time.
+    /// PER-UNIT DRYER (2026.1204.1797): the gate is per
+    /// unit, not printer-wide — the dashboard may name
+    /// the target unit (dry_ams_id); the tray is resolved
+    /// live on that unit first (ResolveDryTray), and the
+    /// start is refused only when the printer is actively
+    /// printing/paused FROM the unit actually resolved
+    /// (DryStartGate) — a print feeding from the other
+    /// unit, or from the external spool, does not block
+    /// it. The old printer-wide idle gate blocked drying
+    /// AMS-B while AMS-A printed, even though the two
+    /// units heat independently; that is the Dec 4 X2D
+    /// failure this build fixes. With no target unit the
+    /// tray resolves by material alone (first match, as
+    /// before) and the gate reads the resolved unit. The
+    /// tray is resolved live: no matching loaded tray,
+    /// or a tray with no filament code, refuses honestly.
+    /// Duration is clamped to 1-24 h (12 when out of
+    /// range). Only FarmPoller may call this. First real
+    /// use on P2S/X2D is a first-use verification — see
+    /// BuildAmsDryingCommand.</summary>
+    public async Task<(bool Ok, string Reason)> StartAmsDryingAsync(string? material, int durationHours, bool rotate, int? dryAmsId, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(material))
             return (false, "Drying refused: no material was supplied with the dry request.");
         var live = await GetStatusAsync(ct);
         if (live.State == "offline")
             return (false, $"Drying refused: printer '{Name}' is offline — {live.Detail}");
-        var state = (live.State ?? "").Trim().ToLowerInvariant();
-        if (state != "idle")
-            return (false, $"Drying refused: printer '{Name}' is {state} — the AMS heater only starts on an idle printer, so a drying run can never heat the chamber under a running print.");
-        var tray = ResolveDryTray(live.Ams, material);
+        var tray = ResolveDryTray(live.Ams, material, dryAmsId);
         if (tray is null)
-            return (false, $"Drying refused: no loaded tray with '{material.Trim()}' (with a filament code) was reported on '{Name}' — load a {material.Trim()} spool first. The drying command needs the live tray's filament code, and the printer silently ignores a command without it.");
+            return (false, $"Drying refused: no loaded tray with '{material.Trim()}' (with a filament code) was reported on '{Name}'{(dryAmsId is not null ? $" on AMS {dryAmsId.Value}" : "")} — load a {material.Trim()} spool first. The drying command needs the live tray's filament code, and the printer silently ignores a command without it.");
+        var (allowed, gateReason) = DryStartGate(live.State, live.Ams, tray.Value.AmsId);
+        if (!allowed)
+            return (false, gateReason);
         var hours = durationHours is >= 1 and <= 24 ? durationHours : 12;
         var temp = DryTempForMaterial(material);
         var command = BuildAmsDryingCommand(tray.Value.AmsId, 1, tray.Value.Filament, temp, hours, rotate);
         var result = await PublishCommandAsync(command, ct);
         if (!result.Ok)
             return (false, $"AMS drying start failed: {result.Reason}");
-        Program.Log($"[Bambu] AMS drying started on {Name} (AMS {tray.Value.AmsId}, filament {tray.Value.Filament}, {material.Trim()} {temp}C, {hours}h, rotate {(rotate ? "on" : "off")}). The printer runs the dry; the bridge reports its live drying state on the next poll.");
+        Program.Log($"[Bambu] AMS drying started on {Name} (AMS {tray.Value.AmsId}, filament {tray.Value.Filament}, {material.Trim()} {temp}C, {hours}h, rotate {(rotate ? "on" : "off")}{(live.State == "printing" || live.State == "paused" ? $"; printer is {live.State} from another unit" : "")}). The printer runs the dry; the bridge reports its live drying state on the next poll.");
         return (true, "");
     }
 
@@ -3235,19 +3368,23 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// comes from the first populated tray the printer
     /// reports live (a stop carries no material); when no
     /// tray is populated the stop is refused honestly —
-    /// stop it from Bambu Studio instead. Duration 1 is
+    /// stop it from Bambu Studio instead. PER-UNIT DRYER
+    /// (2026.1204.1797): with a target unit (dry_ams_id)
+    /// the stop names a tray on that unit first, so it
+    /// stops the unit that is actually drying instead of
+    /// the first populated tray's unit. Duration 1 is
     /// a placeholder: mode 0 stops the run, the duration
     /// is not used. Only FarmPoller may call this. First
     /// real use on P2S/X2D is a first-use verification —
     /// see BuildAmsDryingCommand.</summary>
-    public async Task<(bool Ok, string Reason)> StopAmsDryingAsync(CancellationToken ct)
+    public async Task<(bool Ok, string Reason)> StopAmsDryingAsync(int? dryAmsId, CancellationToken ct)
     {
         var live = await GetStatusAsync(ct);
         if (live.State == "offline")
             return (false, $"Drying stop refused: printer '{Name}' is offline — {live.Detail}");
-        var tray = ResolveDryTray(live.Ams, null);
+        var tray = ResolveDryTray(live.Ams, null, dryAmsId);
         if (tray is null)
-            return (false, $"Drying stop refused: no loaded tray (with a filament code) was reported on '{Name}' — the stop command needs a filament code, and there is none to send. Stop the heater from Bambu Studio instead.");
+            return (false, $"Drying stop refused: no loaded tray (with a filament code) was reported on '{Name}'{(dryAmsId is not null ? $" on AMS {dryAmsId.Value}" : "")} — the stop command needs a filament code, and there is none to send. Stop the heater from Bambu Studio instead.");
         var temp = DryTempForMaterial(live.Ams.Slots.FirstOrDefault(s => s.AmsId == tray.Value.AmsId && s.TrayInfoIdx == tray.Value.Filament)?.Material);
         var command = BuildAmsDryingCommand(tray.Value.AmsId, 0, tray.Value.Filament, temp, 1, false);
         var result = await PublishCommandAsync(command, ct);

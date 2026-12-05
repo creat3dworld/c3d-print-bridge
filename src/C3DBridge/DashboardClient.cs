@@ -644,6 +644,14 @@ public sealed class DashboardClient : IDisposable
                             slot = s.Slot,
                             material = s.Material,
                             color = s.Color,
+                            // 2026.1204.1797-per-unit-dryer:
+                            // the AMS unit this tray belongs
+                            // to (0 = first unit), so the
+                            // dashboard can tell which unit
+                            // a slot — and a drying unit —
+                            // is. Sent; the dashboard reads
+                            // it since 0352-per-unit-dryer.
+                            ams_id = s.AmsId,
                             // 2026.1202.1785-fleet-hub-parity
                             // (G2): the tray's RFID tag UID,
                             // verbatim. "0000000000000000" /
@@ -678,6 +686,36 @@ public sealed class DashboardClient : IDisposable
                         dry_humidity = p.Ams.DryHumidity,
                         dry_remaining_minutes = p.Ams.DryRemainingMinutes,
                         dry_refusals = p.Ams.DryRefusals,
+                        // AMS DRYING, PER UNIT
+                        // (2026.1204.1797-per-unit-dryer):
+                        // one decoded drying block per AMS
+                        // unit that reports a drying datum
+                        // — { ams_id, state, sub_status,
+                        // temp, humidity,
+                        // remaining_minutes, refusals } —
+                        // in printer order. A unit with no
+                        // datum is absent, never invented.
+                        // The dashboard's per-unit
+                        // assignment gate reads this list:
+                        // a dry on one unit blocks only
+                        // jobs that need that unit (X2D
+                        // AMS-A + AMS-B heat
+                        // independently). The flat dry_*
+                        // fields above stay for
+                        // old-dashboard compat (first unit
+                        // with data). Sent; the dashboard
+                        // reads it since
+                        // 0352-per-unit-dryer.
+                        dry_units = p.Ams.DryUnits.Select(u => new
+                        {
+                            ams_id = u.AmsId,
+                            state = u.State,
+                            sub_status = u.SubStatus,
+                            temp = u.Temp,
+                            humidity = u.Humidity,
+                            remaining_minutes = u.RemainingMinutes,
+                            refusals = u.Refusals,
+                        }),
                         // GATE-AMS BUILD (2026.1105): when this
                         // AMS reading was observed, so the
                         // dashboard can show its age.

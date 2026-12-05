@@ -3276,10 +3276,13 @@ public sealed class FarmPoller
         // 1-24 h (12 when the record carries none or an
         // out-of-range value — an older dashboard record
         // deserializes DryDurationHours as 0). A stop
-        // carries no payload. The idle gate and the live
-        // tray resolution live in the adapter methods; this
-        // helper only validates the record and shapes the
-        // dashboard-facing detail.
+        // carries no payload. The per-unit gate and the
+        // live tray resolution live in the adapter methods
+        // (2026.1204.1797: DryStartGate refuses only when
+        // the print feeds from the target unit; DryAmsId
+        // names that unit, null = the bridge picks by
+        // material alone); this helper only validates the
+        // record and shapes the dashboard-facing detail.
         if (isStart)
         {
             if (string.IsNullOrWhiteSpace(control.DryMaterial))
@@ -3289,14 +3292,14 @@ public sealed class FarmPoller
                 return (false, noMaterial, "");
             }
             var hours = control.DryDurationHours is >= 1 and <= 24 ? control.DryDurationHours : 12;
-            var (ok, reason) = await bambu.StartAmsDryingAsync(control.DryMaterial, hours, control.DryRotate, ct);
+            var (ok, reason) = await bambu.StartAmsDryingAsync(control.DryMaterial, hours, control.DryRotate, control.DryAmsId, ct);
             return ok
-                ? (true, "", $"AMS drying started on {bambu.Name} ({control.DryMaterial.Trim()} at {BambuAdapter.DryTempForMaterial(control.DryMaterial)}°C, {hours}h, spool rotation {(control.DryRotate ? "on" : "off")}). The printer runs the dry; the dashboard session counts the time down.")
+                ? (true, "", $"AMS drying started on {bambu.Name} ({control.DryMaterial.Trim()} at {BambuAdapter.DryTempForMaterial(control.DryMaterial)}°C, {hours}h, spool rotation {(control.DryRotate ? "on" : "off")}{(control.DryAmsId is not null ? $", AMS {control.DryAmsId.Value}" : "")}). The printer runs the dry; the dashboard session counts the time down.")
                 : (false, $"AMS drying start to {bambu.Name} failed: {reason}", "");
         }
-        var (stopOk, stopReason) = await bambu.StopAmsDryingAsync(ct);
+        var (stopOk, stopReason) = await bambu.StopAmsDryingAsync(control.DryAmsId, ct);
         return stopOk
-            ? (true, "", $"AMS drying stopped on {bambu.Name}.")
+            ? (true, "", $"AMS drying stopped on {bambu.Name}{(control.DryAmsId is not null ? $" (AMS {control.DryAmsId.Value})" : "")}.")
             : (false, $"AMS drying stop to {bambu.Name} failed: {stopReason}", "");
     }
 
