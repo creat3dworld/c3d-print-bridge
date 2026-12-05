@@ -190,3 +190,21 @@ Rollback: 2026.1203.1794-colormatch (GitHub main before this
 commit); the watchdog task removes with
 schtasks /Delete /TN "C3D Bridge Watchdog" /F, and the old
 bridge simply writes no health file.
+
+AMENDMENT 2 — Dec 4, 20:35 EST: ASCII-only PowerShell
+-----------------------------------------------------
+The Dec 4, 20:30 test run on 3d1PC (PS 5.1.26100.10068) failed
+at parse time — no test cases executed. Root cause: the .ps1
+files contained em dashes (U+2014) and were saved as UTF-8
+WITHOUT a BOM, which Windows PowerShell 5.1 misreads. Fix
+(character-only, no logic change): all em dashes replaced with
+plain hyphens, section signs (U+00A7) replaced with "Sec. ", and
+UTF-8 BOMs stripped, in ALL 38 .ps1 files in the repo
+(Watch-C3DBridge.ps1, Test-WatchdogDecisions.ps1, Install /
+Restart / Uninstall scripts, and the frozen version-tree
+copies). Byte-level check confirms zero non-ASCII bytes and zero
+BOMs remain in any .ps1. Rule going forward: every .ps1 in this
+repo must be pure ASCII, no BOM — PS 5.1 cannot be trusted with
+UTF-8 without one. C# harness re-run: 10/10 pass. Contract check
+vs dashboard 0349: 32/32 pass. Zip rebuilt + Drive refreshed
+(see build report for the new SHA).

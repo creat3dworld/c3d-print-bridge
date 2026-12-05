@@ -1,4 +1,4 @@
-﻿# C3D Print Bridge v1.1.0 - installer for the shop PC (Windows).
+# C3D Print Bridge v1.1.0 - installer for the shop PC (Windows).
 # If PowerShell says running scripts is disabled, first run:
 #   Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
 # (or double-click Enable-Scripts.bat, which does that for you).
@@ -28,7 +28,7 @@
 #      verified fails honestly for that slicer only (logged).
 #   4. Registers a Scheduled Task that starts the bridge at logon.
 #   4b. Registers the watchdog task ("C3D Bridge Watchdog", every
-#      5 minutes — 2026.1204.1795-watchdog) and copies
+#      5 minutes - 2026.1204.1795-watchdog) and copies
 #      Watch-C3DBridge.ps1 to the install folder.
 #   5. Runs the bridge self-test and prints the report.
 #
@@ -128,7 +128,7 @@ New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 # --- 1b. BACK UP THE BRIDGE LOG + FAILED SLICES -----------------------
 # 2026.1127.1773-optimizations (Marlena, Nov 26 2026): a deploy
 # truncates bridge.log and removes the failed-slices folders, and
-# copying the evidence off the PC first was a MANUAL step — the
+# copying the evidence off the PC first was a MANUAL step - the
 # step that gets skipped under pressure. The backup is now part of
 # the install, BEFORE the bridge is stopped or any file is
 # replaced, and a failed backup FAILS THE INSTALL LOUDLY: nothing
@@ -139,7 +139,7 @@ New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 # Bridge-Backup on the shop PC), never inside the app dir the
 # deploy clears; each backup is pre-<new-version>-<stamp>\.
 # Two routes, in order: (1) the OLD bridge's own --backup-log
-# command — the same verified C# code the harness tests, and it
+# command - the same verified C# code the harness tests, and it
 # copies a locked log with ReadWrite sharing while the bridge
 # still runs; (2) a PowerShell copy+verify fallback, for an old
 # bridge too broken to run --backup-log. If BOTH fail, throw.
@@ -191,12 +191,12 @@ if (Test-Path $oldExe) {
             $fallbackDir = Backup-BridgeEvidencePs -AppDir $appDir -BackupRoot $backupRoot -Version '2026.1129.1775-slice-service-no-elevation'
             $backedUp = "PowerShell fallback ($fallbackDir)"
         } catch {
-            throw "BRIDGE LOG BACKUP FAILED ($($_.Exception.Message)). Install aborted — NOTHING was replaced, the old bridge is untouched. Copy bridge.log and failed-slices out of $appDir by hand, then re-run this installer."
+            throw "BRIDGE LOG BACKUP FAILED ($($_.Exception.Message)). Install aborted - NOTHING was replaced, the old bridge is untouched. Copy bridge.log and failed-slices out of $appDir by hand, then re-run this installer."
         }
     }
     Write-Host "Bridge log + failed-slices backed up ($backedUp)." -ForegroundColor Green
 } else {
-    Write-Host 'No previous bridge installed — nothing to back up (fresh install).' -ForegroundColor Green
+    Write-Host 'No previous bridge installed - nothing to back up (fresh install).' -ForegroundColor Green
 }
 # --- 1c. UPDATE LOCK (2026.1204.1795-watchdog) ------------------------
 # While this install runs, the watchdog must NOT restart the
@@ -310,7 +310,7 @@ Copy-Item (Join-Path $SourceDir 'Uninstall-C3DBridge.ps1') $InstallDir -Force -E
 Copy-Item (Join-Path $SourceDir 'Uninstall-Repair-Reinstall.ps1') $InstallDir -Force -ErrorAction SilentlyContinue
 # 2026.1204.1795-watchdog: the watchdog script travels with the
 # install (repo root, next to this installer). A source tree
-# older than the watchdog build has no copy — warn, do not fail:
+# older than the watchdog build has no copy - warn, do not fail:
 # the bridge's startup ensure reports the same gap.
 $watchdogSrc = Join-Path $SourceDir 'Watch-C3DBridge.ps1'
 if (Test-Path $watchdogSrc) {
@@ -329,7 +329,7 @@ if (Test-Path $watchdogSrc) {
 # removed so they never linger), so without this step the
 # tools folder is wiped on EVERY deploy and U1 3MF slicing
 # breaks ("3MF-to-STL script is missing"). The long-term
-# fix is the dashboard scripts endpoint (contract §T):
+# fix is the dashboard scripts endpoint (contract Sec. T):
 # the bridge re-fetches scripts from the dashboard on
 # startup, so even a wiped tools folder heals itself.
 # This installer step is the belt: the tools land with
@@ -342,7 +342,7 @@ if (Test-Path $toolsSrc) {
     $copied = @(Get-ChildItem $toolsDst -Recurse -File).Count
     Write-Host "Helper scripts copied to $toolsDst ($copied file(s))." -ForegroundColor Green
 } else {
-    Write-Host 'WARNING: no tools folder found in the source — helper scripts were NOT installed. U1 3MF slicing will fail until tools/ is restored (the dashboard scripts endpoint heals this on the next bridge start).' -ForegroundColor Yellow
+    Write-Host 'WARNING: no tools folder found in the source - helper scripts were NOT installed. U1 3MF slicing will fail until tools/ is restored (the dashboard scripts endpoint heals this on the next bridge start).' -ForegroundColor Yellow
 }
 
 # --- 3. Config (example only - never overwrites a real config) ------
@@ -539,11 +539,11 @@ try {
 # BRIDGE SLICE SERVICE (2026.1128.1774): the LAN slice-service
 # listener binds the configured slice port (default 8092) on
 # the LAN interfaces, so the Windows Firewall must allow
-# inbound TCP to the bridge exe on that port — Private
+# inbound TCP to the bridge exe on that port - Private
 # profile only (the shop LAN), never Public. The rule is
 # per-exe, so a stale rule for a moved exe is replaced.
 # Warn-and-continue: a failed rule never blocks the
-# install — the service still answers on loopback, and the
+# install - the service still answers on loopback, and the
 # self-test's slice_service check will say so.
 try {
     $sliceEnabled = $true
@@ -589,11 +589,11 @@ try {
 # above) reads the bridge's bridge-health.json every 5 minutes
 # and restarts the bridge (schtasks /End + /Run) when no real
 # work has happened in ~10 minutes. The task runs as the
-# installing user — Register-ScheduledTask for the current user
-# from this elevated installer stores no password — and only
+# installing user - Register-ScheduledTask for the current user
+# from this elevated installer stores no password - and only
 # while that user is signed in, the same session scope as the
 # bridge itself. Warn-and-continue: a failed watchdog task
-# never blocks the install — the bridge ensures it again on
+# never blocks the install - the bridge ensures it again on
 # its next startup (BridgeWatchdog.EnsureAsync), and the next
 # update re-registers it. The script is invoked in-process
 # with & (the 2026.1125.1766 lesson: `powershell -File

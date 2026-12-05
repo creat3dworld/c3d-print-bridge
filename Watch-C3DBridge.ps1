@@ -1,8 +1,8 @@
-# Watch-C3DBridge.ps1 — external watchdog for the C3D Print Bridge.
+# Watch-C3DBridge.ps1 - external watchdog for the C3D Print Bridge.
 #
 # 2026.1204.1795-watchdog (Marlena, Dec 4, 2026): after the bridge
 # stalled while heartbeating (thermal jobs Pending, X2D dispatch
-# never confirmed — Dec 4, 2026, ~19:16-19:19 EST), the bridge
+# never confirmed - Dec 4, 2026, ~19:16-19:19 EST), the bridge
 # alone cannot be trusted to notice it stopped working. This
 # script is the outside check: a scheduled task ("C3D Bridge
 # Watchdog") runs it every 5 minutes; it reads the bridge's
@@ -20,16 +20,16 @@
 # bridge stamps bridge-health.json once per completed worker
 # tick with per-section timestamps (last_tick_utc,
 # last_job_poll_utc, last_thermal_poll_utc, ...). A live
-# heartbeat does NOT prove work is happening — the Dec 4 stall
-# proved that — so the heartbeat is deliberately never read
+# heartbeat does NOT prove work is happening - the Dec 4 stall
+# proved that - so the heartbeat is deliberately never read
 # here. The three failure shapes:
 #   - bridge process missing -> start it (unless the owner
-#     stopped it cleanly — see "stopped" below).
+#     stopped it cleanly - see "stopped" below).
 #   - loop dead: last_tick_utc stops advancing.
 #   - loop alive but no work: last_tick_utc advances while a
 #     section stamp goes stale.
 #
-# THRESHOLDS (FINAL — Dec 4, 2026: confirmed against the
+# THRESHOLDS (FINAL - Dec 4, 2026: confirmed against the
 # stall diagnosis from the live bridge, Dec 4, 19:36-19:52
 # EST): StaleMinutes 10 (a healthy bridge completes a job
 # poll every 30 s, so 10 min is 20 missed polls; it matches
@@ -38,13 +38,13 @@
 # (Models.cs defaults + the worker tick): job poll 30 s,
 # heartbeat 60 s, farm poll every tick (~5 s + work time),
 # status poll expected every 30 s. ActivePrintStaleMinutes 30
-# (a print that is actively progressing — progress moved
-# recently — gets more patience, because a restart mid-print
+# (a print that is actively progressing - progress moved
+# recently - gets more patience, because a restart mid-print
 # loses monitoring state). MaxRestartsPerHour 3.
 #
 # WHAT A STALE SECTION MEANS: the diagnosis proved the loop
 # can tick (last_tick_utc fresh, heartbeat fresh) while the
-# job poll never completes — the dashboard rejected the API
+# job poll never completes - the dashboard rejected the API
 # key and the job-poll block (jobs + thermal, same block) and
 # the farm poll were skipped on every tick. So the watchdog
 # restarts on a stale JOB or FARM stamp with a fresh tick,
@@ -53,12 +53,12 @@
 # covers thermal. last_status_poll_utc is deliberately NOT a
 # trigger: per-printer status stalls (offline U1, Bambu FTP
 # SEC_E_INVALID_TOKEN) persisted after the Dec 4 restart and
-# are not fixed by one — the bridge's own [stall] warnings
+# are not fixed by one - the bridge's own [stall] warnings
 # already report them. The health file also carries
 # last_key_rejected_utc: when a restart is decided (or the
 # loop guard trips) while the key is rejected, the reason
 # names it and tells the operator to re-copy the key from
-# the dashboard settings — a restart cannot fix a genuinely
+# the dashboard settings - a restart cannot fix a genuinely
 # revoked/rotated key.
 #
 # SAFETY RULES:
@@ -94,13 +94,13 @@
 # LOGGING: every run appends one line (decision + reason) to
 # bridge-watchdog.log next to this script, plus detail lines
 # for restarts. The log lives in the install folder (NOT the
-# app folder), so a bridge reinstall — which wipes the app
-# folder — never takes the watchdog's history with it.
+# app folder), so a bridge reinstall - which wipes the app
+# folder - never takes the watchdog's history with it.
 #
 # TESTING: dot-source this file to load only its functions
 # (the main flow at the bottom does not run when
 # dot-sourced), then call Test-ShouldRestart with synthetic
-# inputs — see harness/watchdog-harness/
+# inputs - see harness/watchdog-harness/
 # Test-WatchdogDecisions.ps1. -DryRun runs the real decision
 # against real files and logs what it WOULD do, without
 # running schtasks or changing any state.
@@ -260,7 +260,7 @@ function Test-ShouldRestart {
     }
 
     if ($null -eq $Health) {
-        return @{ Decision = 'skip'; Reason = 'bridge is running but writes no health file (older bridge version?) — the watchdog cannot judge it, so it will not restart it' }
+        return @{ Decision = 'skip'; Reason = 'bridge is running but writes no health file (older bridge version?) - the watchdog cannot judge it, so it will not restart it' }
     }
 
     $lastTick = ConvertFrom-IsoUtc $Health.last_tick_utc
@@ -284,7 +284,7 @@ function Test-ShouldRestart {
 
     # The tick is fresh. The Dec 4 stall proved that is not
     # enough: the loop ticked while the job poll never
-    # completed — the dashboard rejected the API key, so the
+    # completed - the dashboard rejected the API key, so the
     # job-poll block (jobs + thermal, same block) and the farm
     # poll were skipped on every tick, while the heartbeat
     # stayed fresh. A stale section stamp with a fresh tick
@@ -298,18 +298,18 @@ function Test-ShouldRestart {
     $keyNote = ''
     $keyRejectedAt = ConvertFrom-IsoUtc $Health.last_key_rejected_utc
     if ($null -ne $keyRejectedAt -and ($Now - $keyRejectedAt).TotalMinutes -le $StaleMinutes) {
-        $keyNote = '; the dashboard rejected the bridge API key — re-copy the key from the dashboard settings (see SETUP.md); a restart cannot fix a genuinely revoked/rotated key'
+        $keyNote = '; the dashboard rejected the bridge API key - re-copy the key from the dashboard settings (see SETUP.md); a restart cannot fix a genuinely revoked/rotated key'
     }
 
     # A bridge with no API key configured never runs the
     # job/farm poll blocks by design, so its section stamps
-    # stay null forever. Restarting it cannot help — the
+    # stay null forever. Restarting it cannot help - the
     # owner must run bridge setup. (A health file from before
     # this field existed has no has_api_key at all; a missing
     # field is treated as "key present" and the bridge is
     # judged by its stamps.)
     if ($null -ne $Health.has_api_key -and $Health.has_api_key -eq $false) {
-        return @{ Decision = 'skip'; Reason = 'bridge has no API key configured — run bridge setup; restarting cannot help' }
+        return @{ Decision = 'skip'; Reason = 'bridge has no API key configured - run bridge setup; restarting cannot help' }
     }
 
     $lastJob = ConvertFrom-IsoUtc $Health.last_job_poll_utc
@@ -349,7 +349,7 @@ function Test-ShouldRestart {
 
     $staleText = [math]::Floor($stale)
     if ($patient) {
-        return @{ Decision = 'ok'; Reason = "last tick $staleText minute(s) ago (threshold $threshold minutes — a print is actively progressing, so the watchdog is more patient)" }
+        return @{ Decision = 'ok'; Reason = "last tick $staleText minute(s) ago (threshold $threshold minutes - a print is actively progressing, so the watchdog is more patient)" }
     }
     return @{ Decision = 'ok'; Reason = "last tick $staleText minute(s) ago (threshold $threshold minutes)" }
 }
@@ -461,7 +461,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             Write-WatchdogLog 'DRY RUN: would write the NEEDS-HUMAN marker. No action taken.'
         } elseif (-not (Test-Path $MarkerPath)) {
             $markerText = @(
-                'C3D Bridge Watchdog — NEEDS HUMAN',
+                'C3D Bridge Watchdog - NEEDS HUMAN',
                 "Time (UTC): $(ConvertTo-IsoUtc ([datetime]::UtcNow))",
                 "Reason: $($decision.Reason)",
                 '',

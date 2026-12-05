@@ -1,4 +1,4 @@
-﻿# C3D Print Bridge - repair and reinstall (Windows).
+# C3D Print Bridge - repair and reinstall (Windows).
 #
 # REPAIR / REINSTALL: keeps config files and updates the files.
 # Uninstalls the bridge, then reinstalls it fresh, KEEPING your printers

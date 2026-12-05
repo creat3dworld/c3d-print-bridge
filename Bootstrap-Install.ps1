@@ -1,4 +1,4 @@
-﻿# =====================================================================
+# =====================================================================
 # C3D Print Bridge - public anonymous bootstrap.
 #
 # The bridge repo is PUBLIC (creat3dworld/C3d-print-bridge), so this

@@ -1,4 +1,4 @@
-﻿# C3D Print Bridge - enable PowerShell scripts on this PC.
+# C3D Print Bridge - enable PowerShell scripts on this PC.
 #
 # Use this ONLY if PowerShell says "running scripts is disabled on this
 # system". It sets the execution policy to RemoteSigned (local scripts

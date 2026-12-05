@@ -1,4 +1,4 @@
-﻿# C3D Print Bridge - fresh-start uninstaller (Windows).
+# C3D Print Bridge - fresh-start uninstaller (Windows).
 #
 # Removes everything and does NOT reinstall or restore your config:
 # task, process, install folder, and previous install locations are

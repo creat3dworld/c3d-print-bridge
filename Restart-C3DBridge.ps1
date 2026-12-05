@@ -1,4 +1,4 @@
-# Restart-C3DBridge.ps1 — restart the bridge WITHOUT losing the log.
+# Restart-C3DBridge.ps1 - restart the bridge WITHOUT losing the log.
 #
 # 2026.1127.1773-optimizations (Marlena, Nov 26 2026): a bridge
 # restart is schtasks /End + /Run, and the bridge itself never
@@ -6,7 +6,7 @@
 # the backup dir on startup). This script is the deploy runbook for
 # a restart: it backs up bridge.log + failed-slices FIRST (the old
 # bridge's own --backup-log, PowerShell copy+verify fallback) and
-# FAILS LOUDLY if the backup fails — the restart does not run
+# FAILS LOUDLY if the backup fails - the restart does not run
 # without a verified backup. Then it stops the bridge, verifies
 # ZERO C3DBridge processes remain, restarts the scheduled task,
 # and verifies a new bridge process is running.
@@ -14,7 +14,7 @@
 # ALWAYS invoke in-process with & after setting process-scope
 # ExecutionPolicy Bypass (the same rule as Install-C3DBridge.ps1:
 # `powershell -File Restart-C3DBridge.ps1` silently drops
-# parameters on this machine). Run as the Admin user — the bridge
+# parameters on this machine). Run as the Admin user - the bridge
 # runs as Admin and its API key is DPAPI-encrypted under Admin,
 # so a bridge started as SYSTEM cannot unwrap the key.
 #
@@ -37,7 +37,7 @@ Write-Host "Install folder: $InstallDir"
 # 1. Back up the log + failed slices BEFORE touching the bridge.
 #    Same two routes as the installer: the bridge's own
 #    --backup-log first, PowerShell copy+verify fallback second.
-#    Both failing aborts the restart — nothing is stopped.
+#    Both failing aborts the restart - nothing is stopped.
 if (Test-Path $oldExe) {
     $backedUp = $false
     try {
@@ -61,12 +61,12 @@ if (Test-Path $oldExe) {
             $backedUp = $true
         } catch {
             if (Test-Path $dest) { Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue }
-            throw "BRIDGE LOG BACKUP FAILED ($($_.Exception.Message)). Restart aborted — the bridge was NOT stopped."
+            throw "BRIDGE LOG BACKUP FAILED ($($_.Exception.Message)). Restart aborted - the bridge was NOT stopped."
         }
     }
     Write-Host 'Bridge log + failed-slices backed up.' -ForegroundColor Green
 } else {
-    Write-Host 'No bridge exe found — nothing to back up; stopping/starting the task anyway.' -ForegroundColor Yellow
+    Write-Host 'No bridge exe found - nothing to back up; stopping/starting the task anyway.' -ForegroundColor Yellow
 }
 
 # 2. Stop, then verify ZERO bridge processes before restarting.
@@ -77,7 +77,7 @@ Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -Error
 Start-Sleep -Seconds 3
 $left = @(Get-Process C3DBridge -ErrorAction SilentlyContinue)
 if ($left.Count -gt 0) {
-    throw "Restart aborted: $($left.Count) C3DBridge process(es) still running after stop (PIDs: $($left.Id -join ', ')). Do NOT restart over a running bridge — report it."
+    throw "Restart aborted: $($left.Count) C3DBridge process(es) still running after stop (PIDs: $($left.Id -join ', ')). Do NOT restart over a running bridge - report it."
 }
 Write-Host 'Bridge stopped (0 C3DBridge processes).' -ForegroundColor Green
 
