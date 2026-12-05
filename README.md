@@ -4,6 +4,17 @@ A thin relay between Creat3d World's home printers and the C3D
 Shipping dashboard on creat3dworld.com. It runs on the shop PC
 (Windows first; the same C# codebase builds for Mac/Linux later).
 
+## Before you download: give the PC a static IP
+
+Recommended: give the shop PC a static (fixed) IP address before
+installing the bridge. The dashboard and remote tools reach the PC
+at its network address — if that address changes (a Wi-Fi
+reconnect can hand the old address to another device), they can
+lose contact with the PC even while it still looks online. A
+static IP keeps the PC at one address. Keep the address, gateway,
+and DNS the PC already uses; only turn DHCP off for that
+connection.
+
 ## The one rule: the bridge is a relay, not a brain
 
 The dashboard decides. The bridge carries. Concretely:
