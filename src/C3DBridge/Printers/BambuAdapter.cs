@@ -4587,6 +4587,7 @@ internal static class CurlFtps
     {
         var curlExe = FindCurlExe();
         if (curlExe is null) return (false, "curl.exe not found", true);
+        await LogCurlVersionOnceAsync(curlExe, ct);
         long fileLen;
         try { fileLen = new FileInfo(localPath).Length; }
         catch (Exception ex) { return (false, $"cannot read local file: {ex.Message}", false); }
@@ -4594,7 +4595,13 @@ internal static class CurlFtps
         for (var attempt = 1; attempt <= MaxUploadAttempts; attempt++)
         {
             var started = DateTime.UtcNow;
-            var (ok, reason) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, ct);
+            // FTPS TLS FIX (2026.1204.1799-ftps-fix): the final
+            // attempt runs verbose when an earlier attempt already
+            // failed, so a deterministic TLS failure leaves its
+            // handshake trace in the bridge log (see
+            // UploadOnceAsync) instead of only the one-line reason.
+            var verbose = attempt == MaxUploadAttempts && attempt > 1;
+            var (ok, reason) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, ct);
             var elapsed = DateTime.UtcNow - started;
             if (ok)
             {
@@ -4624,7 +4631,7 @@ internal static class CurlFtps
     // change in this build.
     private static async Task<(bool Ok, string Reason)> UploadOnceAsync(
         string curlExe, string host, string user, string password,
-        string localPath, string remotePath, long fileLen, CancellationToken ct)
+        string localPath, string remotePath, long fileLen, bool verbose, CancellationToken ct)
     {
         var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
         try
@@ -4637,6 +4644,24 @@ internal static class CurlFtps
                 "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                 "insecure",
                 "ssl-reqd",
+                // FTPS TLS PIN (2026.1204.1799-ftps-fix): curl on
+                // Windows negotiates TLS 1.3 by default through
+                // schannel, and the printers' embedded TLS servers
+                // fail that handshake with SEC_E_INVALID_TOKEN
+                // (curl exit 35) — Dec 4, 2026, both Bambus,
+                // deterministic on every attempt, in UploadAsync
+                // and in ListAsync (self-test ftp_cache). Every
+                // other TLS path in this bridge pins TLS 1.2
+                // (MQTT, ImplicitFtps) and works; curl is pinned
+                // to exactly TLS 1.2 to match. What flipped it
+                // on Dec 4 is not recorded anywhere the bridge
+                // can see (FTPS worked Dec 3 evening with this
+                // same binary and config) — LogCurlVersionOnce
+                // records the curl build so the next flip is
+                // attributable, and the verbose trace on the
+                // final failed attempt shows the handshake.
+                "tlsv1.2",
+                "tls-max = 1.2",
                 "connect-timeout = 30",
                 "max-time = 300",
                 "ftp-create-dirs",
@@ -4645,6 +4670,7 @@ internal static class CurlFtps
                 "silent",
                 "show-error",
                 "write-out = \"%{size_upload}\"");
+            if (verbose) config += "\nverbose";
             await File.WriteAllTextAsync(configPath, config, ct);
             var psi = new ProcessStartInfo
             {
@@ -4664,6 +4690,11 @@ internal static class CurlFtps
             if (proc.ExitCode != 0)
             {
                 var err = Redact(stderr.Trim(), password);
+                // The verbose final attempt leaves its handshake
+                // trace in the bridge log (redacted, tail only —
+                // the failure is at the end), so the next TLS
+                // failure is diagnosable from the log alone.
+                if (verbose) LogTlsTrace("upload", stderr, password);
                 if (err.Length > 300) err = err[..300];
                 return (false, $"curl FTPS upload failed (exit {proc.ExitCode}): {err}");
             }
@@ -4706,10 +4737,11 @@ internal static class CurlFtps
     /// call keeps its old shape (names only, sizes null
     /// when the listing omits them).</summary>
     public static async Task<(bool Ok, List<FtpEntry> Entries, string Reason)> ListAsync(
-        string host, string user, string password, CancellationToken ct, string path = "/")
+        string host, string user, string password, CancellationToken ct, string path = "/", bool verbose = false)
     {
         var curlExe = FindCurlExe();
         if (curlExe is null) return (false, new List<FtpEntry>(), "curl.exe not found");
+        await LogCurlVersionOnceAsync(curlExe, ct);
         var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
         try
         {
@@ -4721,12 +4753,17 @@ internal static class CurlFtps
                 "insecure",
                 // Same hardening as UploadOnceAsync (2026.1126.1767):
                 // ssl-reqd instead of ftp-ssl, explicit timeouts.
+                // Same TLS 1.2 pin as UploadOnceAsync
+                // (2026.1204.1799-ftps-fix): see the comment there.
                 "ssl-reqd",
+                "tlsv1.2",
+                "tls-max = 1.2",
                 "connect-timeout = 30",
                 "max-time = 300",
                 "url = \"ftps://" + host + ":990" + urlPath + "\"",
                 "silent",
                 "show-error");
+            if (verbose) config += "\nverbose";
             await File.WriteAllTextAsync(configPath, config, ct);
             var psi = new ProcessStartInfo
             {
@@ -4746,6 +4783,22 @@ internal static class CurlFtps
             if (proc.ExitCode != 0)
             {
                 var err = Redact(stderr.Trim(), password);
+                if (verbose)
+                {
+                    // Diagnostic re-run: leave the handshake trace
+                    // in the bridge log (redacted, tail only).
+                    LogTlsTrace("list", stderr, password);
+                }
+                else if (proc.ExitCode == 35)
+                {
+                    // TLS failure with no trace yet: one diagnostic
+                    // re-list with verbose on, so a deterministic
+                    // handshake failure is diagnosable from the log
+                    // alone. Timeouts (exit 28) are not re-run —
+                    // a stalled list already cost its timeout once.
+                    // The original reason is still what is returned.
+                    try { await ListAsync(host, user, password, ct, path, verbose: true); } catch { /* best effort */ }
+                }
                 if (err.Length > 300) err = err[..300];
                 return (false, new List<FtpEntry>(), $"curl FTP listing failed (exit {proc.ExitCode}): {err}");
             }
@@ -4783,6 +4836,53 @@ internal static class CurlFtps
         {
             try { File.Delete(configPath); } catch { /* best effort */ }
         }
+    }
+
+    // FTPS TLS FIX (2026.1204.1799-ftps-fix): record which curl
+    // build the bridge is using, once per process, so a future
+    // Windows/curl update that changes the TLS handshake is
+    // attributable from the bridge log. Best effort only — version
+    // logging must never break an upload or a listing.
+    private static bool _curlVersionLogged;
+    private static async Task LogCurlVersionOnceAsync(string curlExe, CancellationToken ct)
+    {
+        if (_curlVersionLogged) return;
+        _curlVersionLogged = true;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var psi = new ProcessStartInfo
+            {
+                FileName = curlExe,
+                Arguments = "--version",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var proc = new Process { StartInfo = psi };
+            proc.Start();
+            var output = await proc.StandardOutput.ReadToEndAsync(timeout.Token);
+            await proc.WaitForExitAsync(timeout.Token);
+            var first = output.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
+            if (!string.IsNullOrWhiteSpace(first))
+                Program.Log($"[CurlFtps] curl: {first}");
+        }
+        catch { /* best effort */ }
+    }
+
+    // Log the redacted verbose curl trace (tail only — the failure
+    // is at the end), so the next TLS failure is diagnosable from
+    // the bridge log alone: the trace shows whether the server sent
+    // anything at all, which TLS version was negotiated, and the
+    // exact schannel failure. The access code is redacted the same
+    // way as in failure reasons.
+    private static void LogTlsTrace(string what, string stderr, string password)
+    {
+        var trace = Redact(stderr.Trim(), password);
+        if (trace.Length > 2000) trace = "...(truncated)..." + trace[^2000..];
+        Program.Log($"[CurlFtps] TLS trace ({what}): {trace}");
     }
 
     private static string? FindCurlExe()
