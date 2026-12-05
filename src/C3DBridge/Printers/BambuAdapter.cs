@@ -3286,17 +3286,23 @@ public sealed class BambuAdapter : IPrinterAdapter
         return PublishCommandAsync(command, ct);
     }
 
-    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
-    /// toggle the chamber light to the opposite of the
-    /// printer-verified mode (ON when unknown) — a change of
-    /// light state is what forces the printer to publish a
-    /// fresh report; sending the mode it already has may be
-    /// a no-op the printer ignores. No motion. Only the wake
-    /// orchestrator (PrinterWake) calls this.</summary>
+    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery,
+    /// corrected 2026.1204-light-wake): turn the chamber light
+    /// ON — never off, never a toggle. The original toggle
+    /// sent OFF whenever the printer-verified mode was "on",
+    /// so every wake on a printer whose light was on turned
+    /// it off (the P2S symptom Dec 4: light on, print
+    /// starts, light turns off; manual on, off again within
+    /// 10 minutes). A wake that finds the light already on
+    /// sends nothing — the fresh report the wake wants is
+    /// fetched anyway by the GetStatusAsync call that follows
+    /// (pushall request), so the toggle bought nothing. Only
+    /// the wake orchestrator (PrinterWake) calls this.</summary>
     public Task<(bool Ok, string Reason)> WakeLightAsync(CancellationToken ct)
     {
-        var turnOn = !string.Equals(VerifiedLightMode, "on", StringComparison.OrdinalIgnoreCase);
-        return SetChamberLedAsync(turnOn, ct);
+        if (string.Equals(VerifiedLightMode, "on", StringComparison.OrdinalIgnoreCase))
+            return Task.FromResult((true, "Chamber light already on (printer-verified) — no wake command sent."));
+        return SetChamberLedAsync(true, ct);
     }
 
     /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):

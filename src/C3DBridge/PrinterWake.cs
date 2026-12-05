@@ -14,9 +14,10 @@
 // What this does, when FarmPoller asks it at the dispatch gate
 // (and ONLY there — never on a timer, never from the status
 // loop): try once to wake the printer and re-check, in order —
-//   1. Light wake (no motion): toggle the chamber/cavity light,
-//      then fetch a fresh status. Idle with no fault → the job
-//      may proceed.
+//   1. Light wake (no motion): turn the chamber/cavity light
+//      ON (never off, never a toggle — a wake must never
+//      darken the chamber; see WakeLightAsync), then fetch a
+//      fresh status. Idle with no fault → the job may proceed.
 //   2. Bed jog (motion, narrow gate): only if the light wake
 //      produced NO fresh report at all AND the printer's
 //      last-known state was confirmed "idle" AND no farm job is
@@ -109,7 +110,10 @@ public sealed class PrinterWake
     /// waiting to start on it. hasActiveJob: a farm job this
     /// bridge started is still active on this printer (the bed
     /// jog and the latch clear both refuse when one is).
-    /// Returns a WakeOutcome: Dispatchable only on a fresh
+    /// A printer that is PRINTING or PAUSED is never woken at
+    /// all (2026.1204-light-wake): it is provably alive and
+    /// busy, and the light wake would turn its chamber light
+    /// off mid-print. Returns a WakeOutcome: Dispatchable only on a fresh
     /// idle report with no fault. Never throws: a failed
     /// command is a held outcome, not an exception.</summary>
     public async Task<WakeOutcome> TryWakeForDispatchAsync(IPrinterAdapter adapter, PrinterStatus? lastKnown, bool hasActiveJob, CancellationToken ct)
@@ -123,6 +127,29 @@ public sealed class PrinterWake
                 Attempted = false,
                 Reason = $"Printer '{name}' is deferred to the dashboard-assigned owner — standing aside; no wake sent.",
                 HoldReason = $"[farm] Printer '{name}' is deferred to the dashboard-assigned owner — standing aside; no wake sent, job left queued.",
+            };
+
+        // 2026.1204-light-wake (Dec 4, 21:20 EST): a printer
+        // that is actively PRINTING (or paused mid-print) is
+        // never woken. The wake exists for a stale/asleep
+        // printer — idle with a latched error, or not
+        // reporting at all. A printing printer is provably
+        // alive and busy; the light wake toggles its chamber
+        // light (see WakeLightAsync), so waking it turns
+        // the light off mid-print — exactly the P2S symptom
+        // Dec 4 (light on, print starts, light turns off;
+        // manual on, off again within 10 minutes, while a
+        // queued P2S job kept the dispatch gate attempting
+        // wakes). The job simply holds as busy; no wake
+        // budget is consumed (this returns before the
+        // throttle stamp below).
+        var lastState = (lastKnown?.State ?? "").Trim().ToLowerInvariant();
+        if (lastState is "printing" or "paused")
+            return new WakeOutcome
+            {
+                Attempted = false,
+                Reason = $"Printer '{name}' is {lastState} — a printing printer is never woken; no wake sent.",
+                HoldReason = $"[farm] Printer '{name}' is {lastState} — the printer is busy, so no wake was attempted; job left queued.",
             };
 
         var now = DateTime.UtcNow;

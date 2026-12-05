@@ -41,7 +41,7 @@ public sealed class GenericAdapter : IPrinterAdapter
         => Task.FromResult((false, $"Generic brand '{_cfg.Type}' — start not supported yet."));
     /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
     /// no live adapter yet, so no live report clock, no light
-    /// to toggle, no bed to jog, and no latch to clear.</summary>
+    /// to turn on, no bed to jog, and no latch to clear.</summary>
     public DateTime LastLiveReportUtc => DateTime.MinValue;
     public Task<(bool Ok, string Reason)> WakeLightAsync(CancellationToken ct)
         => Task.FromResult((false, $"Generic brand '{_cfg.Type}' — wake light not supported yet."));

@@ -269,3 +269,32 @@ slice-quantity harness 136/136. New 1795 zip SHA:
 (938,042 bytes). The same fix ships in the 1796 zip
 (SHA 36d0b0f339909cb74138b92c93f7a9f599ff423be8266ebcd50b72d5856704df).
 DEPLOY STILL ON HOLD until the PS decision tests go GREEN on 3d1PC.
+
+AMENDMENT — Dec 4, 21:29 EST: wake turned the P2S chamber light off mid-print (shared wake code)
+-----------------------------------------------------------------------------------------------
+Marlena, Dec 4 ~21:20 EST: the P2S light is on, a print starts, the light turns off; turned on
+manually, it turns itself off again. Root cause in the wake (PrinterWake, 2026.1126.1768): the
+dispatch gate attempts a wake whenever a queued job's printer is not live-idle, and step 1 of
+every wake TOGGLES the chamber light to the opposite of the printer-verified mode. A queued P2S
+job (alphabet stamps) kept the gate attempting wakes — throttled to one per 10 minutes — while
+the P2S printed a manual print, so every wake turned the light off precisely because it was on;
+her manual on just re-armed the next wake. Bambu's own firmware does the opposite (light turns
+ON at print start), so this was our code, not the printer. The dashboard's auto-lights never
+repaired it: its light_state comes from the bridge's control-derived record (set only when a
+lights control executes), not from the printer's own lights_report, so it kept believing the
+light was already on. Fix (two layers): (1) PrinterWake never wakes a printing/paused printer
+at all — it is provably alive and busy; the job holds as busy and no wake budget is consumed.
+(2) WakeLightAsync only ever turns the light ON, never off: Bambu returns ok with no publish
+when the printer-verified mode is already "on"; U1 returns ok with no publish when its own
+record already says on. The fresh report the wake wants is fetched anyway by the GetStatusAsync
+pushall request that follows, so the toggle bought nothing. Regression: 8 new checks in
+harness/wake-recovery-harness (sections 11-12), including the exact live shape (printing ->
+no wake, no light call; verified mode "on" -> WakeLightAsync ok with no publish). This tree's
+changed files are byte-identical to the fixed root copy. Re-verified with this build: dotnet
+build 0 warnings / 0 errors; wake harness 49/49; printer-controls harness 194/194 (one stale
+version literal updated to 1796 — test maintenance only); C# watchdog harness 10/10;
+slice-quantity harness 136/136; contract check 32/32 vs dashboard 0349. New 1795 zip SHA:
+c1f5f8246549a3d5127dd244c81cad3a9299856511db011ad6dd7cd8b33be760
+(938,940 bytes). The same fix ships in the 1796 zip
+(SHA da553118ae9b3f986a49bd63bca3c1196885d88d8dcae158c389de5ed1ee3f0a).
+DEPLOY STILL ON HOLD until the PS decision tests go GREEN on 3d1PC.

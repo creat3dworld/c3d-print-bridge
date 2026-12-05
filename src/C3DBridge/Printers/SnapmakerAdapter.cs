@@ -1782,17 +1782,23 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     /// query.</summary>
     public DateTime LastLiveReportUtc => _lastLiveQueryUtc;
 
-    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
-    /// toggle the cavity light from the last-sent wake value
-    /// (ON first — Moonraker reports no light state to read
-    /// back, so the toggle tracks what the wake itself sent).
-    /// No motion. Only the wake orchestrator (PrinterWake)
-    /// calls this.</summary>
+    /// <summary>WAKE (2026.1126.1768-wake-stale-recovery,
+    /// corrected 2026.1204-light-wake): turn the cavity light
+    /// ON — never off, never a toggle. The original
+    /// alternated on/off from what the wake itself last sent,
+    /// so every second wake turned the light off (the same
+    /// P2S-shape symptom on the U1). Moonraker reports no
+    /// light state to read back, so the wake tracks what it
+    /// sent; when that record already says on, nothing is
+    /// sent — the fresh status the wake wants is fetched
+    /// anyway by the call that follows. No motion. Only the
+    /// wake orchestrator (PrinterWake) calls this.</summary>
     public async Task<(bool Ok, string Reason)> WakeLightAsync(CancellationToken ct)
     {
-        var turnOn = _wakeLightOn != true;
-        var (ok, reason) = await SetCavityLedAsync(turnOn, ct);
-        if (ok) _wakeLightOn = turnOn;
+        if (_wakeLightOn == true)
+            return (true, "Cavity light already on (per the wake's own record) — no wake command sent.");
+        var (ok, reason) = await SetCavityLedAsync(true, ct);
+        if (ok) _wakeLightOn = true;
         return (ok, reason);
     }
 

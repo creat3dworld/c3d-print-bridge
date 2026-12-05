@@ -84,13 +84,15 @@ public interface IPrinterAdapter
     DateTime LastLiveReportUtc { get; }
 
     /// <summary>WAKE / AUTO-RECOVERY (2026.1126.1768-wake-
-    /// stale-recovery): send a no-motion wake command — toggle
-    /// the chamber/cavity light — to force the printer to
-    /// publish a fresh status report. Returns (ok, reason).
-    /// Never moves any axis, so it is safe on any state; the
-    /// printer only changes its light. Only the wake
-    /// orchestrator (PrinterWake) calls this. Non-Bambu /
-    /// non-Snapmaker adapters return (false, "not supported").</summary>
+    /// stale-recovery): send a no-motion wake command — turn
+    /// the chamber/cavity light on (never off, never a toggle:
+    /// a wake must never darken the chamber, 2026.1204-light-
+    /// wake) — to force the printer to publish a fresh status
+    /// report. Returns (ok, reason). Never moves any axis, so
+    /// it is safe on any state; the printer's light is only
+    /// ever turned on. Only the wake orchestrator (PrinterWake)
+    /// calls this. Non-Bambu / non-Snapmaker adapters return
+    /// (false, "not supported").</summary>
     Task<(bool Ok, string Reason)> WakeLightAsync(CancellationToken ct);
 
     /// <summary>WAKE (2026.1126.1768-wake-stale-recovery): jog

@@ -1102,6 +1102,11 @@ public sealed class FarmPoller
                 // answer at all) keeps the job queued, with the wake
                 // attempt + outcome in the log and on the job's
                 // "wake" hold key — never silent, never forced.
+                // A printer that is PRINTING or PAUSED is never
+                // woken at all (guard in PrinterWake,
+                // 2026.1204-light-wake): it is provably alive and
+                // busy, and the light wake would turn its chamber
+                // light off mid-print.
                 var wake = await _wake.TryWakeForDispatchAsync(adapter, live, _activeFarm.ContainsKey(adapter.Name), ct);
                 if (!wake.Dispatchable)
                 {
