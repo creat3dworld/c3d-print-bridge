@@ -354,6 +354,13 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
     exit
 }}
+# 2026.1204.1795-watchdog: tell the watchdog an update is
+# running — it must not restart the bridge mid-install. The
+# installer creates the same lock and removes it at its end;
+# this copy covers the git-pull/download window before the
+# installer starts. Removed after the version check below,
+# on the success path and the failure path alike.
+New-Item -ItemType File -Force -Path '{installRoot}\bridge-updating.lock' | Out-Null
 Write-Host 'C3D Print Bridge updater — updating to {versionLabel}...'
 Start-Sleep -Seconds 3
 Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -385,6 +392,7 @@ if (-not (Test-Path '{sourceDir}\src\C3DBridge\C3DBridge.csproj')) {{
 Write-Host 'Running the installer in place ({installRoot}) — your config and key are preserved...'
 powershell -NoProfile -ExecutionPolicy Bypass -File '{installer}' -InstallDir '{installRoot}' -SourceDir '{sourceDir}' -FromUpdate
 $ver = & '{installRoot}\app\C3DBridge.exe' --version 2>$null
+Remove-Item '{installRoot}\bridge-updating.lock' -Force -ErrorAction SilentlyContinue
 Add-Type -AssemblyName System.Windows.Forms
 if ($ver -match '{versionMatch}') {{
     Start-ScheduledTask -TaskName 'C3D Print Bridge' -ErrorAction SilentlyContinue

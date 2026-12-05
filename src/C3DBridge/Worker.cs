@@ -102,6 +102,19 @@ public sealed class Worker
     private readonly Dictionary<string, DateTime> _lastPollAttemptUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _lastStallWarningUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _pollAttemptGate = new();
+    // 2026.1204.1795-watchdog — poll-loop health tracking.
+    // The Worker stamps one snapshot per completed tick into
+    // bridge-health.json (BridgeHealth), so the external
+    // watchdog can tell "loop alive but no work" from "loop
+    // dead" from "bridge down". Each section stamps ONLY when
+    // it completes: a section that throws leaves its stamp
+    // stale, which is exactly the signal the watchdog reads.
+    private readonly BridgeHealthSnapshot _health = new();
+    // Last seen print progress per printer, by name: the
+    // progress value + when it last CHANGED. A printing
+    // printer whose progress moved recently is actively
+    // progressing, and the watchdog is more patient then.
+    private readonly Dictionary<string, (double Progress, DateTime ChangedUtc)> _lastProgressByPrinter = new(StringComparer.OrdinalIgnoreCase);
     // 2026.1129.1777 STALL RESILIENCE — whether the
     // all-Bambu-deferred warning below has already fired for
     // the current episode, so standing aside logs once per
@@ -887,6 +900,34 @@ public sealed class Worker
         Program.Log($"[stall] WARNING: {detail} — the printer poll loop may be stalled; a live heartbeat does NOT prove polling is running.");
     }
 
+    /// <summary>2026.1204.1795-watchdog — per-printer health
+    /// rows for the health file: the last known state, the
+    /// last seen progress, and when that progress last
+    /// MOVED. A printer with no status yet reads "unknown";
+    /// a printer that stopped printing keeps its last
+    /// progress value with its last change time, so the
+    /// watchdog can tell a finished print from a frozen one
+    /// by the state, not by a missing row.</summary>
+    private List<BridgeHealthPrinter> BuildHealthPrinters(IReadOnlyDictionary<string, PrinterStatus> statuses)
+    {
+        var list = new List<BridgeHealthPrinter>();
+        foreach (var adapter in _printers.All)
+        {
+            var state = statuses.TryGetValue(adapter.Name, out var st) ? st.State : "unknown";
+            double? progress = null;
+            DateTime? changed = null;
+            if (_lastProgressByPrinter.TryGetValue(adapter.Name, out var prev))
+            {
+                progress = prev.Progress;
+                changed = prev.ChangedUtc;
+            }
+            else if (st is not null)
+                progress = st.ProgressPercent;
+            list.Add(new BridgeHealthPrinter { Name = adapter.Name, State = state, ProgressPercent = progress, LastProgressChangeUtc = changed });
+        }
+        return list;
+    }
+
     // 2026.1112.2143-printer-access-codes — fetch the
     // dashboard-stored LAN code for each Bambu printer once
     // at startup, so a fresh bridge with no code in its local
@@ -1049,6 +1090,15 @@ public sealed class Worker
     public async Task RunAsync(CancellationToken ct)
     {
         Program.Log($"Bridge '{_cfg.BridgeName}' running: {_printers.All.Count} printer(s) configured, dashboard {_cfg.DashboardBaseUrl}.");
+        // 2026.1204.1795-watchdog — the health file starts now
+        // (status "starting"), and the watchdog scheduled task
+        // is ensured (fire-and-forget: it never blocks startup
+        // and never throws).
+        _health.Status = "starting";
+        _health.StartedUtc = _startedUtc;
+        _health.Printers = BuildHealthPrinters(_lastStatuses);
+        BridgeHealth.Write(_health);
+        _ = BridgeWatchdog.EnsureAsync();
         // Non-3D printers (Oct 24, 2026): logged only. They are
         // not in _printers, so no 3D job path can ever pick one.
         if (_cfg.Non3DPrinters.Count > 0)
@@ -1375,6 +1425,23 @@ public sealed class Worker
                     // iteration (~5 s) instead of going quiet
                     // for a full interval.
                     lastStatus = DateTime.UtcNow;
+                    // 2026.1204.1795-watchdog — the status
+                    // poll completed: stamp it, and record
+                    // per-printer progress movement (a printing
+                    // printer whose progress moved is actively
+                    // progressing; the watchdog is more patient
+                    // then).
+                    _health.LastStatusPollUtc = DateTime.UtcNow;
+                    foreach (var st in statuses.Values)
+                    {
+                        if (string.Equals(st.State, "printing", StringComparison.OrdinalIgnoreCase) && st.ProgressPercent.HasValue)
+                        {
+                            if (!_lastProgressByPrinter.TryGetValue(st.Name, out var prev) || prev.Progress != st.ProgressPercent.Value)
+                                _lastProgressByPrinter[st.Name] = (st.ProgressPercent.Value, DateTime.UtcNow);
+                        }
+                        else
+                            _lastProgressByPrinter.Remove(st.Name);
+                    }
                 }
                 else
                 {
@@ -1417,6 +1484,13 @@ public sealed class Worker
                     var heartbeatOk = await _dashboard.HeartbeatAsync(ct, SliceStatus());
                     if (heartbeatOk)
                     {
+                        // 2026.1204.1795-watchdog — the
+                        // heartbeat completed: stamp it. (The
+                        // heartbeat is recorded here for
+                        // diagnosis, but it is NOT a health
+                        // signal: a live heartbeat does not
+                        // prove work is happening.)
+                        _health.LastHeartbeatUtc = DateTime.UtcNow;
                         // BRIDGE-CONFIG HEALTH (2026.1109.2139):
                         // a heartbeat re-established after a
                         // failure triggers a fresh self-test.
@@ -1561,6 +1635,14 @@ public sealed class Worker
                         // label should print — it only prints
                         // jobs the dashboard queued.
                         await _thermalPrintPoller.PollAsync(ct);
+                        // 2026.1204.1795-watchdog — the whole
+                        // job-poll block completed, thermal
+                        // poller included: stamp both. A throw
+                        // anywhere above leaves these stale,
+                        // which is the watchdog's signal.
+                        _health.LastJobPollUtc = DateTime.UtcNow;
+                        _health.LastThermalPollUtc = DateTime.UtcNow;
+                        _health.LastThermalPoll = "ok";
                     }
                     else if (problem is not null && ShouldLogProblem(problem))
                     {
@@ -1592,7 +1674,12 @@ public sealed class Worker
                 // blocks a farm start, since farm/jobs has
                 // its own failure handling inside PollAsync.
                 if (_dashboard.HasKey && !_dashboard.KeyRejected)
+                {
                     await _farmPoller.PollAsync(statuses, ct);
+                    // 2026.1204.1795-watchdog — the farm poll
+                    // completed: stamp it.
+                    _health.LastFarmPollUtc = DateTime.UtcNow;
+                }
 
                 // MQTT-PUSH WATCHDOG (2026.1109.2140): a
                 // Bambu printer whose push feed has gone
@@ -1613,6 +1700,16 @@ public sealed class Worker
                 if (_dashboard.HasKey && !_dashboard.KeyRejected && !_bedSnapshotEndpointMissing)
                     await CaptureBedSnapshotsAsync(statuses, ct);
                 _lastStatuses = statuses;
+                // 2026.1204.1795-watchdog — one health stamp
+                // per completed tick. A tick that throws never
+                // reaches this line, so its last_tick_utc goes
+                // stale while the error is recorded below.
+                _health.Status = "running";
+                _health.LastTickUtc = DateTime.UtcNow;
+                _health.LastTickMs = (long)(DateTime.UtcNow - now).TotalMilliseconds;
+                _health.TickCount++;
+                _health.Printers = BuildHealthPrinters(statuses);
+                BridgeHealth.Write(_health);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -1621,11 +1718,32 @@ public sealed class Worker
             catch (Exception ex)
             {
                 Program.Log($"Worker loop error (continuing): {ex.Message}");
+                // 2026.1204.1795-watchdog — the loop is alive
+                // (it continues) but this tick errored: record
+                // the error and stamp the tick, so the watchdog
+                // sees "alive but erroring" instead of silence.
+                // The section stamps above stay stale, which
+                // is what the watchdog restarts on.
+                _health.LastLoopError = ex.Message.Length <= 300 ? ex.Message : ex.Message[..300];
+                _health.LastLoopErrorUtc = DateTime.UtcNow;
+                _health.LastTickUtc = DateTime.UtcNow;
+                _health.TickCount++;
+                _health.Printers = BuildHealthPrinters(_lastStatuses);
+                BridgeHealth.Write(_health);
             }
 
             try { await Task.Delay(TimeSpan.FromSeconds(5), ct); }
             catch (OperationCanceledException) { break; }
         }
+        // 2026.1204.1795-watchdog — a CLEAN stop is the
+        // owner's intent: the watchdog must never restart a
+        // bridge the owner stopped on purpose (tray Exit /
+        // Ctrl+C). A kill (schtasks /End, crash, power loss)
+        // never reaches this line, so a restarted or crashed
+        // bridge still reads "running".
+        _health.Status = "stopped";
+        _health.LastTickUtc = DateTime.UtcNow;
+        BridgeHealth.Write(_health);
     }
 
     private Dictionary<string, PrinterStatus> _lastStatuses = new(StringComparer.OrdinalIgnoreCase);

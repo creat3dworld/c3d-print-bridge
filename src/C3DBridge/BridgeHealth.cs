@@ -1,0 +1,152 @@
+// C3D Print Bridge — poll-loop health file (2026.1204.1795-watchdog).
+//
+// The bridge stamps one health snapshot per completed worker tick
+// into bridge-health.json (next to bridge.log), so an EXTERNAL
+// watchdog can tell the three failure shapes apart without
+// guessing from the heartbeat:
+//   - loop dead: last_tick_utc stops advancing (the worker loop
+//     itself is hung — e.g. stuck in an await with no timeout).
+//   - loop alive but no work: last_tick_utc advances while a
+//     section stamp (last_job_poll_utc, last_thermal_poll_utc)
+//     goes stale — the Dec 4, 2026 failure: the bridge
+//     heartbeated fresh at 19:18:30 while thermal jobs sat
+//     Pending and an X2D dispatch was never confirmed.
+//   - bridge down: no process at all (the health file is stale
+//     or says "stopped").
+//
+// Each section stamps ONLY when it completes: a section that
+// throws leaves its stamp stale, which is exactly the signal
+// the watchdog reads. The heartbeat is deliberately NOT a
+// health signal here — the Dec 4 stall proved a live
+// heartbeat does not mean work is happening (same lesson as
+// the 2026.1129.1777 stall resilience: the heartbeat is a
+// different section of the same tick).
+//
+// The file is LOCAL ONLY (bridge <-> watchdog script). It is
+// never sent to the dashboard, so it needs no CONTRACT.md
+// entry and introduces no new dashboard wire name. The
+// watchdog script (Watch-C3DBridge.ps1, repo root) is its
+// only reader.
+//
+// The write is atomic (temp file + move) so the watchdog
+// never reads a torn file, and it never throws: a health
+// write must never crash the bridge (same rule as logging,
+// 2026.1119.1756). A failed write is logged at most once
+// per hour, not once per tick.
+
+using System.Text.Json;
+
+namespace C3DBridge;
+
+public sealed class BridgeHealthPrinter
+{
+    public string Name { get; set; } = "";
+    public string State { get; set; } = "unknown";
+    public double? ProgressPercent { get; set; }
+    public DateTime? LastProgressChangeUtc { get; set; }
+}
+
+public sealed class BridgeHealthSnapshot
+{
+    public string Version { get; set; } = Program.Version;
+    public int Pid { get; set; } = Environment.ProcessId;
+    // starting | running | stopped. "stopped" is written only
+    // on a CLEAN shutdown (tray Exit / Ctrl+C): the watchdog
+    // must never restart a bridge the owner stopped on
+    // purpose. A kill (schtasks /End, crash, power loss)
+    // never reaches the stopped write, so a restarted or
+    // crashed bridge still reads "running".
+    public string Status { get; set; } = "running";
+    public DateTime StartedUtc { get; set; } = DateTime.UtcNow;
+    public DateTime LastTickUtc { get; set; }
+    public long TickCount { get; set; }
+    public long LastTickMs { get; set; }
+    public DateTime? LastStatusPollUtc { get; set; }
+    public DateTime? LastJobPollUtc { get; set; }
+    public DateTime? LastHeartbeatUtc { get; set; }
+    public DateTime? LastThermalPollUtc { get; set; }
+    // "" = the thermal poller has never run this session;
+    // "ok" = the last run completed without throwing;
+    // "error: ..." = the last run failed (stale stamp + this
+    // reason is what the watchdog reads).
+    public string LastThermalPoll { get; set; } = "";
+    public DateTime? LastFarmPollUtc { get; set; }
+    public string? LastLoopError { get; set; }
+    public DateTime? LastLoopErrorUtc { get; set; }
+    public List<BridgeHealthPrinter> Printers { get; set; } = new();
+}
+
+public static class BridgeHealth
+{
+    public static string HealthPath => Path.Combine(Config.AppDir, "bridge-health.json");
+
+    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = false };
+    private static DateTime _lastWriteFailureLogUtc = DateTime.MinValue;
+    private static readonly object _failureGate = new();
+
+    /// <summary>Write the snapshot atomically (temp + move).
+    /// Never throws: a health write must never crash the
+    /// bridge. pathOverride exists for the harness only.</summary>
+    public static void Write(BridgeHealthSnapshot snap, string? pathOverride = null)
+    {
+        try
+        {
+            var path = pathOverride ?? HealthPath;
+            var dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var json = JsonSerializer.Serialize(ToJson(snap), JsonOptions);
+            var tmp = path + ".tmp";
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            lock (_failureGate)
+            {
+                if (DateTime.UtcNow - _lastWriteFailureLogUtc < TimeSpan.FromHours(1)) return;
+                _lastWriteFailureLogUtc = DateTime.UtcNow;
+            }
+            Program.Log($"[health] WARNING: could not write bridge-health.json ({ex.Message}); the watchdog cannot judge this bridge until the write succeeds.");
+        }
+    }
+
+    private static Dictionary<string, object?> ToJson(BridgeHealthSnapshot s)
+    {
+        var printers = new List<Dictionary<string, object?>>();
+        foreach (var p in s.Printers)
+        {
+            printers.Add(new Dictionary<string, object?>
+            {
+                ["name"] = p.Name,
+                ["state"] = p.State,
+                ["progress_percent"] = p.ProgressPercent,
+                ["last_progress_change_utc"] = Iso(p.LastProgressChangeUtc),
+            });
+        }
+        return new Dictionary<string, object?>
+        {
+            ["version"] = s.Version,
+            ["pid"] = s.Pid,
+            ["status"] = s.Status,
+            ["started_utc"] = Iso(s.StartedUtc),
+            ["last_tick_utc"] = Iso(s.LastTickUtc),
+            ["tick_count"] = s.TickCount,
+            ["last_tick_ms"] = s.LastTickMs,
+            ["last_status_poll_utc"] = Iso(s.LastStatusPollUtc),
+            ["last_job_poll_utc"] = Iso(s.LastJobPollUtc),
+            ["last_heartbeat_utc"] = Iso(s.LastHeartbeatUtc),
+            ["last_thermal_poll_utc"] = Iso(s.LastThermalPollUtc),
+            ["last_thermal_poll"] = s.LastThermalPoll,
+            ["last_farm_poll_utc"] = Iso(s.LastFarmPollUtc),
+            ["last_loop_error"] = s.LastLoopError,
+            ["last_loop_error_utc"] = Iso(s.LastLoopErrorUtc),
+            ["printers"] = printers,
+        };
+    }
+
+    private static string? Iso(DateTime dt) => dt == DateTime.MinValue
+        ? null
+        : dt.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'");
+
+    private static string? Iso(DateTime? dt) => dt is null ? null : Iso(dt.Value);
+}

@@ -27,6 +27,9 @@
 #      paths unconfigured. A slicer whose download URL cannot be
 #      verified fails honestly for that slicer only (logged).
 #   4. Registers a Scheduled Task that starts the bridge at logon.
+#   4b. Registers the watchdog task ("C3D Bridge Watchdog", every
+#      5 minutes — 2026.1204.1795-watchdog) and copies
+#      Watch-C3DBridge.ps1 to the install folder.
 #   5. Runs the bridge self-test and prints the report.
 #
 # This script contains NO secrets and stores NO secrets. Printer
@@ -195,6 +198,20 @@ if (Test-Path $oldExe) {
 } else {
     Write-Host 'No previous bridge installed — nothing to back up (fresh install).' -ForegroundColor Green
 }
+# --- 1c. UPDATE LOCK (2026.1204.1795-watchdog) ------------------------
+# While this install runs, the watchdog must NOT restart the
+# bridge: it would race the publish (the exe is replaced
+# below). The lock file tells Watch-C3DBridge.ps1 to do
+# nothing while it exists. It is removed at the end of this
+# installer (before the bridge is started again); a lock left
+# behind by a failed install is treated as stale by the
+# watchdog after 60 minutes and removed. The updater creates
+# the same lock before it runs this installer, so the whole
+# update window is covered.
+$updateLock = Join-Path $InstallDir 'bridge-updating.lock'
+try { New-Item -ItemType File -Force -Path $updateLock | Out-Null } catch {
+    Write-Host "WARNING: could not create the update lock ($($_.Exception.Message)). The watchdog may restart the bridge mid-install; the install continues." -ForegroundColor Yellow
+}
 # Stop a running bridge first (v1.0.0 console or v1.1.0 tray),
 # otherwise Windows locks the exe and publish cannot replace it.
 # Best effort only: a missing task/process is not a failure.
@@ -291,6 +308,17 @@ Copy-Item (Join-Path $SourceDir 'SETUP.md') $InstallDir -Force -ErrorAction Sile
 Copy-Item (Join-Path $SourceDir 'README.md') $InstallDir -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $SourceDir 'Uninstall-C3DBridge.ps1') $InstallDir -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $SourceDir 'Uninstall-Repair-Reinstall.ps1') $InstallDir -Force -ErrorAction SilentlyContinue
+# 2026.1204.1795-watchdog: the watchdog script travels with the
+# install (repo root, next to this installer). A source tree
+# older than the watchdog build has no copy — warn, do not fail:
+# the bridge's startup ensure reports the same gap.
+$watchdogSrc = Join-Path $SourceDir 'Watch-C3DBridge.ps1'
+if (Test-Path $watchdogSrc) {
+    Copy-Item $watchdogSrc $InstallDir -Force -ErrorAction SilentlyContinue
+    Write-Host 'Watchdog script copied to the install folder.' -ForegroundColor Green
+} else {
+    Write-Host 'WARNING: Watch-C3DBridge.ps1 was not in the source, so the watchdog was not installed. It arrives with the next full bridge update.' -ForegroundColor Yellow
+}
 
 # --- 2b. Helper scripts (tools) ----------------------------------------
 # QUICK FIX (2026.1116.0210): the bridge's helper scripts
@@ -554,6 +582,39 @@ try {
     Write-Host "Fallback: double-click $appDir\C3DBridge.exe whenever you want the bridge running, or re-run this installer."
 }
 
+# --- 4b. Bridge watchdog (Scheduled Task, every 5 minutes) -------------
+# 2026.1204.1795-watchdog (Marlena, Dec 4, 2026: the watchdog
+# ships in the repo via the normal updater path, never
+# hand-installed): Watch-C3DBridge.ps1 (copied to $InstallDir
+# above) reads the bridge's bridge-health.json every 5 minutes
+# and restarts the bridge (schtasks /End + /Run) when no real
+# work has happened in ~10 minutes. The task runs as the
+# installing user — Register-ScheduledTask for the current user
+# from this elevated installer stores no password — and only
+# while that user is signed in, the same session scope as the
+# bridge itself. Warn-and-continue: a failed watchdog task
+# never blocks the install — the bridge ensures it again on
+# its next startup (BridgeWatchdog.EnsureAsync), and the next
+# update re-registers it. The script is invoked in-process
+# with & (the 2026.1125.1766 lesson: `powershell -File
+# <script> -NamedParam ...` can silently drop parameters on
+# this machine).
+try {
+    $watchdogScript = Join-Path $InstallDir 'Watch-C3DBridge.ps1'
+    if (Test-Path $watchdogScript) {
+        & $watchdogScript -EnsureTask
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host 'Watchdog task "C3D Bridge Watchdog" registered: the bridge is checked every 5 minutes and restarted when it stops doing work.' -ForegroundColor Green
+        } else {
+            Write-Host "WARNING: the watchdog task could not be registered (exit $LASTEXITCODE). The bridge will try again on its next startup." -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host 'WARNING: Watch-C3DBridge.ps1 is not in the install folder, so the watchdog task was not registered. It arrives with the next full bridge update.' -ForegroundColor Yellow
+    }
+} catch {
+    Write-Host "WARNING: the watchdog task could not be registered ($($_.Exception.Message)). The bridge will try again on its next startup." -ForegroundColor Yellow
+}
+
 # --- 5. Self-test ------------------------------------------------------
 Write-Host ''
 Write-Host '--- Self-test ---' -ForegroundColor Cyan
@@ -570,6 +631,10 @@ if (-not (Test-Path (Join-Path $appDir 'bridge-key.txt'))) {
 # so it starts without asking. A fresh install asks first (safety check).
 # Always start the bridge after install: that is the point of the
 # software. No prompt, fresh or update. Exit from the tray if needed.
+# 2026.1204.1795-watchdog: remove the update lock first, so the
+# watchdog (which runs every 5 minutes) can judge the freshly
+# started bridge on its next run.
+Remove-Item $updateLock -Force -ErrorAction SilentlyContinue
 Start-ScheduledTask -TaskName 'C3D Print Bridge' -ErrorAction SilentlyContinue
 Write-Host 'Bridge started.' -ForegroundColor Green
 Write-Host '  - or just double-click C3DBridge.exe in the app folder. Either way, it shows as a tray icon by the clock.'
