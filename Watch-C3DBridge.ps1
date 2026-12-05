@@ -234,7 +234,17 @@ function Test-ShouldRestart {
         [int]$StaleMinutes = 10,
         [int]$ActivePrintStaleMinutes = 30,
         [int]$MaxRestartsPerHour = 3,
-        [Nullable[datetime]]$ProcessStartTime = $null
+        # Plain [datetime] with a MinValue sentinel, NOT
+        # [Nullable[datetime]]: under Windows PowerShell 5.1
+        # a Nullable[datetime] parameter bound with a
+        # [datetime] arrives as a plain DateTime whose
+        # .Value is empty, so ($Now - $x.Value) throws
+        # "Cannot find an overload for op_Subtraction"
+        # (proved on 3d1PC Dec 4, 21:08 - killed the very
+        # first decision case). A $null start time passed
+        # by the main flow coerces to MinValue, which the
+        # guard below treats as "unknown".
+        [datetime]$ProcessStartTime = [datetime]::MinValue
     )
 
     if ($UpdateInProgress) {
@@ -254,8 +264,8 @@ function Test-ShouldRestart {
     # The bridge is running. A process started within the
     # stale window gets grace: it may not have written its
     # first health tick yet.
-    if ($null -ne $ProcessStartTime -and ($Now - $ProcessStartTime.Value).TotalMinutes -le $StaleMinutes) {
-        $age = [math]::Floor(($Now - $ProcessStartTime.Value).TotalMinutes)
+    if ($ProcessStartTime -ne [datetime]::MinValue -and ($Now - $ProcessStartTime).TotalMinutes -le $StaleMinutes) {
+        $age = [math]::Floor(($Now - $ProcessStartTime).TotalMinutes)
         return @{ Decision = 'ok'; Reason = "bridge started $age minute(s) ago, within the $StaleMinutes-minute grace period" }
     }
 

@@ -208,3 +208,41 @@ repo must be pure ASCII, no BOM — PS 5.1 cannot be trusted with
 UTF-8 without one. C# harness re-run: 10/10 pass. Contract check
 vs dashboard 0349: 32/32 pass. Zip rebuilt + Drive refreshed
 (see build report for the new SHA).
+
+AMENDMENT 3 — Dec 4, 21:08 EST: Nullable[datetime] .Value runtime bug
+----------------------------------------------------------------------
+The Dec 4, 20:37-21:08 test re-run on 3d1PC (PS 5.1.26100.10068,
+fixed zip SHA 4509ca68...) parsed clean (0 non-ASCII confirmed)
+but died at RUNTIME on the very first decision case
+("fresh tick is ok", Test-WatchdogDecisions.ps1 line 105):
+  TEST_ERROR: Cannot find an overload for "op_Subtraction"
+  at Test-ShouldRestart, Watch-C3DBridge.ps1: line 257
+Root cause (verified on the PC, not inferred): the parameter
+was [Nullable[datetime]]$ProcessStartTime and the decision
+did ($Now - $ProcessStartTime.Value). Under Windows
+PowerShell 5.1 a Nullable[datetime] parameter bound with a
+[datetime] arrives as a plain System.DateTime whose .Value
+is empty, so the subtraction always throws when the bridge
+is running and a start time is supplied. This was a REAL
+bug in the live watchdog path, not a test artifact — the
+live restart decision would have thrown the same way.
+Fix (logic identical, same thresholds): the parameter is
+now a plain [datetime] with a [datetime]::MinValue
+sentinel (a $null start time from the main flow coerces to
+MinValue, which the guard treats as "unknown"); the grace
+check uses the parameter directly, no .Value anywhere.
+Regression case 21 added to Test-WatchdogDecisions.ps1
+("running bridge with start time supplied does not throw"
+- the exact inputs that failed). Re-verified: dotnet
+build 0 warnings / 0 errors; C# watchdog harness 10/10
+(the harness's two version-string expectations were stale
+- they still said 1795 after the 1796 bump - updated to
+2026.1204.1796-multi-copy; no bridge code changed);
+contract check 32/32 vs dashboard 0349; slice-quantity
+harness 136/136. Pure ASCII, no BOM, in every .ps1
+repo-wide (42 files checked). New 1795 zip SHA:
+8dbea0383514ae8539fe933c75dc932deb2b3d7ec7236a4423ddd7a1d92f045b
+(937,613 bytes). The same fix ships in the 1796 zip
+(SHA 7a6131b1a593a8321d556767e942ed8dc259ac312cca705f09525dba3115ae81).
+DEPLOY STILL ON HOLD until the PS decision tests go GREEN
+on 3d1PC with this fixed zip (separate step, not this build).

@@ -159,3 +159,22 @@ OPEN ITEMS (see SPEC for detail)
 - Verbatim bridge.log line for slice_1796431452_9689 (Dec 4
   19:51:29) from 3d1PC would close the Bug 1 transcription
   question.
+
+AMENDMENT — Dec 4, 21:08 EST: watchdog Nullable[datetime] .Value runtime bug (shared script)
+-----------------------------------------------------------------------------------------------
+The 1796 tree ships Watch-C3DBridge.ps1 from the 1795 watchdog
+build. The Dec 4, 20:37-21:08 test re-run on 3d1PC proved the
+script's [Nullable[datetime]]$ProcessStartTime parameter plus
+($Now - $ProcessStartTime.Value) throws "Cannot find an overload
+for op_Subtraction" under Windows PowerShell 5.1 (the bound
+value arrives as a plain DateTime whose .Value is empty) — a
+real bug in the live watchdog path, not a test artifact. Fixed
+in the same way as the 1795 tree (plain [datetime] parameter
+with a [datetime]::MinValue sentinel; no .Value anywhere;
+regression case 21 in the decision tests). This tree's
+Watch-C3DBridge.ps1 is byte-identical to the fixed root copy.
+New 1796 zip SHA:
+7a6131b1a593a8321d556767e942ed8dc259ac312cca705f09525dba3115ae81
+(2,754,681 bytes). Re-verified with this build: dotnet build
+0 warnings / 0 errors; C# watchdog harness 10/10; contract
+check 32/32 vs dashboard 0349; slice-quantity harness 136/136.
