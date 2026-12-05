@@ -170,6 +170,30 @@ VERIFICATION (this VM, Dec 5, 2026)
   broken harness config). None of those is caused by
   this build; none was fixed here.
 
+SHIP RECORD (Dec 5, 2026)
+----------------------------
+- Commit: 78e49cf (main) — verified by fetching the raw
+  Program.cs from GitHub: Version reads
+  2026.1204.1797-per-unit-dryer (the exact check the
+  updater does).
+- Zip: C3DBridge-2026.1204.1797-per-unit-dryer-source.zip,
+  2,791,743 bytes, SHA-256
+  c8ffece547abe385362bc12f0cace18fdfb938c7a74114bc21af82c4f87ce614
+  (110 files: live src minus bin/obj, tools, CONTRACT.md,
+  the three root .ps1 scripts, and the four harnesses
+  touched by this build).
+- Drive: folder "source code 3d"
+  (1eI61RraAXf_f-aCm6trOwDWk45c8GVot), file ID
+  1YzyMgoalkUwlkD-mnB72-N_4njV9KCtI — download-back
+  verified, SHA matches.
+- Nothing deployed, nothing run on 3d1PC, nothing
+  installed anywhere. Install is via Get updates only.
+- Dashboard-side files touched by this build (outside
+  the bridge repo — dashboard builder to confirm):
+  build/CONTRACT.json (synced identical with the bridge
+  copy) and build/tools/check-contract.py ("du" added to
+  the heartbeat/status read variables).
+
 OPEN ITEMS (see SPEC for detail)
 ---------------------------------
 - FIRST-USE LIVE VERIFICATION OWED: the ParseDryBlock
