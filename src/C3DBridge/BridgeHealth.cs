@@ -106,6 +106,13 @@ public sealed class BridgeHealthSnapshot
     // the watchdog's loop guard + NEEDS-HUMAN marker is the
     // right outcome there — never a restart loop.
     public DateTime? LastKeyRejectedUtc { get; set; }
+    // 2026.1206.1805-update-notify: the version with a
+    // verified update pending (null = none). Set by the
+    // Worker from BridgeUpdateNotifier.PendingVersion on
+    // every health write. Local-only, like the rest of
+    // this file (never sent to the dashboard), so it
+    // needs no CONTRACT.md entry.
+    public string? PendingUpdateVersion { get; set; }
     public string? LastLoopError { get; set; }
     public DateTime? LastLoopErrorUtc { get; set; }
     public List<BridgeHealthPrinter> Printers { get; set; } = new();
@@ -175,6 +182,7 @@ public static class BridgeHealth
             ["last_farm_poll_utc"] = Iso(s.LastFarmPollUtc),
             ["has_api_key"] = s.HasApiKey,
             ["last_key_rejected_utc"] = Iso(s.LastKeyRejectedUtc),
+            ["pending_update_version"] = s.PendingUpdateVersion,
             ["last_loop_error"] = s.LastLoopError,
             ["last_loop_error_utc"] = Iso(s.LastLoopErrorUtc),
             ["printers"] = printers,

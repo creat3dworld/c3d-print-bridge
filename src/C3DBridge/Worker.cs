@@ -1464,6 +1464,11 @@ public sealed class Worker
                     if (_dashboard.HasKey)
                     {
                         await _dashboard.PushStatusAsync(statuses.Values.ToList(), queueLength, ct, SliceStatus());
+                        // 2026.1206.1805-update-notify — the dashboard advertises its latest
+                        // bridge version on every status response; check it once per status
+                        // cycle. Fire-and-forget: the notifier never throws and never blocks
+                        // the tick (its GitHub verify is throttled; the install waits for idle).
+                        _ = BridgeUpdateNotifier.CheckAsync(_dashboard);
                         // 2026.1112.2143-printer-access-codes —
                         // fetch the dashboard code for any Bambu
                         // printer that is offline, before a
@@ -1841,6 +1846,7 @@ public sealed class Worker
                 _health.TickCount++;
                 _health.HasApiKey = _dashboard.HasKey;
                 _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
+                _health.PendingUpdateVersion = BridgeUpdateNotifier.PendingVersion;
                 _health.Printers = BuildHealthPrinters(statuses);
                 BridgeHealth.Write(_health);
             }
@@ -1863,6 +1869,7 @@ public sealed class Worker
                 _health.TickCount++;
                 _health.HasApiKey = _dashboard.HasKey;
                 _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
+                _health.PendingUpdateVersion = BridgeUpdateNotifier.PendingVersion;
                 _health.Printers = BuildHealthPrinters(_lastStatuses);
                 BridgeHealth.Write(_health);
             }

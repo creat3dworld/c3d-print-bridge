@@ -75,6 +75,27 @@ public sealed class DashboardClient : IDisposable
     /// it fresh at job start.</summary>
     public int ScriptsVersionSeen { get; private set; }
 
+    /// <summary>UPDATE-NOTIFY (2026.1206.1805, contract
+    /// §Q.5): the latest bridge version the dashboard
+    /// knows (from its GitHub refresh / fleet learning),
+    /// read out of every heartbeat/status response body —
+    /// same pattern as ReadMachineConfigVersion (a missing
+    /// or unreadable value is not a version — ignore it
+    /// silently). "" = the dashboard has not advertised
+    /// one. The dashboard's latest is monotonic by
+    /// construction (its option only ever moves forward),
+    /// so the last advertised value is kept verbatim.</summary>
+    public string DashboardLatestBridgeVersion { get; private set; } = "";
+
+    /// <summary>UPDATE-NOTIFY (2026.1206.1805): whether the
+    /// dashboard says the advertised latest version is
+    /// strictly newer than the version this bridge reported
+    /// in the same request. Read out of every
+    /// heartbeat/status response body; false when absent.
+    /// A hint only — the notifier compares the version
+    /// itself and verifies against GitHub before acting.</summary>
+    public bool DashboardUpdateAvailable { get; private set; }
+
     /// <summary>SCRIPT VERSIONS (2026.1116.0211, contract
     /// §T.3): the scripts version this bridge has
     /// applied, supplied by the Worker (it owns the
@@ -310,6 +331,35 @@ public sealed class DashboardClient : IDisposable
         catch { return; }
     }
 
+    /// <summary>UPDATE-NOTIFY (2026.1206.1805, contract
+    /// §Q.5): read bridge_version_latest +
+    /// bridge_update_available out of a heartbeat/status
+    /// response body — same pattern as
+    /// ReadMachineConfigVersion (a missing or unreadable
+    /// value is not a version / not a flag — ignore it
+    /// silently). Called on every successful heartbeat
+    /// and status push, so the bridge learns of a pushed
+    /// update on its next poll at the latest, without a
+    /// restart or a manual Get updates click.</summary>
+    private void ReadBridgeUpdateInfo(string body)
+    {
+        if (string.IsNullOrEmpty(body)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("bridge_version_latest", out var latestEl) && latestEl.ValueKind == JsonValueKind.String)
+            {
+                var latest = (latestEl.GetString() ?? "").Trim();
+                if (!string.IsNullOrEmpty(latest))
+                    DashboardLatestBridgeVersion = latest;
+            }
+            if (doc.RootElement.TryGetProperty("bridge_update_available", out var availEl)
+                && (availEl.ValueKind == JsonValueKind.True || availEl.ValueKind == JsonValueKind.False))
+                DashboardUpdateAvailable = availEl.GetBoolean();
+        }
+        catch { return; }
+    }
+
     /// <summary>KEY AUTO-RESYNC (2026.1105, owner rule: a key that
     /// expires must be grabbed automatically before it expires,
     /// never stall on a stale key, never need a manual re-copy).
@@ -502,6 +552,7 @@ public sealed class DashboardClient : IDisposable
             AdoptRotatedKey(body);
             ReadMachineConfigVersion(body);
             ReadScriptsVersion(body);
+            ReadBridgeUpdateInfo(body);
             ReadAuthorizationStatus(body);
         }
         return ok;
@@ -884,6 +935,7 @@ public sealed class DashboardClient : IDisposable
             AdoptRotatedKey(body);
             ReadMachineConfigVersion(body);
             ReadScriptsVersion(body);
+            ReadBridgeUpdateInfo(body);
             ReadAuthorizationStatus(body);
         }
         return ok;

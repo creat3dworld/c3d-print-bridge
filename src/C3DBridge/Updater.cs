@@ -154,6 +154,31 @@ public static class Updater
         return 0;
     }
 
+    /// <summary>UPDATE-NOTIFY (2026.1206.1805): whether a
+    /// dashboard-advertised latest version is strictly newer
+    /// than this running bridge. The dashboard hint is only
+    /// ever a hint — the caller must still verify with
+    /// CheckForUpdateAsync (the GitHub read) before acting.
+    /// A suffix-only difference is never an update.</summary>
+    public static bool IsUpdateAvailable(string? latestVersion)
+    {
+        if (string.IsNullOrWhiteSpace(latestVersion)) return false;
+        return CompareVersions(latestVersion.Trim(), Program.Version) > 0;
+    }
+
+    /// <summary>UPDATE-NOTIFY (2026.1206.1805): whether two
+    /// version strings name the same release (numeric cores
+    /// equal; a -slug difference alone is never a
+    /// difference). Used by the notifier: the dashboard
+    /// advertises the full slugged version while the
+    /// GitHub-verified version is the numeric core, and
+    /// the two must compare equal.</summary>
+    public static bool IsSameVersion(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
+        return CompareVersions(a.Trim(), b.Trim()) == 0;
+    }
+
     private static async Task<(bool Ok, string Output)> RunGhAsync(string args)
     {
         try

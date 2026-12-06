@@ -207,6 +207,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         RefreshAutoUpdateMenu();
         RefreshAction1Menu();
         RefreshDriveMenu();
+        RegisterUpdateNotifier();
     }
 
     // Creat3d World logo (rounded logo) as the tray + application icon.
@@ -2200,6 +2201,42 @@ public sealed class TrayApplicationContext : ApplicationContext
         var (ok, detail) = await Task.Run(() => Action1Client.InstallAsync(installerPath));
         RefreshAction1Menu();
         Program.Log($"Action1 auto-check result: {detail}");
+    }
+
+    // UPDATE-NOTIFY (2026.1206.1805): the dashboard advertises its latest bridge version on
+    // every heartbeat/status response, and the notifier (checked once per status cycle in the
+    // Worker loop) verifies it against GitHub and notifies here. Registration only wires the
+    // callbacks; the notifier owns detection, throttling and the pending state.
+    private void RegisterUpdateNotifier()
+    {
+        BridgeUpdateNotifier.OnUpdateAvailable = version =>
+        {
+            var text = $"Bridge update {version} is available. It will install automatically when no print is running (or use Get updates).";
+            void Show()
+            {
+                try { _icon.ShowBalloonTip(10000, "C3D Print Bridge", text, ToolTipIcon.Info); }
+                catch (Exception ex) { Program.Log($"[update-notify] balloon failed: {ex.Message}"); }
+            }
+            // Non-modal by design: a background check must never block the tray UI with a
+            // dialog on an unseen display (same rule as the Action1 auto-check). The balloon
+            // is fire-and-forget; the log + pending version are the durable record.
+            if (_uiContext is null) Show();
+            else _uiContext.Post(_ => Show(), null);
+        };
+        BridgeUpdateNotifier.OnInstallReady = version =>
+        {
+            // Same install path the auto-update check uses (StartUpdate + ExitApp). The
+            // notifier only fires this when no print is running and auto-update is ON; the
+            // Windows admin (UAC) prompt is still the gate, and a failed start is logged,
+            // never retried blind.
+            if (_autoUpdateRunning || _exitRequested) return;
+            if (!Updater.StartUpdate(version, out var reason))
+            {
+                Program.Log($"[update-notify] update could not start: {reason}");
+                return;
+            }
+            ExitApp();
+        };
     }
 
     /// <summary>Silent auto-update check. Unlike manual Get
