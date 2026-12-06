@@ -72,6 +72,20 @@ public sealed class MachineConfigSync
     public IReadOnlyDictionary<string, MachineConfigPrinter> RecordedPrinters { get; private set; }
         = new Dictionary<string, MachineConfigPrinter>(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>U1 STALE-RFID CORRECTION (2026.1206.1808-
+    /// u1-rfid-hardening, CONTRACT.md §F.3): the operator's
+    /// per-toolhead filament corrections from the last
+    /// successfully fetched machine-config's
+    /// toolhead_corrections. Replaced WHOLESALE on every
+    /// successful fetch — never cached past a fetch, so a
+    /// correction the dashboard cleared stops applying on
+    /// the next fetch. Empty until the first successful
+    /// fetch; a failed fetch never wipes the last known
+    /// list. The Worker applies this list as an overlay on
+    /// each status tick (see ToolheadCorrections).</summary>
+    public IReadOnlyList<ToolheadCorrection> ToolheadCorrections { get; private set; }
+        = new List<ToolheadCorrection>();
+
     /// <summary>BRIDGE PRIORITY (2026.1111.2142): does
     /// this bridge own the printer at this IP? Fails open
     /// before the first owned_printers list arrives
@@ -294,6 +308,15 @@ public sealed class MachineConfigSync
             recorded[p.Serial.Trim()] = p;
         }
         RecordedPrinters = recorded;
+
+        // U1 STALE-RFID CORRECTION (2026.1206.1808-
+        // u1-rfid-hardening): replace the stored corrections
+        // wholesale from this fetch — including an EMPTY
+        // list, which is a cleared correction, not a missing
+        // field. A failed fetch never reaches here, so a
+        // stale fetch never wipes the last known list; a
+        // successful fetch with no corrections clears it.
+        ToolheadCorrections = remote.ToolheadCorrections ?? new List<ToolheadCorrection>();
         Program.Log(ownershipChanged
             ? $"[machine-config] Owned printers: {(owned.Count == 0 ? "(none — this bridge owns no printer)" : string.Join(", ", owned))}."
             : "[machine-config] Owned printers unchanged.");

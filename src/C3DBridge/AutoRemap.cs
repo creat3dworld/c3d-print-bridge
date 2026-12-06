@@ -106,6 +106,15 @@ public static class AutoRemap
             if (!int.TryParse((slot.Slot ?? "").Trim(), NumberStyles.Integer,
                     CultureInfo.InvariantCulture, out var tray))
                 continue;
+            // U1 STALE-RFID HARDENING (2026.1206.1808-
+            // u1-rfid-hardening): a stale slot is never a
+            // remap target — the send-time remap cannot
+            // send a job to a toolhead whose filament is
+            // unknown. A position needing its filament
+            // fails the remap with a MissingDetail naming
+            // the missing filament, and holds.
+            if (slot.Stale)
+                continue;
             list.Add(new LiveTray(tray, slot.AmsId, slot.Material ?? "", slot.Color ?? ""));
         }
         list.Sort((a, b) => a.Tray.CompareTo(b.Tray));

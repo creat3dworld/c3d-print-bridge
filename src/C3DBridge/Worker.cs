@@ -1409,6 +1409,113 @@ public sealed class Worker
                     {
                         statuses[name] = statuses[name] with { CurrentJobKey = _farmPoller.CurrentJobKeyFor(name) };
                     }
+                    // U1 STALE-RFID CORRECTION (2026.1206.1808-
+                    // u1-rfid-hardening, CONTRACT.md §F.3):
+                    // keep the RAW (pre-correction) statuses:
+                    // the write-through below compares the
+                    // printer's own report against the
+                    // correction, so it needs the raw values
+                    // the overlay is about to replace.
+                    var rawStatuses = statuses.ToDictionary(
+                        kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+                    // U1 STALE-RFID CORRECTION (2026.1206.1808-
+                    // u1-rfid-hardening, CONTRACT.md §F.3):
+                    // apply the operator's per-toolhead
+                    // corrections (MachineConfigSync, replaced
+                    // wholesale on every machine-config fetch)
+                    // to each polled status, before the push.
+                    // This is the ONE application point: the
+                    // same corrected status feeds the status
+                    // push (with the corrected flag, so the
+                    // dashboard sees the slot as corrected)
+                    // AND the farm poll below (FarmPoller /
+                    // PreSendVerifier / LiveHeadForJob /
+                    // AutoRemap all read this dict), so
+                    // match/send time and display can never
+                    // disagree. A cleared correction stops
+                    // applying on the next fetch + tick.
+                    // Guarded like the other overlays: a
+                    // fault here must not abort the tick.
+                    // (ApplyCorrections itself never throws;
+                    // the guard covers the residual paths.)
+                    foreach (var name in statuses.Keys.ToList())
+                    {
+                        try
+                        {
+                            statuses[name] = ToolheadCorrections.ApplyCorrections(
+                                statuses[name], _machineConfigSync.ToolheadCorrections);
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex)
+                        {
+                            Program.Log($"[status] Toolhead-correction overlay for '{name}' failed ({ex.Message}); the tick continues with the printer's own report.");
+                        }
+                    }
+                    // U1 STALE-RFID CORRECTION WRITE-THROUGH
+                    // (2026.1206.1808-u1-rfid-hardening,
+                    // CONTRACT.md §F.3, Refinement 1): when an
+                    // active correction exists AND the printer
+                    // is IDLE AND the printer's own (raw)
+                    // report still disagrees with the
+                    // correction, write the correction into
+                    // the printer's own record
+                    // (SET_PRINT_FILAMENT_CONFIG … FORCE=1 —
+                    // the Paxx UI shape, bypassing the sticky
+                    // guard that ignores empty/unofficial
+                    // re-reads). HARD BOUNDS: idle only,
+                    // never while printing or paused; only
+                    // when the raw report disagrees; only
+                    // ONCE per disagreement episode
+                    // (CorrectionWriteThrough tracks the last
+                    // raw value re-asserted against — a
+                    // re-send happens only when the raw
+                    // report changes to a disagreeing value
+                    // again, never on every poll). A failed
+                    // write NEVER blocks the correction — the
+                    // overlay above + the matching override
+                    // are the durable fix; the printer-side
+                    // write is best-effort. EXPECTED: if the
+                    // antenna keeps cross-reading, the printer
+                    // will re-assert white after the write —
+                    // the correction keeps winning at
+                    // match/send time via the machine-config
+                    // override, and the next disagreement
+                    // episode re-asserts again. Guarded like
+                    // the other overlays: a fault here must
+                    // not abort the tick.
+                    foreach (var adapter in _printers.All)
+                    {
+                        if (adapter is not C3DBridge.Printers.SnapmakerAdapter snap) continue;
+                        if (!statuses.TryGetValue(adapter.Name, out var correctedStatus)) continue;
+                        if (!rawStatuses.TryGetValue(adapter.Name, out var rawStatus)) continue;
+                        if (!string.Equals(rawStatus.State, "idle", StringComparison.OrdinalIgnoreCase)) continue;
+                        var activeCorrections = _machineConfigSync.ToolheadCorrections;
+                        if (activeCorrections is null || activeCorrections.Count == 0) continue;
+                        var printerKey = CorrectionWriteThrough.PrinterKey(rawStatus.Serial, rawStatus.Ip);
+                        if (string.IsNullOrWhiteSpace(printerKey)) continue;
+                        foreach (var rawSlot in rawStatus.Ams?.Slots ?? new List<AmsSlot>())
+                        {
+                            var correction = ToolheadCorrections.FindCorrection(
+                                activeCorrections, rawStatus.Serial, rawStatus.Ip, rawSlot.Slot);
+                            if (correction is null) continue;
+                            if (!int.TryParse((rawSlot.Slot ?? "").Trim(), System.Globalization.NumberStyles.Integer,
+                                    System.Globalization.CultureInfo.InvariantCulture, out var slotIdx)) continue;
+                            if (!CorrectionWriteThrough.ShouldWrite(printerKey, rawSlot.Slot, rawSlot.Material, rawSlot.Color, correction)) continue;
+                            try
+                            {
+                                var (writeOk, writeReason) = await snap.WriteToolheadCorrectionAsync(slotIdx, correction, ct);
+                                CorrectionWriteThrough.RecordWrite(printerKey, rawSlot.Slot, rawSlot.Material, rawSlot.Color);
+                                Program.Log(writeOk
+                                    ? $"[toolhead-correction] Printer '{snap.Name}': correction written to the printer record (T{slotIdx}: {correction.Material} {correction.Color}) — Moonraker accepted the write (no execution readback). The printer may re-assert its own read; the correction still wins at match/send time via the machine-config override."
+                                    : $"[toolhead-correction] Printer '{snap.Name}': correction write for T{slotIdx} failed ({writeReason}) — the correction still wins at match/send time via the machine-config override.");
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception ex)
+                            {
+                                Program.Log($"[toolhead-correction] Printer '{snap.Name}': correction write for T{slotIdx} failed ({ex.Message}) — the correction still wins at match/send time via the machine-config override.");
+                            }
+                        }
+                    }
                     foreach (var adapter in _printers.All)
                     {
                         if (adapter is C3DBridge.Printers.SnapmakerAdapter snap &&

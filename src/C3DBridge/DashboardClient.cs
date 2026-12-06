@@ -695,6 +695,19 @@ public sealed class DashboardClient : IDisposable
                             slot = s.Slot,
                             material = s.Material,
                             color = s.Color,
+                            // U1 STALE-RFID HARDENING
+                            // (2026.1206.1808-u1-rfid-hardening,
+                            // CONTRACT.md §F.3): the stale flag
+                            // (untagged slot inherited a tagged
+                            // head's identity — material/colour
+                            // cleared to "") and the corrected
+                            // flag (this slot's filament comes
+                            // from the operator's per-toolhead
+                            // correction, not the printer's
+                            // report). The dashboard reads both
+                            // (0379-u1-rfid-correction).
+                            stale = s.Stale,
+                            corrected = s.Corrected,
                             // 2026.1204.1797-per-unit-dryer:
                             // the AMS unit this tray belongs
                             // to (0 = first unit), so the

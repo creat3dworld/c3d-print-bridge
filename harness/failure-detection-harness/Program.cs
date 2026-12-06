@@ -2,6 +2,10 @@
 // AI failure detection build (2026.1206.1807-failure-detection,
 // Marlena Dec 6, 2026: alerts only to start; auto-pause built
 // but OFF by default; per-print ignore never retriggers).
+// Version check re-pinned for 2026.1206.1808-u1-rfid-hardening
+// (the C1 version assertion follows the running version on
+// every version bump — the same mechanical update as the
+// update-notify harness).
 //
 // RUN (from the bridge-machine-update dir):
 //   ~/.dotnet/dotnet build -c Release src/C3DBridge/C3DBridge.csproj
@@ -369,8 +373,8 @@ internal static class FailureDetectionHarness
         // ---- C. Wire ----
         Section("C. Wire (version, model, methods)");
 
-        Check("C1 version is 2026.1206.1807-failure-detection",
-            Program.Version == "2026.1206.1807-failure-detection", Program.Version);
+        Check("C1 version is 2026.1206.1808-u1-rfid-hardening",
+            Program.Version == "2026.1206.1808-u1-rfid-hardening", Program.Version);
 
         string? JsonProp(string propName)
         {

@@ -866,6 +866,17 @@ public sealed record MachineConfig
     /// heartbeat freshness (120 seconds). The bridge skips MQTT
     /// for printers it does not own; an empty list owns nothing.</summary>
     [JsonPropertyName("owned_printers")] public List<string> OwnedPrinters { get; init; } = new();
+    /// <summary>U1 STALE-RFID CORRECTION (2026.1206.1808-
+    /// u1-rfid-hardening, CONTRACT.md §F.3): the operator's
+    /// per-toolhead filament corrections, served with
+    /// machine-config. A correction wins over the printer's
+    /// own report for that printer+slot until edited or
+    /// cleared on the dashboard (which bumps
+    /// machine_config_version, so the next fetch replaces
+    /// this list wholesale — a cleared correction stops
+    /// applying on the next fetch; nothing here is cached
+    /// past a fetch). Empty = no corrections.</summary>
+    [JsonPropertyName("toolhead_corrections")] public List<ToolheadCorrection> ToolheadCorrections { get; init; } = new();
 }
 
 /// <summary>One printer in the dashboard-held machine
@@ -892,6 +903,27 @@ public sealed record MachineConfigPrinter
     /// json_encodes as the LIST [1, 2], not the object
     /// — the dashboard must force the object form.</summary>
     [JsonPropertyName("ams_nozzle_map")] public Dictionary<string, int> AmsNozzleMap { get; init; } = new();
+}
+
+/// <summary>One operator per-toolhead filament correction
+/// (2026.1206.1808-u1-rfid-hardening, CONTRACT.md §F.3),
+/// served inside machine-config's toolhead_corrections.
+/// printer = the dashboard's stored serial for the
+/// printer when present, else its IP; slot = the 0-based
+/// tool index as a string ("2" = T2 / touchscreen slot
+/// 3); material + color are the operator's words (color
+/// = colour NAME — "Red", not a hex); set_by = who set
+/// it; set_at = unix timestamp. The JSON property names
+/// are the contract's exactly — the contract checker
+/// reads them from this record.</summary>
+public sealed record ToolheadCorrection
+{
+    [JsonPropertyName("printer")] public string Printer { get; init; } = "";
+    [JsonPropertyName("slot")] public string Slot { get; init; } = "";
+    [JsonPropertyName("material")] public string Material { get; init; } = "";
+    [JsonPropertyName("color")] public string Color { get; init; } = "";
+    [JsonPropertyName("set_by")] public string SetBy { get; init; } = "";
+    [JsonPropertyName("set_at")] public long SetAt { get; init; }
 }
 
 /// <summary>One printer row from GET bridge/device-config
@@ -1824,6 +1856,30 @@ public sealed record AmsSlot
     /// not just docs). Sent in the status push so the
     /// dashboard can show the guard state too.</summary>
     [JsonPropertyName("tag_uid")] public string TagUid { get; init; } = "";
+    /// <summary>U1 STALE-RFID READ (2026.1206.1808-
+    /// u1-rfid-hardening, CONTRACT.md §F.3): true when the
+    /// duplicate-claim detector found this untagged slot
+    /// reporting the exact material+colour of a tagged
+    /// head's spool — it inherited that head's identity.
+    /// A stale slot's Material and Color are cleared to ""
+    /// (unknown, never the inherited values) and the slot
+    /// is never matched on by either side. The slot STAYS
+    /// in the Slots list so the dashboard can display it.
+    /// Sent in the status push; the dashboard holds jobs
+    /// needing its filament, naming the conflict.</summary>
+    [JsonPropertyName("stale")] public bool Stale { get; init; }
+    /// <summary>U1 STALE-RFID CORRECTION (2026.1206.1808-
+    /// u1-rfid-hardening, CONTRACT.md §F.3): true when this
+    /// slot's material+colour come from the operator's
+    /// per-toolhead correction (machine-config
+    /// toolhead_corrections), not the printer's own
+    /// report. A corrected slot's Stale is false — the
+    /// correction IS the fix for the stale read. Sent in
+    /// the status push so the dashboard sees it as
+    /// corrected; the dashboard overlay is idempotent
+    /// (same value), so re-sending the same correction
+    /// changes nothing.</summary>
+    [JsonPropertyName("corrected")] public bool Corrected { get; init; }
 }
 
 /// <summary>One bed-view snapshot, captured by the bridge on the

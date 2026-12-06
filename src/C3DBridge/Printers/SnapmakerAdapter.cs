@@ -669,8 +669,11 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                 // from print_task_config (+ filament_detect
                 // cross-check), cached 60 s inside
                 // QueryFilamentAsync — never the old hardcoded
-                // Known=false.
-                Ams = await QueryFilamentAsync(ct),
+                // Known=false. The live print state is passed
+                // in so the power-cycle RFID recheck
+                // (2026.1206.1808-u1-rfid-hardening) can gate
+                // on idle.
+                Ams = await QueryFilamentAsync(ct, state),
                 CameraAvailable = _cfg.Camera, // camera_available means the printer HAS a camera, not that a still URL is configured; snapshot fetching still needs SnapshotUrl separately
             };
         }
@@ -754,6 +757,44 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     private Dictionary<string, double> _lastNozzleDiameters = new();
     private bool _nozzleWasOffline;
     private bool _filamentProbeLogged;
+
+    // U1 STALE-RFID CLEAR-ON-UNREFRESHED-LOAD
+    // (2026.1206.1808-u1-rfid-hardening, CONTRACT.md
+    // §F.3, Marlena Dec 6 13:37): the printer went
+    // offline since the last successful status read —
+    // the next fresh filament read is a session
+    // re-read, not a steady poll (same pattern as
+    // _nozzleWasOffline above; consumed by
+    // QueryFilamentAsync only on a fresh parse, never
+    // on a cache hit).
+    private bool _filamentWasOffline;
+    // U1 POWER-CYCLE RFID RECHECK (2026.1206.1808-
+    // u1-rfid-hardening, CONTRACT.md §F.3, Marlena
+    // Dec 6 13:47): the recheck has already run (or
+    // been skipped by the idle gate) for the current
+    // printer session — it runs ONCE per power cycle,
+    // never on every poll. Reset when the printer goes
+    // offline (Offline() below); a second power cycle
+    // runs it once again.
+    private bool _rfidRecheckDoneForSession;
+    // U1 STALE-RFID CLEAR-ON-UNREFRESHED-LOAD: the
+    // last-known loaded value per toolhead channel —
+    // the PRINTER's stored (material, colour) as read
+    // from print_task_config, NOT the reported slot
+    // (the duplicate detector may already have cleared
+    // the reported slot). Present=false means the
+    // channel was absent on the most recent poll; the
+    // values are KEPT across the unloaded gap, so a
+    // reload can be compared against the value from
+    // before the unload. Empty on bridge restart: no
+    // load event is inferred on the first read, and
+    // nothing is ever cleared on a first poll.
+    private readonly Dictionary<int, U1PrevChannel> _prevU1Channels = new();
+
+    /// <summary>U1 STALE-RFID CLEAR-ON-UNREFRESHED-LOAD:
+    /// one channel's last-known loaded value, as the
+    /// printer itself reported it.</summary>
+    private sealed record U1PrevChannel(string Material, string Color, bool Tagged, bool Stale, bool Present);
 
     public async Task<Dictionary<string, double>> QueryNozzleDiametersAsync(CancellationToken ct)
     {
@@ -1360,7 +1401,13 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         }
     }
 
-    public async Task<AmsState> QueryFilamentAsync(CancellationToken ct)
+    /// <summary>U1 filament read. printState is the live
+    /// print state the caller (GetStatusAsync) already
+    /// knows — the power-cycle RFID recheck is gated on
+    /// it (idle only), so it is passed in rather than
+    /// re-read. Null (unknown state) is treated as not
+    /// idle: the recheck is skipped for that cycle.</summary>
+    public async Task<AmsState> QueryFilamentAsync(CancellationToken ct, string? printState = null)
     {
         if (_filamentCache is not null && DateTime.UtcNow - _filamentCacheAt < TimeSpan.FromSeconds(60))
             return _filamentCache;
@@ -1385,6 +1432,71 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             if (ptc is null)
                 return KeepFilament(new AmsState { Known = false, Detail = "Moonraker on the U1 did not report print_task_config (object absent); filament is unverifiable." });
             var (ams, disagreement) = ParseU1Filament(ptc.Value, fd);
+            // U1 STALE-RFID CLEAR-ON-UNREFRESHED-LOAD
+            // (2026.1206.1808-u1-rfid-hardening,
+            // CONTRACT.md §F.3, Marlena Dec 6 13:37):
+            // when a filament load — or a printer boot
+            // re-read — happens for a channel and the
+            // tag is NOT successfully refreshed, the
+            // stored spool value for that channel is
+            // FORCE-REMOVED (cleared to empty/unknown),
+            // not kept. The raw channels carry the
+            // printer's stored values (before the
+            // duplicate detector), so the rule can
+            // compare them against the last-known value
+            // from before the unload. Null = the reply
+            // was malformed (the parse already reported
+            // it unverifiable): the rule does not run,
+            // and the fresh-session flag is NOT consumed
+            // — the next good read after the reconnect is
+            // still the session re-read. The flag is
+            // consumed only on a fresh parse, never on a
+            // cache hit above.
+            var rawChannels = ExtractU1RawChannels(ptc.Value, fd);
+            var recheckRan = false;
+            if (rawChannels is not null && _filamentWasOffline)
+            {
+                // U1 POWER-CYCLE RFID RECHECK
+                // (2026.1206.1808-u1-rfid-hardening,
+                // CONTRACT.md §F.3, Marlena Dec 6 13:47):
+                // the printer came back from offline — a
+                // power cycle — so its stored values are
+                // re-checked once for this session, and
+                // the clear rule below applies to the
+                // recheck's fresh read for ALL channels
+                // (it replaces the earlier boot rule,
+                // which was limited to already-stale
+                // channels: after a recheck, the results
+                // ARE the fresh read). Once per session:
+                // the flag is set whether the recheck ran
+                // or was skipped, and resets only when
+                // the printer goes offline again.
+                if (!_rfidRecheckDoneForSession)
+                {
+                    _rfidRecheckDoneForSession = true;
+                    if (string.Equals(printState, "idle", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var rechecked = await RunPowerCycleRfidRecheckAsync(rawChannels, ct);
+                        if (rechecked is not null)
+                        {
+                            (ams, rawChannels, disagreement) = rechecked.Value;
+                            recheckRan = true;
+                        }
+                    }
+                    else
+                    {
+                        Program.Log($"[u1-rfid-recheck] Printer '{Name}': power-cycle recheck SKIPPED — printer is {printState ?? "unknown"}, not idle. The recheck runs at the next power cycle when idle; nothing is deferred into the print.");
+                    }
+                }
+                _filamentWasOffline = false;
+            }
+            if (rawChannels is not null)
+            {
+                var preRuleSlots = ams.Slots.ToDictionary(s => s.Slot);
+                ams = ApplyLoadClearRule(ams, rawChannels, recheckRan);
+                if (recheckRan)
+                    LogRecheckOutcomes(rawChannels, preRuleSlots, ams.Slots);
+            }
             if (disagreement is not null && !string.Equals(disagreement, _lastFilamentDisagreement, StringComparison.Ordinal))
             {
                 _lastFilamentDisagreement = disagreement;
@@ -1397,6 +1509,140 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         catch (Exception ex)
         {
             return _filamentCache ?? new AmsState { Known = false, Detail = $"U1 filament query failed: {ex.Message}" };
+        }
+    }
+
+    /// <summary>U1 POWER-CYCLE RFID RECHECK
+    /// (2026.1206.1808-u1-rfid-hardening, CONTRACT.md
+    /// §F.3, Marlena Dec 6 13:47): force a fresh RFID
+    /// rescan of each loaded channel, then re-read the
+    /// filament objects. The mechanism is
+    /// FILAMENT_DT_UPDATE per channel (forces a rescan)
+    /// followed by a fresh read of print_task_config +
+    /// filament_detect — the same objects query this
+    /// adapter already does. The update goes over the
+    /// existing Moonraker gcode/script transport
+    /// (PostGcodeScriptAsync — the same path
+    /// SetFilamentRecordAsync uses); NO new Moonraker
+    /// API is invented, and the command name is the
+    /// Paxx firmware's own, from the Dec 6 diagnostic
+    /// note (FILAMENT_DT_CLEAR / UPDATE / QUERY
+    /// CHANNEL=n). CHANNEL is the 0-based tool index
+    /// (the note's CHANNEL=2 is T2). FILAMENT_DT_QUERY
+    /// is deliberately NOT sent: its response is a
+    /// Klipper console reply, and the bridge has no
+    /// path that reads gcode responses (the only
+    /// Moonraker WebSocket here is the camera
+    /// keepalive, which never subscribes to
+    /// notify_gcode_response) — so a QUERY would be a
+    /// command whose answer nobody can read. The fresh
+    /// objects read IS the readback: it shows what the
+    /// rescan produced. Best-effort: a failed update is
+    /// logged per channel, never throws, never blocks
+    /// the tick; a failed re-read means the recheck
+    /// produced no fresh read (null) and the clear rule
+    /// does not apply to this cycle. No delay is waited
+    /// for the rescans: the race is benign — the
+    /// bridge-side clear rule clears an unrefreshed
+    /// tagless value whether the rescan has finished or
+    /// not, and a tagged channel is never cleared.</summary>
+    private async Task<(AmsState State, List<U1RawChannel> Raw, string? Disagreement)?> RunPowerCycleRfidRecheckAsync(IReadOnlyList<U1RawChannel> loaded, CancellationToken ct)
+    {
+        try
+        {
+            Program.Log($"[u1-rfid-recheck] Printer '{Name}': power cycle detected (offline→online) — forcing a fresh RFID rescan of {loaded.Count} loaded channel(s) (FILAMENT_DT_UPDATE), then re-reading.");
+            foreach (var channel in loaded)
+            {
+                var (ok, reason) = await PostGcodeScriptAsync($"FILAMENT_DT_UPDATE CHANNEL={channel.Index}", ct);
+                if (!ok)
+                    Program.Log($"[u1-rfid-recheck] Printer '{Name}': rescan for channel {channel.Index} (slot {channel.Index + 1}) was not accepted ({reason}) — the fresh read below still judges the channel.");
+            }
+            var fresh = await FetchFilamentStateAsync(ct);
+            if (fresh is null)
+            {
+                Program.Log($"[u1-rfid-recheck] Printer '{Name}': fresh read after the rescan failed — the recheck produced no fresh read; the clear rule does not apply to this cycle.");
+                return null;
+            }
+            return fresh;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            Program.Log($"[u1-rfid-recheck] Printer '{Name}': recheck failed ({ex.Message}) — the clear rule does not apply to this cycle.");
+            return null;
+        }
+    }
+
+    /// <summary>One fresh read of the U1 filament
+    /// objects (print_task_config + filament_detect) +
+    /// parse, for the power-cycle recheck's second read.
+    /// Null when the read fails or the reply is
+    /// unusable — the caller keeps the previous state.
+    /// (The first read in QueryFilamentAsync keeps its
+    /// own distinct failure details; this helper is only
+    /// the recheck's re-read.)</summary>
+    private async Task<(AmsState State, List<U1RawChannel> Raw, string? Disagreement)?> FetchFilamentStateAsync(CancellationToken ct)
+    {
+        try
+        {
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get,
+                    b + "/printer/objects/query?print_task_config&filament_detect"), ct);
+            if (res is null) return null;
+            using var response = res;
+            if (!response.IsSuccessStatusCode) return null;
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("result", out var result) ||
+                !result.TryGetProperty("status", out var status)) return null;
+            JsonElement? ptc = status.TryGetProperty("print_task_config", out var p) ? p : null;
+            JsonElement? fd = status.TryGetProperty("filament_detect", out var f) ? f : null;
+            if (ptc is null) return null;
+            var (ams, disagreement) = ParseU1Filament(ptc.Value, fd);
+            var raw = ExtractU1RawChannels(ptc.Value, fd);
+            if (raw is null) return null;
+            return (ams, raw, disagreement);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>U1 POWER-CYCLE RFID RECHECK: log the
+    /// recheck outcome PER CHANNEL — refreshed with tag
+    /// / cleared as unrefreshed / unchanged — after the
+    /// clear rule ran on the recheck's fresh read. (The
+    /// cleared channels also carry their sentence in
+    /// ams.Detail, and the duplicate conflict rides the
+    /// disagreement/log channel the caller deduplicates
+    /// — no new wire field was needed.)</summary>
+    private void LogRecheckOutcomes(IReadOnlyList<U1RawChannel> raw, IReadOnlyDictionary<string, AmsSlot> preRuleSlots, IReadOnlyList<AmsSlot> postSlots)
+    {
+        foreach (var channel in raw)
+        {
+            var key = channel.Index.ToString(CultureInfo.InvariantCulture);
+            var post = postSlots.FirstOrDefault(s => s.Slot == key);
+            if (post is null) continue;
+            var wasAlreadyCleared = preRuleSlots.TryGetValue(key, out var pre) &&
+                pre.Stale && string.IsNullOrWhiteSpace(pre.Material) && string.IsNullOrWhiteSpace(pre.Color);
+            if (channel.Tagged == true)
+            {
+                Program.Log($"[u1-rfid-recheck] Printer '{Name}': slot {channel.Index + 1}: refreshed with tag ({channel.Material} {channel.Color}).");
+            }
+            else if (post.Stale && string.IsNullOrWhiteSpace(post.Material) && string.IsNullOrWhiteSpace(post.Color))
+            {
+                Program.Log($"[u1-rfid-recheck] Printer '{Name}': slot {channel.Index + 1}: cleared as unrefreshed (no tag read; stored value not refreshed)" + (wasAlreadyCleared ? " — already stale, recheck confirms." : "."));
+            }
+            else if (preRuleSlots.TryGetValue(key, out var preSlot) &&
+                (!string.Equals(post.Material, preSlot.Material, StringComparison.OrdinalIgnoreCase) ||
+                 !string.Equals(post.Color, preSlot.Color, StringComparison.OrdinalIgnoreCase)))
+            {
+                Program.Log($"[u1-rfid-recheck] Printer '{Name}': slot {channel.Index + 1}: changed (new stored value {post.Material} {post.Color}).");
+            }
+            else
+            {
+                Program.Log($"[u1-rfid-recheck] Printer '{Name}': slot {channel.Index + 1}: unchanged ({post.Material} {post.Color}).");
+            }
         }
     }
 
@@ -1540,7 +1786,34 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                             continue;
                         var untagged = aTagged ? b : a;
                         var taggedIdx = aTagged ? a : b;
-                        duplicateConflict = $"slot {slotChannels[untagged] + 1} (no RFID tag) reports the same filament as slot {slotChannels[taggedIdx] + 1} (RFID-tagged): {slots[a].Material} {slots[a].Color} — one spool cannot be in two toolheads, so slot {slotChannels[untagged] + 1} inherited the tagged head's identity (stale RFID read). Power-cycle the printer to clear it.";
+                        // U1 STALE-RFID HARDENING (2026.1206.1808-
+                        // u1-rfid-hardening, CONTRACT.md §F.3):
+                        // the inheriting (untagged) slot is
+                        // marked stale — its material and colour
+                        // are cleared to "" (unknown, never the
+                        // inherited values) and the slot carries
+                        // Stale = true. The tagged head's claim
+                        // is trusted (first claim wins) and is
+                        // left exactly as reported. The stale
+                        // slot STAYS in the Slots list so the
+                        // dashboard can display it, and it is
+                        // never matched on (LiveHeadForJob /
+                        // LiveTraysFromSlots skip stale slots;
+                        // the pre-send verifier refuses a send
+                        // pinned to one). The Detail's
+                        // toolhead list is updated to match, so
+                        // the push never still names the stale
+                        // slot's inherited filament as loaded.
+                        // A power cycle does NOT clear this read
+                        // (Dec 6, 13:10 — the stale read
+                        // survived the power cycle), so the
+                        // sentence names the real fix: setting
+                        // the toolhead's filament on the
+                        // dashboard printer card.
+                        var spoolDesc = $"{slots[a].Material} {slots[a].Color}";
+                        slots[untagged] = slots[untagged] with { Material = "", Color = "", Stale = true };
+                        detailParts[untagged] = $"slot {slotChannels[untagged] + 1} (stale RFID read — filament unknown)";
+                        duplicateConflict = $"slot {slotChannels[untagged] + 1} (no RFID tag) reports the same filament as slot {slotChannels[taggedIdx] + 1} (RFID-tagged): {spoolDesc} — one spool cannot be in two toolheads, so slot {slotChannels[untagged] + 1} inherited the tagged head's identity (stale RFID read). Set slot {slotChannels[untagged] + 1}'s filament on the dashboard printer card to correct it.";
                     }
                 }
             }
@@ -1590,8 +1863,13 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                 // the dashboard can hold on it naming both
                 // toolheads, instead of believing two white
                 // heads. A conflict is a report, not a
-                // refusal: the slots are still reported as
-                // the printer states them.
+                // refusal — but the stale slot is NOT reported
+                // as the printer states it: its material and
+                // colour are cleared and it carries Stale =
+                // true (2026.1206.1808-u1-rfid-hardening), so
+                // nothing downstream can match on the
+                // inherited identity. The tagged head's claim
+                // stands as reported.
                 state = new() { Known = false, Detail = $"U1 print_task_config: {slots.Count} toolheads loaded ({string.Join(", ", detailParts)}). No single loaded filament can be picked, so AMS is reported as unknown rather than guessed." + (duplicateConflict is not null ? $" {duplicateConflict}" : ""), Slots = slots, AmsObservedUnix = observed };
             // The conflict is also the disagreement when no
             // per-channel disagreement exists, so it is
@@ -1605,6 +1883,217 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             return (Unknown("print_task_config on the U1 could not be read; filament is unverifiable."), null);
         }
     }
+
+    /// <summary>U1 STALE-RFID CLEAR-ON-UNREFRESHED-LOAD
+    /// (2026.1206.1808-u1-rfid-hardening, CONTRACT.md
+    /// §F.3): one loaded channel's stored value exactly
+    /// as the printer reports it in print_task_config
+    /// (+ filament_detect tag presence) — BEFORE the
+    /// duplicate detector runs, so the load-clear rule
+    /// can compare the printer's stored value against
+    /// the last-known value from before an unload.
+    /// Tagged is null when filament_detect carries no
+    /// info for the channel: tag presence is UNKNOWN,
+    /// and the rule never clears on an unknown tag.
+    /// Only channels with filament loaded are returned
+    /// (an unloaded channel has no stored value to
+    /// compare — its absence is itself the signal).</summary>
+    internal sealed record U1RawChannel(int Index, string Material, string Color, bool? Tagged);
+
+    /// <summary>U1 STALE-RFID CLEAR-ON-UNREFRESHED-LOAD:
+    /// the printer's stored per-channel values, read
+    /// straight from print_task_config +
+    /// filament_detect with the same guards and the
+    /// same material/colour/tag computation as
+    /// ParseU1Filament's slot builder and duplicate
+    /// block. Null when the reply is malformed (the
+    /// parse already reports it unverifiable) — the
+    /// rule does not run on a malformed read. Empty
+    /// list when the reply is well-formed and nothing
+    /// is loaded. Never throws.</summary>
+    internal static List<U1RawChannel>? ExtractU1RawChannels(JsonElement ptc, JsonElement? fd)
+    {
+        try
+        {
+            if (ptc.ValueKind != JsonValueKind.Object) return null;
+            var types = StringArray(ptc, "filament_type");
+            var colors = StringArray(ptc, "filament_color_rgba");
+            var exists = BoolArray(ptc, "filament_exist");
+            if (types is null || colors is null || exists is null) return null;
+            if (types.Count == 0 || types.Count > 4 || types.Count != colors.Count || types.Count != exists.Count) return null;
+            if (types.Any(t => string.IsNullOrWhiteSpace(t))) return null;
+            var subs = StringArray(ptc, "filament_sub_type");
+            var vendors = StringArray(ptc, "filament_vendor");
+            if ((subs is not null && subs.Count != types.Count) || (vendors is not null && vendors.Count != types.Count)) return null;
+            var tagged = new bool?[types.Count];
+            if (fd is not null && fd.Value.ValueKind == JsonValueKind.Object &&
+                fd.Value.TryGetProperty("info", out var fdInfo) && fdInfo.ValueKind == JsonValueKind.Array)
+            {
+                for (var i = 0; i < types.Count && i < fdInfo.GetArrayLength(); i++)
+                {
+                    var entry = fdInfo[i];
+                    if (entry.ValueKind != JsonValueKind.Object) continue;
+                    var mt = entry.TryGetProperty("MAIN_TYPE", out var m) && m.ValueKind == JsonValueKind.String
+                        ? m.GetString() ?? "" : "";
+                    tagged[i] = !string.IsNullOrWhiteSpace(mt) &&
+                        !string.Equals(mt.Trim(), "NONE", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            var raw = new List<U1RawChannel>();
+            for (var i = 0; i < types.Count; i++)
+            {
+                var type = types[i].Trim();
+                var sub = subs is not null ? subs[i].Trim() : "";
+                if (string.Equals(sub, "NONE", StringComparison.OrdinalIgnoreCase)) sub = "";
+                var empty = string.Equals(type, "NONE", StringComparison.OrdinalIgnoreCase) || !exists[i];
+                if (empty) continue;
+                var material = sub.Length > 0 ? type + " " + sub : type;
+                raw.Add(new U1RawChannel(i, material, RgbaToRgb(colors[i].Trim()), tagged[i]));
+            }
+            return raw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>U1 STALE-RFID CLEAR-ON-UNREFRESHED-LOAD
+    /// (2026.1206.1808-u1-rfid-hardening, CONTRACT.md
+    /// §F.3, Marlena Dec 6 13:37 — her design): whenever
+    /// a filament load — or a printer boot re-read —
+    /// happens for a channel and the tag is NOT
+    /// successfully refreshed (no tag read,
+    /// empty/unofficial result), the stored spool value
+    /// for that channel is FORCE-REMOVED (cleared to
+    /// empty/unknown, flagged stale), not kept. The
+    /// printer-side sticky guard does the opposite
+    /// (keeps the old value); this layer does the
+    /// opposite. A plain unload already fires a clear
+    /// event in the printer's own code — the power
+    /// cycle never did, because the filament stayed
+    /// loaded — so one unload/reload of the tagless
+    /// spool should clear the stuck value even on
+    /// current firmware, unless the antenna
+    /// cross-reads the neighbouring tag again during
+    /// the reload scan.
+    ///
+    /// LOAD EVENT: a channel's filament_exist going
+    /// false→true. On a load event with NO tag
+    /// (filament_detect MAIN_TYPE NONE/blank): when
+    /// the printer's stored (material, colour) is the
+    /// SAME as the last-known value from before the
+    /// unload, it was not refreshed — the channel is
+    /// reported CLEARED (material "", colour "",
+    /// Stale = true, with a Detail sentence naming
+    /// it) and the stored value is NOT passed through.
+    /// When the stored value DIFFERS from the
+    /// pre-unload value, it is a fresh operator set —
+    /// accepted and reported, not stale.
+    ///
+    /// BOOT / SESSION RE-READ (power-cycle recheck,
+    /// Marlena Dec 6 13:47 — this REPLACES the earlier
+    /// boot rule, which was limited to already-known-
+    /// stale channels): when the bridge detects a
+    /// printer power cycle (offline → back online) it
+    /// runs a fresh RFID recheck on every loaded channel
+    /// once (FILAMENT_DT_UPDATE per channel + a fresh
+    /// objects read — see RunPowerCycleRfidRecheckAsync),
+    /// idle only. After a recheck, the results ARE the
+    /// fresh read, so the clear rule applies to ALL
+    /// channels based on the recheck outcome: any
+    /// channel that comes back with no tag and the same
+    /// stored value it had before the cycle is cleared,
+    /// whether or not it was stale before. The dashboard
+    /// correction + re-assertion already covers the boot
+    /// case for everything else, and the recheck never
+    /// runs while printing (the idle gate skips that
+    /// cycle outright — nothing is deferred into the
+    /// print).
+    ///
+    /// HONEST LIMIT: this stops the value ever
+    /// re-sticking after an EMPTY read, but not an
+    /// ACTIVE cross-read — if the antenna keeps
+    /// picking up the neighbouring tag on every scan,
+    /// the read "succeeds" (official, fresh) with the
+    /// wrong tag, so the value is refreshed-with-white
+    /// rather than unrefreshed. That case is what the
+    /// duplicate-claim hardening is for (two channels
+    /// reporting the same tag = one is wrong) plus the
+    /// re-assertion of the manual correction.
+    ///
+    /// STEADY STATE (no load event, no fresh session):
+    /// passes through as today. A tagless spool that
+    /// was loaded long ago and never unloaded keeps
+    /// reporting — this rule fires on LOAD / RE-READ
+    /// events only, never on ordinary polls. On bridge
+    /// restart the previous state is empty — no load
+    /// event is inferred on the first read, and nothing
+    /// is ever cleared on a first poll. A tagged reload
+    /// keeps its value. Never throws; a fault returns
+    /// the state unchanged (and the snapshot is left
+    /// alone, so the next poll can still decide).</summary>
+    internal AmsState ApplyLoadClearRule(AmsState state, IReadOnlyList<U1RawChannel> raw, bool recheckRan)
+    {
+        try
+        {
+            if (state.Slots is null) return state;
+            var slots = state.Slots.ToList();
+            var cleared = new List<string>();
+            foreach (var channel in raw)
+            {
+                var prev = _prevU1Channels.TryGetValue(channel.Index, out var p) ? p : null;
+                var loadEvent = prev is not null && !prev.Present;
+                var recheckUnrefreshed = recheckRan && prev is not null && prev.Present;
+                if (!loadEvent && !recheckUnrefreshed) continue;
+                if (channel.Tagged is not false) continue; // tagged, or tag unknown — never clear
+                if (prev is null) continue; // first-seen channel: never clear on a first poll
+                if (!string.Equals(channel.Material, prev.Material, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(channel.Color, prev.Color, StringComparison.OrdinalIgnoreCase))
+                    continue; // the stored value changed across the unload / re-read: a fresh operator set — accept it
+                var slotIdx = slots.FindIndex(s => s.Slot == channel.Index.ToString(CultureInfo.InvariantCulture));
+                if (slotIdx < 0) continue; // printer says loaded but no reported slot (cannot happen from the same reply)
+                slots[slotIdx] = slots[slotIdx] with { Material = "", Color = "", Stale = true };
+                cleared.Add(loadEvent
+                    ? $"slot {channel.Index + 1}: no tag read on load — stored value cleared, not kept."
+                    : $"slot {channel.Index + 1}: no tag read on power-cycle recheck — stored value cleared, not kept.");
+            }
+            // Snapshot: present channels take the printer's
+            // raw values + the FINAL reported stale flag;
+            // absent channels keep their last-known values
+            // and are marked not-present, so the next reload
+            // compares against the value from before the
+            // unload.
+            var present = new HashSet<int>(raw.Select(c => c.Index));
+            foreach (var channel in raw)
+            {
+                var slotIdx = slots.FindIndex(s => s.Slot == channel.Index.ToString(CultureInfo.InvariantCulture));
+                var reportedStale = slotIdx >= 0 && slots[slotIdx].Stale;
+                _prevU1Channels[channel.Index] = new U1PrevChannel(
+                    channel.Material, channel.Color, channel.Tagged ?? false, reportedStale, Present: true);
+            }
+            foreach (var key in _prevU1Channels.Keys.ToList())
+            {
+                if (present.Contains(key)) continue;
+                var p = _prevU1Channels[key];
+                _prevU1Channels[key] = p with { Present = false };
+            }
+            if (cleared.Count == 0) return state;
+            var detail = state.Detail;
+            if (detail.Length > 0 && !detail.EndsWith(".", StringComparison.Ordinal)) detail += ".";
+            detail += " " + string.Join(" ", cleared);
+            var next = state with { Slots = slots, Detail = detail.Trim() };
+            if (state.Known && slots.Count == 1)
+                next = next with { Known = false, Material = "", Color = "" };
+            return next;
+        }
+        catch
+        {
+            return state;
+        }
+    }
+
+    internal void ResetLoadClearForTest() => _prevU1Channels.Clear();
 
     private static List<string>? StringArray(JsonElement obj, string field)
     {
@@ -2420,8 +2909,52 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     internal static string BuildZOffsetScript(double adjust)
         => $"SET_GCODE_OFFSET Z_ADJUST={Math.Clamp(adjust, -0.2, 0.2).ToString("0.###", CultureInfo.InvariantCulture)} MOVE=1";
 
-    internal static string BuildFilamentRecordScript(int trayIndex, string materialUpper, string rgba8)
-        => $"SET_PRINT_FILAMENT_CONFIG CONFIG_EXTRUDER={trayIndex} FILAMENT_TYPE={materialUpper} FILAMENT_COLOR_RGBA={rgba8}";
+    internal static string BuildFilamentRecordScript(int trayIndex, string materialUpper, string rgba8, bool force = false)
+        => $"SET_PRINT_FILAMENT_CONFIG CONFIG_EXTRUDER={trayIndex} FILAMENT_TYPE={materialUpper} FILAMENT_COLOR_RGBA={rgba8}" + (force ? " FORCE=1" : "");
+
+    /// <summary>U1 STALE-RFID CORRECTION WRITE-THROUGH
+    /// (2026.1206.1808-u1-rfid-hardening, CONTRACT.md §F.3):
+    /// write an operator per-toolhead correction into the
+    /// printer's own print_task_config record, so the
+    /// printer itself stops reporting the stale value.
+    /// Sends SET_PRINT_FILAMENT_CONFIG with FORCE=1 — the
+    /// exact shape Paxx's own filament-ui app uses
+    /// (68-app-filament-ui script.js:1538-1557: writes
+    /// straight into print_task_config, deliberately
+    /// bypassing the RFID re-read) — because the printer's
+    /// sticky guard (print_task_config.py:320-322)
+    /// silently ignores a re-read that comes back
+    /// empty/unofficial when a stored value exists. The
+    /// operator's manual set_filament_record control does
+    /// NOT use FORCE=1 (unchanged behaviour, pinned by
+    /// the printer-controls harness); only
+    /// correction-driven writes do. Material is the
+    /// correction's base type (AmsMaterialBase — "PLA
+    /// SnapSpeed" writes as PLA); colour is the
+    /// correction's colour name mapped to hex through the
+    /// canonical table (ToolheadCorrections.ResolveColor)
+    /// — a name with no hex is refused, never guessed.
+    /// Returns Moonraker's answer; a 2xx only proves the
+    /// script was accepted, not that the printer kept it
+    /// (the antenna may re-assert the cross-read — see
+    /// CorrectionWriteThrough). Only the Worker may call
+    /// this, behind its idle + disagreement +
+    /// once-per-episode gates; calling it directly
+    /// bypasses those gates.</summary>
+    public Task<(bool Ok, string Reason)> WriteToolheadCorrectionAsync(int slotIndex, ToolheadCorrection correction, CancellationToken ct)
+    {
+        if (slotIndex < 0 || slotIndex > 3)
+            return Task.FromResult((false, "Correction write refused: no toolhead was named (slot 0–3 names the U1 toolhead T0–T3)."));
+        if (correction is null)
+            return Task.FromResult((false, "Correction write refused: no correction was supplied."));
+        var type = Safety.AmsMaterialBase(correction.Material).ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(type) || type.Contains(' ') || type.Contains(';') || type.Contains('='))
+            return Task.FromResult((false, $"Correction write refused: material '{correction.Material}' cannot be written to the printer's record."));
+        var color = ToolheadCorrections.ResolveColor(correction.Color);
+        if (!TryColorToRgba(color, out var rgba))
+            return Task.FromResult((false, $"Correction write refused: colour '{correction.Color}' has no hex the printer's record takes — a colour name the canonical table does not know cannot be written. The correction still wins at match/send time via the machine-config override."));
+        return PostGcodeScriptAsync(BuildFilamentRecordScript(slotIndex, type, rgba, force: true), ct);
+    }
 
     /// <summary>2026.1122.1759-printer-controls: set a U1
     /// heater temperature via `SET_HEATER_TEMPERATURE
@@ -3220,6 +3753,21 @@ return PostGcodeScriptAsync(BuildFilamentRecordScript(trayIndex.Value, type, rgb
         // below) and the Worker's overlay re-reads live
         // on that same tick.
         _nozzleWasOffline = true;
+        // U1 STALE-RFID CLEAR-ON-UNREFRESHED-LOAD
+        // (2026.1206.1808-u1-rfid-hardening): the same
+        // offline verdict marks the filament read as
+        // pre-offline — the next fresh filament parse is
+        // a session re-read, and a channel whose value
+        // is already known-stale is cleared when the
+        // re-read does not refresh it (consumed by
+        // QueryFilamentAsync; see below).
+        _filamentWasOffline = true;
+        // U1 POWER-CYCLE RFID RECHECK (2026.1206.1808-
+        // u1-rfid-hardening, Marlena Dec 6 13:47): the
+        // session ended, so the once-per-session recheck
+        // flag resets — the next reconnect runs the
+        // recheck once again.
+        _rfidRecheckDoneForSession = false;
         return new()
         {
             Name = Name,

@@ -408,6 +408,19 @@ public static class PreSendVerifier
                     if (slot is null)
                         return Fail("tray-missing",
                             $"Tray {trayIndex.Value} is not among the printer's live AMS trays ({string.Join(",", slots.Select(s => s.Slot))}). The job's slot does not exist on the printer right now.{LiveHeadNote(jobMaterial, jobColor, live, trayIndex.Value)}");
+                    // U1 STALE-RFID HARDENING (2026.1206.1808-
+                    // u1-rfid-hardening): a send pinned to a
+                    // stale tray is refused, naming the
+                    // conflict — a blank material/colour on
+                    // the tray would otherwise pass as
+                    // "unreported" (the dashboard-
+                    // confirmation-stands rule below), which
+                    // would let a job print on a toolhead
+                    // whose filament is unknown. The fix is
+                    // the printer-card correction, named here.
+                    if (slot.Stale)
+                        return Fail("tray-stale",
+                            $"Live AMS tray {trayIndex.Value} has a stale RFID read — one spool cannot be in two toolheads. Set this toolhead's filament on the dashboard printer card to correct it; the job stays queued until then.");
                     if (!string.IsNullOrWhiteSpace(jobMaterial) && !string.IsNullOrWhiteSpace(slot.Material) &&
                         !Safety.MaterialsMatch(jobMaterial, slot.Material))
                         return Fail("tray-material-mismatch",
@@ -432,6 +445,14 @@ public static class PreSendVerifier
                         if (posSlot is null)
                             return Fail("tray-missing",
                                 $"Filament position {pos} maps to tray {t}, which is not among the printer's live AMS trays ({string.Join(",", slots.Select(s => s.Slot))}). The job's slot for that position does not exist on the printer right now.");
+                        // U1 STALE-RFID HARDENING (2026.1206.1808-
+                        // u1-rfid-hardening): same stale-tray
+                        // refusal as the single-tray path above
+                        // — a stale tray never passes as
+                        // "unreported".
+                        if (posSlot.Stale)
+                            return Fail("tray-stale",
+                                $"Filament position {pos} (tray {t}) has a stale RFID read — one spool cannot be in two toolheads. Set this toolhead's filament on the dashboard printer card to correct it; the job stays queued until then.");
                         if (!string.IsNullOrWhiteSpace(jobMaterial) && !string.IsNullOrWhiteSpace(posSlot.Material) &&
                             !Safety.MaterialsMatch(jobMaterial, posSlot.Material))
                             return Fail("tray-material-mismatch",

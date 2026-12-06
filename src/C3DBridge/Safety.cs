@@ -193,6 +193,18 @@ public static class Safety
             if (!int.TryParse((slot.Slot ?? "").Trim(), System.Globalization.NumberStyles.Integer,
                     System.Globalization.CultureInfo.InvariantCulture, out var idx))
                 continue;
+            // U1 STALE-RFID HARDENING (2026.1206.1808-
+            // u1-rfid-hardening): a stale slot never matches
+            // — its material+colour are cleared to "" (so
+            // the blank checks below would skip it anyway),
+            // but the explicit skip means a stale slot can
+            // never match even if a future change stops
+            // clearing it. A job needing its filament finds
+            // no live head here and holds, naming the
+            // conflict through the duplicate-claim
+            // disagreement channel (ams.detail).
+            if (slot.Stale)
+                continue;
             if (string.IsNullOrWhiteSpace(slot.Material) || string.IsNullOrWhiteSpace(slot.Color))
                 continue;
             if (MaterialsMatch(material, slot.Material) && ColorsMatchForLiveHead(color, slot.Color))
