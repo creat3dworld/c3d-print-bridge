@@ -250,12 +250,67 @@ public sealed class FarmPoller
     private Task? _installSlicersTask;
     private readonly object _installSlicersGate = new();
 
+    /// <summary>FIRMWARE PUSH (2026.1206.1809-firmware-push,
+    /// CONTRACT.md §V): the push service (gates, transports,
+    /// reboot poll + version verify, SSH probe + push state).
+    /// One instance per bridge; the Worker reads its report
+    /// for the status overlay via FirmwarePushReportAsync.</summary>
+    private readonly FirmwarePushService _firmwarePush;
+
+    /// <summary>FIRMWARE PUSH (2026.1206.1809-firmware-push):
+    /// the last polled farm-job list, for the push's
+    /// assigned-job gate (see PollAsync).</summary>
+    private List<FarmJob> _lastFarmJobs = new();
+
     public FarmPoller(DashboardClient dashboard, PrinterRegistry printers, BridgeConfig config, ErrorReporter errors)
     {
         _dashboard = dashboard;
         _printers = printers;
         _config = config;
         _errors = errors;
+        _firmwarePush = new FirmwarePushService(
+            config,
+            (ip, status, detail, rollout, ct) => dashboard.ReportFirmwareControlAsync(ip, status, status != "firmware_failed", detail, rollout, ct),
+            AssignedJobLabel,
+            () => Updater.UpdateStarted,
+            new SshNetSessionFactory());
+    }
+
+    /// <summary>FIRMWARE PUSH (2026.1206.1809-firmware-push,
+    /// CONTRACT.md §V): the per-printer firmware-push report
+    /// for the Worker's status overlay (SSH probe + last push
+    /// state). U1 only; any other printer reads (unprobed, "",
+    /// "none", ""). Never throws except on cancellation.</summary>
+    public async Task<FirmwarePushReport> FirmwarePushReportAsync(string printerName, CancellationToken ct)
+    {
+        if (_printers.Find(printerName) is not SnapmakerAdapter snap)
+            return new FirmwarePushReport(null, "", "none", "");
+        return await _firmwarePush.GetReportAsync(snap, ct);
+    }
+
+    /// <summary>FIRMWARE PUSH (2026.1206.1809-firmware-push):
+    /// the job that would auto-send to this printer, or null
+    /// when none: a farm job with dispatch "start" naming this
+    /// printer (by name or IP) on the last polled list, or a
+    /// job this bridge is already mid-start for. The push
+    /// would race the start, so the service refuses while one
+    /// is assigned.</summary>
+    private string? AssignedJobLabel(string printerName, string printerIp)
+    {
+        foreach (var job in _lastFarmJobs)
+        {
+            if (!string.Equals((job.Dispatch ?? "").Trim(), "start", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (string.Equals(job.Printer, printerName, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrWhiteSpace(job.PrinterIp) && string.Equals(job.PrinterIp, printerIp, StringComparison.OrdinalIgnoreCase)))
+                return $"job '{job.Title}' ({job.JobId})";
+        }
+        foreach (var a in _activeFarm.Values)
+        {
+            if (string.Equals(a.Adapter.Name, printerName, StringComparison.OrdinalIgnoreCase))
+                return $"job '{a.Job.Title}' ({a.Job.JobId})";
+        }
+        return null;
     }
 
     /// <summary>Bridge-known light state for a printer
@@ -282,6 +337,14 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Poll failed: {problem}");
             return;
         }
+        // FIRMWARE PUSH (2026.1206.1809-firmware-push,
+        // CONTRACT.md §V): keep the last polled farm-job list
+        // so the push's assigned-job gate can refuse when a job
+        // would auto-send to the target printer. One poll old
+        // (controls run before the job poll in this tick) — the
+        // live idle gate is the primary guard; this is the race
+        // guard.
+        _lastFarmJobs = jobs;
         // AMS SAFETY REPORT (2026.1109): before any dispatch
         // handling, report a proven AMS verdict for every
         // queued job on a printer this bridge serves, so the
@@ -2940,6 +3003,28 @@ public sealed class FarmPoller
                     rebootOk ? rebootDetail : rebootReason, ct);
                 continue;
             }
+            if (command == "firmware_push")
+            {
+                // FIRMWARE PUSH (2026.1206.1809-firmware-push,
+                // CONTRACT.md §V): U1-on-Paxx only — a Bambu or
+                // generic printer is refused at once (Bambu is
+                // OTA-managed; there is no remote push for it).
+                // Runs on a background task: a push takes
+                // minutes (download + install + reboot + version
+                // verify) and must never stall the poll loop.
+                // The service owns the gates (idle, assigned
+                // job, eligibility, bridge mid-update, already
+                // running) and reports every transition itself.
+                if (adapter is not SnapmakerAdapter snap)
+                {
+                    const string notU1 = "Firmware push is only for a Snapmaker U1 running Paxx firmware — this printer is not a U1 (Bambu printers update through Bambu OTA).";
+                    Program.Log($"[farm] Control 'firmware_push' for '{adapter.Name}' not executed: {notU1}");
+                    await _dashboard.ReportFirmwareControlAsync(control.PrinterIp, "firmware_failed", false, notU1, control.RolloutId, ct);
+                    continue;
+                }
+                HandleFirmwarePushControl(control, snap);
+                continue;
+            }
             if (command == "load_filament" || command == "unload_filament")
             {
                 // LOAD / UNLOAD (2026.1119.0710-resume-filament,
@@ -3538,6 +3623,43 @@ public sealed class FarmPoller
             }
             _installSlicersTask = RunInstallSlicersAndReportAsync(control);
         }
+    }
+
+    /// <summary>FIRMWARE PUSH (2026.1206.1809-firmware-push,
+    /// CONTRACT.md §V): start one push on a background task
+    /// (a push takes minutes: download + install + reboot +
+    /// version verify). 45-minute bound: the download (25-min
+    /// curl cap on the SSH path) + install + 10-min reboot
+    /// poll. The service never throws — every failure is a
+    /// firmware_failed report — and the wrapper catch is
+    /// belt-and-braces so a push can never fault the poller.
+    /// The profile defaults to extended; the channel and
+    /// rollout id ride along for the report detail only.</summary>
+    private void HandleFirmwarePushControl(FarmControl control, SnapmakerAdapter snap)
+    {
+        var request = new FirmwarePushRequest(
+            control.PrinterIp, control.PrinterName,
+            control.FirmwareUrl, control.FirmwareVersion, control.FirmwareSha256,
+            control.FirmwareSize,
+            string.IsNullOrWhiteSpace(control.FirmwareProfile) ? "extended" : control.FirmwareProfile.Trim().ToLowerInvariant(),
+            control.FirmwareChannel ?? "",
+            control.RolloutId ?? "");
+        var cts = new CancellationTokenSource(TimeSpan.FromMinutes(45));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _firmwarePush.ExecutePushAsync(request, snap, cts.Token);
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"[farm] Firmware push task for '{snap.Name}' failed unexpectedly: {ex.Message}");
+            }
+            finally
+            {
+                cts.Dispose();
+            }
+        });
     }
 
     /// <summary>INSTALL SLICERS (2026.1203.1790): run the

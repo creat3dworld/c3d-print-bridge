@@ -1739,6 +1739,40 @@ public sealed class Worker
                             }
                         }
                     }
+                    // 2026.1206.1809-firmware-push: U1 SSH
+                    // reachability + last push state overlay —
+                    // same pattern and per-adapter guard as the
+                    // firmware-version overlays above. The probe
+                    // is cached 10 minutes inside the service
+                    // (5 s timeout), so the tick never pays for
+                    // an SSH connect per cycle, and a probe
+                    // failure never fails the tick — the last
+                    // known values ride on. Bambu / Generic
+                    // printers get no overlay (the fields are
+                    // meaningless there: Bambu is OTA-managed).
+                    foreach (var adapter in _printers.All)
+                    {
+                        if (adapter is C3DBridge.Printers.SnapmakerAdapter &&
+                            statuses.TryGetValue(adapter.Name, out var fst))
+                        {
+                            try
+                            {
+                                var rep = await _farmPoller.FirmwarePushReportAsync(adapter.Name, ct);
+                                statuses[adapter.Name] = fst with
+                                {
+                                    FirmwareSshReachable = rep.SshReachable ?? false,
+                                    FirmwareSshError = rep.SshError,
+                                    FirmwarePushState = rep.PushState,
+                                    FirmwarePushDetail = rep.PushDetail,
+                                };
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception ex)
+                            {
+                                Program.Log($"[status] Firmware-push overlay for '{adapter.Name}' failed ({ex.Message}); the tick continues with the last-known values.");
+                            }
+                        }
+                    }
                     if (_dashboard.HasKey)
                     {
                         await _dashboard.PushStatusAsync(statuses.Values.ToList(), queueLength, ct, SliceStatus());

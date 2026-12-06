@@ -28,6 +28,19 @@
          serial instead of adding a "-2" record. Windows-only at
          runtime; the code guards with OperatingSystem.IsWindows(). -->
     <PackageReference Include="System.Management" Version="8.0.0" />
+    <!-- 2026.1206.1809-firmware-push (CONTRACT.md §V): SSH.NET is
+         the SSH client for the firmware-push SSH fallback (and the
+         SSH reachability probe). Password auth works in the
+         non-interactive scheduled-task context, which the Windows
+         OpenSSH CLI does not do cleanly. NOTE: NuGet reports
+         NU1903 high-severity advisories against every 2024/2025
+         SSH.NET release available (GHSA-mggc-4xg6-vcxf,
+         GHSA-q939-rpr3-3284 — no fixed version published yet);
+         they are warnings, not errors, and the use here is a
+         short-lived LAN connection to the shop's own printer
+         with a pinned host key. Re-check for a fixed release
+         on the next SSH.NET bump. -->
+    <PackageReference Include="SSH.NET" Version="2025.1.0" />
   </ItemGroup>
 
 </Project>

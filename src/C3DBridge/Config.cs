@@ -69,7 +69,7 @@ public static class Config
             var json = File.ReadAllText(ConfigPath);
             var cfg = JsonSerializer.Deserialize<BridgeConfig>(json, JsonOptions);
             if (cfg is null) return (null, "Config file parsed to nothing; it is empty or invalid JSON.");
-            cfg = cfg with { Printers = cfg.Printers.Select(pr => pr with { AccessCode = SecureStore.Unprotect(pr.AccessCode), PaxxPassword = SecureStore.Unprotect(pr.PaxxPassword), LoginPassword = SecureStore.Unprotect(pr.LoginPassword) }).ToList() };
+            cfg = cfg with { Printers = cfg.Printers.Select(pr => pr with { AccessCode = SecureStore.Unprotect(pr.AccessCode), PaxxPassword = SecureStore.Unprotect(pr.PaxxPassword), LoginPassword = SecureStore.Unprotect(pr.LoginPassword), FirmwareSshPassword = SecureStore.Unprotect(pr.FirmwareSshPassword) }).ToList() };
             // 2026.1129.1777-access-code-persist — the rejected-dashboard-code
             // blocklist is unprotected on load like any other code (see Save).
             if (cfg.RejectedDashboardCodes is not null && cfg.RejectedDashboardCodes.Count > 0)
@@ -107,7 +107,7 @@ public static class Config
             : cfg.RejectedDashboardCodes.ToDictionary(kv => kv.Key,
                 kv => string.IsNullOrWhiteSpace(kv.Value) || kv.Value.StartsWith("dpapi:", StringComparison.Ordinal) ? kv.Value : SecureStore.Protect(kv.Value),
                 StringComparer.OrdinalIgnoreCase);
-        var safe = cfg with { RejectedDashboardCodes = blocklist!, Printers = cfg.Printers.Select(pr => pr with { AccessCode = string.IsNullOrWhiteSpace(pr.AccessCode) || pr.AccessCode.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.AccessCode : SecureStore.Protect(pr.AccessCode), PaxxPassword = string.IsNullOrWhiteSpace(pr.PaxxPassword) || pr.PaxxPassword.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.PaxxPassword : SecureStore.Protect(pr.PaxxPassword), LoginPassword = string.IsNullOrWhiteSpace(pr.LoginPassword) || pr.LoginPassword.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.LoginPassword : SecureStore.Protect(pr.LoginPassword) }).ToList() };
+        var safe = cfg with { RejectedDashboardCodes = blocklist!, Printers = cfg.Printers.Select(pr => pr with { AccessCode = string.IsNullOrWhiteSpace(pr.AccessCode) || pr.AccessCode.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.AccessCode : SecureStore.Protect(pr.AccessCode), PaxxPassword = string.IsNullOrWhiteSpace(pr.PaxxPassword) || pr.PaxxPassword.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.PaxxPassword : SecureStore.Protect(pr.PaxxPassword), LoginPassword = string.IsNullOrWhiteSpace(pr.LoginPassword) || pr.LoginPassword.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.LoginPassword : SecureStore.Protect(pr.LoginPassword), FirmwareSshPassword = string.IsNullOrWhiteSpace(pr.FirmwareSshPassword) || pr.FirmwareSshPassword.StartsWith("dpapi:", StringComparison.Ordinal) ? pr.FirmwareSshPassword : SecureStore.Protect(pr.FirmwareSshPassword) }).ToList() };
         File.WriteAllText(ConfigPath, JsonSerializer.Serialize(safe, JsonOptions));
         RestrictFile(ConfigPath);
     }

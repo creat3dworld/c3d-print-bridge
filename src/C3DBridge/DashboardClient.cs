@@ -606,6 +606,12 @@ public sealed class DashboardClient : IDisposable
         // handling lives in FarmPoller, before adapter
         // resolution.
         "install_slicers",
+        // 2026.1206.1809-firmware-push: push a Paxx
+        // firmware .bin to an idle U1 (contract §V). The
+        // dashboard reads this first for the push button,
+        // with the stored bridge version (>= 2026.1206.1809)
+        // as the fallback for bridges that never sent a list.
+        "firmware_push",
     };
 
     public async Task<bool> PushStatusAsync(IReadOnlyList<PrinterStatus> printers, int queueLength, CancellationToken ct, string? sliceStatus = null)
@@ -871,6 +877,17 @@ public sealed class DashboardClient : IDisposable
                     u1_software_version = p.U1SoftwareVersion,
                     u1_hostname = p.U1Hostname,
                     u1_firmware_config = p.U1FirmwareConfig,
+                    // 2026.1206.1809-firmware-push: per-printer
+                    // SSH reachability + last push state
+                    // (CONTRACT.md §V.2). U1 only — Bambu /
+                    // Generic adapters leave the zero values
+                    // (reachable false, error "", state "none",
+                    // detail ""); false + an empty error means
+                    // unprobed, never a proven failure.
+                    firmware_ssh_reachable = p.FirmwareSshReachable,
+                    firmware_ssh_error = p.FirmwareSshError,
+                    firmware_push_state = p.FirmwarePushState,
+                    firmware_push_detail = p.FirmwarePushDetail,
                     // 2026.1202.1785-fleet-hub-parity (G11):
                     // bed-confirm state + last confirmation
                     // time (CONTRACT.md §D.2 / §F.1).
@@ -1982,6 +1999,26 @@ public sealed class DashboardClient : IDisposable
     {
         var (sent, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/control-report",
             new { printer_ip = printerIp, command, ok, detail }, ct);
+        return sent;
+    }
+
+    /// <summary>FIRMWARE PUSH (2026.1206.1809-firmware-push,
+    /// CONTRACT.md §V.1): report one firmware-push status to
+    /// POST farm/control-report — the same endpoint as
+    /// ReportControlAsync, plus the `status` field (one of
+    /// firmware_downloading / firmware_verifying /
+    /// firmware_installing / firmware_rebooting / firmware_done
+    /// / firmware_failed). command is always "firmware_push".
+    /// ok is true for the intermediate statuses and
+    /// firmware_done, false for firmware_failed. The first
+    /// report clears the pending intent, exactly like every
+    /// other control; later reports update the rollout record.
+    /// `status` is sent ONLY here — ReportControlAsync keeps
+    /// sending exactly the §F.1 four fields.</summary>
+    public async Task<bool> ReportFirmwareControlAsync(string printerIp, string status, bool ok, string detail, string? rolloutId, CancellationToken ct)
+    {
+        var (sent, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/control-report",
+            new { printer_ip = printerIp, command = "firmware_push", status, ok, detail, rollout_id = rolloutId ?? "" }, ct);
         return sent;
     }
 

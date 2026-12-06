@@ -59,6 +59,15 @@ public sealed record UpdateCheckResult(UpdateCheckResultKind Kind, string Curren
 
 public static class Updater
 {
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V):
+    /// true from the moment this process launches its own update
+    /// script (StartUpdate) until the process exits. The
+    /// firmware-push gate reads it: a push is refused while the
+    /// bridge itself is mid-update, so an update can never kill
+    /// a push mid-install. Set only by StartUpdate; never
+    /// cleared (the process exits right after an update starts).</summary>
+    public static volatile bool UpdateStarted;
+
     // Exact repo name as verified on GitHub (owner lower-case,
     // repo with capital C). Raw + API URLs are case-insensitive
     // on GitHub, but keep the verified spelling anyway.
@@ -379,6 +388,11 @@ public static class Updater
                 CreateNoWindow = true,
             };
             Process.Start(psi);
+            // 2026.1206.1809-firmware-push: the update is now
+            // launched — the bridge is mid-update until this
+            // process exits, and a firmware push must refuse
+            // while this flag stands.
+            UpdateStarted = true;
             return true;
         }
         catch (Exception ex)

@@ -1213,6 +1213,89 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         }
     }
 
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V):
+    /// forget the cached U1 firmware read (both the known
+    /// value and the unknown-retry clock) so the next
+    /// QueryU1FirmwareAsync reads live. The push's post-reboot
+    /// version verify calls this before every poll — a stale
+    /// pre-push value must never fail (or pass) the check.</summary>
+    public void InvalidateU1FirmwareCache()
+    {
+        _u1FirmwareCache = ("", "", new Dictionary<string, string>());
+        _u1FirmwareCacheAt = DateTime.MinValue;
+        _u1FirmwareAttemptAt = DateTime.MinValue;
+    }
+
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V):
+    /// POST the firmware-config URL upgrade: POST http://
+    /// &lt;ip&gt;/firmware-config/api/upgrade/url with JSON
+    /// {"url": ...}. This is Paxx's own invocation path
+    /// (firmware-config.py handle_upgrade_url runs the
+    /// upgrade_url shell from 30_upgrade.yaml and streams its
+    /// output). Returns (Ok, Error, Response): Ok + Response
+    /// (2xx — the caller reads the streamed body, then
+    /// disposes the response) on success; (false, reason,
+    /// null) when the service refused or did not answer.
+    /// Moonraker auth is attached when configured (the nginx
+    /// /firmware-config/api/ location carries an auth_request
+    /// to Moonraker /access/user): Bearer token from the Paxx
+    /// login, else X-Api-Key — the same auth AddAuthAsync
+    /// already establishes for Moonraker calls. Redirects are
+    /// NOT followed (a login redirect is "not trusted", never
+    /// a version). The response stream has no overall timeout
+    /// (a 256 MB download + install takes minutes); the
+    /// caller's cancellation token bounds it. Never throws
+    /// except on cancellation.</summary>
+    public async Task<(bool Ok, string? Error, HttpResponseMessage? Response)> PostFirmwareConfigUpgradeAsync(string firmwareUrl, CancellationToken ct)
+    {
+        try
+        {
+            var host = LiveIp ?? _cfg.Ip;
+            var body = JsonSerializer.Serialize(new { url = firmwareUrl });
+            _firmwareConfigHttp ??= new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"http://{host}/firmware-config/api/upgrade/url")
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
+            var (authOk, loginRefused) = await AddAuthAsync(req, $"http://{host}:{_port}", ct);
+            if (!authOk)
+                return (false, loginRefused
+                    ? $"Paxx login failed for '{Name}': check the Paxx username/password in Configure."
+                    : $"Could not reach Moonraker on '{Name}' to establish firmware-config auth.", null);
+            var response = await _firmwareConfigHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized || response.StatusCode == System.Net.HttpStatusCode.Forbidden)
+            {
+                response.Dispose();
+                return (false, $"The printer refused the firmware-config upgrade (HTTP {(int)response.StatusCode}) — web auth is enabled and the bridge's credentials were refused.", null);
+            }
+            if ((int)response.StatusCode is >= 300 and < 400)
+            {
+                response.Dispose();
+                return (false, "The printer answered the firmware-config upgrade with a redirect — a login redirect is not trusted, never followed.", null);
+            }
+            if (!response.IsSuccessStatusCode)
+            {
+                var detail = await response.Content.ReadAsStringAsync(ct);
+                response.Dispose();
+                var tail = string.IsNullOrWhiteSpace(detail) ? "" : ": " + (detail.Length > 300 ? detail[..300] : detail);
+                return (false, $"The firmware-config upgrade answered HTTP {(int)response.StatusCode}{tail}.", null);
+            }
+            return (true, null, response);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            var msg = ex.Message.Length > 300 ? ex.Message[..300] : ex.Message;
+            return (false, $"Could not reach the firmware-config service on '{Name}': {msg}", null);
+        }
+    }
+
+    /// <summary>2026.1206.1809-firmware-push: the long-lived
+    /// firmware-config client (no overall timeout — a 256 MB
+    /// download + install takes minutes; the caller's token
+    /// bounds it). Created once per adapter, like _http.</summary>
+    private HttpClient? _firmwareConfigHttp;
+
     /// <summary>2026.1205-0359-mixed-fleet-versions: GET
     /// /printer/info via the Moonraker address fallback
     /// (SendMoonrakerAsync, same as the nozzle queries).

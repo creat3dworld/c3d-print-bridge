@@ -121,6 +121,24 @@ public sealed record PrinterConfig
     /// <summary>Snapmaker Paxx API password, when created on the printer.
     /// Stored ONLY in the local config file on the PC. Never committed.</summary>
     [JsonPropertyName("paxx_password")] public string? PaxxPassword { get; init; }
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V):
+    /// SSH root password for this printer, when it differs from
+    /// the documented default `snapmaker`. Stored ONLY in the
+    /// local config file on the PC, DPAPI-protected like
+    /// PaxxPassword. Never committed, never sent to the dashboard
+    /// — the password NEVER leaves the PC. Empty = use the
+    /// documented default `snapmaker`.</summary>
+    [JsonPropertyName("firmware_ssh_password")] public string? FirmwareSshPassword { get; init; }
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V):
+    /// the pinned SSH host-key fingerprint for this printer
+    /// (`SHA256:<base64>` as SSH.NET reports it).
+    /// Trust-on-first-use: empty until the first successful SSH
+    /// connect, which pins the key seen then (and saves it here);
+    /// a later connect whose key differs is refused. A
+    /// fingerprint is public key material, not a secret, so it
+    /// is stored in plain text — but it is NEVER sent to the
+    /// dashboard.</summary>
+    [JsonPropertyName("firmware_ssh_host_key")] public string? FirmwareSshHostKey { get; init; }
     /// <summary>Generic login username, for brands outside Bambu/Snapmaker.
     /// For Bambu/Snapmaker this mirrors the brand login (Paxx username for Snapmaker).</summary>
     [JsonPropertyName("login_user")] public string? LoginUser { get; init; }
@@ -1185,6 +1203,49 @@ public sealed record FarmControl
     /// FarmPoller.ValidateRawGcode refuses print-starting
     /// / homing-into-a-print / over-max-temp / M112 / M999
     /// forms before anything is sent.</summary>
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.1):
+    /// `firmware_push` — the release asset URL of the .bin to
+    /// install. Must be an absolute http/https URL; the bridge
+    /// refuses anything else, never executes it. Present only
+    /// with `firmware_push`.</summary>
+    [JsonPropertyName("firmware_url")] public string FirmwareUrl { get; init; } = "";
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.1):
+    /// `firmware_push` — the target version string (e.g.
+    /// 2.1.2-paxx12-develop-8e851cf). Required; a push without
+    /// it is refused. The bridge reports done ONLY when the
+    /// printer's live version equals this after the reboot.</summary>
+    [JsonPropertyName("firmware_version")] public string FirmwareVersion { get; init; } = "";
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.1):
+    /// `firmware_push` — lowercase hex SHA256 of the .bin (64
+    /// hex chars) from the release Checksums table. The SSH
+    /// path verifies the downloaded file against it; the
+    /// firmware-config POST path cannot verify pre-install
+    /// (Paxx's own function checks size only) and relies on
+    /// the post-reboot version check. A malformed value is
+    /// refused. Empty = not given, never a guessed hash.</summary>
+    [JsonPropertyName("firmware_sha256")] public string FirmwareSha256 { get; init; } = "";
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.1):
+    /// `firmware_push` — byte size of the .bin. The SSH path
+    /// requires the downloaded size to equal it (and ≥ 50 MB
+    /// either way); the POST path HEAD-checks it first. Null =
+    /// not given.</summary>
+    [JsonPropertyName("firmware_size")] public long? FirmwareSize { get; init; }
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.1):
+    /// `firmware_push` — firmware profile: extended /
+    /// extended-afc / extended-multiace (default extended).
+    /// The dashboard owns the profile → asset mapping; the
+    /// bridge pushes the given URL and does not re-derive it.</summary>
+    [JsonPropertyName("firmware_profile")] public string FirmwareProfile { get; init; } = "";
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.1):
+    /// `firmware_push` — release channel: stable / testing /
+    /// develop. Informational for the rollout record; the
+    /// bridge does not change behavior by channel.</summary>
+    [JsonPropertyName("firmware_channel")] public string FirmwareChannel { get; init; } = "";
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.1):
+    /// `firmware_push` — the dashboard rollout this push
+    /// belongs to (opaque string). Carried in the report
+    /// detail so the rollout record matches the push.</summary>
+    [JsonPropertyName("rollout_id")] public string RolloutId { get; init; } = "";
     [JsonPropertyName("gcode_line")] public string GcodeLine { get; init; } = "";
     [JsonExtensionData] public Dictionary<string, JsonElement>? ExtensionData { get; init; }
     /// <summary>The raw G-code line for a `raw_gcode`
@@ -1516,6 +1577,30 @@ public sealed record PrinterStatus
     /// (stock firmware, or the page did not answer).
     /// Non-U1 adapters leave it empty.</summary>
     [JsonPropertyName("u1_firmware_config")] public IReadOnlyDictionary<string, string> U1FirmwareConfig { get; init; } = new Dictionary<string, string>();
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.2):
+    /// the last SSH probe result for this printer (full connect
+    /// + password auth, cached 10 minutes): true when the printer
+    /// answered SSH and the password worked. U1 only — Bambu /
+    /// Generic leave the zero value (false), because the field is
+    /// meaningless there (Bambu is OTA-managed). False + an empty
+    /// error = unprobed, never a proven failure.</summary>
+    [JsonPropertyName("firmware_ssh_reachable")] public bool FirmwareSshReachable { get; init; }
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.2):
+    /// plain-words reason the SSH probe last failed ("" when
+    /// reachable or unprobed). U1 only.</summary>
+    [JsonPropertyName("firmware_ssh_error")] public string FirmwareSshError { get; init; } = "";
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.2):
+    /// the last firmware-push state for this printer: none /
+    /// queued / downloading / verifying / installing / rebooting
+    /// / done / failed. In-memory; a bridge restart resets it
+    /// to none, and the dashboard's rollout record is the
+    /// durable side.</summary>
+    [JsonPropertyName("firmware_push_state")] public string FirmwarePushState { get; init; } = "none";
+    /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.2):
+    /// plain-words detail for the current push state (the failure
+    /// reason on failed, the transport + target version while
+    /// running).</summary>
+    [JsonPropertyName("firmware_push_detail")] public string FirmwarePushDetail { get; init; } = "";
     [JsonPropertyName("fan_speed")] public double? FanSpeed { get; init; }
     /// <summary>2026.1122.1759-printer-controls: U1 motion
     /// factors from Moonraker `gcode_move` (`speed_factor`
