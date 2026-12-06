@@ -783,11 +783,45 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             // refresh (never a static config value), so
             // if the printer reports the new size the
             // bridge reports it within 60 s.
-            LogNozzleChanges(found);
-            _nozzleCache = new Dictionary<string, double>(found);
+            // QUEUE-CLEARING (2026.1206.1803, item 5): the
+            // cache update is a PER-TOOLHEAD MERGE — a
+            // partial tick (only the heads the printer
+            // answered for) must never wipe the diameters
+            // the last full tick knew for the heads it
+            // did not answer for. The merged map is what
+            // is cached AND what is returned, so the
+            // caller never sees a partial map either.
+            var merged = MergeNozzleDiameters(_nozzleCache, found);
+            LogNozzleChanges(merged);
+            _nozzleCache = new Dictionary<string, double>(merged);
             _nozzleCacheAt = DateTime.UtcNow;
+            return merged;
         }
         return found;
+    }
+
+    /// <summary>QUEUE-CLEARING (2026.1206.1803, item 5):
+    /// per-toolhead merge of nozzle-diameter maps — the
+    /// fresh map wins each toolhead it reports, the
+    /// previous map keeps every toolhead the fresh map
+    /// does not report. A partial tick never wipes the
+    /// diameters the last full tick knew (the U1's T0
+    /// 0.2mm ground truth was lost exactly this way: a
+    /// tick that read only T1–T3 replaced the whole
+    /// cache, and the bridge then believed T0 unknown).
+    /// An empty fresh map returns the previous map
+    /// unchanged (unknown when unreadable is preserved
+    /// by returning empty only when both are empty).
+    /// Internal static so the Worker overlay and the
+    /// harness use the same merge.</summary>
+    internal static Dictionary<string, double> MergeNozzleDiameters(
+        IReadOnlyDictionary<string, double> previous,
+        IReadOnlyDictionary<string, double> fresh)
+    {
+        var merged = new Dictionary<string, double>(previous, StringComparer.Ordinal);
+        foreach (var (key, mm) in fresh)
+            merged[key] = mm;
+        return merged;
     }
 
     /// <summary>2026.1205-farm-firmware (U1 nozzle
@@ -1415,6 +1449,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                 return (Unknown("print_task_config filament arrays have mismatched lengths; filament is unverifiable."), null);
 
             var slots = new List<AmsSlot>();
+            var slotChannels = new List<int>();
             var detailParts = new List<string>();
             for (var i = 0; i < types.Count; i++)
             {
@@ -1444,7 +1479,70 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                     Material = material,
                     Color = color,
                 });
+                slotChannels.Add(i);
                 detailParts.Add($"slot {i + 1} {material}{(vendor.Length > 0 ? $" ({vendor})" : "")}");
+            }
+
+            // RFID DUPLICATE CLAIM (2026.1206.1803, Marlena
+            // Dec 6 10:06 — the Nov 29 plan, never built):
+            // per-channel RFID tag PRESENCE from
+            // filament_detect.info[].MAIN_TYPE ("NONE" or
+            // blank = no tag on that channel). The bridge
+            // does NOT have tag UIDs — Moonraker's
+            // filament_detect carries no UID the bridge
+            // reads (only MAIN_TYPE + RGB_1), and no UID
+            // is captured anywhere on the U1 path — so a
+            // "same UID on two heads" check is impossible
+            // here (it needs a live payload capture of
+            // filament_detect.info[] first, to learn whether
+            // a UID field exists at all). What IS
+            // detectable with the data the bridge has: an
+            // UNTAGGED head reporting the exact
+            // material+colour of a TAGGED head's spool — it
+            // inherited that head's identity (a stale RFID
+            // read), because one physical spool cannot be
+            // in two heads and a generic spool has no tag
+            // to agree with. Two tagged heads with the same
+            // identity, and two untagged heads with the same
+            // identity, are genuine duplicates and NEVER
+            // hold (different spools of the same filament
+            // are normal — same as the Dec 5 AMS duplicate
+            // rule). Live case: U1 T2 (slot 3, red generic
+            // PLA, no tag) vs T3 (slot 4, white RFID
+            // Snapmaker spool), both reporting "PLA
+            // SnapSpeed White" — the untagged slot 3
+            // inherited slot 4's identity.
+            string? duplicateConflict = null;
+            if (fd is not null && fd.Value.ValueKind == JsonValueKind.Object &&
+                fd.Value.TryGetProperty("info", out var fdInfo) && fdInfo.ValueKind == JsonValueKind.Array)
+            {
+                var tagged = new bool[types.Count];
+                for (var i = 0; i < types.Count && i < fdInfo.GetArrayLength(); i++)
+                {
+                    var entry = fdInfo[i];
+                    if (entry.ValueKind != JsonValueKind.Object) continue;
+                    var mt = entry.TryGetProperty("MAIN_TYPE", out var m) && m.ValueKind == JsonValueKind.String
+                        ? m.GetString() ?? "" : "";
+                    tagged[i] = !string.IsNullOrWhiteSpace(mt) &&
+                        !string.Equals(mt.Trim(), "NONE", StringComparison.OrdinalIgnoreCase);
+                }
+                for (var a = 0; a < slots.Count && duplicateConflict is null; a++)
+                {
+                    for (var b = a + 1; b < slots.Count && duplicateConflict is null; b++)
+                    {
+                        if (!string.Equals(slots[a].Material, slots[b].Material, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (!string.Equals(slots[a].Color, slots[b].Color, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        var aTagged = tagged[slotChannels[a]];
+                        var bTagged = tagged[slotChannels[b]];
+                        if (aTagged == bTagged)
+                            continue;
+                        var untagged = aTagged ? b : a;
+                        var taggedIdx = aTagged ? a : b;
+                        duplicateConflict = $"slot {slotChannels[untagged] + 1} (no RFID tag) reports the same filament as slot {slotChannels[taggedIdx] + 1} (RFID-tagged): {slots[a].Material} {slots[a].Color} — one spool cannot be in two toolheads, so slot {slotChannels[untagged] + 1} inherited the tagged head's identity (stale RFID read). Power-cycle the printer to clear it.";
+                    }
+                }
             }
 
             string? disagreement = null;
@@ -1486,8 +1584,21 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             else if (slots.Count == 1)
                 state = new() { Known = true, Material = slots[0].Material, Color = slots[0].Color, Detail = $"U1 print_task_config: {detailParts[0]}.", Slots = slots, AmsObservedUnix = observed };
             else
-                state = new() { Known = false, Detail = $"U1 print_task_config: {slots.Count} toolheads loaded ({string.Join(", ", detailParts)}). No single loaded filament can be picked, so AMS is reported as unknown rather than guessed.", Slots = slots, AmsObservedUnix = observed };
-            return (state, disagreement);
+                // The duplicate-claim conflict rides in the
+                // Detail, which the status push sends to the
+                // dashboard (DashboardClient ams.detail) — so
+                // the dashboard can hold on it naming both
+                // toolheads, instead of believing two white
+                // heads. A conflict is a report, not a
+                // refusal: the slots are still reported as
+                // the printer states them.
+                state = new() { Known = false, Detail = $"U1 print_task_config: {slots.Count} toolheads loaded ({string.Join(", ", detailParts)}). No single loaded filament can be picked, so AMS is reported as unknown rather than guessed." + (duplicateConflict is not null ? $" {duplicateConflict}" : ""), Slots = slots, AmsObservedUnix = observed };
+            // The conflict is also the disagreement when no
+            // per-channel disagreement exists, so it is
+            // logged through the existing cross-check channel
+            // (deduplicated by the caller, like every other
+            // disagreement) instead of needing a new one.
+            return (state, disagreement ?? duplicateConflict);
         }
         catch
         {

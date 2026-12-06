@@ -540,6 +540,26 @@ public static class SliceEngine
         return (run, null);
     }
 
+    /// <summary>Access-violation exit code (2026.1206.1803,
+    /// queue-clearing item 3): Bambu Studio / OrcaSlicer CLI
+    /// crashes with 0xC0000005 — seen Dec 6, 2026 04:01 EST on
+    /// a P2S slice and an X2D slice (exit -1073741819) — when
+    /// it needs a second filament's properties and only one
+    /// preset was loaded. One retry, exactly like the
+    /// out-of-range clamp retry below: a transient crash
+    /// must not terminal-fail a slice job on its first
+    /// attempt.</summary>
+    internal const int AccessViolationExitCode = -1073741819;
+
+    /// <summary>Whether a failed slicer run gets the one
+    /// access-violation retry (2026.1206.1803, item 3): the
+    /// first attempt only, and only on the 0xC0000005 exit
+    /// code. A crash on the retry, or a crash after a clamp
+    /// retry, never retries again. Internal static so the
+    /// harness pins the decision without a slicer.</summary>
+    internal static bool ShouldRetryAccessViolation(RunningSlice run, int exitCode) =>
+        run.Attempt == 1 && exitCode == AccessViolationExitCode;
+
     /// <summary>Non-blocking per-tick check. Returns (Done,
     /// Outcome): (false, null) while the slicer is still
     /// running; (true, outcome) when it finished, timed out,
@@ -589,6 +609,30 @@ public static class SliceEngine
                     return (false, null);
                 }
                 Program.Log($"[slice] Job {req.JobLabel}: retry could not start ({retryError}); the original error stands.");
+            }
+            // ACCESS-VIOLATION RETRY (2026.1206.1803, item 3):
+            // one retry for a slicer crash with 0xC0000005,
+            // exactly one retry total — the Attempt gate means
+            // a crash on the retry, or a crash after a clamp
+            // retry, stands as the failure. The retry re-runs
+            // the same invocation (same presets, same args):
+            // the Dec 6 crashes look like a transient CLI
+            // fault, not a bad setting, so there is nothing to
+            // clamp first.
+            if (ShouldRetryAccessViolation(run, exitCode))
+            {
+                Program.Log($"[slice] Job {req.JobLabel}: slicer crashed with an access violation (exit {exitCode} / 0xC0000005); retrying once.");
+                var (avRetryRun, avRetryError) = StartAttempt(run);
+                if (avRetryRun is not null)
+                {
+                    run.Process = avRetryRun.Process;
+                    run.StdOutTask = avRetryRun.StdOutTask;
+                    run.StdErrTask = avRetryRun.StdErrTask;
+                    run.StartedAt = avRetryRun.StartedAt;
+                    run.Attempt = 2;
+                    return (false, null);
+                }
+                Program.Log($"[slice] Job {req.JobLabel}: access-violation retry could not start ({avRetryError}); the original error stands.");
             }
             var (kind, reason) = ClassifyError(stdout, stderr, exitCode,
                 logText: ReadLogText(run), quantity: req.Quantity, plate: req.Plate,
@@ -787,6 +831,15 @@ public static class SliceEngine
                 : $"The model does not fit the printer's bed: {TrimReason(last)}");
         }
         var tail = LastNonBlankLine(combined);
+        // ACCESS VIOLATION (2026.1206.1803, item 3): name the
+        // crash plainly — the bare exit code alone sent the
+        // Dec 6 diagnosis hunting, and the failed-slices
+        // evidence was already gone. Reached only when no
+        // retry ran (a crash on the retry, or a retry that
+        // could not start), so the reason says the retry did
+        // not recover it.
+        if (exitCode == AccessViolationExitCode)
+            return ("error", "Slicer crashed with an access violation (exit -1073741819 / 0xC0000005) and the one retry did not produce a slice — the slicer itself faulted, not the model or the presets.");
         return ("error", string.IsNullOrWhiteSpace(tail)
             ? $"Slicer exited with code {exitCode}."
             : $"Slicer exited with code {exitCode}: {TrimReason(tail)}");

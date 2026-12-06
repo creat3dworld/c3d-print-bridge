@@ -188,7 +188,21 @@ if (Test-Path $oldExe) {
     }
     if (-not $backedUp) {
         try {
-            $fallbackDir = Backup-BridgeEvidencePs -AppDir $appDir -BackupRoot $backupRoot -Version '2026.1129.1775-slice-service-no-elevation'
+            # QUEUE-CLEARING (2026.1206.1803, item 3): the
+            # fallback backup dir used to be named with a
+            # hardcoded 2026.1129.1775 version - read the
+            # version being installed from the source
+            # Program.cs instead, so the backup dir names
+            # the build it actually backs up. The old
+            # literal survives only as the fallback when
+            # the source cannot be read.
+            $fallbackVersion = '2026.1129.1775-slice-service-no-elevation'
+            $sourceProgram = Join-Path $SourceDir 'src\C3DBridge\Program.cs'
+            if (Test-Path $sourceProgram) {
+                $m = Select-String -Path $sourceProgram -Pattern 'Version\s*=\s*"([^"]+)"' | Select-Object -First 1
+                if ($m -and $m.Matches.Count -gt 0) { $fallbackVersion = $m.Matches[0].Groups[1].Value }
+            }
+            $fallbackDir = Backup-BridgeEvidencePs -AppDir $appDir -BackupRoot $backupRoot -Version $fallbackVersion
             $backedUp = "PowerShell fallback ($fallbackDir)"
         } catch {
             throw "BRIDGE LOG BACKUP FAILED ($($_.Exception.Message)). Install aborted - NOTHING was replaced, the old bridge is untouched. Copy bridge.log and failed-slices out of $appDir by hand, then re-run this installer."
@@ -300,7 +314,24 @@ if ($publishExit -ne 0 -or -not (Test-Path (Join-Path $appDir 'C3DBridge.exe')))
     if (Test-Path $buildLog) { Get-Content $buildLog -Tail 30 | ForEach-Object { Write-Host $_ } }
     throw "Build failed (dotnet publish exit $publishExit) - C3DBridge.exe was not produced. Full log: $buildLog"
 }
-if (Test-Path $preserveApp) { Remove-Item $preserveApp -Recurse -Force -ErrorAction SilentlyContinue }
+if (Test-Path $preserveApp) {
+    # QUEUE-CLEARING (2026.1206.1803, item 3): restore the
+    # diagnostic evidence the publish just cleared - the
+    # failed-slices folders and bridge.log - from the
+    # preserved app copy, so an update never destroys the
+    # only record of a slicer crash. The Bridge-Backup copy
+    # made in step 1b above is the durable copy; this
+    # restore keeps the live evidence in place too (the new
+    # bridge appends to the restored log). Restores only
+    # after a successful publish - a failed publish
+    # restores the whole app above instead.
+    $preservedLog = Join-Path $preserveApp 'bridge.log'
+    if (Test-Path $preservedLog) { Copy-Item $preservedLog $appDir -Force -ErrorAction SilentlyContinue }
+    $preservedFailed = Join-Path $preserveApp 'failed-slices'
+    if (Test-Path $preservedFailed) { Copy-Item $preservedFailed $appDir -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host 'Diagnostic evidence restored (bridge.log + failed-slices).' -ForegroundColor Green
+    Remove-Item $preserveApp -Recurse -Force -ErrorAction SilentlyContinue
+}
 Write-Host 'Build OK.' -ForegroundColor Green
 
 # Reference docs next to the app, for later reading.

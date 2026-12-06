@@ -362,6 +362,25 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 # on the success path and the failure path alike.
 New-Item -ItemType File -Force -Path '{installRoot}\bridge-updating.lock' | Out-Null
 Write-Host 'C3D Print Bridge updater — updating to {versionLabel}...'
+# QUEUE-CLEARING (2026.1206.1803, item 3): back up the
+# diagnostic evidence BEFORE stopping the bridge — the
+# 08:01 Dec 6 update wiped bridge.log and the failed-slices
+# folders, destroying the only record of two 04:01 Bambu
+# Studio access-violation crashes. The backup runs while the
+# bridge is still alive (its own --backup-log), and a backup
+# failure ABORTS the update: a failed evidence copy is a
+# reason not to update, never a reason to update blind.
+# The installer also preserves failed-slices + bridge.log
+# from the app dir itself, so the evidence survives even if
+# this step's Bridge-Backup copy is the only one.
+Write-Host 'Backing up bridge.log and failed slices before the update...'
+& '{appDir}\C3DBridge.exe' --backup-log
+if ($LASTEXITCODE -ne 0) {{
+    Add-Type -AssemblyName System.Windows.Forms
+    [System.Windows.Forms.MessageBox]::Show('Bridge update aborted: the pre-update backup failed (exit code ' + $LASTEXITCODE + '). The bridge was NOT stopped and NOT updated — the diagnostic evidence could not be copied first. Try Get updates again, or back up the log manually.', 'C3D Print Bridge')
+    Remove-Item '{installRoot}\bridge-updating.lock' -Force -ErrorAction SilentlyContinue
+    exit 1
+}}
 Start-Sleep -Seconds 3
 Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2

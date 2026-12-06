@@ -240,16 +240,21 @@ public static class PrinterAddressFallback
     /// address live reports actually came from, proven by the
     /// printer's serial topic — so it outranks a configured
     /// primary the printer has moved away from), then the
-    /// configured primary, then the recorded second address
-    /// when it is a real second address. A host is tried at
-    /// most once: a live host equal to the primary (the normal
-    /// case — nothing moved) adds no entry, and a second
-    /// address equal to the live host or the primary is
-    /// dropped. Always returns at least the primary host, even
-    /// when the primary string itself is blank (the caller's
-    /// connect then fails honestly on it). Never throws.</summary>
+    /// dashboard-recorded address when one is known
+    /// (2026.1206.1803, queue-clearing item 9 — the recorded
+    /// rung MQTT/FTPS/self-test already had: machine-config
+    /// printer_ip, serial-matched; the camera ladder was the
+    /// only one without it), then the configured primary, then
+    /// the recorded second address when it is a real second
+    /// address. A host is tried at most once: a live host
+    /// equal to the primary (the normal case — nothing moved)
+    /// adds no entry, and a second address equal to the live
+    /// host or the primary is dropped. Always returns at
+    /// least the primary host, even when the primary string
+    /// itself is blank (the caller's connect then fails
+    /// honestly on it). Never throws.</summary>
     public static IReadOnlyList<string> CameraHosts(
-        string primaryIp, string? secondAddress, string? liveHost = null)
+        string primaryIp, string? secondAddress, string? liveHost = null, string? recordedHost = null)
     {
         var list = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -261,6 +266,7 @@ public static class PrinterAddressFallback
             list.Add(h);
         }
         Add(liveHost);
+        Add(recordedHost);
         Add(primaryIp);
         var second = NormalizeSecondAddress(secondAddress, primaryIp);
         if (second is not null) Add(second);

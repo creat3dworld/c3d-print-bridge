@@ -161,7 +161,11 @@ public static class Safety
     /// so the live head always read null for named-color jobs
     /// and the 1778 Bambu plate remap could never fire). A
     /// name with no mapped hex versus a hex is still
-    /// incomparable and never matches. Slot ids are 0-based
+    /// incomparable and never matches. QUEUE-CLEARING
+    /// (2026.1206.1803, item 2): both sides also resolve to a
+    /// colour NAME through AutoRemap.ColorNameForHex, so an
+    /// off-table live shade (U1 white E2DEDB) still matches
+    /// the job's named colour. Slot ids are 0-based
     /// tool indices (contract §F.3) on every printer — U1
     /// toolheads and Bambu AMS trays alike — so the returned
     /// index is the head to re-slice for on either brand.
@@ -228,9 +232,19 @@ public static class Safety
     /// 0221 name-to-hex resolution — a name that resolves to
     /// a hex (ColorHexForName) matches that hex. An unmapped
     /// name versus a hex is incomparable and never matches
-    /// (the same as ColorsMatch). The safety gates do NOT use
-    /// this: they keep ColorsMatch / ColorsContradict, where a
-    /// name versus a hex is incomparable, never a refusal.</summary>
+    /// (the same as ColorsMatch). QUEUE-CLEARING
+    /// (2026.1206.1803, item 2): BOTH sides also resolve to a
+    /// colour NAME through AutoRemap.ColorNameForHex — the
+    /// same table the dashboard uses, exact hex first, hue
+    /// fallback second — so a live tray reporting an off-table
+    /// shade still matches the job's named colour (the U1's
+    /// live white is E2DEDB, not the table's FFFFFF, so the
+    /// lookup returned null and the in-memory G-code tool
+    /// remap never fired). A hex that resolves to no name
+    /// still matches only its exact hex, exactly as before.
+    /// The safety gates do NOT use this: they keep
+    /// ColorsMatch / ColorsContradict, where a name versus a
+    /// hex is incomparable, never a refusal.</summary>
     internal static bool ColorsMatchForLiveHead(string wanted, string actual)
     {
         if (ColorsMatch(wanted, actual))
@@ -242,16 +256,68 @@ public static class Safety
         if (wHex is not null && aHex is null)
         {
             var resolved = ColorHexForName(actual);
-            return resolved is not null &&
-                string.Equals(wHex, resolved, StringComparison.OrdinalIgnoreCase);
+            if (resolved is not null &&
+                string.Equals(wHex, resolved, StringComparison.OrdinalIgnoreCase))
+                return true;
         }
         if (wHex is null && aHex is not null)
         {
             var resolved = ColorHexForName(wanted);
-            return resolved is not null &&
-                string.Equals(aHex, resolved, StringComparison.OrdinalIgnoreCase);
+            if (resolved is not null &&
+                string.Equals(aHex, resolved, StringComparison.OrdinalIgnoreCase))
+                return true;
         }
-        return false;
+        // Name resolution both ways (2026.1206.1803): a side
+        // counts as the colour name ColorNameForHex gives it
+        // (a hex) or as itself when it IS a table name; two
+        // sides with the same name match whatever the shade.
+        var wName = ColorNameForValue(wanted);
+        var aName = ColorNameForValue(actual);
+        return wName is not null && aName is not null &&
+            string.Equals(wName, aName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The colour NAME a value stands for in the
+    /// live-head lookup: a hex resolves through
+    /// AutoRemap.ColorNameForHex (exact table, then hue);
+    /// a value that IS one of the table's names counts as
+    /// that name; anything else (an unmapped hex, an unknown
+    /// name) has no name here. Null means the value cannot
+    /// be named, never a guessed name. QUEUE-CLEARING
+    /// (2026.1206.1803, item 4): "green" counts too — the
+    /// green hue sector names green hexes (U1 live PETG
+    /// #1B5E20), so a job wanting green PETG can match one;
+    /// before this build a Green job matched nothing at all
+    /// (the name had no hex mapping and no hue sector).</summary>
+    internal static string? ColorNameForValue(string value)
+    {
+        var v = (value ?? "").Trim();
+        if (v.Length == 0)
+            return null;
+        if (TryHex(v) is not null)
+        {
+            // Only a 6-digit hex is namable: an 8-digit
+            // RRGGBBAA value is a different wire shape, and
+            // the 1771 pin keeps name-vs-8-digit-hex
+            // incomparable (a name never matches it, however
+            // black its RGB looks — "Black" vs "000000FF" is
+            // null, while hex-vs-hex still ignores the alpha).
+            // The U1's E2DEDB is 6-digit, so the 1803 fix
+            // still resolves it.
+            var bare = v.TrimStart('#');
+            if (bare.Length == 6)
+                return AutoRemap.ColorNameForHex(v);
+            return null;
+        }
+        return v.ToLowerInvariant() switch
+        {
+            "red" => "Red",
+            "blue" => "Blue",
+            "black" => "Black",
+            "white" => "White",
+            "green" => "Green",
+            _ => null,
+        };
     }
 
     /// <summary>True only when two color values are comparable AND

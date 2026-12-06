@@ -1267,7 +1267,19 @@ public sealed class Worker
                                 snap.StartCameraKeepalive();
                                 var diameters = await snap.QueryNozzleDiametersAsync(ct);
                                 if (diameters.Count > 0)
-                                    statuses[adapter.Name] = st with { NozzleDiameters = diameters };
+                                {
+                                    // QUEUE-CLEARING
+                                    // (2026.1206.1803, item 5):
+                                    // per-toolhead merge, not a
+                                    // wholesale replace — a partial
+                                    // tick (only the heads the
+                                    // printer answered for) must
+                                    // never wipe the diameters the
+                                    // last full tick knew for the
+                                    // heads it did not answer for.
+                                    var merged = SnapmakerAdapter.MergeNozzleDiameters(st.NozzleDiameters, diameters);
+                                    statuses[adapter.Name] = st with { NozzleDiameters = merged };
+                                }
                             }
                             catch (OperationCanceledException) { throw; }
                             catch (Exception ex)
@@ -2273,6 +2285,11 @@ public sealed class Worker
             // minutes (seeded by the startup run). Never
             // overwrites an owner-set URL; the outcome is logged
             // the same way as the startup run.
+            // QUEUE-CLEARING (2026.1206.1803, item 9): refresh
+            // the dashboard-recorded address rung for the
+            // camera ladder before the grab, so a printer that
+            // moved gets its recorded address tried.
+            SetRecordedIp(adapter);
             if (!adapter.HasKnownSnapshotUrl &&
                 (!_lastCameraDiscoveryUtc.TryGetValue(adapter.Name, out var lastDiscovery) ||
                  now - lastDiscovery >= TimeSpan.FromMinutes(10)))
@@ -2388,6 +2405,10 @@ public sealed class Worker
 
     private async Task<byte[]?> TrySnapshotAsync(IPrinterAdapter adapter, CancellationToken ct)
     {
+        // QUEUE-CLEARING (2026.1206.1803, item 9): refresh
+        // the dashboard-recorded address rung for the camera
+        // ladder before the grab, same as the Bed View path.
+        SetRecordedIp(adapter);
         try
         {
             var bytes = await adapter.TryGetSnapshotAsync(ct);
@@ -2397,6 +2418,30 @@ public sealed class Worker
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>QUEUE-CLEARING (2026.1206.1803, item 9):
+    /// refresh a Bambu adapter's dashboard-recorded address
+    /// (machine-config printer_ip, serial-matched) so its
+    /// camera ladder tries that rung. The recorded address
+    /// is read fresh from MachineConfigSync.RecordedPrinters
+    /// on every snapshot attempt — a printer that moved is
+    /// picked up within a minute, and a printer with no
+    /// recorded address keeps a null rung (the ladder
+    /// behaves exactly as before). Never throws; a
+    /// non-Bambu adapter is untouched.</summary>
+    private void SetRecordedIp(IPrinterAdapter adapter)
+    {
+        try
+        {
+            if (adapter is BambuAdapter bambu)
+                bambu.RecordedIp = SelfTestRunner.ResolveRecordedIp(adapter, _machineConfigSync.RecordedPrinters);
+        }
+        catch
+        {
+            // A recorded-address lookup must never break a
+            // snapshot attempt; the ladder runs without it.
         }
     }
 

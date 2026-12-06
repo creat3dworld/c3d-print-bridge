@@ -686,6 +686,57 @@ public sealed class SlicePoller
                 RetainFailedSliceDir(workDir, job.SliceJobId);
                 return;
             }
+            // SUPPORTS (2026.1206.1803, Marlena Dec 6
+            // 10:11/10:13): the effective support material —
+            // explicit dashboard choice first, then the
+            // FILE's own support type (never flattened to the
+            // model type), otherwise the model type. The
+            // file-defined type is ALREADY in `materials`
+            // (a recorded support slot keeps its own
+            // material through FillUnrecordedMaterials, and
+            // ResolvePresets below resolves a preset for
+            // it) — so only an EXPLICIT choice rewrites a
+            // slot here, and only when that support slot is
+            // on this plate. An explicit choice with no
+            // material fails honestly (the resolver says
+            // so); an explicit choice for a support slot not
+            // on this plate is logged and ignored (supports
+            // are not printed on this plate). The effective
+            // support material + source are logged so the
+            // next support-type question is answerable from
+            // the log alone.
+            var (supportMaterial, supportSource, supportError) = SliceFilamentResolver.EffectiveSupportMaterial(
+                job.SupportMaterial, job.SupportExplicit,
+                sliceInspection.SupportFilament, sliceInspection.FilamentTypes, jobFamily);
+            if (supportError is not null)
+            {
+                Program.Log($"[slice] Job {job.SliceJobId}: {supportError}");
+                await ReportSliceFailedAsync(job, supportError, ct);
+                RetainFailedSliceDir(workDir, job.SliceJobId);
+                return;
+            }
+            if (job.SupportExplicit && sliceInspection.SupportFilament is int supIdx)
+            {
+                var supExtruder = supIdx + 1;
+                var supPos = -1;
+                for (var i = 0; i < extruders.Count; i++)
+                    if (extruders[i] == supExtruder) { supPos = i; break; }
+                if (supPos >= 0 && supPos < materials.Count)
+                {
+                    var mutable = materials.ToList();
+                    mutable[supPos] = supportMaterial;
+                    materials = mutable;
+                    Program.Log($"[slice] Job {job.SliceJobId}: support filament is the explicit choice ({supportMaterial}, from the dashboard) for extruder {supExtruder}.");
+                }
+                else
+                {
+                    Program.Log($"[slice] Job {job.SliceJobId}: explicit support material {supportMaterial} does not apply to plate {job.Plate} (support extruder {supExtruder} is not on it); slicing supports with the file/model type.");
+                }
+            }
+            else if (supportMaterial.Length > 0)
+            {
+                Program.Log($"[slice] Job {job.SliceJobId}: support filament is {supportMaterial} (from the {supportSource}).");
+            }
             var (resolved, resolveError) = SliceFilamentResolver.ResolvePresets(filamentJson, printerJson, _config.SlicerPresetsDir, materials);
             if (resolved is null)
             {

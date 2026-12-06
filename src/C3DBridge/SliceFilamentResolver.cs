@@ -111,6 +111,49 @@ public static class SliceFilamentResolver
         return (materials, true);
     }
 
+    /// <summary>The effective support material for a slice
+    /// (2026.1206.1803, Marlena Dec 6 10:11/10:13): the
+    /// material supports print with, and its source. The
+    /// precedence is the rule, in order: (1) an EXPLICIT
+    /// dashboard choice (support_explicit true) wins — the
+    /// user deliberately selected it; a blank explicit
+    /// material is malformed and fails here, never guessed.
+    /// (2) The FILE's own support definition — the material
+    /// at the file's support_filament index in the
+    /// inspection's filament list — wins over the model
+    /// type: a file-defined different support type is NEVER
+    /// flattened back to the model type. An out-of-range
+    /// index, or a blank material at that index, means the
+    /// file defines no support type (falls through).
+    /// (3) Otherwise supports use the MODEL type (the job
+    /// preset's family). Nothing is ever invented: the
+    /// caller passes the model family in, and an empty
+    /// model family with no file/explicit definition returns
+    /// "" with no error (the caller then slices supports
+    /// with the job preset as before). Pure static,
+    /// harness-testable. The colour is NOT resolved here:
+    /// colour never changes a slice preset, so
+    /// support_color is a dispatch-time concern (which tray
+    /// holds the support colour), carried on the slice job
+    /// for the record.</summary>
+    public static (string Material, string Source, string? Error) EffectiveSupportMaterial(
+        string? explicitMaterial, bool explicitChoice,
+        int? fileSupportFilament, IReadOnlyList<string>? fileFilamentTypes,
+        string? modelFamily)
+    {
+        if (explicitChoice)
+        {
+            if (string.IsNullOrWhiteSpace(explicitMaterial))
+                return ("", "explicit", "Support material was explicitly chosen but no support material was sent; refusing rather than guessing one.");
+            return (explicitMaterial.Trim(), "explicit", null);
+        }
+        if (fileSupportFilament is int idx && fileFilamentTypes is not null &&
+            idx >= 0 && idx < fileFilamentTypes.Count &&
+            !string.IsNullOrWhiteSpace(fileFilamentTypes[idx]))
+            return (fileFilamentTypes[idx].Trim(), "file", null);
+        return (modelFamily?.Trim() ?? "", "model", null);
+    }
+
     /// <summary>The job preset's material family, from its
     /// flattened filament_type (a string, or the first entry
     /// of an array). "" when the preset carries no usable

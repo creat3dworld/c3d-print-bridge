@@ -564,23 +564,33 @@ public sealed record FarmJob
     /// override, Route B — dashboard UI owed): the per-job
     /// colour override served on the farm job as
     /// `filament_override` ({ position: { material, colour } },
-    /// positions 0-based in project order). Read via extension
-    /// data — the dashboard does not serve the field yet, so
-    /// it is NOT a named model field: the contract check
-    /// requires a named field to be served by rest_jobs, and
-    /// adding it to CONTRACT.json bridge_reads before the
-    /// dashboard serves it would FAIL the check. Promote it to
-    /// a named property + CONTRACT.json bridge_reads /
-    /// dashboard_serves entries when the dashboard UI lands
-    /// (it then becomes a normal served field like
-    /// ams_nozzle_map). Empty when the job carries no override.
-    /// The override is per-job only and applied in memory at
-    /// send time — never stored on the file, never applied to
-    /// another job.</summary>
+    /// positions 0-based in project order). NAMED model field
+    /// since 2026.1206.1803-queue-clearing (the promotion the
+    /// 1802 build flagged as owed): the contract checker
+    /// requires a named property for a CONTRACT.json
+    /// `bridge_reads` entry, and the dashboard serves the
+    /// field since 2026.1206.0372-route-b. The raw per-position
+    /// entries ride here as JsonElements so the `color` inner-
+    /// key alias and the "any" colour keep parsing through
+    /// AutoRemap.ParseOverrides exactly as the extension-data
+    /// path did. The extension-data fallback below stays for
+    /// payloads that carry the field outside this property
+    /// (older harness-built jobs); a live dashboard payload
+    /// populates this property and never reaches extension
+    /// data. The override is per-job only and applied in
+    /// memory at send time — never stored on the file, never
+    /// applied to another job.</summary>
+    [JsonPropertyName("filament_override")] public Dictionary<string, JsonElement>? FilamentOverrideJson { get; init; }
+    /// <summary>The parsed per-job colour overrides: the named
+    /// `filament_override` property first, the extension-data
+    /// field second (older payloads / harness-built jobs).
+    /// Empty when the job carries no override.</summary>
     [JsonIgnore] public IReadOnlyDictionary<int, AutoRemap.FilamentOverride> FilamentOverrides
     {
         get
         {
+            if (FilamentOverrideJson is not null && FilamentOverrideJson.Count > 0)
+                return AutoRemap.ParseOverrides(FilamentOverrideJson);
             if (ExtensionData is null)
                 return new Dictionary<int, AutoRemap.FilamentOverride>();
             foreach (var kv in ExtensionData)
@@ -594,11 +604,15 @@ public sealed record FarmJob
     /// <summary>True when the job payload carries a
     /// `filament_override` field at all (even an unparseable
     /// one) — lets the poller log a malformed override instead
-    /// of silently printing the file's colours.</summary>
+    /// of silently printing the file's colours. The named
+    /// property counts when it carries at least one entry;
+    /// an empty object counts as no field.</summary>
     [JsonIgnore] public bool HasFilamentOverrideField
     {
         get
         {
+            if (FilamentOverrideJson is not null && FilamentOverrideJson.Count > 0)
+                return true;
             if (ExtensionData is null)
                 return false;
             foreach (var key in ExtensionData.Keys)
@@ -719,6 +733,26 @@ public sealed record SliceJob
     /// it — other slicers ignore it. A value outside 0-3 fails
     /// the slice honestly, never clamped or guessed.</summary>
     [JsonPropertyName("target_tool")] public int TargetTool { get; init; } = 0;
+    /// <summary>SUPPORTS (2026.1206.1803, contract §E.1,
+    /// Marlena Dec 6 10:11/10:12/10:13): the support
+    /// filament the dashboard sends for this slice job.
+    /// support_material is the material name (e.g. "PLA",
+    /// "PETG"); support_color the colour name or hex, or
+    /// the literal "any" (a random tray of the support type
+    /// at dispatch); support_explicit true means the user
+    /// DELIBERATELY selected this support type — the only
+    /// automatic path to a different support type is the
+    /// FILE's own definition. When support_explicit is
+    /// false/absent and the file defines a support type,
+    /// the file's wins; otherwise supports use the model
+    /// type. The bridge never invents a support type: an
+    /// explicit choice with a blank material fails the
+    /// slice honestly. support_color never changes the
+    /// slice preset (colour never changes slice properties)
+    /// — it is carried for the dispatch-time tray match.</summary>
+    [JsonPropertyName("support_material")] public string SupportMaterial { get; init; } = "";
+    [JsonPropertyName("support_color")] public string SupportColor { get; init; } = "";
+    [JsonPropertyName("support_explicit")] public bool SupportExplicit { get; init; }
     /// <summary>Aux-reach constraint (2026.1204.1798-aux-
     /// reach, contract §E.1): minimum X (mm) every
     /// arranged copy must satisfy, so a job sliced for

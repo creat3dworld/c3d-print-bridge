@@ -118,14 +118,15 @@ public static class AutoRemap
     /// only (uppercase, alpha stripped) — checked FIRST;
     /// then, since 2026.1203.1794-colormatch, a hue-derived
     /// fallback (ColorNameByHue) that resolves an unmapped
-    /// hex to one of the SAME four table names when it falls
-    /// clearly inside that color's hue / lightness range.
-    /// Returns the color name, or null when the hex is
-    /// unmapped AND outside every table color's range. A
-    /// non-hex value also returns null. The table is still
-    /// the ONLY color vocabulary the bridge may use; the hue
-    /// rule only resolves MORE hexes into those four names,
-    /// it never invents a fifth.</summary>
+    /// hex to one of the table names when it falls clearly
+    /// inside that color's hue / lightness range. Returns
+    /// the color name, or null when the hex is unmapped AND
+    /// outside every table color's range. A non-hex value
+    /// also returns null. The hue rule only resolves MORE
+    /// hexes into the table's names, it never invents a name
+    /// outside the vocabulary the dashboard already uses
+    /// for jobs (Red/Blue/Black/White, plus Green since
+    /// 2026.1206.1803 item 4 — the U1's live green PETG).</summary>
     public static string? ColorNameForHex(string value)
     {
         var hex = TryHex(value);
@@ -229,6 +230,22 @@ public static class AutoRemap
             return "Red";
         if (hue >= 200 && hue <= 260)
             return "Blue";
+        // QUEUE-CLEARING (2026.1206.1803, item 4): nearest-
+        // colour naming — the green sector. Until this build
+        // a green hue fell through to null, so a green hex
+        // had NO name anywhere: the U1's live PETG #1B5E20
+        // (hue ~124) read as nameless, and a job wanting
+        // green PETG could match nothing. "Green" is a colour
+        // name the dashboard already uses (stocked product
+        // colours, order colours); the bridge adopts it for
+        // matching only — the table gains one hue sector, not
+        // an exact-hex entry, so ANY green hex names Green
+        // (nearest-colour by hue, not a per-hex lookup).
+        // Yellow (35-70), orange (15-35), purple (260-345)
+        // stay unmapped, exactly as before — no other sector
+        // is added without a live case for it.
+        if (hue >= 70 && hue <= 170)
+            return "Green";
         return null;
     }
 
@@ -316,6 +333,17 @@ public static class AutoRemap
             string.Equals(wName, aName, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>True when a plate filament position is an
+    /// "any" position (2026.1206.1803-queue-clearing): its
+    /// wanted colour is the literal "any" AND its material is
+    /// known. A blank material is never an "any" — the remap
+    /// cannot match a material it does not know, so that
+    /// position takes the unknown-filament path instead.</summary>
+    internal static bool IsAnyPosition(IReadOnlyList<PlateFilament> file, int pos) =>
+        pos >= 0 && pos < file.Count &&
+        !string.IsNullOrWhiteSpace(file[pos].Material) &&
+        IsAnyColour(file[pos].Color);
+
     /// <summary>Derive the tray map from the live AMS state.
     /// file is the plate's per-position filaments (project
     /// order); usedPositions are the plate's used filament
@@ -347,12 +375,37 @@ public static class AutoRemap
     /// wrong) and fails the remap when it has none. The first
     /// position with no live tray fails the whole remap —
     /// MissingDetail names its material+color. Unused
-    /// positions keep their claim (or null) unvalidated.</summary>
+    /// positions keep their claim (or null) unvalidated.
+    /// "ANY" (2026.1206.1803-queue-clearing, Marlena Dec 6
+    /// 2026): a position whose wanted colour is the literal
+    /// "any" (material required) is resolved in a SECOND pass,
+    /// after the named positions — named colours claim their
+    /// trays first, "any" positions second, against the trays
+    /// left. Each "any" resolves RANDOMLY among the still-free
+    /// live trays of its material whose colour is not already
+    /// claimed by another position in the job (distinct
+    /// COLOURS, not just distinct trays — two trays can hold
+    /// the same colour); the operator's claimed tray wins when
+    /// it is still eligible, then the cached pick for this job
+    /// (cachedAnyPicks — FarmPoller caches the pick per job id
+    /// so it is stable across polls and re-resolves only when
+    /// the picked tray is no longer available), then a fresh
+    /// random pick. All still-eligible claims and cached picks
+    /// are restored BEFORE any fresh random pick happens, so
+    /// one position's re-resolution can never steal another
+    /// position's still-valid cached tray. No free tray of the
+    /// material fails the remap with a MissingDetail naming
+    /// the missing material, never a colour. The Detail line
+    /// for an "any" pick is exactly "position {pos} (any
+    /// {Material}): tray A{n} ({Material} {Colour})" — the
+    /// dashboard's remap_resolved_from_reason reads it out of
+    /// the started-report reason.</summary>
     public static RemapResult Remap(
         IReadOnlyList<PlateFilament> file,
         int[] usedPositions,
         int?[]? claimed,
-        IReadOnlyList<LiveTray> live)
+        IReadOnlyList<LiveTray> live,
+        IReadOnlyDictionary<int, int>? cachedAnyPicks = null)
     {
         var count = file.Count;
         var size = Math.Max(count, 1);
@@ -368,14 +421,43 @@ public static class AutoRemap
         var taken = new Dictionary<int, (string Material, string Color)>();
         var changed = false;
         var lines = new List<string>();
-        foreach (var pos in usedPositions.Distinct().OrderBy(p => p))
+        // "ANY" (2026.1206.1803-queue-clearing): the colour
+        // names already claimed by the named pass (the actual
+        // colours of the trays the named positions took) are
+        // what an "any" pick must differ from — distinct
+        // colours, not just distinct trays.
+        var claimedColourKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var orderedUsed = usedPositions.Distinct().OrderBy(p => p).ToArray();
+        // NUMBERING (2026.1206.1803, contract rule — Marlena
+        // Dec 6): wire positions are 0-based; every HUMAN-
+        // facing label is 1-based on both sides. The
+        // MissingDetail strings below are human hold text, so
+        // they name position pos+1 ("filament position 2" for
+        // wire position 1 — the live "filament position 1
+        // (PETG Red)" was wire position 1 and read as the
+        // first filament). The `lines` entries are the
+        // structured remap token the dashboard parses
+        // (position N (any ...): tray ...), a machine token —
+        // those stay 0-based, exactly as the dashboard's
+        // remap_resolved_from_reason expects. FailedPosition
+        // stays the 0-based wire position (callers add 1
+        // when they render it).
+        foreach (var pos in orderedUsed)
         {
             if (pos < 0 || pos >= count)
             {
                 return new RemapResult(false, map, false, "",
-                    $"filament position {pos} is used by the plate but the file declares only {count} filament(s) — no tray can be derived for it",
+                    $"filament position {pos + 1} is used by the plate but the file declares only {count} filament(s) — no tray can be derived for it",
                     pos);
             }
+        }
+        // Pass 1 — named positions, in position order (the
+        // tiered matching as before; "any" positions are
+        // skipped here and resolved in pass 2).
+        foreach (var pos in orderedUsed)
+        {
+            if (IsAnyPosition(file, pos))
+                continue;
             var want = file[pos];
             if (string.IsNullOrWhiteSpace(want.Material) || string.IsNullOrWhiteSpace(want.Color))
             {
@@ -386,7 +468,7 @@ public static class AutoRemap
                     continue;
                 }
                 return new RemapResult(false, map, false, "",
-                    $"filament position {pos} (material+color not declared by the plate) has no AMS tray — set its tray (ams_slots) and retry",
+                    $"filament position {pos + 1} (material+color not declared by the plate) has no AMS tray — set its tray (ams_slots) and retry",
                     pos);
             }
             var claim = map[pos];
@@ -437,13 +519,29 @@ public static class AutoRemap
             }
             if (pick is null)
             {
+                // Human hold text: 1-based (see the numbering
+                // comment above). `want` is the EFFECTIVE
+                // position — the file's filament with the whole
+                // (material, colour) pair replaced when an
+                // override applies, never field-merged — so
+                // the material and the colour always come from
+                // ONE source: the file, or the override. The
+                // live "PETG Red" read as a mix because the
+                // plate itself disagrees with the library file
+                // (plate header PETG from the slice presets,
+                // library project_settings PLA) — the bridge
+                // reports the plate header, the dashboard the
+                // library file; the file_parsed report now
+                // carries the plate's filaments so the
+                // dashboard can flag the disagreement.
                 return new RemapResult(false, map, false, "",
-                    $"filament position {pos} ({want.Material} {DisplayColor(want.Color)}) has no live AMS tray holding it — load {want.Material} {DisplayColor(want.Color)} or set the tray, job left queued",
+                    $"filament position {pos + 1} ({want.Material} {DisplayColor(want.Color)}) has no live AMS tray holding it — load {want.Material} {DisplayColor(want.Color)} or set the tray, job left queued",
                     pos);
             }
             var kept = claim is not null && pick.Tray == claim.Value;
             map[pos] = pick.Tray;
             taken[pick.Tray] = (want.Material, want.Color);
+            claimedColourKeys.Add(ColorKeyForRemap(pick.Color));
             if (!kept)
                 changed = true;
             var unit = pick.AmsId > 0 ? $" (AMS {Char.ConvertFromUtf32('A' + pick.AmsId)})" : "";
@@ -452,6 +550,94 @@ public static class AutoRemap
                 : claim is not null
                     ? $"position {pos} ({want.Material} {DisplayColor(want.Color)}): tray {claim.Value} -> tray {pick.Tray}{unit} (claimed tray no longer holds it; {pickKind})"
                     : $"position {pos} ({want.Material} {DisplayColor(want.Color)}): tray {pick.Tray}{unit} ({pickKind})");
+        }
+        // Pass 2 — "any" positions (2026.1206.1803-queue-
+        // clearing): each resolves to a RANDOM live tray of
+        // its material whose colour is not already claimed by
+        // another position in this job — distinct colours, not
+        // just distinct trays. Two sub-passes, in order:
+        // (2a) every "any" position whose operator claim or
+        // cached pick is still eligible takes it — the cached
+        // picks are ALL restored before any fresh random pick
+        // happens, so one position's re-resolution can never
+        // steal another position's still-valid cached tray
+        // (a re-randomised position 0 once took the tray
+        // position 1 had cached, and position 1's stable pick
+        // moved for no reason); (2b) the positions still
+        // unresolved pick randomly among the still-free
+        // trays. A tray already assigned to another position
+        // is never reused: two "any" positions on one tray
+        // would print one colour. No free tray of the
+        // material holds the job, naming the missing
+        // MATERIAL plainly, never a colour.
+        var anyPositions = orderedUsed.Where(p => IsAnyPosition(file, p)).ToList();
+        void TakeAnyPick(int pos, LiveTray pick)
+        {
+            var claim = map[pos];
+            var kept = claim is not null && pick.Tray == claim.Value;
+            map[pos] = pick.Tray;
+            taken[pick.Tray] = (file[pos].Material, pick.Color);
+            claimedColourKeys.Add(ColorKeyForRemap(pick.Color));
+            if (!kept)
+                changed = true;
+            // The line shape is the dashboard's contract
+            // (0373 remap_resolved_from_reason): one line per
+            // resolved "any" position, 0-based, exactly
+            // "position {pos} (any {Material}): tray A{n}
+            // ({Material} {Colour})" — the started-report
+            // reason carries it and the job card reads the
+            // parenthesised "Material Colour" back out of it.
+            // Nothing else is appended to this line.
+            lines.Add($"position {pos} (any {file[pos].Material}): tray A{pick.Tray + 1} ({file[pos].Material} {DisplayColor(pick.Color)})");
+        }
+        LiveTray? AnyTrayIfEligible(int trayIdx, string material)
+        {
+            var tray = live.FirstOrDefault(t => t.Tray == trayIdx);
+            if (tray is null || string.IsNullOrWhiteSpace(tray.Material))
+                return null;
+            if (!Safety.MaterialsMatch(material, tray.Material))
+                return null;
+            if (taken.ContainsKey(tray.Tray))
+                return null;
+            if (claimedColourKeys.Contains(ColorKeyForRemap(tray.Color)))
+                return null;
+            return tray;
+        }
+        var unresolvedAny = new List<int>();
+        foreach (var pos in anyPositions)
+        {
+            var want = file[pos];
+            var claim = map[pos];
+            LiveTray? pick = null;
+            if (claim is not null)
+                pick = AnyTrayIfEligible(claim.Value, want.Material);
+            if (pick is null && cachedAnyPicks is not null &&
+                cachedAnyPicks.TryGetValue(pos, out var cachedTray))
+                pick = AnyTrayIfEligible(cachedTray, want.Material);
+            if (pick is null)
+                unresolvedAny.Add(pos);
+            else
+                TakeAnyPick(pos, pick);
+        }
+        foreach (var pos in unresolvedAny)
+        {
+            var want = file[pos];
+            var eligible = live.Where(t =>
+                !string.IsNullOrWhiteSpace(t.Material) &&
+                Safety.MaterialsMatch(want.Material, t.Material) &&
+                !taken.ContainsKey(t.Tray) &&
+                !claimedColourKeys.Contains(ColorKeyForRemap(t.Color))).ToList();
+            if (eligible.Count == 0)
+            {
+                // Human hold text: 1-based (see the numbering
+                // comment in pass 1). The material only — never
+                // a colour — because an "any" position has no
+                // colour to name.
+                return new RemapResult(false, map, false, "",
+                    $"filament position {pos + 1} (any {want.Material}) has no free {want.Material} tray",
+                    pos);
+            }
+            TakeAnyPick(pos, eligible[Random.Shared.Next(eligible.Count)]);
         }
         var detail = "auto-remap: " + string.Join("; ", lines) + "; file still declares its original trays";
         return new RemapResult(true, map, changed, detail, null);
@@ -480,18 +666,35 @@ public static class AutoRemap
     /// blank material or colour — are skipped, never guessed: a
     /// skipped entry behaves as no override for that position.
     /// A non-object value parses as no overrides. Pure static,
-    /// fully harness-testable.</summary>
+    /// fully harness-testable. The dictionary overload is the
+    /// same parse over the named FarmJob.FilamentOverrideJson
+    /// property (2026.1206.1803-queue-clearing); the JsonElement
+    /// overload is the extension-data path and delegates to
+    /// it.</summary>
     public static IReadOnlyDictionary<int, FilamentOverride> ParseOverrides(JsonElement element)
     {
-        var map = new Dictionary<int, FilamentOverride>();
         if (element.ValueKind != JsonValueKind.Object)
-            return map;
+            return new Dictionary<int, FilamentOverride>();
+        var entries = new Dictionary<string, JsonElement>();
         foreach (var prop in element.EnumerateObject())
+            entries[prop.Name] = prop.Value;
+        return ParseOverrides(entries);
+    }
+
+    /// <summary>The same parse over an already-split entry
+    /// map (position key => entry object), as carried by the
+    /// named FarmJob.FilamentOverrideJson property. See the
+    /// JsonElement overload for the malformed-entry rules.</summary>
+    public static IReadOnlyDictionary<int, FilamentOverride> ParseOverrides(IReadOnlyDictionary<string, JsonElement> entries)
+    {
+        var map = new Dictionary<int, FilamentOverride>();
+        if (entries is null)
+            return map;
+        foreach (var (name, entry) in entries)
         {
-            if (!int.TryParse(prop.Name.Trim(), NumberStyles.Integer,
+            if (!int.TryParse(name.Trim(), NumberStyles.Integer,
                     CultureInfo.InvariantCulture, out var pos) || pos < 0)
                 continue;
-            var entry = prop.Value;
             if (entry.ValueKind != JsonValueKind.Object)
                 continue;
             string? material = null;
@@ -514,12 +717,41 @@ public static class AutoRemap
         return map;
     }
 
+    /// <summary>True when an override colour is the "any"
+    /// sentinel (2026.1206.1803-queue-clearing, Marlena Dec 6
+    /// 2026): the literal string "any" (case-insensitive) in
+    /// a filament_override entry's colour, with a material
+    /// REQUIRED — the position resolves at send time to a
+    /// random live tray of that material. Never a real colour
+    /// name: no filament is ever called "any".</summary>
+    public static bool IsAnyColour(string? colour) =>
+        string.Equals((colour ?? "").Trim(), "any", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The distinctness key of a colour for the
+    /// "any" pass: the colour NAME when the value resolves to
+    /// one (a hex through ColorNameForHex, a table name
+    /// itself), else the value as given, lowercased — an
+    /// unmapped hex is its own colour, so two trays holding
+    /// the same unmapped hex count as the same colour and two
+    /// different unmapped hexes count as different colours.
+    /// Two values with the same key are the same colour for
+    /// "any" purposes, whatever their shade.</summary>
+    internal static string ColorKeyForRemap(string color)
+    {
+        var c = (color ?? "").Trim();
+        if (c.Length == 0)
+            return "";
+        return ColorNameForHex(c)?.ToLowerInvariant() ?? c.ToLowerInvariant();
+    }
+
     /// <summary>The override application outcome. Effective is
     /// the file's filament list with every overridden USED
     /// position replaced by the override's material+colour;
     /// Overridden is the set of positions replaced; Note names
     /// each replacement in plain words ("colour override:
-    /// position 1 file PETG Red → PETG White (your override)"),
+    /// position 2 file PETG Red → PETG White (your
+    /// override)" — positions in the Note are 1-based,
+    /// human labels; the wire positions stay 0-based),
     /// "" when nothing was replaced. The file itself is never
     /// touched — the replacement lives only in this in-memory
     /// list, so the override can never leak onto the file or
@@ -556,7 +788,11 @@ public static class AutoRemap
                 var declared = effective[pos];
                 effective[pos] = new PlateFilament(ov.Material, ov.Colour);
                 overridden.Add(pos);
-                lines.Add($"position {pos} file {declared.Material} {DisplayColor(declared.Color)} → {ov.Material} {DisplayColor(ov.Colour)} (your override)");
+                // Human-facing note line: 1-based (numbering
+                // rule). The replacement is the whole pair,
+                // never field-merged, so the line always names
+                // one source per side (file vs override).
+                lines.Add($"position {pos + 1} file {declared.Material} {DisplayColor(declared.Color)} → {ov.Material} {DisplayColor(ov.Colour)} (your override)");
             }
         }
         var note = lines.Count == 0 ? "" : "colour override: " + string.Join("; ", lines);

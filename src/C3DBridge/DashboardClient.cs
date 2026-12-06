@@ -1385,6 +1385,40 @@ public sealed class DashboardClient : IDisposable
     /// map (no config maps to read it from) — the dashboard
     /// gate fails closed on the missing datum, never on a
     /// guess.</summary>
+    /// <summary>Report a parsed file to the dashboard
+    /// (file_parsed). QUEUE-CLEARING (2026.1206.1803,
+    /// item 1b): the report now carries the filament list
+    /// AS THE BRIDGE READS IT — `file_filaments`, one
+    /// "Material #HEX" entry per position in file order
+    /// (e.g. "PETG #FFFFFF, PETG #000000"), plus
+    /// `file_filaments_source` naming the source — so the
+    /// dashboard can flag a file-vs-bridge disagreement on
+    /// the job instead of each side trusting its own read.
+    /// SOURCE OF TRUTH (verified from source, Dec 6): the
+    /// bridge NEVER reads basematerials, and reads
+    /// project_settings.config ONLY for filament_map /
+    /// physical_extruder_map (nozzle mapping). The filament
+    /// types the bridge sends with come from the G-code
+    /// header's filament_type / filament_colour lines
+    /// (GcodeDeclaration.FilamentTypes/FilamentColours) —
+    /// for a plate, Metadata/plate_1.gcode's header, which
+    /// the slicer wrote from the slice presets. The
+    /// alphabet job's PLA-vs-PETG disagreement is exactly
+    /// this: the library file's basematerials say PETG
+    /// White/Black while its project_settings says PLA/PLA
+    /// (the Dec 3 fix updated basematerials but never
+    /// project_settings) — the dashboard reads
+    /// project_settings (PLA), the bridge reads the plate
+    /// header the slicer wrote from PETG presets (PETG).
+    /// Neither side is "wrong" about its own read; the
+    /// file is internally inconsistent, and the repair
+    /// (Route A) rewrites all three places consistently.
+    /// The dashboard half (read file_filaments, compare
+    /// with the library file's project_settings, flag the
+    /// disagreement) is the coordinator's 0373 side; the
+    /// contract entry for the two new keys is the parent's
+    /// to add. An empty filament list sends "" (no
+    /// filaments declared), never omitted.</summary>
     public async Task<bool> ReportFileParseAsync(string jobId, GcodeDeclaration decl, CancellationToken ct,
         double? fileTotalG = null, string? fileTotalGBasis = null, double? fileTotalMinutes = null, string? fileTotalMinutesBasis = null,
         double? plateMinX = null, double? plateMaxX = null, double? plateMinY = null, double? plateMaxY = null, double? plateMaxZ = null,
@@ -1412,8 +1446,33 @@ public sealed class DashboardClient : IDisposable
                 plate_max_z_mm = plateMaxZ,
                 plate_nozzle_map = plateNozzleMap,
                 plate_used_filament_ids = plateUsedFilamentIds,
+                file_filaments = FormatFileFilaments(decl),
+                file_filaments_source = "G-code header filament_type/filament_colour, in file order",
             }, ct);
         return ok;
+    }
+
+    /// <summary>QUEUE-CLEARING (2026.1206.1803, item 1b): the
+    /// file_parsed `file_filaments` value — one "Material
+    /// #HEX" entry per declared filament, in file order,
+    /// comma-separated ("" when the file declares none). A
+    /// missing colour reads as the bare material; a missing
+    /// material as the bare colour; both missing as "".
+    /// Internal static so the harness pins the exact wire
+    /// shape the dashboard compares against the library
+    /// file's project_settings.</summary>
+    internal static string FormatFileFilaments(GcodeDeclaration decl)
+    {
+        var filamentCount = Math.Max(decl.FilamentTypes.Count, decl.FilamentColours.Count);
+        var filamentEntries = new List<string>();
+        for (var i = 0; i < filamentCount; i++)
+        {
+            var material = i < decl.FilamentTypes.Count ? decl.FilamentTypes[i].Trim() : "";
+            var colour = i < decl.FilamentColours.Count ? decl.FilamentColours[i].Trim() : "";
+            var entry = (material + (colour.Length > 0 ? " #" + colour.TrimStart('#') : "")).Trim();
+            filamentEntries.Add(entry);
+        }
+        return string.Join(", ", filamentEntries);
     }
 
     /// <summary>AUTO-START BUILD: report a farm job control

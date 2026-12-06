@@ -28,6 +28,7 @@
 //    refusal — the slicer is tolerant of the same files.
 //  - Never throws. Every failure comes back as Error.
 
+using System.Globalization;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
@@ -47,6 +48,23 @@ public static class Inspect3mf
         bool IsBareModel,
         string PrinterModel,
         bool? SupportsEnabled,
+        // SUPPORTS (2026.1206.1803, Marlena Dec 6 10:13):
+        // the file's own support definition, read from
+        // Metadata/project_settings.config (same settings
+        // dict as the filament lists): support_filament is
+        // the 0-based filament index supports print with,
+        // support_interface_filament the interface index,
+        // filament_is_support the per-filament flags
+        // ("1" = that filament IS a support filament).
+        // Null / empty when the file defines none — never
+        // guessed. The slice poller honors a file-defined
+        // support type (it is the only automatic path to a
+        // different support type); an explicit dashboard
+        // choice overrides it; otherwise supports use the
+        // model type.
+        int? SupportFilament,
+        int? SupportInterfaceFilament,
+        IReadOnlyList<string> FilamentIsSupport,
         IReadOnlyList<string> FilamentTypes,
         IReadOnlyList<string> FilamentColours,
         IReadOnlyList<int> ExtrudersOnPlate,
@@ -154,8 +172,35 @@ public static class Inspect3mf
         var printerModel = settings.TryGetValue("printer_model", out var pm) ? pm
             : settings.TryGetValue("printer_model_id", out var pmi) ? pmi : "";
         bool? supports = null;
-        if (settings.TryGetValue("support_enable", out var se) && bool.TryParse(se, out var seb)) supports = seb;
-        else if (settings.TryGetValue("enable_support", out var es) && bool.TryParse(es, out var esb)) supports = esb;
+        // Bambu/Orca configs write booleans as 1/0 as often
+        // as true/false — "1" must read as enabled, or every
+        // Bambu file reports supports as unknown. (The
+        // alphabet file carries enable_support=1.)
+        static bool? ParseConfigBool(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            var v = value.Trim();
+            if (bool.TryParse(v, out var b)) return b;
+            if (v == "1") return true;
+            if (v == "0") return false;
+            return null;
+        }
+        if (settings.TryGetValue("support_enable", out var se)) supports = ParseConfigBool(se);
+        if (supports is null && settings.TryGetValue("enable_support", out var es)) supports = ParseConfigBool(es);
+        // SUPPORTS (2026.1206.1803): the file's support
+        // filament indices + per-filament support flags.
+        // An unparsable index reads as no definition (the
+        // caller falls back to the model type, never a
+        // guessed index).
+        int? supportFilament = null;
+        if (settings.TryGetValue("support_filament", out var sf) &&
+            int.TryParse(sf.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var sfi))
+            supportFilament = sfi;
+        int? supportInterfaceFilament = null;
+        if (settings.TryGetValue("support_interface_filament", out var sif) &&
+            int.TryParse(sif.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var sifi))
+            supportInterfaceFilament = sifi;
+        var filamentIsSupport = SplitList(settings.TryGetValue("filament_is_support", out var fis) ? fis : "");
         var filamentTypes = SplitList(settings.TryGetValue("filament_type", out var ft) ? ft : "");
         var filamentColours = SplitList(settings.TryGetValue("filament_colour", out var fc) ? fc : "");
 
@@ -455,6 +500,9 @@ public static class Inspect3mf
             IsBareModel: isBareModel,
             PrinterModel: printerModel,
             SupportsEnabled: supports,
+            SupportFilament: supportFilament,
+            SupportInterfaceFilament: supportInterfaceFilament,
+            FilamentIsSupport: filamentIsSupport,
             FilamentTypes: filamentTypes,
             FilamentColours: filamentColours,
             ExtrudersOnPlate: extruders,

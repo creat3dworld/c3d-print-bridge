@@ -334,11 +334,24 @@ public sealed class BambuAdapter : IPrinterAdapter
         : PrinterAddressFallback.HostPart(_lastReportAddress);
     /// <summary>Camera hosts for this printer, in try order
     /// (2026.1206.1801, serial-camera-fix): the live-verified
-    /// address first when one is known, then the configured
-    /// primary, then the recorded second address — the same
-    /// ladder MQTT/FTPS use (PrinterAddressFallback.CameraHosts).</summary>
+    /// address first when one is known, then the
+    /// dashboard-recorded address (2026.1206.1803,
+    /// queue-clearing item 9 — the recorded rung MQTT/FTPS/
+    /// self-test already had; the camera ladder was the only
+    /// one without it), then the configured primary, then the
+    /// recorded second address — the same ladder MQTT/FTPS
+    /// use (PrinterAddressFallback.CameraHosts).</summary>
+    /// <summary>QUEUE-CLEARING (2026.1206.1803, item 9): the
+    /// dashboard-recorded address for this printer
+    /// (machine-config printer_ip, serial-matched — set by
+    /// the Worker from MachineConfigSync.RecordedPrinters via
+    /// SelfTest.ResolveRecordedIp at the snapshot entry
+    /// points). Null until the Worker sets it; CameraHosts
+    /// skips a null rung, so a printer with no recorded
+    /// address behaves exactly as before.</summary>
+    public string? RecordedIp { get; set; }
     public IReadOnlyList<string> CameraHosts() =>
-        PrinterAddressFallback.CameraHosts(_cfg.Ip, _cfg.SecondAddress, LiveIp);
+        PrinterAddressFallback.CameraHosts(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp);
     /// <summary>RTSP stream URL for one camera host
     /// (2026.1206.1801, serial-camera-fix): the URL is built
     /// per host now, never once from the configured IP — the
@@ -2214,6 +2227,48 @@ public sealed class BambuAdapter : IPrinterAdapter
             return fileName;
         return fileName.Replace("_", "-", StringComparison.Ordinal);
     }
+    /// <summary>FTPS UPLOAD vs LIST (2026.1206.1803,
+    /// FTPS exit-35 systemic): the upload and the /cache
+    /// listing use the SAME curl handle and config — the
+    /// source was read line by line and the "different
+    /// handle/config" hypothesis does NOT hold. Both call
+    /// SelectCurlExeAsync fresh (same binary/backend
+    /// selection, OpenSSL preferred, Schannel fallback),
+    /// both set insecure + ssl-reqd + tlsv1.2 + tls-max 1.2
+    /// + connect-timeout 30 + max-time 300 + silent +
+    /// show-error, both invoke curl with -K and a temp
+    /// config file. The IPv4-only setting (1800) is a .NET
+    /// TcpClient setting — it cannot apply to curl at all.
+    /// No client cert is configured on either path, so a
+    /// missing-cert theory fails too (the listing works
+    /// without one). The ONLY curl-side differences are the
+    /// operation: the upload adds ftp-create-dirs +
+    /// upload-file + write-out and a /cache/&lt;file&gt; URL;
+    /// the list has neither and lists / or /cache. The
+    /// built-in rung is the same story: same
+    /// ConnectAndLoginAsync, then TYPE I + STOR (write) vs
+    /// TYPE A + LIST (read), same data-channel TLS setup.
+    /// So when the listing works and the upload fails with
+    /// curl exit 35 (schannel SEC_E_INVALID_TOKEN,
+    /// 0x80090308), the fault is in the HANDSHAKE the
+    /// upload performs that the listing does not reach — the
+    /// verbose trace (LogTlsTrace, whole when short) shows
+    /// which one by its connection markers: a failure
+    /// before any FTP command is the CONTROL handshake; a
+    /// failure after PASV is the DATA handshake (curl reuses
+    /// the control session for it). 0x80090308 means the
+    /// token the server sent was invalid to schannel — read
+    /// the trace for which of the three it is: (a) the
+    /// printer closed the connection (trace ends with a
+    /// receive failure / 0 bytes, no ServerHello); (b) the
+    /// printer sent a TLS alert (trace names the alert);
+    /// (c) the printer sent a handshake message schannel
+    /// cannot parse (a ServerHello is present but the next
+    /// InitializeSecurityContext fails on it). The live
+    /// failure names the Schannel backend, so no OpenSSL
+    /// curl was found on the PC (SelectCurlExeAsync probes
+    /// PATH + System32 + Git dirs) — that alone is a
+    /// finding the trace's backend line confirms.</summary>
     public async Task<(bool Ok, string Reason)> UploadFileAsync(string localPath, string fileName, CancellationToken ct)
     {
         var (ok, reason) = CheckIdentity();
@@ -2283,7 +2338,21 @@ public sealed class BambuAdapter : IPrinterAdapter
                     RecordCacheUpload(uploadFileName, localPath);
                     return implicitResult;
                 }
-                firstReason ??= curl.CurlMissing ? implicitResult.Reason : curl.Reason;
+                firstReason ??= curl.CurlMissing
+                    ? implicitResult.Reason
+                    // QUEUE-CLEARING (2026.1206.1803, item B7):
+                    // the returned reason names BOTH rungs — the
+                    // curl reason first (the existing shape,
+                    // unchanged as a prefix) plus the built-in
+                    // rung's staged reason. Until this build only
+                    // the curl reason reached the dashboard, so
+                    // the job's failure read "curl FTPS upload
+                    // failed (exit 35)" and the built-in
+                    // rung's verdict (which stage it reached,
+                    // what the server answered) stayed in the
+                    // bridge log only. The per-host log line
+                    // below still carries both reasons in full.
+                    : curl.Reason + "; built-in uploader: " + implicitResult.Reason;
                 Program.Log(hasNext
                     ? $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed via curl ({curl.Reason}) and via built-in uploader ({implicitResult.Reason}); trying the next address."
                     : $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed via curl ({curl.Reason}) and via built-in uploader ({implicitResult.Reason}); no more addresses to try.");
@@ -2893,13 +2962,16 @@ public sealed class BambuAdapter : IPrinterAdapter
             .ToArray();
         if (missing.Length > 0)
             return (false, Array.Empty<int>(), Array.Empty<object>(),
-                $"Filament position(s) {string.Join(", ", missing)} have no AMS tray — the job specifies a tray for only {trayMap.Count(t => t is not null)} of the plate's {usedPositions.Length} used filament position(s). Set one tray per filament position (ams_slots) and retry.");
+                // Human refusal text: 1-based positions
+                // (numbering rule — wire positions stay
+                // 0-based only in machine tokens).
+                $"Filament position(s) {string.Join(", ", missing.Select(p => p + 1))} have no AMS tray — the job specifies a tray for only {trayMap.Count(t => t is not null)} of the plate's {usedPositions.Length} used filament position(s). Set one tray per filament position (ams_slots) and retry.");
         foreach (var pos in usedPositions)
         {
             var t = trayMap[pos]!.Value;
             if (t < 0 || t > 255)
                 return (false, Array.Empty<int>(), Array.Empty<object>(),
-                    $"AMS tray {t} for filament position {pos} is out of range (0-255); the start is refused rather than sending an impossible tray.");
+                    $"AMS tray {t} for filament position {pos + 1} is out of range (0-255); the start is refused rather than sending an impossible tray.");
         }
         var baseMapping = new int[Math.Max(filamentCount, 1)];
         for (var i = 0; i < baseMapping.Length; i++) baseMapping[i] = -1;
@@ -4699,7 +4771,16 @@ public sealed class BambuAdapter : IPrinterAdapter
             Program.Log($"Bambu RTSP grab for '{Name}' failed: ffmpeg is missing (not in C:\\C3D_Bridge\\tools\\ffmpeg\\bin\\ and not on PATH); retry in 10 minutes.");
             return null;
         }
-        foreach (var host in CameraHosts())
+        // QUEUE-CLEARING (2026.1206.1803, item 9): log the
+        // camera-host ladder (hosts only — never the access
+        // code) before the first grab, so the next "no
+        // snapshot" diagnosis reads the tried addresses from
+        // the log instead of guessing them from a summary.
+        // The Dec 6 P2S diagnosis had to infer the tried
+        // address from 8 timeouts; this line ends that.
+        var cameraHosts = CameraHosts();
+        Program.Log($"Bambu camera for '{Name}': trying RTSP at {string.Join(", ", cameraHosts)} (live {(LiveIp is null ? "unknown" : "known")}, recorded {(RecordedIp is null ? "unknown" : "known")}).");
+        foreach (var host in cameraHosts)
         {
             var bytes = await TryGrabRtspFrameFromHostAsync(host, ct);
             if (bytes is not null) return bytes;
@@ -4935,16 +5016,29 @@ internal static class ImplicitFtps
         var (controlStream, loginReason) = await ConnectAndLoginAsync(host, port, user, password, ct);
         if (controlStream is null) return (false, loginReason);
         using var _ = controlStream;
+        // QUEUE-CLEARING (2026.1206.1803, item B7): the
+        // post-login stage, so a built-in failure names WHERE
+        // it failed instead of collapsing every post-login
+        // fault into one generic message. Until this build the
+        // catch below said only "FTPS upload via built-in
+        // uploader failed (Type: message)" — a data-channel
+        // TLS failure, a PASV failure, and a STOR refusal all
+        // read the same, and the diagnosis had to guess the
+        // stage. The login stages are already named inside
+        // ConnectAndLoginAsync; these are the steps after it.
+        var stage = "TYPE I";
         try
         {
             await SendAsync(controlStream, "TYPE I", ct);
             await ReadReplyAsync(controlStream, ct);
+            stage = "PASV";
             await SendAsync(controlStream, "PASV", ct);
             var pasv = await ReadReplyAsync(controlStream, ct);
             var (dataHost, dataPort) = ParsePasv(pasv);
             if (dataPort == 0)
                 return (false, $"FTPS passive-mode reply not understood: {pasv.Trim()}");
 
+            stage = "data-channel TCP connect";
             using var data = NewIpv4TcpClient();
             await ConnectWithTimeoutAsync(data, dataHost, dataPort, ct);
             using var dataStream = new SslStream(data.GetStream(), leaveInnerStreamOpen: false,
@@ -4953,10 +5047,13 @@ internal static class ImplicitFtps
             // first byte, so its handshake runs immediately on
             // connect — before STOR. (The old code sent STOR
             // first, racing the server's data-channel wait.)
+            stage = "data-channel TLS handshake";
             await AuthenticateAsClientWithTimeoutAsync(dataStream, host, ct);
+            stage = "STOR";
             await SendAsync(controlStream, $"STOR {remotePath}", ct);
             // Stream in 64 KiB chunks — the old code loaded the
             // whole file and wrote it in one call.
+            stage = "data transfer";
             await using var file = File.OpenRead(localPath);
             var buf = new byte[ChunkBytes];
             int n;
@@ -4965,6 +5062,7 @@ internal static class ImplicitFtps
             await dataStream.FlushAsync(ct);
             dataStream.Dispose();
             data.Dispose();
+            stage = "upload completion reply";
             var (storOk, storReply) = await ReadCompletionAsync(controlStream, ct);
             if (!storOk)
                 return (false, $"FTPS upload not confirmed by the printer: {storReply.Trim()}");
@@ -4972,7 +5070,7 @@ internal static class ImplicitFtps
         }
         catch (Exception ex)
         {
-            return (false, $"FTPS upload via built-in uploader failed ({ex.GetType().Name}: {ex.Message})");
+            return (false, $"FTPS upload via built-in uploader failed at {stage} ({ex.GetType().Name}: {ex.Message})");
         }
     }
 
@@ -5216,8 +5314,14 @@ internal static class CurlFtps
             // failed, so a deterministic TLS failure leaves its
             // handshake trace in the bridge log (see
             // UploadOnceAsync) instead of only the one-line reason.
-            var verbose = attempt == MaxUploadAttempts && attempt > 1;
-            var (ok, reason) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, ct);
+            // QUEUE-CLEARING (2026.1206.1803, item B7): the FIRST
+            // attempt runs verbose too — the raw handshake trace
+            // must exist even if the retry loop never reaches the
+            // final attempt (cancellation, process exit). Two
+            // traces at most per host per upload (attempts 1 and
+            // 3), each tail-only and redacted.
+            var verbose = attempt == 1 || attempt == MaxUploadAttempts;
+            var (ok, reason) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, attempt == 1, ct);
             var elapsed = DateTime.UtcNow - started;
             if (ok)
             {
@@ -5247,7 +5351,7 @@ internal static class CurlFtps
     // change in this build.
     private static async Task<(bool Ok, string Reason)> UploadOnceAsync(
         string curlExe, string host, string user, string password,
-        string localPath, string remotePath, long fileLen, bool verbose, CancellationToken ct)
+        string localPath, string remotePath, long fileLen, bool verbose, bool logArgs, CancellationToken ct)
     {
         var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
         try
@@ -5287,6 +5391,24 @@ internal static class CurlFtps
                 "show-error",
                 "write-out = \"%{size_upload}\"");
             if (verbose) config += "\nverbose";
+            // QUEUE-CLEARING (2026.1206.1803, item B7): log the
+            // RAW upload attempt — the effective curl config —
+            // on the first attempt of each upload. Until this
+            // build the config file was written, used, and
+            // deleted without ever being logged, so a failed
+            // upload left only the one-line reason ("curl FTPS
+            // upload failed (exit 35)") and the diagnosis had
+            // to guess the args. Only the password inside the
+            // user line is redacted (a targeted replace on
+            // that line — a blanket replace could corrupt the
+            // log if the password collided with config text
+            // like "1.2"). One line per upload, newlines
+            // flattened.
+            if (logArgs)
+                Program.Log($"[CurlFtps] Upload args ({fileLen} bytes -> ftps://{host}:990{urlPath}): " +
+                    config.Replace("user = \"" + Esc(user) + ":" + Esc(password) + "\"",
+                        "user = \"" + Esc(user) + ":****\"", StringComparison.Ordinal)
+                        .Replace("\n", " | ", StringComparison.Ordinal));
             await File.WriteAllTextAsync(configPath, config, ct);
             var psi = new ProcessStartInfo
             {
@@ -5576,17 +5698,23 @@ internal static class CurlFtps
         Program.Log($"[CurlFtps] curl: {selection.VersionLine} [backend {selection.Backend}, {selection.Path}]");
     }
 
-    // Log the redacted verbose curl trace (tail only — the failure
-    // is at the end), so the next TLS failure is diagnosable from
-    // the bridge log alone: the trace shows whether the server sent
-    // anything at all, which TLS version was negotiated, and the
-    // exact schannel failure. The access code is redacted the same
+    // Log the redacted verbose curl trace, so the next TLS
+    // failure is diagnosable from the bridge log alone: the
+    // trace shows whether the server sent anything at all,
+    // which TLS version was negotiated, and the exact
+    // schannel failure. The access code is redacted the same
     // way as in failure reasons.
+    // QUEUE-CLEARING (2026.1206.1803, FTPS exit-35): the
+    // trace is logged WHOLE when it fits (8 KiB) — a failed
+    // handshake trace is short, and the control-vs-data
+    // distinction lives in the EARLY lines (connection
+    // markers, FTP command sequence), which a tail-only
+    // log would cut. Only a long trace is tail-truncated.
     private static void LogTlsTrace(string what, string stderr, string password)
     {
         var trace = Redact(stderr.Trim(), password);
-        if (trace.Length > 2000) trace = "...(truncated)..." + trace[^2000..];
-        Program.Log($"[CurlFtps] TLS trace ({what}): {trace}");
+        if (trace.Length > 8000) trace = "...(truncated, tail only)..." + trace[^2000..];
+        Program.Log($"[CurlFtps] TLS trace ({what}, {trace.Length} chars): {trace}");
     }
 
     private static string? FindCurlExe()
