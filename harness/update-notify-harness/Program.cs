@@ -147,11 +147,11 @@ internal static class UpdateNotifyHarness
 
         // ---- A. Updater.IsUpdateAvailable ----
         Section("A. IsUpdateAvailable (vs running " + Program.Version + ")");
-        Check("A1 newer version is an update", Updater.IsUpdateAvailable("2026.1206.1810-x"));
+        Check("A1 newer version is an update", Updater.IsUpdateAvailable("2026.1206.1811-x"));
         Check("A2 same version is not an update", !Updater.IsUpdateAvailable(Program.Version));
-        Check("A3 same core, different slug is not an update", !Updater.IsUpdateAvailable("2026.1206.1809-other-slug"));
+        Check("A3 same core, different slug is not an update", !Updater.IsUpdateAvailable("2026.1206.1810-other-slug"));
         Check("A4 older version is not an update", !Updater.IsUpdateAvailable("2026.1206.1805-update-notify"));
-        Check("A5 same-minute .N is an update", Updater.IsUpdateAvailable("2026.1206.1809.1"));
+        Check("A5 same-minute .N is an update", Updater.IsUpdateAvailable("2026.1206.1810.1"));
         Check("A6 null is not an update", !Updater.IsUpdateAvailable(null));
         Check("A7 empty is not an update", !Updater.IsUpdateAvailable("   "));
         Check("A8 garbage is not an update (and does not throw)", !Updater.IsUpdateAvailable("garbage"));

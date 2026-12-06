@@ -117,7 +117,7 @@ internal static class PrinterControlsHarness
 
         // ---- version + A7 flag default -------------------------------
         var version = (string)typeof(Program).GetField("Version", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
-        Check(version == "2026.1206.1808-u1-rfid-hardening", $"version is 2026.1206.1808-u1-rfid-hardening (got {version})");
+        Check(version == "2026.1206.1810-firmware-compat-gate", $"version is 2026.1206.1810-firmware-compat-gate (got {version})");
         Check(new BridgeConfig().HomePowerAllowed, "BridgeConfig defaults home_power_allowed=true (A7 approved Nov 22 19:58 EST)");
 
         // ---- Bambu payload shapes ------------------------------------
@@ -556,8 +556,8 @@ internal static class PrinterControlsHarness
         var caps = (string[])typeof(DashboardClient).GetField("BridgeCapabilities", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
         Check(caps.Contains("ams_dry_start") && caps.Contains("ams_dry_stop") && caps.Contains("set_speed") &&
             caps.Contains("lights") && caps.Contains("lights_off") && caps.Contains("home") &&
-            caps.Contains("set_filament_record") && caps.Contains("raw_gcode") && caps.Contains("install_slicers") && caps.Length == 26,
-            "capabilities: lists the 26 executable commands (incl. ams_dry_start/stop, home, raw_gcode, install_slicers)");
+            caps.Contains("set_filament_record") && caps.Contains("raw_gcode") && caps.Contains("install_slicers") && caps.Contains("firmware_push") && caps.Length == 27,
+            "capabilities: lists the 27 executable commands (incl. ams_dry_start/stop, home, raw_gcode, install_slicers, firmware_push)");
         Check(!caps.Contains("power"),
             "capabilities: never claims `power` (no verified power path on any brand)");
 

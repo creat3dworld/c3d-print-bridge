@@ -1241,6 +1241,15 @@ public sealed record FarmControl
     /// develop. Informational for the rollout record; the
     /// bridge does not change behavior by channel.</summary>
     [JsonPropertyName("firmware_channel")] public string FirmwareChannel { get; init; } = "";
+    /// <summary>2026.1206.1810-firmware-compat-gate (CONTRACT.md §V.1):
+    /// `firmware_push` — the target printer model the dashboard
+    /// names for this push ("snapmaker-u1" — the only model a
+    /// firmware push supports). The bridge re-verifies it at
+    /// execution: it must be snapmaker-u1 AND the firmware
+    /// file's own name must parse as a Paxx U1 asset for the
+    /// claimed profile + version. An empty or unknown model is
+    /// refused, never guessed.</summary>
+    [JsonPropertyName("firmware_model")] public string FirmwareModel { get; init; } = "";
     /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.1):
     /// `firmware_push` — the dashboard rollout this push
     /// belongs to (opaque string). Carried in the report

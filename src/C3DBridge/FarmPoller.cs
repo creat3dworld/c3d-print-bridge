@@ -3643,7 +3643,11 @@ public sealed class FarmPoller
             control.FirmwareSize,
             string.IsNullOrWhiteSpace(control.FirmwareProfile) ? "extended" : control.FirmwareProfile.Trim().ToLowerInvariant(),
             control.FirmwareChannel ?? "",
-            control.RolloutId ?? "");
+            control.RolloutId ?? "",
+            // 2026.1206.1810-firmware-compat-gate — the
+            // target model, re-verified by the service
+            // against the file name at execution.
+            control.FirmwareModel ?? "");
         var cts = new CancellationTokenSource(TimeSpan.FromMinutes(45));
         _ = Task.Run(async () =>
         {

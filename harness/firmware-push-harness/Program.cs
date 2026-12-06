@@ -310,7 +310,8 @@ internal static class FirmwarePushHarness
     }
 
     private const string TargetVersion = "2.1.2-paxx12-develop-8e851cf";
-    private const string TargetUrl = "https://example.invalid/fw/U1_extended_2.1.2-paxx12-develop-8e851cf_upgrade.bin";
+    private const string TargetUrl = "https://github.com/paxx12-snapmaker-u1/SnapmakerU1-Extended-Firmware/releases/download/rolling/U1_extended_2.1.2-paxx12-develop-8e851cf_upgrade.bin";
+    private const string TargetAfcUrl = "https://github.com/paxx12-snapmaker-u1/SnapmakerU1-Extended-Firmware/releases/download/rolling/U1_extended-afc_2.1.2-paxx12-develop-8e851cf_upgrade.bin";
     private const string TargetSha = "2b82a0712b03b11009a29c1e1625af2d48acf68a0b2e7d481fdef93328cd0605";
     private const long TargetSize = 256363050;
 
@@ -331,8 +332,8 @@ internal static class FirmwarePushHarness
     private static SnapmakerAdapter TestAdapter() =>
         new(new PrinterConfig { Name = "U1", Type = "snapmaker", Ip = "localhost", Port = 17125 });
 
-    private static FirmwarePushRequest TestRequest(string url = TargetUrl, string version = TargetVersion, string? sha = TargetSha, long? size = TargetSize) =>
-        new("127.0.0.1", "U1", url, version, sha, size, "extended", "rolling", "rollout-1");
+    private static FirmwarePushRequest TestRequest(string url = TargetUrl, string version = TargetVersion, string? sha = TargetSha, long? size = TargetSize, string profile = "extended", string channel = "develop", string model = "snapmaker-u1", string rollout = "rollout-1") =>
+        new("127.0.0.1", "U1", url, version, sha, size, profile, channel, rollout, model);
 
     private sealed class ReportSink
     {
@@ -391,6 +392,26 @@ internal static class FirmwarePushHarness
         Check(CallString("VersionMatch", TargetVersion, "2.1.2.159_20260101", new Dictionary<string, string>()) == "", "VersionMatch: no match is empty");
         Check(CallString("Trim", new string('x', 400)).Length == 300, "Trim caps at 300");
         Check(CallString("Tail", "abcdef", 3) == "def", "Tail keeps the last N chars");
+        // 2026.1206.1810-firmware-compat-gate: the asset-name
+        // parser (the file's own evidence about model /
+        // profile / version) and the release-host check.
+        object?[] asset1 = { "U1_extended_2.1.2-paxx12-develop-8e851cf_upgrade.bin", null, null };
+        Check((bool)CallStatic("TryParsePaxxAssetName", asset1)! && (string)asset1[1]! == "extended" && (string)asset1[2]! == "2.1.2-paxx12-develop-8e851cf", "TryParsePaxxAssetName parses a develop extended asset");
+        object?[] asset2 = { "U1_extended-afc_2.0.0-paxx12-24_upgrade.bin", null, null };
+        Check((bool)CallStatic("TryParsePaxxAssetName", asset2)! && (string)asset2[1]! == "extended-afc" && (string)asset2[2]! == "2.0.0-paxx12-24", "TryParsePaxxAssetName parses a stable afc asset");
+        object?[] asset3 = { "U1_extended-multiace_2.0.0-paxx12-24_upgrade.bin", null, null };
+        Check((bool)CallStatic("TryParsePaxxAssetName", asset3)! && (string)asset3[1]! == "extended-multiace", "TryParsePaxxAssetName parses a multiace asset");
+        object?[] assetBad1 = { "U1_custom_2.0.0-paxx12-24_upgrade.bin", null, null };
+        Check(!(bool)CallStatic("TryParsePaxxAssetName", assetBad1)!, "TryParsePaxxAssetName rejects an unknown profile");
+        object?[] assetBad2 = { "U1_extended_2.0.0-paxx12-24_upgrade.zip", null, null };
+        Check(!(bool)CallStatic("TryParsePaxxAssetName", assetBad2)!, "TryParsePaxxAssetName rejects a non-.bin file");
+        object?[] assetBad3 = { "X1_extended_2.0.0-paxx12-24_upgrade.bin", null, null };
+        Check(!(bool)CallStatic("TryParsePaxxAssetName", assetBad3)!, "TryParsePaxxAssetName rejects a non-U1 model prefix");
+        object?[] assetBad4 = { "", null, null };
+        Check(!(bool)CallStatic("TryParsePaxxAssetName", assetBad4)!, "TryParsePaxxAssetName rejects an empty name");
+        Check(CallBool("IsPaxxReleaseUrl", TargetUrl), "IsPaxxReleaseUrl accepts a Paxx release download");
+        Check(!CallBool("IsPaxxReleaseUrl", "https://example.invalid/fw/U1_extended_2.1.2-paxx12-develop-8e851cf_upgrade.bin"), "IsPaxxReleaseUrl rejects another host with the same file name");
+        Check(!CallBool("IsPaxxReleaseUrl", "https://github.com/paxx12-snapmaker-u1/SnapmakerU1-Extended-Firmware/releases/tag/rolling"), "IsPaxxReleaseUrl rejects a tag page (not a download)");
     }
 
     // ---- firmware-config POST transport (direct) ----
@@ -826,6 +847,72 @@ internal static class FirmwarePushHarness
         Check(sink10.Saw("firmware_failed") && (sink10.DetailOf("firmware_failed") ?? "").Contains("SHA256"),
             "service: bad SHA refused", sink10.DetailOf("firmware_failed") ?? "(no report)");
 
+        // Gate 6 — compatibility, re-verified at execution
+        // (2026.1206.1810-firmware-compat-gate). The printer
+        // is idle on Paxx here (BuildVersion 2.0.0-paxx12-24
+        // from the reset above); every refusal below must
+        // leave the transport untouched (Runs == 0), proving
+        // the refusal happened at the gate, not mid-install.
+        var sinkG1 = new ReportSink();
+        var postG1 = new FakeTransport(new PushRunResult(PushOutcome.Installed, "x", false));
+        var svcG1 = ServiceFor(sinkG1, new FakeSshFactory(), post: (_, _) => postG1);
+        await svcG1.ExecutePushAsync(TestRequest(model: "bambu-p2s"), TestAdapter(), CancellationToken.None);
+        Check(sinkG1.Saw("firmware_failed") && (sinkG1.DetailOf("firmware_failed") ?? "").Contains("only supports the Snapmaker U1") && postG1.Runs == 0,
+            "gate6: wrong model refused, transport never runs", sinkG1.DetailOf("firmware_failed") ?? "(no report)");
+        var sinkG2 = new ReportSink();
+        var postG2 = new FakeTransport(new PushRunResult(PushOutcome.Installed, "x", false));
+        var svcG2 = ServiceFor(sinkG2, new FakeSshFactory(), post: (_, _) => postG2);
+        await svcG2.ExecutePushAsync(TestRequest(model: ""), TestAdapter(), CancellationToken.None);
+        Check(sinkG2.Saw("firmware_failed") && (sinkG2.DetailOf("firmware_failed") ?? "").Contains("no target printer model") && postG2.Runs == 0,
+            "gate6: missing model refused (unknown = refuse)", sinkG2.DetailOf("firmware_failed") ?? "(no report)");
+        var sinkG3 = new ReportSink();
+        var postG3 = new FakeTransport(new PushRunResult(PushOutcome.Installed, "x", false));
+        var svcG3 = ServiceFor(sinkG3, new FakeSshFactory(), post: (_, _) => postG3);
+        await svcG3.ExecutePushAsync(TestRequest(profile: "extended-afc"), TestAdapter(), CancellationToken.None);
+        Check(sinkG3.Saw("firmware_failed") && (sinkG3.DetailOf("firmware_failed") ?? "").Contains("is the extended build, but the push asks for extended-afc") && postG3.Runs == 0,
+            "gate6: wrong variant (-afc asked, plain extended file) refused", sinkG3.DetailOf("firmware_failed") ?? "(no report)");
+        var sinkG4 = new ReportSink();
+        var postG4 = new FakeTransport(new PushRunResult(PushOutcome.Installed, "x", false));
+        var svcG4 = ServiceFor(sinkG4, new FakeSshFactory(), post: (_, _) => postG4);
+        await svcG4.ExecutePushAsync(TestRequest(url: TargetAfcUrl, profile: "extended"), TestAdapter(), CancellationToken.None);
+        Check(sinkG4.Saw("firmware_failed") && (sinkG4.DetailOf("firmware_failed") ?? "").Contains("is the extended-afc build, but the push asks for extended") && postG4.Runs == 0,
+            "gate6: wrong variant (afc file, plain extended asked) refused", sinkG4.DetailOf("firmware_failed") ?? "(no report)");
+        var sinkG5 = new ReportSink();
+        var postG5 = new FakeTransport(new PushRunResult(PushOutcome.Installed, "x", false));
+        var svcG5 = ServiceFor(sinkG5, new FakeSshFactory(), post: (_, _) => postG5);
+        await svcG5.ExecutePushAsync(TestRequest(version: "2.0.0-paxx12-99"), TestAdapter(), CancellationToken.None);
+        Check(sinkG5.Saw("firmware_failed") && (sinkG5.DetailOf("firmware_failed") ?? "").Contains("the firmware file is version 2.1.2-paxx12-develop-8e851cf, but the push asks for 2.0.0-paxx12-99") && postG5.Runs == 0,
+            "gate6: unknown firmware target (file version disagrees) refused", sinkG5.DetailOf("firmware_failed") ?? "(no report)");
+        var sinkG6 = new ReportSink();
+        var postG6 = new FakeTransport(new PushRunResult(PushOutcome.Installed, "x", false));
+        var svcG6 = ServiceFor(sinkG6, new FakeSshFactory(), post: (_, _) => postG6);
+        await svcG6.ExecutePushAsync(TestRequest(url: "https://github.com/paxx12-snapmaker-u1/SnapmakerU1-Extended-Firmware/releases/download/v2.0.0-paxx12-24/something-else.bin"), TestAdapter(), CancellationToken.None);
+        Check(sinkG6.Saw("firmware_failed") && (sinkG6.DetailOf("firmware_failed") ?? "").Contains("does not match the expected Paxx U1 release format") && postG6.Runs == 0,
+            "gate6: unparseable file name refused", sinkG6.DetailOf("firmware_failed") ?? "(no report)");
+        var sinkG7 = new ReportSink();
+        var postG7 = new FakeTransport(new PushRunResult(PushOutcome.Installed, "x", false));
+        var svcG7 = ServiceFor(sinkG7, new FakeSshFactory(), post: (_, _) => postG7);
+        await svcG7.ExecutePushAsync(TestRequest(url: "https://example.invalid/fw/U1_extended_2.1.2-paxx12-develop-8e851cf_upgrade.bin"), TestAdapter(), CancellationToken.None);
+        Check(sinkG7.Saw("firmware_failed") && (sinkG7.DetailOf("firmware_failed") ?? "").Contains("not a Paxx GitHub release download") && postG7.Runs == 0,
+            "gate6: same file name on another host refused", sinkG7.DetailOf("firmware_failed") ?? "(no report)");
+        var sinkG8 = new ReportSink();
+        var postG8 = new FakeTransport(new PushRunResult(PushOutcome.Installed, "x", false));
+        var svcG8 = ServiceFor(sinkG8, new FakeSshFactory(), post: (_, _) => postG8);
+        await svcG8.ExecutePushAsync(TestRequest(channel: "nightly"), TestAdapter(), CancellationToken.None);
+        Check(sinkG8.Saw("firmware_failed") && (sinkG8.DetailOf("firmware_failed") ?? "").Contains("no known release channel") && postG8.Runs == 0,
+            "gate6: unknown channel refused", sinkG8.DetailOf("firmware_failed") ?? "(no report)");
+        // A matching variant proceeds: the afc file with the
+        // afc profile reaches the transport.
+        var sinkG9 = new ReportSink();
+        var postG9 = new FakeTransport(new PushRunResult(PushOutcome.Installed, "installed", false));
+        postG9.Hook = () => { printer.BuildVersion = TargetVersion; printer.SoftwareVersion = TargetVersion; return Task.CompletedTask; };
+        var svcG9 = ServiceFor(sinkG9, new FakeSshFactory(), post: (_, _) => postG9);
+        await svcG9.ExecutePushAsync(TestRequest(url: TargetAfcUrl, profile: "extended-afc"), TestAdapter(), CancellationToken.None);
+        Check(sinkG9.Saw("firmware_done") && postG9.Runs == 1,
+            "gate6: matching variant proceeds to the transport", sinkG9.DetailOf("firmware_failed") ?? sinkG9.DetailOf("firmware_done") ?? "(no report)");
+        printer.BuildVersion = "2.0.0-paxx12-24";
+        printer.SoftwareVersion = "2.1.2.159_20260101";
+
         // POST unavailable -> SSH fallback runs and succeeds.
         var sink11 = new ReportSink();
         var sshFactory11 = new FakeSshFactory { Session = DownloadOkSession() };
@@ -915,7 +1002,7 @@ internal static class FirmwarePushHarness
 
     private static async Task<int> Main()
     {
-        Console.WriteLine("firmware-push-harness — 2026.1206.1809-firmware-push");
+        Console.WriteLine("firmware-push-harness — 2026.1206.1810-firmware-compat-gate");
         // Shorten the reboot poll so the mismatch /
         // never-comes-back tests do not wait 10 minutes.
         SetStatic("RebootPollTimeout", TimeSpan.FromSeconds(3));

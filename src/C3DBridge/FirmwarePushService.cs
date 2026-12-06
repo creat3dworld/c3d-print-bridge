@@ -51,6 +51,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 using C3DBridge.Printers;
@@ -64,7 +65,13 @@ namespace C3DBridge;
 public sealed record FirmwarePushReport(bool? SshReachable, string SshError, string PushState, string PushDetail);
 
 /// <summary>2026.1206.1809-firmware-push (CONTRACT.md §V.1):
-/// a firmware_push control, already resolved to its printer.</summary>
+/// a firmware_push control, already resolved to its printer.
+/// 2026.1206.1810-firmware-compat-gate: FirmwareModel is the
+/// target printer model the dashboard names ("snapmaker-u1");
+/// the service re-verifies it against the file name at
+/// execution. It is a trailing optional parameter so older
+/// call sites still compile — a request that omits it is
+/// refused by Gate 6, never defaulted.</summary>
 public sealed record FirmwarePushRequest(
     string PrinterIp,
     string PrinterName,
@@ -74,7 +81,8 @@ public sealed record FirmwarePushRequest(
     long? FirmwareSize,
     string FirmwareProfile,
     string FirmwareChannel,
-    string RolloutId);
+    string RolloutId,
+    string FirmwareModel = "");
 
 /// <summary>2026.1206.1809-firmware-push: one transport run's
 /// outcome. TransportUnavailable means the transport itself
@@ -469,6 +477,28 @@ public sealed class FirmwarePushService
     internal static bool IsValidFirmwareUrl(string url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
         (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+
+    // 2026.1206.1810-firmware-compat-gate: the Paxx release
+    // asset name, the same shape the dashboard parses
+    // (parse_paxx_asset_name). The file name is part of the
+    // release-host URL, so it is evidence from the file
+    // itself — not the dashboard's word — about which model,
+    // profile and version the file really is.
+    internal static bool TryParsePaxxAssetName(string fileName, out string profile, out string version)
+    {
+        profile = "";
+        version = "";
+        var m = Regex.Match((fileName ?? "").Trim(),
+            @"^U1_(extended(?:-afc|-multiace)?)_([0-9]+\.[0-9]+\.[0-9]+-paxx12-(?:[0-9]+|develop-[0-9a-f]+))_upgrade\.bin$");
+        if (!m.Success)
+            return false;
+        profile = m.Groups[1].Value;
+        version = m.Groups[2].Value;
+        return true;
+    }
+
+    internal static bool IsPaxxReleaseUrl(string url) =>
+        (url ?? "").StartsWith("https://github.com/paxx12-snapmaker-u1/SnapmakerU1-Extended-Firmware/releases/download/", StringComparison.Ordinal);
 
     internal static bool IsValidSha256(string value) =>
         value.Length == 64 && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F');
@@ -909,6 +939,66 @@ public sealed class FirmwarePushService
             if (!isPaxx)
             {
                 await FailAsync(name, ip, "not eligible — stock firmware, USB install only.", rollout);
+                return;
+            }
+            // Gate 6: compatibility, re-verified at execution
+            // time (2026.1206.1810-firmware-compat-gate) — the
+            // bridge never trusts the dashboard's word alone
+            // on compatibility. The target model must be the
+            // one a push supports (snapmaker-u1); the channel
+            // must be a known release channel; and the
+            // firmware file's OWN name (from the release-host
+            // URL) must parse as a Paxx U1 asset and agree
+            // with the control on profile + version. A file
+            // whose name disagrees with the control is a
+            // different build wearing this target's label.
+            // Unknown = refuse.
+            var model = (request.FirmwareModel ?? "").Trim();
+            if (model.Length == 0)
+            {
+                await FailAsync(name, ip, "no target printer model was supplied — the push was refused.", rollout);
+                return;
+            }
+            if (model != "snapmaker-u1")
+            {
+                await FailAsync(name, ip, $"the target printer model is '{model}' — a firmware push only supports the Snapmaker U1.", rollout);
+                return;
+            }
+            var channel = (request.FirmwareChannel ?? "").Trim().ToLowerInvariant();
+            if (channel != "stable" && channel != "testing" && channel != "develop")
+            {
+                await FailAsync(name, ip, "no known release channel was supplied — the push was refused.", rollout);
+                return;
+            }
+            if (!IsPaxxReleaseUrl(request.FirmwareUrl ?? ""))
+            {
+                await FailAsync(name, ip, "the firmware URL is not a Paxx GitHub release download — the push was refused.", rollout);
+                return;
+            }
+            string fileName;
+            try
+            {
+                fileName = Path.GetFileName(new Uri(request.FirmwareUrl ?? "").AbsolutePath);
+            }
+            catch (UriFormatException)
+            {
+                await FailAsync(name, ip, "the firmware URL could not be read — the push was refused.", rollout);
+                return;
+            }
+            var profile = (request.FirmwareProfile ?? "").Trim().ToLowerInvariant();
+            if (!TryParsePaxxAssetName(fileName, out var fileProfile, out var fileVersion))
+            {
+                await FailAsync(name, ip, $"the firmware file name '{fileName}' does not match the expected Paxx U1 release format — the push was refused.", rollout);
+                return;
+            }
+            if (!string.Equals(fileProfile, profile, StringComparison.Ordinal))
+            {
+                await FailAsync(name, ip, $"the firmware file is the {fileProfile} build, but the push asks for {profile} — the push was refused.", rollout);
+                return;
+            }
+            if (!string.Equals(fileVersion, target, StringComparison.Ordinal))
+            {
+                await FailAsync(name, ip, $"the firmware file is version {fileVersion}, but the push asks for {target} — the push was refused.", rollout);
                 return;
             }
             // Transport: firmware-config POST first (Paxx's own
