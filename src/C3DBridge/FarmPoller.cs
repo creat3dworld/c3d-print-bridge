@@ -2348,7 +2348,17 @@ public sealed class FarmPoller
         // verified plate. Any doubt uploads exactly as today.
         // The skip is logged and reported with the started
         // report (printed_from_cache).
+        // UPDATE-WHILE-PRINTING (2026.1206.1806): this
+        // cache-check → upload → start region IS the send —
+        // mark it (same gate as Worker.ExecuteReadyJobsAsync)
+        // so an update install waits it out instead of
+        // restarting mid-transfer. printedFromCache is
+        // declared outside the try: it is read after the
+        // send region ends (FarmActive + bed watch).
         var printedFromCache = false;
+        Worker.BeginSend($"upload of farm job {job.JobId} to '{adapter.Name}'");
+        try
+        {
         try
         {
             var (cacheHit, cacheDetail) = await C3DBridge.Printers.CachedFileReprint.TrySkipUploadAsync(adapter, startPath, fileName, ct);
@@ -2387,6 +2397,8 @@ public sealed class FarmPoller
             await _dashboard.ReportFarmJobAsync(job.JobId, "failed", startReason, null, ct);
             return;
         }
+        }
+        finally { Worker.EndSend(); }
         CleanupStartFiles();
         _startedFarm.Add(job.JobId);
         // QUEUE-CLEARING (2026.1206.1803, item 8): the

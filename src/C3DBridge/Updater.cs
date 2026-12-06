@@ -295,6 +295,35 @@ public static class Updater
         }
     }
 
+    /// <summary>PROMPT-FREE UPDATES (2026.1206.1806,
+    /// Marlena Dec 6, 2026): whether this bridge process
+    /// runs with a full administrator token. The Dec 6
+    /// 04:15 episode — the bridge exited for the 1802
+    /// update and the installer's UAC prompt sat unclicked
+    /// until 07:57 — happened because the bridge ran
+    /// NON-elevated: its scheduled task was registered
+    /// without RunLevel Highest, so the update script had to
+    /// self-elevate with -Verb RunAs and Windows asked.
+    /// The 1806 installer registers the task at Highest, so
+    /// a bridge installed by 1806+ is elevated and the
+    /// update script never re-requests elevation. False on
+    /// non-Windows (the harness runs on Linux) and never
+    /// throws.</summary>
+    public static bool IsProcessElevated()
+    {
+        try
+        {
+            if (!OperatingSystem.IsWindows()) return false;
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            var principal = new System.Security.Principal.WindowsPrincipal(identity);
+            return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     /// <summary>Launch the update script and return. The caller
     /// must close the tray app right after this returns, so the
     /// installer can overwrite the exe. The script itself runs
@@ -329,6 +358,15 @@ public static class Updater
             var scriptPath = Path.Combine(Path.GetTempPath(), "C3DBridge-update.ps1");
             var script = BuildUpdateScript(parent, sourceDir, installer, appDir, latestVersion);
             File.WriteAllText(scriptPath, script);
+            // PROMPT-FREE UPDATES (2026.1206.1806): record
+            // whether this process is elevated before the
+            // script runs — when elevated the script's
+            // self-elevation branch does not fire and there
+            // is no UAC prompt at all. When NOT elevated the
+            // script will ask once (the Dec 6 04:15 failure
+            // mode); the 1806 installer fixes the task so
+            // the NEXT update does not.
+            Program.Log($"Update: starting the update script (this bridge process is {(IsProcessElevated() ? "elevated — no UAC prompt expected" : "NOT elevated — the update script will ask for elevation once")}).");
             // Hide the updater PowerShell window entirely: the
             // update reports its result in its own message box,
             // so a leftover console window after a reinstall is
@@ -374,6 +412,13 @@ public static class Updater
 $ErrorActionPreference = 'Stop'
 # Self-elevate (admin + Bypass) before doing any work; the non-elevated
 # instance exits right after relaunching, so only one copy runs.
+# PROMPT-FREE UPDATES (2026.1206.1806): this branch fires ONLY when
+# the bridge itself runs non-elevated. The 1806 installer registers
+# the bridge task at RunLevel Highest, so a bridge installed by
+# 1806+ is elevated and never reaches this branch — no UAC prompt,
+# no waiting on a tap. A bridge still running from an older install
+# (task without RunLevel) prompts once here; the 1806 install then
+# fixes the task, so later updates are prompt-free.
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{
     Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)

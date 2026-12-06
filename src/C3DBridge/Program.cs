@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1206.1805-update-notify";
+    public const string Version = "2026.1206.1806-update-while-printing";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -365,6 +365,14 @@ public static class Program
         // before the Worker.
         if (cfg.DebugCaptureMinutes > 0) DebugCapture.Start(cfg.DebugCaptureMinutes);
         Log("C3D Print Bridge starting. Press Ctrl+C to stop.");
+        // PROMPT-FREE UPDATES (2026.1206.1806): one line per
+        // start, so a non-elevated bridge is visible in the
+        // log instead of silent — a non-elevated bridge is
+        // the Dec 6 04:15 failure mode (its updates prompt
+        // for UAC and wait on a tap). The 1806 installer
+        // registers this task at RunLevel Highest, so an
+        // 1806-installed bridge logs "elevated" here.
+        Log($"Bridge process elevation: {(Updater.IsProcessElevated() ? "elevated (updates install without a UAC prompt)" : "NOT elevated — updates will ask for elevation once; reinstall with the 1806 installer to fix the task")}.");
         SleepPreventer.Prevent();
         await new Worker(cfg, registry, dashboard).RunAsync(cts.Token);
         SleepPreventer.Allow();

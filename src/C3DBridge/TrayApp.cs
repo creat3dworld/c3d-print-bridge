@@ -2211,7 +2211,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         BridgeUpdateNotifier.OnUpdateAvailable = version =>
         {
-            var text = $"Bridge update {version} is available. It will install automatically when no print is running (or use Get updates).";
+            var text = $"Bridge update {version} is available. It will install automatically once no file upload or slice is running — a print already running does not block it (or use Get updates).";
             void Show()
             {
                 try { _icon.ShowBalloonTip(10000, "C3D Print Bridge", text, ToolTipIcon.Info); }
@@ -2226,9 +2226,11 @@ public sealed class TrayApplicationContext : ApplicationContext
         BridgeUpdateNotifier.OnInstallReady = version =>
         {
             // Same install path the auto-update check uses (StartUpdate + ExitApp). The
-            // notifier only fires this when no print is running and auto-update is ON; the
-            // Windows admin (UAC) prompt is still the gate, and a failed start is logged,
-            // never retried blind.
+            // notifier only fires this when no file transfer or slice is running and
+            // auto-update is ON — a print already running does not block it (1806).
+            // The install itself needs no fresh elevation prompt when this bridge
+            // already runs elevated (1806: the scheduled task runs at Highest);
+            // a non-elevated bridge still prompts once, via the update script.
             if (_autoUpdateRunning || _exitRequested) return;
             if (!Updater.StartUpdate(version, out var reason))
             {
@@ -2243,14 +2245,27 @@ public sealed class TrayApplicationContext : ApplicationContext
     /// updates, this never pops a Yes/No prompt and never pops
     /// a result box when there is nothing to do or the check
     /// fails — a daily nag box would defeat the point. It logs
-    /// every outcome, skips the cycle when the bridge knows a
-    /// print is running, and only when a newer version is
-    /// confirmed does it run the SAME Updater.StartUpdate path
-    /// manual Get updates uses (hidden PowerShell window, its
-    /// own result message box, then the bridge restarts), and
-    /// close this app so the installer can replace the exe.
-    /// Prints started outside the bridge that it has not polled
-    /// yet are NOT covered by the guard — see Worker.AnyPrinting.</summary>
+    /// every outcome. UPDATE-WHILE-PRINTING (2026.1206.1806):
+    /// the version check NO LONGER skips while a print is
+    /// running — on a farm that prints around the clock there
+    /// may never be an idle moment, so the old skip could
+    /// block an update forever. Only the Action1 client check
+    /// keeps its old printing guard (it can pop an admin
+    /// prompt to install the Action1 client, so it still runs
+    /// only when no print is running). When a newer version is
+    /// confirmed, the install waits — bounded, at most 10
+    /// minutes — for any file transfer or slice to finish,
+    /// then runs the SAME Updater.StartUpdate path manual Get
+    /// updates uses (hidden PowerShell window, its own result
+    /// message box, then the bridge restarts), and closes this
+    /// app so the installer can replace the exe. A print
+    /// already running does NOT block the install. The install
+    /// needs no fresh elevation prompt when this bridge
+    /// already runs elevated (1806: the scheduled task runs
+    /// at Highest); a non-elevated bridge still prompts once,
+    /// via the update script. Prints started outside the
+    /// bridge that it has not polled yet are NOT covered by
+    /// the Action1 guard — see Worker.AnyPrinting.</summary>
     private async Task AutoUpdateCheckAsync()
     {
         if (_autoUpdateRunning || _exitRequested) return;
@@ -2259,36 +2274,38 @@ public sealed class TrayApplicationContext : ApplicationContext
         {
             var (cfg, _) = Config.Load();
             if (cfg is null || !cfg.AutoUpdate) return;
-            if (Worker.AnyPrinting)
+            // The Action1 client check keeps its old guard: it
+            // can pop an admin prompt, so it still runs only
+            // when no print is running. The VERSION check below
+            // is no longer behind that guard (1806).
+            if (!Worker.AnyPrinting)
             {
-                Program.Log("Auto-update check skipped this cycle: a print is in progress.");
-                return;
-            }
-            // Action1 auto-check rides with the version auto-check
-            // (2279): same cycle, same printing guard, on the UI
-            // thread, before the version check runs. If a Bridge
-            // update is then found, the Bridge still updates
-            // normally afterwards.
-            if (_uiContext is null)
-            {
-                await AutoCheckAction1Async(cfg);
-            }
-            else
-            {
-                var tcs = new TaskCompletionSource();
-                _uiContext.Post(async _ =>
+                // Action1 auto-check rides with the version auto-check:
+                // same cycle, on the UI thread, before the version
+                // check runs. If a Bridge update is then found, the
+                // Bridge still updates normally afterwards.
+                if (_uiContext is null)
                 {
-                    try { await AutoCheckAction1Async(cfg); }
-                    catch (Exception ex) { Program.Log($"Action1 auto-check failed (continuing): {ex.Message}"); }
-                    tcs.SetResult();
-                }, null);
-                await tcs.Task;
+                    await AutoCheckAction1Async(cfg);
+                }
+                else
+                {
+                    var tcs = new TaskCompletionSource();
+                    _uiContext.Post(async _ =>
+                    {
+                        try { await AutoCheckAction1Async(cfg); }
+                        catch (Exception ex) { Program.Log($"Action1 auto-check failed (continuing): {ex.Message}"); }
+                        tcs.SetResult();
+                    }, null);
+                    await tcs.Task;
+                }
             }
             var result = await Updater.CheckForUpdateAsync();
             switch (result.Kind)
             {
                 case UpdateCheckResultKind.Available:
                     Program.Log($"Auto-update: {result.Detail} Updating now.");
+                    if (!await WaitForInstallReadyAsync()) break;
                     if (!Updater.StartUpdate(result.LatestVersion!, out var reason))
                     {
                         Program.Log($"Auto-update could not start: {reason}");
@@ -2301,6 +2318,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                     // not be found or read — reinstall the
                     // latest instead of getting stuck.
                     Program.Log($"Auto-update: {result.Detail} Reinstalling the latest now.");
+                    if (!await WaitForInstallReadyAsync()) break;
                     if (!Updater.StartUpdate(null, out var reinstallReason))
                     {
                         Program.Log($"Auto-update could not start: {reinstallReason}");
@@ -2323,6 +2341,42 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
+    /// <summary>UPDATE-WHILE-PRINTING (2026.1206.1806):
+    /// bounded wait for the install gate to clear before an
+    /// auto-update install. A transfer lasts minutes; the
+    /// wait polls every 5s for at most 10 minutes, then
+    /// gives up for this cycle (the per-cycle notifier fires
+    /// the install when the transfer ends, and the next 24h
+    /// timer is a backstop). Returns false when the wait
+    /// timed out or auto-update was turned off mid-wait —
+    /// the caller then does NOT install. Never throws.</summary>
+    private async Task<bool> WaitForInstallReadyAsync()
+    {
+        try
+        {
+            if (!await Worker.WaitForTransferClearAsync(TimeSpan.FromMinutes(10), TimeSpan.FromSeconds(5)))
+            {
+                Worker.UpdateInstallBlocked(out var why);
+                Program.Log($"Auto-update: install deferred — {why ?? "a file transfer or slice is still in progress"} after the 10-minute wait; the update will retry next cycle.");
+                return false;
+            }
+            // The wait can outlast a settings change: re-read
+            // auto-update before installing.
+            var (cfg, _) = Config.Load();
+            if (cfg is null || !cfg.AutoUpdate)
+            {
+                Program.Log("Auto-update: install deferred — auto-update was turned off while waiting for the transfer to finish.");
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"Auto-update: install wait failed ({ex.Message}); deferring the install to the next cycle.");
+            return false;
+        }
+    }
+
     private async Task GetUpdatesAsync()
     {
         try
@@ -2340,6 +2394,18 @@ public sealed class TrayApplicationContext : ApplicationContext
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     break;
                 case UpdateCheckResultKind.Available:
+                    // UPDATE-WHILE-PRINTING (2026.1206.1806):
+                    // even a manual Get updates never restarts
+                    // the bridge mid-transfer. A print already
+                    // running does not block it — only an active
+                    // upload or slice does.
+                    if (Worker.UpdateInstallBlocked(out var blockReason))
+                    {
+                        MessageBox.Show(
+                            $"An update is available, but {blockReason} right now. The bridge will not restart mid-transfer — try Get updates again in a moment, or wait for the automatic install once the transfer finishes.",
+                            "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        break;
+                    }
                     var answer = MessageBox.Show(
                         $"{result.Detail}\n\nUpdate now? The bridge will close so the installer can replace it, then start again with your config and key preserved.",
                         "C3D Print Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
@@ -2359,6 +2425,16 @@ public sealed class TrayApplicationContext : ApplicationContext
                     // Dec 3, 2026 (Marlena): the version could
                     // not be found or read — offer a reinstall
                     // of the latest instead of a dead end.
+                    // UPDATE-WHILE-PRINTING (2026.1206.1806):
+                    // same transfer gate as the Available branch
+                    // above — never restart mid-transfer.
+                    if (Worker.UpdateInstallBlocked(out var reinstallBlockReason))
+                    {
+                        MessageBox.Show(
+                            $"The latest bridge can be reinstalled, but {reinstallBlockReason} right now. The bridge will not restart mid-transfer — try Get updates again in a moment.",
+                            "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        break;
+                    }
                     var reinstallAnswer = MessageBox.Show(
                         $"{result.Detail}\n\nReinstall the latest bridge now? The bridge will close so the installer can replace it, then start again with your config and key preserved.",
                         "C3D Print Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);

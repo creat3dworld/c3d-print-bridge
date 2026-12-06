@@ -605,8 +605,21 @@ try {
     $action = New-ScheduledTaskAction -Execute (Join-Path $appDir 'C3DBridge.exe') -WorkingDirectory $appDir
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-    Write-Host 'Scheduled Task "C3D Print Bridge" registered: the bridge starts when you sign in.' -ForegroundColor Green
+    # PROMPT-FREE UPDATES (2026.1206.1806): run ELEVATED (RunLevel
+    # Highest). Without this the task runs with a filtered token
+    # and the bridge is non-elevated — then every update script
+    # has to self-elevate with -Verb RunAs and Windows pops a
+    # UAC prompt the bridge waits on (Dec 6 04:15: the 1802
+    # update sat unclicked until 07:57 because the task had no
+    # RunLevel — the Nov 29, 2026 slice-service finding). The
+    # task stays Interactive (tray icon needs the user session);
+    # Highest only gives it the full admin token. The installer
+    # itself runs elevated, so registering a Highest task works
+    # here; -Force re-registers the existing task, so an update
+    # repairs an older non-elevated registration in place.
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+    Write-Host 'Scheduled Task "C3D Print Bridge" registered: the bridge starts when you sign in, elevated (RunLevel Highest) so updates install without a UAC prompt.' -ForegroundColor Green
     Write-Host 'Note: it runs while you are signed in. If the PC restarts and nobody signs in, it does not run until sign-in.'
 } catch {
     Write-Host "Could not register the Scheduled Task ($($_.Exception.Message))." -ForegroundColor Yellow

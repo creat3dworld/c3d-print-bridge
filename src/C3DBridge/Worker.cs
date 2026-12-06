@@ -58,6 +58,148 @@ public sealed class Worker
     /// 2273 changes file, not hidden.</summary>
     public static bool AnyPrinting { get; private set; }
 
+    /// <summary>UPDATE-WHILE-PRINTING (2026.1206.1806,
+    /// Marlena Dec 6, 2026): the install gate is NO LONGER
+    /// "no printer running" — on a farm that prints around
+    /// the clock there may never be an idle moment, so that
+    /// gate could block an update forever. The install is
+    /// blocked ONLY while a file transfer to a printer (an
+    /// upload + start) or a slice is in progress — the
+    /// operations a bridge restart would actually interrupt.
+    /// A print already running on a printer does NOT block
+    /// the install: the printer prints autonomously once the
+    /// file is uploaded (proven Dec 6, 11:22, when the
+    /// bridge restarted mid-print and the U1 job continued
+    /// with tracking recovered). AnyTransferring is refreshed
+    /// every worker tick (slices) and synchronously around
+    /// each send (BeginSend/EndSend); TransferSinceUtc is
+    /// when the oldest still-active transfer started, for
+    /// the staleness bound in UpdateInstallBlocked.</summary>
+    public static bool AnyTransferring { get; private set; }
+    public static DateTime? TransferSinceUtc { get; private set; }
+    public static string? TransferDetail { get; private set; }
+
+    /// <summary>How long a single transfer may block an
+    /// install before it is treated as stuck. Real transfers
+    /// (file uploads, slices) finish in minutes; a flag held
+    /// longer than this means the transfer is wedged, and
+    /// holding the update forever for a wedged flag is the
+    /// exact failure 1806 fixes. The gate opens past this
+    /// bound and logs a loud warning instead of installing
+    /// mid-transfer for any real transfer.</summary>
+    internal static readonly TimeSpan StaleTransferAfter = TimeSpan.FromMinutes(60);
+
+    private static int _sendActiveCount;
+    private static DateTime _sendActiveSinceUtc = DateTime.MinValue;
+    private static string? _sendDetail;
+    private static bool _slicingSnapshot;
+    private static DateTime _slicingSinceUtc = DateTime.MinValue;
+    private static DateTime? _staleTransferWarnedForSince;
+
+    /// <summary>Mark the start of a send (upload + start) to
+    /// a printer. Called synchronously by both send paths
+    /// (Worker.ExecuteReadyJobsAsync and FarmPoller) around
+    /// the cache-check → upload → start region, so the flag
+    /// is set the moment the transfer starts — the worker
+    /// tick is busy awaiting the upload and cannot refresh
+    /// it. Always paired with EndSend in a finally.</summary>
+    internal static void BeginSend(string detail)
+    {
+        if (System.Threading.Interlocked.Increment(ref _sendActiveCount) == 1)
+            _sendActiveSinceUtc = DateTime.UtcNow;
+        _sendDetail = detail;
+        RefreshTransferState();
+    }
+
+    internal static void EndSend()
+    {
+        if (System.Threading.Interlocked.Decrement(ref _sendActiveCount) <= 0)
+        {
+            _sendActiveCount = 0;
+            _sendDetail = null;
+        }
+        RefreshTransferState();
+    }
+
+    private static void RefreshTransferState()
+    {
+        var send = _sendActiveCount > 0;
+        var slicing = _slicingSnapshot;
+        AnyTransferring = send || slicing;
+        DateTime? since = null;
+        if (send) since = _sendActiveSinceUtc;
+        if (slicing && (since is null || _slicingSinceUtc < since.Value)) since = _slicingSinceUtc;
+        TransferSinceUtc = since;
+        TransferDetail = !AnyTransferring ? null
+            : send && slicing ? _sendDetail + " and a slice is running"
+            : send ? _sendDetail
+            : "a slice is running";
+    }
+
+    /// <summary>Shared install gate (1806): true while a
+    /// file transfer to a printer or a slice is in progress.
+    /// A print already running does NOT block. A transfer
+    /// held past StaleTransferAfter is treated as stuck: the
+    /// gate opens and a loud warning is logged (once per
+    /// transfer) instead of blocking the update forever.</summary>
+    public static bool UpdateInstallBlocked(out string? reason)
+    {
+        reason = null;
+        if (!AnyTransferring) return false;
+        if (TransferBlocksInstall(_sendActiveCount > 0, _slicingSnapshot, TransferSinceUtc, DateTime.UtcNow, out reason))
+            return true;
+        // Not blocked only because the transfer is stale —
+        // say so loudly, once per transfer, so a wedged
+        // flag is visible in the log instead of silent.
+        if (_staleTransferWarnedForSince != TransferSinceUtc)
+        {
+            _staleTransferWarnedForSince = TransferSinceUtc;
+            Program.Log($"[update] Transfer has been active since {TransferSinceUtc:O} (over {StaleTransferAfter.TotalMinutes} min) — treating it as stuck; the update will proceed.");
+        }
+        return false;
+    }
+
+    /// <summary>Pure core of the install gate, harness-tested:
+    /// blocked while a send or a slice is active and fresh;
+    /// open when nothing is active, or when the active
+    /// transfer is older than StaleTransferAfter (stuck).</summary>
+    internal static bool TransferBlocksInstall(bool sendActive, bool slicingActive, DateTime? activeSinceUtc, DateTime nowUtc, out string? reason)
+    {
+        reason = null;
+        if (!sendActive && !slicingActive) return false;
+        if (activeSinceUtc is not null && nowUtc - activeSinceUtc.Value > StaleTransferAfter) return false;
+        reason = sendActive && slicingActive ? "a file upload to a printer and a slice are in progress"
+            : sendActive ? "a file upload to a printer is in progress"
+            : "a slice is running";
+        return true;
+    }
+
+    /// <summary>Bounded wait for the transfer gate to clear.
+    /// Polls every pollInterval until clear or maxWait
+    /// elapses. The auto-update timer path uses this (its
+    /// next fire is 24h away, so returning at once would
+    /// defer the install a day); the per-cycle notifier
+    /// instead re-evaluates every status cycle and never
+    /// blocks the poll loop. Never throws.</summary>
+    internal static async Task<bool> WaitForTransferClearAsync(TimeSpan maxWait, TimeSpan pollInterval)
+    {
+        try
+        {
+            var deadline = DateTime.UtcNow + maxWait;
+            while (UpdateInstallBlocked(out _))
+            {
+                if (DateTime.UtcNow >= deadline) return false;
+                await Task.Delay(pollInterval);
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[update] Transfer wait failed ({ex.Message}); proceeding without waiting.");
+            return true;
+        }
+    }
+
     private BridgeConfig _cfg;
     private readonly PrinterRegistry _printers;
     private readonly DashboardClient _dashboard;
@@ -1613,6 +1755,19 @@ public sealed class Worker
                 AnyPrinting = _active.Count > 0 ||
                     statuses.Values.Any(s => string.Equals(s.State, "printing", StringComparison.OrdinalIgnoreCase));
 
+                // UPDATE-WHILE-PRINTING (2026.1206.1806): the
+                // slice half of the transfer gate. Slices run
+                // in the background (SlicePoller/SliceService
+                // hold them as running jobs), so unlike a send
+                // the tick is NOT busy during a slice and this
+                // snapshot stays fresh. The send half is set
+                // synchronously by BeginSend/EndSend instead.
+                var slicingNow = _slicePoller.IsSlicing || (_sliceService?.IsSlicing == true);
+                if (slicingNow && !_slicingSnapshot) _slicingSinceUtc = now;
+                if (!slicingNow) _slicingSinceUtc = DateTime.MinValue;
+                _slicingSnapshot = slicingNow;
+                RefreshTransferState();
+
                 // 2. Heartbeat (dashboard treats >10 min old as stale).
                 if (_dashboard.HasKey && now - lastHeartbeat >= TimeSpan.FromSeconds(_cfg.HeartbeatIntervalSeconds))
                 {
@@ -1988,6 +2143,17 @@ public sealed class Worker
             }
 
             var fileName = Path.GetFileName(tempPath);
+            // UPDATE-WHILE-PRINTING (2026.1206.1806): this
+            // cache-check → upload → start region IS the send
+            // — mark it so an update install waits it out
+            // instead of restarting mid-transfer. The download
+            // above is deliberately OUTSIDE the marker: a
+            // restart mid-download is harmless (SHA-verified
+            // re-download), and only the printer-bound half
+            // may block an install.
+            BeginSend($"upload of job {job.JobKey} to '{job.PrinterName}'");
+            try
+            {
             // G1 CACHED-FILE REPRINT (2026.1202.1785-fleet-
             // hub-parity): the download above was SHA-256-
             // verified — this check runs AFTER that and never
@@ -2041,6 +2207,8 @@ public sealed class Worker
                 }, ct);
                 continue;
             }
+            }
+            finally { EndSend(); }
 
             _active[job.PrinterName] = new ActiveJob(job, adapter, tempPath,
                 DateTime.UtcNow, false, -1, DateTime.MinValue, DateTime.UtcNow);

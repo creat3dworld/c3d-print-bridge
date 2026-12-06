@@ -26,14 +26,19 @@
 //      block the tray UI on an unseen display (same rule as
 //      the Action1 auto-check).
 //   3. INSTALL — only through the existing auto-update path
-//      (Updater.StartUpdate + tray exit), only when no print
-//      is running, and only with the Windows admin (UAC)
-//      prompt as the gate. While a print runs, the update
-//      stays pending; the next poll cycle after the print
-//      ends fires InstallReady. When auto-update is OFF,
-//      nothing installs — the balloon + pending state are
-//      the whole notification and the operator uses manual
-//      Get updates.
+//      (Updater.StartUpdate + tray exit), only when no file
+//      transfer or slice is in progress, and only with the
+//      install completing without a fresh elevation prompt
+//      when the bridge already runs elevated (2026.1206.1806).
+//      A print already running on a printer does NOT block
+//      the install: the printer prints autonomously once the
+//      file is uploaded (proven Dec 6, 11:22 — the bridge
+//      restarted mid-print and the U1 job continued). While
+//      a transfer runs, the update stays pending; the next
+//      poll cycle after the transfer ends fires InstallReady.
+//      When auto-update is OFF, nothing installs — the
+//      balloon + pending state are the whole notification
+//      and the operator uses manual Get updates.
 // Detection and notification only: this class never installs
 // anything itself and never closes the bridge — TrayApp owns
 // both, via the callbacks it registers at startup.
@@ -147,7 +152,7 @@ public static class BridgeUpdateNotifier
             if (!string.Equals(LastNotifiedVersion, confirmed, StringComparison.Ordinal))
             {
                 LastNotifiedVersion = confirmed;
-                Program.Log($"[update-notify] Bridge update {confirmed} is available (dashboard notified the bridge; verified against GitHub). It installs when no print is running.");
+                Program.Log($"[update-notify] Bridge update {confirmed} is available (dashboard notified the bridge; verified against GitHub). It installs once no file upload or slice is running — a print already running does not block it.");
                 try { OnUpdateAvailable?.Invoke(confirmed); }
                 catch (Exception ex) { Program.Log($"[update-notify] balloon failed (continuing): {ex.Message}"); }
             }
@@ -156,11 +161,31 @@ public static class BridgeUpdateNotifier
         finally { _gate.Release(); }
     }
 
+    private static string? _lastBlockReason;
+
     private static void MaybeFireInstallReady()
     {
         if (PendingVersion is null) return;
         if (string.Equals(_installReadyFiredVersion, PendingVersion, StringComparison.Ordinal)) return;
-        if (Worker.AnyPrinting) return; // install waits for a safe moment — the check does not
+        // UPDATE-WHILE-PRINTING (2026.1206.1806): the install
+        // waits ONLY for a file transfer or a slice — never
+        // for a print already running. The check above already
+        // ran while printing; this gate re-evaluates every
+        // status cycle, so the install fires on the first
+        // cycle after the transfer ends (that per-cycle
+        // re-evaluation IS the bounded wait — no blocking
+        // sleep in the poll loop). A transfer held past the
+        // staleness bound opens the gate (Worker logs it).
+        if (Worker.UpdateInstallBlocked(out var blockReason))
+        {
+            if (!string.Equals(_lastBlockReason, blockReason, StringComparison.Ordinal))
+            {
+                _lastBlockReason = blockReason;
+                Program.Log($"[update-notify] Update {PendingVersion} is ready but {blockReason}; install waits for the transfer to finish.");
+            }
+            return;
+        }
+        _lastBlockReason = null;
         if (!AutoUpdateEnabled()) return; // manual Get updates only
         _installReadyFiredVersion = PendingVersion;
         try { OnInstallReady?.Invoke(PendingVersion); }
@@ -188,5 +213,6 @@ public static class BridgeUpdateNotifier
         VerifyFunc = () => Updater.CheckForUpdateAsync();
         AutoUpdateEnabledOverride = null;
         _installReadyFiredVersion = null;
+        _lastBlockReason = null;
     }
 }
