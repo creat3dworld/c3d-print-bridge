@@ -230,6 +230,60 @@ public static class PrinterAddressFallback
         return addr;
     }
 
+    /// <summary>Camera hosts, in try order (2026.1206.1801,
+    /// serial-camera-fix — the Dec 5 P2S case: the printer
+    /// moved 10.0.0.125 -> 10.0.0.127, MQTT/FTPS followed the
+    /// live-verified address, but the camera URLs were built
+    /// from the configured IP only, so the grab failed forever
+    /// at the dead address). The same ladder MQTT/FTPS use:
+    /// the live-verified host first when one is known (the
+    /// address live reports actually came from, proven by the
+    /// printer's serial topic — so it outranks a configured
+    /// primary the printer has moved away from), then the
+    /// configured primary, then the recorded second address
+    /// when it is a real second address. A host is tried at
+    /// most once: a live host equal to the primary (the normal
+    /// case — nothing moved) adds no entry, and a second
+    /// address equal to the live host or the primary is
+    /// dropped. Always returns at least the primary host, even
+    /// when the primary string itself is blank (the caller's
+    /// connect then fails honestly on it). Never throws.</summary>
+    public static IReadOnlyList<string> CameraHosts(
+        string primaryIp, string? secondAddress, string? liveHost = null)
+    {
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Add(string? candidate)
+        {
+            var h = HostPart(candidate);
+            if (string.IsNullOrWhiteSpace(h)) return;
+            if (!seen.Add(h)) return;
+            list.Add(h);
+        }
+        Add(liveHost);
+        Add(primaryIp);
+        var second = NormalizeSecondAddress(secondAddress, primaryIp);
+        if (second is not null) Add(second);
+        return list;
+    }
+
+    /// <summary>Rewrite the host of a URL, keeping scheme,
+    /// port, path and query (2026.1206.1801, serial-camera-fix:
+    /// the HTTP JPEG fetch retries a stale URL at each camera
+    /// host in turn). A blank URL, a blank host, or a URL that
+    /// does not parse returns the input unchanged — never
+    /// throws, never invents a URL.</summary>
+    public static string? WithHost(string? url, string host)
+    {
+        if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(host)) return url;
+        try
+        {
+            var b = new UriBuilder(url) { Host = host.Trim() };
+            return b.Uri.ToString();
+        }
+        catch { return url; }
+    }
+
     /// <summary>§F.4 move verdict. Returns the exact F.2 report
     /// tuple (old_ip, new_ip, serial, evidence) only when the
     /// dashboard-recorded address differs from the address where

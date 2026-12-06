@@ -525,14 +525,22 @@ public sealed class IpReconciler
     /// agrees with the live address but the LOCAL config is
     /// stale, the scan promotes the local config onto the
     /// verified live address (old = the stale local address)
-    /// and reports that move, instead of skipping as "agree".</summary>
+    /// and reports that move, instead of skipping as "agree".
+    /// 2026.1206.1801, serial-camera-fix: `force` bypasses the
+    /// 10-minute throttle — the Worker's prompt re-scan on a
+    /// live report from a new address calls with force so the
+    /// config corrects itself the same poll cycle the move is
+    /// noticed, instead of waiting out the throttle. A forced
+    /// run still stamps _lastRescanUtc, so the regular tick
+    /// does not re-run it right after.</summary>
     public async Task RescanOnlineAsync(
         IReadOnlyDictionary<string, PrinterStatus> statuses,
         IReadOnlyDictionary<string, MachineConfigPrinter> recordedBySerial,
         CancellationToken ct,
+        bool force = false,
         Func<IPrinterAdapter, PrinterConfig, string, CancellationToken, Task<bool>>? verifyAtAddress = null)
     {
-        if (DateTime.UtcNow - _lastRescanUtc < TimeSpan.FromMinutes(10)) return;
+        if (!force && DateTime.UtcNow - _lastRescanUtc < TimeSpan.FromMinutes(10)) return;
         if (recordedBySerial.Count == 0) return;
         _lastRescanUtc = DateTime.UtcNow;
 

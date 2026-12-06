@@ -332,6 +332,29 @@ public sealed class BambuAdapter : IPrinterAdapter
     public string? LiveIp => string.IsNullOrWhiteSpace(_lastReportAddress)
         ? null
         : PrinterAddressFallback.HostPart(_lastReportAddress);
+    /// <summary>Camera hosts for this printer, in try order
+    /// (2026.1206.1801, serial-camera-fix): the live-verified
+    /// address first when one is known, then the configured
+    /// primary, then the recorded second address — the same
+    /// ladder MQTT/FTPS use (PrinterAddressFallback.CameraHosts).</summary>
+    public IReadOnlyList<string> CameraHosts() =>
+        PrinterAddressFallback.CameraHosts(_cfg.Ip, _cfg.SecondAddress, LiveIp);
+    /// <summary>RTSP stream URL for one camera host
+    /// (2026.1206.1801, serial-camera-fix): the URL is built
+    /// per host now, never once from the configured IP — the
+    /// grab tries each camera host in turn. Pure string
+    /// building, so the harness pins the shape without a
+    /// printer. The URL embeds the LAN access code, so it is
+    /// NEVER logged — callers build it in memory only.</summary>
+    public static string BuildRtspStreamUrl(string host, string accessCode) =>
+        $"rtsps://bblp:{accessCode}@{host}:322/streaming/live/1";
+    /// <summary>HTTP JPEG probe URL for one camera host
+    /// (2026.1206.1801, serial-camera-fix): the P1/A1-style
+    /// endpoint, tried at each camera host in turn. Pure
+    /// string building, so the harness pins the shape without
+    /// a printer.</summary>
+    public static string BuildJpegSnapshotUrl(string host) =>
+        $"http://{host}:6000/recording/JPG/snapshot.jpg";
     // 2026.1030.1511-farm-dedupe: Bambu identity is the factory serial.
     public string SerialKey => _cfg.Serial ?? "";
 
@@ -4575,11 +4598,12 @@ public sealed class BambuAdapter : IPrinterAdapter
 
     public async Task<byte[]?> TryGetSnapshotAsync(CancellationToken ct)
     {
-        var url = !string.IsNullOrWhiteSpace(_cfg.SnapshotUrl) ? _cfg.SnapshotUrl : _discoveredSnapshotUrl;
+        var ownerUrl = !string.IsNullOrWhiteSpace(_cfg.SnapshotUrl);
+        var url = ownerUrl ? _cfg.SnapshotUrl : _discoveredSnapshotUrl;
         if (string.IsNullOrWhiteSpace(url))
         {
             // No HTTP JPEG URL (the normal P2S/X2D case):
-            // fall back to a single RTSP frame grab. The grab
+            // fall back to the RTSP frame grab ladder. The grab
             // sets LastSnapshotError itself (B2).
             return await TryGrabRtspFrameAsync(ct);
         }
@@ -4590,14 +4614,14 @@ public sealed class BambuAdapter : IPrinterAdapter
             if (bytes.Length < 100 || bytes.Length > 2_000_000)
             {
                 _lastSnapshotError = SnapshotRules.NonJpegOrBadSize;
-                return null;
+                return await HttpFailedAsync(ownerUrl, ct);
             }
             // Must look like a JPEG (SOI marker); anything else is not
             // a snapshot and is discarded, never forwarded.
             if (bytes[0] != 0xFF || bytes[1] != 0xD8)
             {
                 _lastSnapshotError = SnapshotRules.NonJpegOrBadSize;
-                return null;
+                return await HttpFailedAsync(ownerUrl, ct);
             }
             _lastSnapshotError = null;
             return bytes;
@@ -4605,8 +4629,25 @@ public sealed class BambuAdapter : IPrinterAdapter
         catch
         {
             _lastSnapshotError = SnapshotRules.HttpUnreachable;
-            return null;
+            return await HttpFailedAsync(ownerUrl, ct);
         }
+    }
+
+    /// <summary>2026.1206.1801, serial-camera-fix: an HTTP JPEG
+    /// fetch failed. An owner-set URL keeps today's behavior
+    /// (null with the HTTP reason — the owner chose that URL).
+    /// A DISCOVERED URL is different: it was built from an
+    /// address that may since have moved, so the stale
+    /// discovery is cleared (the next tick re-discovers at
+    /// the current camera hosts) and the snapshot falls
+    /// through to the RTSP grab ladder, which tries the
+    /// live-verified address first — a moved printer recovers
+    /// its camera without a manual config edit.</summary>
+    private async Task<byte[]?> HttpFailedAsync(bool ownerUrl, CancellationToken ct)
+    {
+        if (ownerUrl) return null;
+        _discoveredSnapshotUrl = null;
+        return await TryGrabRtspFrameAsync(ct);
     }
 
     /// <summary>RTSP frame grab (Oct 30, 2026): P2S/X2D expose
@@ -4625,7 +4666,14 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// stream can be opened), ffmpeg_missing (the executable
     /// itself is absent), rtsp_failed (timeout / stream error /
     /// bad exit), non_jpeg_or_bad_size (ffmpeg answered with
-    /// bytes that are not a valid JPEG).</summary>
+    /// bytes that are not a valid JPEG). 2026.1206.1801,
+    /// serial-camera-fix: the grab walks the camera hosts in
+    /// order (live-verified first, then the configured
+    /// primary, then the recorded second address) — a stale
+    /// configured address is never a single point of failure
+    /// for the camera. The 10-minute backoff starts only after
+    /// EVERY host has failed; a success at any host returns
+    /// at once.</summary>
     private async Task<byte[]?> TryGrabRtspFrameAsync(CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
@@ -4651,13 +4699,34 @@ public sealed class BambuAdapter : IPrinterAdapter
             Program.Log($"Bambu RTSP grab for '{Name}' failed: ffmpeg is missing (not in C:\\C3D_Bridge\\tools\\ffmpeg\\bin\\ and not on PATH); retry in 10 minutes.");
             return null;
         }
+        foreach (var host in CameraHosts())
+        {
+            var bytes = await TryGrabRtspFrameFromHostAsync(host, ct);
+            if (bytes is not null) return bytes;
+        }
+        // Every known address failed: the backoff starts now,
+        // and the reason is whatever the last host left behind.
+        _lastRtspGrabFailure = DateTime.UtcNow;
+        Program.Log($"Bambu RTSP grab for '{Name}' failed at every known address; retry in 10 minutes.");
+        return null;
+    }
+
+    /// <summary>One RTSP frame-grab attempt at one camera host
+    /// (2026.1206.1801, serial-camera-fix). The URL is built
+    /// for this host only (BuildRtspStreamUrl) and never
+    /// logged. Sets LastSnapshotError on failure; never sets
+    /// the 10-minute backoff itself — the caller does that
+    /// once, after every host has failed. A shutdown
+    /// cancellation still rethrows, exactly as before.</summary>
+    private async Task<byte[]?> TryGrabRtspFrameFromHostAsync(string host, CancellationToken ct)
+    {
         try
         {
             // URL built in memory only - never logged. The
             // printer's certificate is self-signed, so TLS
             // verification is disabled (same LAN-only trust
             // as the MQTT connection).
-            var url = $"rtsps://bblp:{_cfg.AccessCode}@{_cfg.Ip}:322/streaming/live/1";
+            var url = BuildRtspStreamUrl(host, _cfg.AccessCode!);
             var psi = new ProcessStartInfo
             {
                 FileName = ResolveFfmpegPath(),
@@ -4671,7 +4740,6 @@ public sealed class BambuAdapter : IPrinterAdapter
             if (proc is null)
             {
                 _lastSnapshotError = SnapshotRules.RtspFailed;
-                _lastRtspGrabFailure = DateTime.UtcNow;
                 return null;
             }
             try
@@ -4708,15 +4776,13 @@ public sealed class BambuAdapter : IPrinterAdapter
         {
             if (ct.IsCancellationRequested) throw;
             _lastSnapshotError = SnapshotRules.RtspFailed;
-            _lastRtspGrabFailure = DateTime.UtcNow;
-            Program.Log($"Bambu RTSP grab for '{Name}' timed out after 30 seconds; retry in 10 minutes.");
+            Program.Log($"Bambu RTSP grab for '{Name}' timed out after 30 seconds at {host}.");
             return null;
         }
         catch (Exception ex)
         {
             _lastSnapshotError = SnapshotRules.ClassifyRtspSpawnFailure(ex);
-            _lastRtspGrabFailure = DateTime.UtcNow;
-            Program.Log($"Bambu RTSP grab for '{Name}' failed ({ex.GetType().Name}); retry in 10 minutes.");
+            Program.Log($"Bambu RTSP grab for '{Name}' failed at {host} ({ex.GetType().Name}).");
             return null;
         }
     }
@@ -4760,32 +4826,40 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// a 10-minute throttle — a miss at startup no longer
     /// sticks for the whole run; a snapshot request with no
     /// known URL re-runs discovery at most once per 10
-    /// minutes per printer (SnapshotRules.DiscoveryDue).</summary>
+    /// minutes per printer (SnapshotRules.DiscoveryDue).
+    /// 2026.1206.1801, serial-camera-fix: the probe walks the
+    /// camera hosts in order (live-verified first, then the
+    /// configured primary, then the recorded second address)
+    /// instead of probing the configured IP only — a printer
+    /// that moved answers the probe at its new address.</summary>
     public async Task<string?> TryAutoDiscoverSnapshotUrlAsync(CancellationToken ct)
     {
         if (!string.IsNullOrWhiteSpace(_cfg.SnapshotUrl)) return null;
         if (!string.IsNullOrWhiteSpace(_discoveredSnapshotUrl)) return _discoveredSnapshotUrl;
         if (!SnapshotRules.DiscoveryDue(_lastAutoDiscoveryUtc, DateTime.UtcNow)) return null;
         _lastAutoDiscoveryUtc = DateTime.UtcNow;
-        var url = $"http://{_cfg.Ip}:6000/recording/JPG/snapshot.jpg";
-        try
+        foreach (var host in CameraHosts())
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-            var bytes = await http.GetByteArrayAsync(url, ct);
-            if (bytes.Length >= 100 && bytes.Length <= 2_000_000 && bytes[0] == 0xFF && bytes[1] == 0xD8)
+            var url = BuildJpegSnapshotUrl(host);
+            try
             {
-                _discoveredSnapshotUrl = url;
-                Program.Log($"Camera auto-discovery for '{Name}': snapshot URL auto-discovered from the Bambu HTTP JPEG endpoint.");
-                return url;
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+                var bytes = await http.GetByteArrayAsync(url, ct);
+                if (bytes.Length >= 100 && bytes.Length <= 2_000_000 && bytes[0] == 0xFF && bytes[1] == 0xD8)
+                {
+                    _discoveredSnapshotUrl = url;
+                    Program.Log($"Camera auto-discovery for '{Name}': snapshot URL auto-discovered from the Bambu HTTP JPEG endpoint.");
+                    return url;
+                }
+                Program.Log($"Camera auto-discovery for '{Name}': Bambu HTTP JPEG endpoint at {host} did not return a valid JPEG; trying the next address.");
             }
-            Program.Log($"Camera auto-discovery for '{Name}': Bambu HTTP JPEG endpoint did not return a valid JPEG; no snapshot URL discovered. snapshots will use the RTSP frame grab instead.");
-            return null;
+            catch (Exception ex)
+            {
+                Program.Log($"Camera auto-discovery for '{Name}': Bambu HTTP JPEG endpoint at {host} unreachable ({ex.Message}); trying the next address.");
+            }
         }
-        catch (Exception ex)
-        {
-            Program.Log($"Camera auto-discovery for '{Name}': Bambu HTTP JPEG endpoint unreachable ({ex.Message}); no snapshot URL discovered. snapshots will use the RTSP frame grab instead.");
-            return null;
-        }
+        Program.Log($"Camera auto-discovery for '{Name}': no snapshot URL discovered at any known address; snapshots will use the RTSP frame grab instead.");
+        return null;
     }
 
     private PrinterStatus Offline(string detail) => new()

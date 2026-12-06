@@ -190,6 +190,12 @@ public sealed class Worker
     // before the bridge has even said hello.
     private readonly DeviceConfigSync _deviceConfigSync;
     private DateTime _lastDeviceConfigSyncUtc = DateTime.UtcNow;
+    // PROMPT RE-SCAN ON MOVE (2026.1206.1801,
+    // serial-camera-fix): the last time a forced online
+    // re-scan ran because a live report arrived from a new
+    // address. The 2-minute floor bounds retries when the
+    // move keeps failing verification.
+    private DateTime _lastPromptRescanUtc = DateTime.MinValue;
     // MQTT-PUSH WATCHDOG (2026.1109.2140): detects a silent
     // Bambu push feed and actively recovers it (longer-wait
     // pushall, with backoff). Owns the mqtt_push_silent
@@ -1549,6 +1555,41 @@ public sealed class Worker
                 try { await _ipReconciler.RescanOfflineAsync(statuses, ct); }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { Program.Log($"[discovery] Offline auto-rescan failed ({ex.Message}); the tick continues."); }
+
+                // PROMPT RE-SCAN ON MOVE (2026.1206.1801,
+                // serial-camera-fix — the Dec 5 P2S case: the
+                // printer moved 10.0.0.125 -> 10.0.0.127 and
+                // stayed live, so the offline rescan never
+                // fired and the 10-minute online re-scan
+                // throttle + the job-poll tick decided when
+                // the config caught up — while the camera
+                // kept grabbing at the dead old address): a
+                // printer whose live reports arrive from an
+                // address other than its configured primary
+                // has moved. Do not wait for the throttle:
+                // run the online re-scan forced on THIS tick
+                // so the config promotes onto the verified
+                // live address the same poll cycle the move
+                // is noticed. RescanOnlineAsync itself
+                // decides whether a move is warranted (serial
+                // verification + dashboard record); the
+                // 2-minute floor bounds retries when
+                // verification keeps failing. Guarded like
+                // the offline rescan: a fault here must not
+                // abort the tick.
+                try
+                {
+                    if (_dashboard.HasKey && now - _lastPromptRescanUtc >= TimeSpan.FromMinutes(2) &&
+                        _printers.All.Any(a => a.LiveIp is not null &&
+                            !string.Equals(a.LiveIp, a.Ip, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        _lastPromptRescanUtc = now;
+                        await _ipReconciler.RescanOnlineAsync(statuses, _machineConfigSync.RecordedPrinters, ct, force: true);
+                        await _ipReconciler.FlushMoveReportsAsync(ct);
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex) { Program.Log($"[discovery] Prompt re-scan on move failed ({ex.Message}); the tick continues."); }
 
                 // Auto-update guard: refresh from whatever state
                 // this tick knows, so the tray never has to guess.
