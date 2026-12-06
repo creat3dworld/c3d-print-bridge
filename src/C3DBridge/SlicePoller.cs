@@ -958,7 +958,8 @@ public sealed class SlicePoller
             if (!specs.Any(s => s.Format == "png" && s.Size == largest))
                 specs.Add(new ThumbnailRenderer.ThumbnailSpec(largest, "png"));
             var rendered = ThumbnailRenderer.RenderThumbnails(preview, specs);
-            var png = rendered.Where(r => r.Format == "png").OrderByDescending(r => r.Size).FirstOrDefault();
+            var pngs = rendered.Where(r => r.Format == "png").OrderByDescending(r => r.Size).ToList();
+            var png = pngs.FirstOrDefault();
             if (png is null)
                 return (null, gramPlan, null, decl);
             string? injectedPath = null;
@@ -967,7 +968,11 @@ public sealed class SlicePoller
                 try
                 {
                     var text = await File.ReadAllTextAsync(gcodePath, ct);
-                    var injected = ThumbnailRenderer.InjectThumbnail(text, png.Bytes, png.Size);
+                    // U1 THUMBNAIL FIX (2026.1206.1804): inject every
+                    // configured PNG size that is missing, not just
+                    // the largest — the slicer writes only the 300
+                    // block and the U1 touchscreen needs the 48 too.
+                    var injected = ThumbnailRenderer.InjectMissingThumbnails(text, pngs);
                     if (injected != text)
                     {
                         var tmpPath = Path.Combine(run.WorkDir, "gcode-with-thumb.gcode.tmp");

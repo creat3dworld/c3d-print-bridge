@@ -1377,39 +1377,117 @@ public static class ThumbnailRenderer
     /// The caller writes the result via temp file + rename
     /// and verifies the new file is not smaller than the old
     /// one; this function is pure string work.</summary>
-    public static string InjectThumbnail(string gcode, byte[] png, int size)
+    /// <summary>U1 THUMBNAIL FIX (2026.1206.1804): inject every
+    /// configured-size thumbnail block that is MISSING from the
+    /// G-code. The old InjectThumbnail bailed out when ANY
+    /// `; thumbnail begin` block existed ("slicer already wrote
+    /// one") — but Snapmaker Orca writes only the 300x300 block
+    /// though the config lists 48x48/PNG, 300x300/PNG, and the
+    /// U1 touchscreen needs the 48x48 block too: without it the
+    /// U1 shows the generic file icon (filename only, no image).
+    /// This parses the sizes already present, renders nothing
+    /// itself, and inserts one block per missing PNG size in
+    /// ascending order, before the first existing block larger
+    /// than it (so the file keeps config order, e.g. 48 ahead
+    /// of the slicer's 300) or after the last block when none
+    /// is larger — or at the header anchor when the file
+    /// carries no block at all. The
+    /// text is returned unchanged when nothing is missing, so
+    /// callers can still detect "no injection happened" by
+    /// equality. A missing-size injection never fails the
+    /// slice: callers treat an unchanged text as "report the
+    /// original".</summary>
+    public static string InjectMissingThumbnails(string gcode, IReadOnlyList<RenderedThumbnail> rendered)
     {
-        if (png.Length == 0)
+        var missing = rendered
+            .Where(r => r.Format == "png" && r.Bytes.Length > 0)
+            .GroupBy(r => r.Size)
+            .Select(g => g.First())
+            .OrderBy(r => r.Size)
+            .ToList();
+        if (missing.Count == 0)
             return gcode;
         var lines = gcode.Split('\n');
-        for (var i = 0; i < lines.Length; i++)
-            if (ThumbnailBegin.IsMatch(lines[i].Trim()))
-                return gcode; // slicer already wrote one
-        var anchor = -1;
+        // Collect the thumbnail block spans already in the file:
+        // (size, start line, end line). The slicer writes its
+        // blocks in config order, so the spans are ascending.
+        var spans = new List<(int Size, int Start, int End)>();
+        var present = new HashSet<int>();
+        var pendingStart = -1;
+        var pendingSize = -1;
         for (var i = 0; i < lines.Length; i++)
         {
             var t = lines[i].Trim();
-            if (t == "; HEADER_BLOCK_END")
+            if (t == "; THUMBNAIL_BLOCK_START")
             {
-                anchor = i + 1;
+                pendingStart = i;
+                continue;
+            }
+            var m = ThumbnailBegin.Match(t);
+            if (m.Success && int.TryParse(m.Groups[1].Value, out var w) && int.TryParse(m.Groups[2].Value, out var h) && w == h)
+            {
+                present.Add(w);
+                pendingSize = w;
+                if (pendingStart < 0)
+                    pendingStart = i;
+                continue;
+            }
+            if (t == "; THUMBNAIL_BLOCK_END" && pendingSize >= 0)
+            {
+                spans.Add((pendingSize, pendingStart, i));
+                pendingStart = -1;
+                pendingSize = -1;
+            }
+        }
+        missing = missing.Where(r => !present.Contains(r.Size)).ToList();
+        if (missing.Count == 0)
+            return gcode;
+        // Anchor: before the first existing block larger than the
+        // smallest missing size (keeps the blocks in config order,
+        // e.g. 48 ahead of the slicer's 300); after the last block
+        // when none is larger; else the header anchor the old code
+        // used when the file carries no block at all.
+        var anchor = -1;
+        foreach (var span in spans)
+        {
+            if (span.Size > missing[0].Size)
+            {
+                anchor = span.Start;
                 break;
             }
-            if (t.Length == 0 || t[0] == ';')
-                continue;
-            anchor = i;
-            break;
+        }
+        if (anchor < 0 && spans.Count > 0)
+            anchor = spans[^1].End + 1;
+        if (anchor < 0)
+        {
+            for (var i = 0; i < lines.Length; i++)
+            {
+                var t = lines[i].Trim();
+                if (t == "; HEADER_BLOCK_END")
+                {
+                    anchor = i + 1;
+                    break;
+                }
+                if (t.Length == 0 || t[0] == ';')
+                    continue;
+                anchor = i;
+                break;
+            }
         }
         if (anchor < 0)
             return gcode;
-        var b64 = Convert.ToBase64String(png);
         var sb = new StringBuilder();
-        sb.Append("; THUMBNAIL_BLOCK_START\n");
-        sb.Append("; thumbnail begin ").Append(size).Append('x').Append(size).Append(' ').Append(png.Length).Append('\n');
-        for (var i = 0; i < b64.Length; i += 76)
-            sb.Append("; ").Append(b64, i, Math.Min(76, b64.Length - i)).Append('\n');
-        sb.Append("; thumbnail end\n");
-        sb.Append("; THUMBNAIL_BLOCK_END\n");
-        var outLines = new List<string>(lines.Length + b64.Length / 76 + 3);
+        foreach (var r in missing)
+        {
+            var b64 = Convert.ToBase64String(r.Bytes);
+            sb.Append("; THUMBNAIL_BLOCK_START\n");
+            sb.Append("; thumbnail begin ").Append(r.Size).Append('x').Append(r.Size).Append(' ').Append(r.Bytes.Length).Append('\n');
+            for (var i = 0; i < b64.Length; i += 76)
+                sb.Append("; ").Append(b64, i, Math.Min(76, b64.Length - i)).Append('\n');
+            sb.Append("; thumbnail end\n");
+            sb.Append("; THUMBNAIL_BLOCK_END\n");
+        }
+        var outLines = new List<string>(lines.Length + sb.Length / 78 + 3);
         for (var i = 0; i < lines.Length; i++)
         {
             if (i == anchor)
@@ -1417,6 +1495,19 @@ public static class ThumbnailRenderer
             outLines.Add(lines[i]);
         }
         return string.Join('\n', outLines);
+    }
+
+    /// <summary>Single-size wrapper kept for the existing
+    /// callers: injects the one block when its size is
+    /// missing, and leaves the text alone when it is already
+    /// present. (Before 1804 this bailed out whenever ANY
+    /// thumbnail block existed, so a file with only the
+    /// 300x300 block never got its 48x48 — the U1 defect.)</summary>
+    public static string InjectThumbnail(string gcode, byte[] png, int size)
+    {
+        if (png.Length == 0)
+            return gcode;
+        return InjectMissingThumbnails(gcode, new[] { new RenderedThumbnail(size, "png", png) });
     }
 
     /// <summary>Read back a `; thumbnail begin` block: the

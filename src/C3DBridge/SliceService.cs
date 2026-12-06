@@ -889,6 +889,16 @@ public sealed class SliceService
                 job.ThumbnailFormat = "png";
                 job.ThumbnailSize = png.Size;
             }
+            // U1 THUMBNAIL FIX (2026.1206.1804): keep every rendered
+            // PNG size on disk (thumbnail-<size>.png) so the
+            // injection step can add the sizes the slicer skipped
+            // — the slicer writes only the 300 block and the U1
+            // touchscreen needs the 48 too. thumbnail.png above
+            // stays the largest, for the existing consumers.
+            foreach (var f in Directory.GetFiles(JobDir(job.Id), "thumbnail-*.png"))
+                File.Delete(f);
+            foreach (var r in rendered.Where(r => r.Format == "png"))
+                File.WriteAllBytes(Path.Combine(JobDir(job.Id), $"thumbnail-{r.Size}.png"), r.Bytes);
             if (qoi is not null)
                 File.WriteAllBytes(Path.Combine(JobDir(job.Id), "thumbnail.qoi"), qoi.Bytes);
             var psv3 = ThumbnailRenderer.PackPsv3(preview);
@@ -912,16 +922,33 @@ public sealed class SliceService
     /// (the caller then serves the raw output).</summary>
     private async Task<string?> WriteInjectedGcodeAsync(ServiceJob job, string gcodePath)
     {
-        var thumbPath = Path.Combine(JobDir(job.Id), "thumbnail.png");
-        if (!File.Exists(thumbPath))
+        var dir = JobDir(job.Id);
+        var thumbFiles = Directory.GetFiles(dir, "thumbnail-*.png");
+        if (thumbFiles.Length == 0 && !File.Exists(Path.Combine(dir, "thumbnail.png")))
             return null;
         try
         {
-            var png = await File.ReadAllBytesAsync(thumbPath);
+            // U1 THUMBNAIL FIX (2026.1206.1804): inject every
+            // rendered PNG size that is missing from the G-code,
+            // not just the largest — the slicer writes only the
+            // 300 block and the U1 touchscreen needs the 48 too.
+            var rendered = new List<ThumbnailRenderer.RenderedThumbnail>();
+            foreach (var f in thumbFiles)
+            {
+                var name = Path.GetFileNameWithoutExtension(f); // thumbnail-48
+                if (int.TryParse(name["thumbnail-".Length..], out var size))
+                    rendered.Add(new ThumbnailRenderer.RenderedThumbnail(size, "png", await File.ReadAllBytesAsync(f)));
+            }
+            if (rendered.Count == 0)
+            {
+                // Legacy single-file layout: the largest PNG only.
+                var png = await File.ReadAllBytesAsync(Path.Combine(dir, "thumbnail.png"));
+                rendered.Add(new ThumbnailRenderer.RenderedThumbnail(job.ThumbnailSize > 0 ? job.ThumbnailSize : ThumbnailRenderer.DefaultSize, "png", png));
+            }
             var text = await File.ReadAllTextAsync(gcodePath);
-            var injected = ThumbnailRenderer.InjectThumbnail(text, png, job.ThumbnailSize > 0 ? job.ThumbnailSize : ThumbnailRenderer.DefaultSize);
+            var injected = ThumbnailRenderer.InjectMissingThumbnails(text, rendered);
             if (injected == text)
-                return null; // slicer already wrote a block
+                return null; // every configured size already present
             var outPath = Path.Combine(JobDir(job.Id), "gcode-with-thumb.gcode");
             var tmpPath = outPath + ".tmp";
             await File.WriteAllTextAsync(tmpPath, injected);
