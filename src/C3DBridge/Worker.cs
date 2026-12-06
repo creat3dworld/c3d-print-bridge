@@ -391,6 +391,35 @@ public sealed class Worker
         // listener binds only once the worker is running.
         _sliceService = new SliceService(cfg, () => Config.ReadKey(), GetLiveAms, _bridgeScriptsSync);
         _thermalPrintPoller = new ThermalPrintPoller(dashboard, cfg, _errorReporter);
+        // AI FAILURE DETECTION (2026.1206.1807-failure-
+        // detection): the watch's collaborators. The decode
+        // is System.Drawing JPEG -> luminance grid; the
+        // report is the dashboard failure-detection route
+        // (a 404 latches the route-missing flag above, like
+        // the bed-snapshot route); the pause is the adapters'
+        // existing PausePrintAsync (Bambu MQTT, Snapmaker
+        // Moonraker — the same switch TryPauseFarmJobAsync
+        // uses). The pause delegate is ONLY invoked by
+        // FailureWatch when the job payload's
+        // failure_detection_auto_pause is true — alerts-only
+        // mode never reaches it.
+        _failureWatch = new FailureWatch(
+            FailureFrame.FromJpeg,
+            async (evt, ct2) =>
+            {
+                var (ok, status) = await _dashboard.ReportFailureDetectionAsync(
+                    evt.JobId, evt.PrinterName, evt.PrinterIp, evt.PrinterType,
+                    evt.FailureType, evt.Confidence, evt.DetectedUnix, evt.ProgressPercent,
+                    evt.SnapshotBase64, evt.SnapshotSource, evt.AutoPaused, ct2);
+                if (!ok && status == System.Net.HttpStatusCode.NotFound)
+                {
+                    _failureDetectionEndpointMissing = true;
+                    _failureDetectionEndpointMissingSince = DateTime.UtcNow;
+                    Program.Log("Failure detection: dashboard failure-detection route missing (usually a deploy window). Detection reports paused; retry in 10 minutes.");
+                }
+                return (ok, status);
+            },
+            async (adapter, ct2) => await FailureWatch.PauseAdapterAsync(adapter, ct2));
         _machineConfigSync = new MachineConfigSync(dashboard);
         _deviceConfigSync = new DeviceConfigSync(dashboard, printers);
         _selfTest = new SelfTestRunner(dashboard, _errorReporter);
@@ -1990,6 +2019,16 @@ public sealed class Worker
                     _bedSnapshotEndpointMissing = false;
                 if (_dashboard.HasKey && !_dashboard.KeyRejected && !_bedSnapshotEndpointMissing)
                     await CaptureBedSnapshotsAsync(statuses, ct);
+                // AI FAILURE DETECTION (2026.1206.1807-failure-
+                // detection): the print-watch path — snapshots
+                // DURING prints, analysed on this PC. Separate
+                // from the bed path above: the bed path stays
+                // idle-only, this one is printing-only, at most
+                // once every 2 minutes per printer.
+                if (_failureDetectionEndpointMissing && DateTime.UtcNow - _failureDetectionEndpointMissingSince >= TimeSpan.FromMinutes(10))
+                    _failureDetectionEndpointMissing = false;
+                if (_dashboard.HasKey && !_dashboard.KeyRejected && !_failureDetectionEndpointMissing)
+                    await CapturePrintSnapshotsAsync(statuses, ct);
                 _lastStatuses = statuses;
                 // 2026.1204.1795-watchdog — one health stamp
                 // per completed tick. A tick that throws never
@@ -2064,6 +2103,18 @@ public sealed class Worker
     private readonly Dictionary<string, string> _lastSnapshotFailureReported = new(StringComparer.OrdinalIgnoreCase);
     private bool _bedSnapshotEndpointMissing;
     private DateTime _bedSnapshotEndpointMissingSince = DateTime.MinValue;
+    // AI FAILURE DETECTION (2026.1206.1807-failure-detection):
+    // last print-watch snapshot attempt per printer (at most
+    // once every 2 minutes per printing printer), and whether
+    // the dashboard failure-detection route is missing (404
+    // — same latch shape as the bed-snapshot route: pause
+    // reporting for 10 minutes, then retry once). The watch
+    // itself lives in FailureWatch; this is only its cadence
+    // and the route latch.
+    private readonly Dictionary<string, DateTime> _lastPrintSnapshotAttempt = new(StringComparer.OrdinalIgnoreCase);
+    private bool _failureDetectionEndpointMissing;
+    private DateTime _failureDetectionEndpointMissingSince = DateTime.MinValue;
+    private readonly FailureWatch _failureWatch;
 
     private bool ShouldLogProblem(string problem)
     {
@@ -2562,6 +2613,76 @@ public sealed class Worker
     /// with the earlier reason. The bridge NEVER sends
     /// bed_vacant — ReportSafetyAsync is untouched (job_id +
     /// ams_match only).</summary>
+    /// <summary>AI FAILURE DETECTION (2026.1206.1807-failure-
+    /// detection): the print-watch path. For each farm job
+    /// whose print has confirmed started and whose printer
+    /// is live-printing, at most once every 2 minutes per
+    /// printer, grab a snapshot and feed it to the
+    /// FailureWatch (baseline + two-frame confirmation +
+    /// ignore + dedupe + auto-pause gate all live there).
+    /// The chamber/cavity light ensure is the same pattern
+    /// as the bed path — a dark frame is not failure
+    /// evidence — and a failed ensure logs and the grab
+    /// still runs. A null / non-JPEG / oversize snapshot is
+    /// skipped silently: no frame, no verdict, no false
+    /// alarm. The bed-snapshot path is untouched — it stays
+    /// idle-only. A confirmed detection is logged by the
+    /// watch itself.</summary>
+    private async Task CapturePrintSnapshotsAsync(
+        IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var active = _farmPoller.ActivePrintingJobs();
+        var activeJobIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (job, adapter) in active)
+        {
+            activeJobIds.Add(job.JobId);
+            if (!statuses.TryGetValue(adapter.Name, out var live) ||
+                !string.Equals(live.State, "printing", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (_lastPrintSnapshotAttempt.TryGetValue(adapter.Name, out var last) &&
+                now - last < TimeSpan.FromMinutes(2))
+                continue;
+            _lastPrintSnapshotAttempt[adapter.Name] = now;
+            // QUEUE-CLEARING (2026.1206.1803, item 9): refresh
+            // the dashboard-recorded address rung for the
+            // camera ladder before the grab, same as the bed
+            // path — a printer that moved gets its recorded
+            // address tried.
+            SetRecordedIp(adapter);
+            // GATE-LIGHT BUILD (2026.1105) + AUTO BED CHECK
+            // (2026.1118.2137, B1): same light ensure as the
+            // bed path (Bambu chamber light, U1 cavity light,
+            // throttled inside the adapter). A failed ensure
+            // logs inside the adapter and the grab still runs.
+            if (adapter is BambuAdapter bambu)
+            {
+                if (!await bambu.EnsureChamberLightOnAsync(ct))
+                    Program.Log($"Print watch: chamber light on '{adapter.Name}' is not verified on; grabbing the snapshot anyway (frame may be dark).");
+            }
+            else if (adapter is SnapmakerAdapter snapmaker)
+            {
+                if (!await snapmaker.EnsureCavityLightOnAsync(ct))
+                    Program.Log($"Print watch: cavity light on '{adapter.Name}' is not verified on; grabbing the snapshot anyway (frame may be dark).");
+            }
+            byte[]? bytes;
+            try { bytes = await adapter.TryGetSnapshotAsync(ct); }
+            catch { continue; }
+            // Same snapshot validity as the bed path and the
+            // dashboard route (CONTRACT.md §U.1): a JPEG of
+            // 100 bytes–2 MB, SOI marker. Anything else is
+            // no frame, not a verdict.
+            if (bytes is null || bytes.Length < 100 || bytes.Length > 2_000_000 ||
+                bytes[0] != 0xFF || bytes[1] != 0xD8)
+                continue;
+            var progress = live.ProgressPercent is double p
+                ? (int)Math.Clamp(Math.Round(p), 0, 100)
+                : 0;
+            await _failureWatch.ProcessAsync(job, adapter, bytes, progress, DateTimeOffset.UtcNow, ct);
+        }
+        _failureWatch.Prune(activeJobIds);
+    }
+
     private async Task ReportSnapshotFailureAsync(IPrinterAdapter adapter,
         bool refreshRequested, bool lightVerified, CancellationToken ct)
     {

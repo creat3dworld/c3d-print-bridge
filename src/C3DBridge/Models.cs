@@ -655,6 +655,24 @@ public sealed record FarmJob
     /// Every gate site reads this, never GateToggles
     /// directly, so a missing field defaults every gate ON.</summary>
     [JsonIgnore] public GateToggles Gates => GateToggles ?? new GateToggles();
+    /// <summary>AI FAILURE DETECTION (2026.1206.1807-
+    /// failure-detection, dashboard 0378, CONTRACT.md §U):
+    /// true when the operator ignored the failure warning
+    /// for THIS print (job-card "Ignore this warning"). The
+    /// bridge skips detection for that job entirely and never
+    /// re-alerts it. False / absent = detection active.</summary>
+    [JsonPropertyName("failure_ignored")] public bool FailureIgnored { get; init; }
+    /// <summary>AI FAILURE DETECTION (2026.1206.1807-
+    /// failure-detection, dashboard 0378, CONTRACT.md §U):
+    /// farm-wide auto-pause value repeated on every job, like
+    /// gate_toggles. True only when the owner enabled
+    /// auto-pause; default false. The bridge pauses the
+    /// printer on a confirmed detection ONLY when this is
+    /// true — alerts-only until the owner enables it. A
+    /// missing field defaults false on the bridge (bool
+    /// default), so there is no code path that pauses without
+    /// this flag being true.</summary>
+    [JsonPropertyName("failure_detection_auto_pause")] public bool FailureDetectionAutoPause { get; init; }
     /// <summary>2026.1202.1785-fleet-hub-parity (G10):
     /// extension data for fields the dashboard does not
     /// yet serve as named properties (same pattern as

@@ -141,6 +141,26 @@ public sealed class FarmPoller
     public string? CurrentJobKeyFor(string printerName) =>
         _activeFarm.TryGetValue(printerName, out var a) ? a.Job.JobId : null;
 
+    /// <summary>AI FAILURE DETECTION (2026.1206.1807-
+    /// failure-detection): the farm jobs this bridge is
+    /// currently monitoring whose print has confirmed
+    /// started (job + adapter per printer). The Worker's
+    /// print-watch path reads this once per tick — it is
+    /// the live active-print tracking, the same _activeFarm
+    /// the monitor resolves finishes and failures from.
+    /// Unconfirmed starts are excluded: a job whose printer
+    /// has not yet reported "printing" has no print to
+    /// watch, and its first snapshot would become a
+    /// baseline of an empty bed.</summary>
+    public IReadOnlyList<(FarmJob Job, IPrinterAdapter Adapter)> ActivePrintingJobs()
+    {
+        var list = new List<(FarmJob, IPrinterAdapter)>();
+        foreach (var a in _activeFarm.Values)
+            if (a.PrintConfirmed)
+                list.Add((a.Job, a.Adapter));
+        return list;
+    }
+
     /// <summary>SPEED FIX (2026.1103): true while a farm
     /// job this bridge started has not yet been seen
     /// printing by the monitor. The Worker forces a fresh

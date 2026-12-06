@@ -2075,6 +2075,48 @@ public sealed class DashboardClient : IDisposable
     /// when unrelated. NOTE for the contract checker: this
     /// method contains ONLY the payload anonymous object —
     /// no other `new {` anywhere in it.</summary>
+    /// <summary>AI FAILURE DETECTION (2026.1206.1807-
+    /// failure-detection, CONTRACT.md §U.1): report one
+    /// confirmed detection (two consecutive frames — the
+    /// rule lives in FailureDetector) to the dashboard
+    /// farm/failure-detection route. Returns (ok, status);
+    /// a 404 means the dashboard does not have the route yet
+    /// (the caller latches it like the bed-snapshot route).
+    /// The snapshot is validated the way the route requires
+    /// it — Base64 JPEG, 100 bytes–2 MB, SOI marker — and an
+    /// invalid snapshot is never sent (returned as
+    /// BadRequest without a request). auto_paused is true
+    /// ONLY when the bridge actually paused the printer for
+    /// this detection; in alerts-only mode it is false.</summary>
+    public async Task<(bool Ok, System.Net.HttpStatusCode Status)> ReportFailureDetectionAsync(
+        string jobId, string printerName, string printerIp, string printerType,
+        string failureType, int confidence, long detectedUnix, int progressPercent,
+        string snapshotBase64, string snapshotSource, bool autoPaused, CancellationToken ct)
+    {
+        byte[] snapBytes;
+        try { snapBytes = Convert.FromBase64String(snapshotBase64 ?? ""); }
+        catch { return (false, System.Net.HttpStatusCode.BadRequest); }
+        if (snapBytes.Length < 100 || snapBytes.Length > 2_000_000 ||
+            snapBytes[0] != 0xFF || snapBytes[1] != 0xD8)
+            return (false, System.Net.HttpStatusCode.BadRequest);
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/failure-detection",
+            new
+            {
+                job_id = jobId,
+                printer_name = printerName,
+                printer_ip = printerIp,
+                printer_type = printerType,
+                failure_type = failureType,
+                confidence,
+                detected_unix = detectedUnix,
+                progress_percent = progressPercent,
+                snapshot_base64 = snapshotBase64,
+                snapshot_source = snapshotSource,
+                auto_paused = autoPaused,
+            }, ct);
+        return (ok, status);
+    }
+
     public async Task<bool> ReportErrorAsync(string errorCode, string severity, string source,
         string message, string detail, string jobId, string sliceJobId, CancellationToken ct)
     {

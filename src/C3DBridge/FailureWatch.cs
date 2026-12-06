@@ -1,0 +1,205 @@
+// C3D Print Bridge — per-print failure-watch orchestration
+// (2026.1206.1807-failure-detection, Marlena Dec 6, 2026:
+// alerts only to start; auto-pause built but OFF).
+//
+// One FailureWatch owns the per-job detector state for every
+// print the bridge is monitoring. The Worker feeds it one
+// snapshot per print (at most every 2 minutes); the watch
+// decides, and only the watch's collaborators touch the
+// outside world — the decode, the dashboard report, and the
+// printer pause are all injected delegates, so this class can
+// be driven offline in the harness with fakes and no printer,
+// no dashboard, no network.
+//
+// The rules, in order, for every frame:
+//   1. An ignored job (FarmJob.FailureIgnored) produces NO
+//      detection and NO report — once ignored, that warning
+//      never retriggers for that print. Its detector state is
+//      dropped.
+//   2. A frame that does not decode, or a job with no id, is
+//      skipped silently — never evidence.
+//   3. A detection counts only when the detector confirms it
+//      (two consecutive frames — the rule lives in
+//      FailureDetector).
+//   4. The same failure type for the same job is reported at
+//      most once every 10 minutes.
+//   5. AUTO-PAUSE: the printer is paused ONLY when the job
+//      payload's failure_detection_auto_pause is true, and
+//      only once per job + failure type. When the flag is
+//      false or absent there is NO code path that pauses —
+//      the event reports auto_paused=false. A failed pause
+//      still reports the alert (auto_paused=false); the
+//      alert is never lost because the pause failed.
+
+using System.Net;
+using C3DBridge.Printers;
+
+namespace C3DBridge;
+
+/// <summary>One confirmed detection, ready to report —
+/// the exact CONTRACT.md §U.1 payload (the dashboard route
+/// takes these fields).</summary>
+public sealed record FailureDetectionEvent(
+    string JobId,
+    string PrinterName,
+    string PrinterIp,
+    string PrinterType,
+    string FailureType,
+    int Confidence,
+    long DetectedUnix,
+    int ProgressPercent,
+    string SnapshotBase64,
+    string SnapshotSource,
+    bool AutoPaused);
+
+public sealed class FailureWatch
+{
+    private static readonly TimeSpan ReportDedupeWindow = TimeSpan.FromMinutes(10);
+
+    private readonly Func<byte[], LuminanceFrame?> _decode;
+    private readonly Func<FailureDetectionEvent, CancellationToken, Task<(bool Ok, HttpStatusCode Status)>> _report;
+    private readonly Func<IPrinterAdapter, CancellationToken, Task<(bool Ok, string Reason)>> _pause;
+
+    private readonly Dictionary<string, IFailureDetector> _detectors = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTimeOffset> _lastReported = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _paused = new(StringComparer.OrdinalIgnoreCase);
+
+    public FailureWatch(
+        Func<byte[], LuminanceFrame?> decode,
+        Func<FailureDetectionEvent, CancellationToken, Task<(bool Ok, HttpStatusCode Status)>> report,
+        Func<IPrinterAdapter, CancellationToken, Task<(bool Ok, string Reason)>> pause)
+    {
+        _decode = decode;
+        _report = report;
+        _pause = pause;
+    }
+
+    /// <summary>Pause one printer through its adapter's
+    /// existing PausePrintAsync (Bambu MQTT, Snapmaker
+    /// Moonraker). The same concrete-type switch
+    /// TryPauseFarmJobAsync uses. Any other adapter type
+    /// fails closed — (false, "not supported") — never a
+    /// guessed pause path. The Worker passes this as the
+    /// watch's pause delegate; FailureWatch itself only
+    /// ever CALLS it when the job payload's
+    /// failure_detection_auto_pause is true.</summary>
+    public static Task<(bool Ok, string Reason)> PauseAdapterAsync(IPrinterAdapter adapter, CancellationToken ct) =>
+        adapter switch
+        {
+            SnapmakerAdapter snap => snap.PausePrintAsync(ct),
+            BambuAdapter bambu => bambu.PausePrintAsync(ct),
+            _ => Task.FromResult((false, $"Pause is not supported for printer type '{adapter.Type}'.")),
+        };
+
+    /// <summary>Feed one snapshot for one actively printing
+    /// job. Returns the reported event when a confirmed
+    /// detection was reported to the dashboard, else null
+    /// (ignored job, undecodable frame, unconfirmed frame,
+    /// deduped repeat, or a report the dashboard did not
+    /// accept — a refused report is NOT recorded as reported,
+    /// so the next confirming frame retries it).</summary>
+    public async Task<FailureDetectionEvent?> ProcessAsync(
+        FarmJob job, IPrinterAdapter adapter, byte[] jpeg,
+        int progressPercent, DateTimeOffset now, CancellationToken ct)
+    {
+        if (job is null || adapter is null || jpeg is null || jpeg.Length == 0)
+            return null;
+        if (string.IsNullOrWhiteSpace(job.JobId))
+            return null;
+
+        // Rule 1: ignored means skip detection for this job
+        // entirely — never re-alert it. Drop its state.
+        if (job.FailureIgnored)
+        {
+            Drop(job.JobId);
+            return null;
+        }
+
+        var frame = _decode(jpeg);
+        if (frame is null)
+            return null;
+
+        if (!_detectors.TryGetValue(job.JobId, out var detector))
+        {
+            detector = new FailureDetector();
+            _detectors[job.JobId] = detector;
+        }
+
+        var detection = detector.AnalyzeFrame(frame, progressPercent);
+        if (detection is null)
+            return null;
+
+        // Rule 4: one report per failure type per job per
+        // 10 minutes.
+        var key = job.JobId + ":" + detection.FailureType;
+        if (_lastReported.TryGetValue(key, out var last) && now - last < ReportDedupeWindow)
+            return null;
+
+        // Rule 5: pause ONLY when the job payload says so,
+        // and only once per job + failure type. Every other
+        // path reports auto_paused=false.
+        var autoPaused = false;
+        if (job.FailureDetectionAutoPause && !_paused.Contains(key))
+        {
+            (bool ok, string reason) pauseResult;
+            try
+            {
+                pauseResult = await _pause(adapter, ct);
+            }
+            catch (Exception ex)
+            {
+                pauseResult = (false, ex.Message);
+            }
+            if (pauseResult.ok)
+            {
+                autoPaused = true;
+                _paused.Add(key);
+            }
+            else
+            {
+                Program.Log($"[failure-detection] Auto-pause for job {job.JobId} ({detection.FailureType}) failed: {pauseResult.reason} — reporting the alert anyway, auto_paused=false.");
+            }
+        }
+
+        var evt = new FailureDetectionEvent(
+            job.JobId,
+            job.Printer,
+            job.PrinterIp,
+            job.PrinterType,
+            detection.FailureType,
+            detection.Confidence,
+            now.ToUnixTimeSeconds(),
+            detection.ProgressPercent,
+            Convert.ToBase64String(jpeg),
+            adapter.SnapshotSource,
+            autoPaused);
+
+        (bool reportOk, _) = await _report(evt, ct);
+        if (!reportOk)
+            return null;
+        _lastReported[key] = now;
+        Program.Log($"[failure-detection] Reported {detection.FailureType} for job {job.JobId} on '{adapter.Name}' (confidence {detection.Confidence}%, progress {detection.ProgressPercent}%, auto_paused={autoPaused.ToString().ToLowerInvariant()}).");
+        return evt;
+    }
+
+    /// <summary>Drop all state for jobs that are no longer
+    /// actively printing (finished, failed, or gone) so a
+    /// later print with a reused id starts from a fresh
+    /// baseline. Call once per tick with the live active job
+    /// ids.</summary>
+    public void Prune(IReadOnlyCollection<string> activeJobIds)
+    {
+        var active = new HashSet<string>(activeJobIds, StringComparer.OrdinalIgnoreCase);
+        foreach (var id in _detectors.Keys.Where(k => !active.Contains(k)).ToList())
+            Drop(id);
+    }
+
+    private void Drop(string jobId)
+    {
+        _detectors.Remove(jobId);
+        foreach (var key in _lastReported.Keys.Where(k => k.StartsWith(jobId + ":", StringComparison.OrdinalIgnoreCase)).ToList())
+            _lastReported.Remove(key);
+        foreach (var key in _paused.Where(k => k.StartsWith(jobId + ":", StringComparison.OrdinalIgnoreCase)).ToList())
+            _paused.Remove(key);
+    }
+}
