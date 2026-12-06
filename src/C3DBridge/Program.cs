@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1206.1801-serial-camera-fix";
+    public const string Version = "2026.1206.1802-filament-override";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

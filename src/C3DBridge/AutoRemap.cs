@@ -51,6 +51,7 @@
 // result.
 
 using System.Globalization;
+using System.Text.Json;
 
 namespace C3DBridge;
 
@@ -78,13 +79,19 @@ public static class AutoRemap
     /// declare it). TrayMap is one entry per file position
     /// (null where a position needs no tray); Changed is true
     /// when any used position's tray differs from its claim.
-    /// Detail is the human mapping summary for the log.</summary>
+    /// Detail is the human mapping summary for the log.
+    /// FailedPosition is the used position that failed, when
+    /// the failure is attributable to one position (null on
+    /// success) — the caller uses it to name a per-job colour
+    /// override when that position carries one
+    /// (2026.1206.1802-filament-override).</summary>
     public sealed record RemapResult(
         bool Ok,
         int?[] TrayMap,
         bool Changed,
         string Detail,
-        string? MissingDetail);
+        string? MissingDetail,
+        int? FailedPosition = null);
 
     /// <summary>Build the live-tray list from the printer's
     /// live AMS slots (PrinterStatus.Ams.Slots). Slot ids
@@ -366,7 +373,8 @@ public static class AutoRemap
             if (pos < 0 || pos >= count)
             {
                 return new RemapResult(false, map, false, "",
-                    $"filament position {pos} is used by the plate but the file declares only {count} filament(s) — no tray can be derived for it");
+                    $"filament position {pos} is used by the plate but the file declares only {count} filament(s) — no tray can be derived for it",
+                    pos);
             }
             var want = file[pos];
             if (string.IsNullOrWhiteSpace(want.Material) || string.IsNullOrWhiteSpace(want.Color))
@@ -378,7 +386,8 @@ public static class AutoRemap
                     continue;
                 }
                 return new RemapResult(false, map, false, "",
-                    $"filament position {pos} (material+color not declared by the plate) has no AMS tray — set its tray (ams_slots) and retry");
+                    $"filament position {pos} (material+color not declared by the plate) has no AMS tray — set its tray (ams_slots) and retry",
+                    pos);
             }
             var claim = map[pos];
             // Two passes, tiered (Marlena Dec 3, 20:03):
@@ -429,7 +438,8 @@ public static class AutoRemap
             if (pick is null)
             {
                 return new RemapResult(false, map, false, "",
-                    $"filament position {pos} ({want.Material} {DisplayColor(want.Color)}) has no live AMS tray holding it — load {want.Material} {DisplayColor(want.Color)} or set the tray, job left queued");
+                    $"filament position {pos} ({want.Material} {DisplayColor(want.Color)}) has no live AMS tray holding it — load {want.Material} {DisplayColor(want.Color)} or set the tray, job left queued",
+                    pos);
             }
             var kept = claim is not null && pick.Tray == claim.Value;
             map[pos] = pick.Tray;
@@ -450,6 +460,108 @@ public static class AutoRemap
     private static bool SameFilament((string Material, string Color) a, PlateFilament b) =>
         Safety.MaterialsMatch(a.Material, b.Material) &&
         ColorsMatchForRemap(a.Color, b.Color);
+
+    /// <summary>One per-job colour override entry: the material
+    /// + colour the printer should actually use for one filament
+    /// position (2026.1206.1802-filament-override, Route B —
+    /// "tricks the printer into thinking red is white"). Colour
+    /// is a hex (#RRGGBB, with or without '#') or a colour name
+    /// ("White") — matched against live trays with the same
+    /// tiered matching as the remap itself.</summary>
+    public sealed record FilamentOverride(string Material, string Colour);
+
+    /// <summary>Parse the contract `filament_override` field
+    /// ({ position: { material, colour } }, positions 0-based
+    /// in project order) from a job's extension data. The inner
+    /// colour key is `colour` per the contract; `color` is
+    /// accepted as an alias (the dashboard spells the field
+    /// `color` everywhere else). Entries that are malformed —
+    /// a non-numeric position, a position below 0, a missing or
+    /// blank material or colour — are skipped, never guessed: a
+    /// skipped entry behaves as no override for that position.
+    /// A non-object value parses as no overrides. Pure static,
+    /// fully harness-testable.</summary>
+    public static IReadOnlyDictionary<int, FilamentOverride> ParseOverrides(JsonElement element)
+    {
+        var map = new Dictionary<int, FilamentOverride>();
+        if (element.ValueKind != JsonValueKind.Object)
+            return map;
+        foreach (var prop in element.EnumerateObject())
+        {
+            if (!int.TryParse(prop.Name.Trim(), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out var pos) || pos < 0)
+                continue;
+            var entry = prop.Value;
+            if (entry.ValueKind != JsonValueKind.Object)
+                continue;
+            string? material = null;
+            string? colour = null;
+            foreach (var field in entry.EnumerateObject())
+            {
+                if (field.Value.ValueKind != JsonValueKind.String)
+                    continue;
+                if (string.Equals(field.Name, "material", StringComparison.OrdinalIgnoreCase))
+                    material = field.Value.GetString();
+                else if (string.Equals(field.Name, "colour", StringComparison.OrdinalIgnoreCase))
+                    colour = field.Value.GetString();
+                else if (string.Equals(field.Name, "color", StringComparison.OrdinalIgnoreCase) && colour is null)
+                    colour = field.Value.GetString();
+            }
+            if (string.IsNullOrWhiteSpace(material) || string.IsNullOrWhiteSpace(colour))
+                continue;
+            map[pos] = new FilamentOverride(material.Trim(), colour.Trim());
+        }
+        return map;
+    }
+
+    /// <summary>The override application outcome. Effective is
+    /// the file's filament list with every overridden USED
+    /// position replaced by the override's material+colour;
+    /// Overridden is the set of positions replaced; Note names
+    /// each replacement in plain words ("colour override:
+    /// position 1 file PETG Red → PETG White (your override)"),
+    /// "" when nothing was replaced. The file itself is never
+    /// touched — the replacement lives only in this in-memory
+    /// list, so the override can never leak onto the file or
+    /// another job. Overrides for positions the plate does not
+    /// use, or beyond the file's declared filaments, are
+    /// ignored.</summary>
+    public sealed record OverrideApplication(
+        IReadOnlyList<PlateFilament> Effective,
+        IReadOnlySet<int> Overridden,
+        string Note);
+
+    /// <summary>Apply a job's colour overrides to the file's
+    /// filament list, in memory only. The override wins over
+    /// the file's declaration for that position; every other
+    /// position keeps the file's filament, and a job with no
+    /// overrides gets the file's list back unchanged (today's
+    /// behaviour). Pure static, fully harness-testable.</summary>
+    public static OverrideApplication ApplyOverrides(
+        IReadOnlyList<PlateFilament> file,
+        IReadOnlyCollection<int> usedPositions,
+        IReadOnlyDictionary<int, FilamentOverride>? overrides)
+    {
+        var effective = file.ToList();
+        var overridden = new HashSet<int>();
+        var lines = new List<string>();
+        if (overrides is not null)
+        {
+            foreach (var pos in usedPositions.Distinct().OrderBy(p => p))
+            {
+                if (pos < 0 || pos >= effective.Count)
+                    continue;
+                if (!overrides.TryGetValue(pos, out var ov))
+                    continue;
+                var declared = effective[pos];
+                effective[pos] = new PlateFilament(ov.Material, ov.Colour);
+                overridden.Add(pos);
+                lines.Add($"position {pos} file {declared.Material} {DisplayColor(declared.Color)} → {ov.Material} {DisplayColor(ov.Colour)} (your override)");
+            }
+        }
+        var note = lines.Count == 0 ? "" : "colour override: " + string.Join("; ", lines);
+        return new OverrideApplication(effective, overridden, note);
+    }
 
     /// <summary>6-digit RGB (uppercase, no '#') from a hex
     /// value, stripping an 8-digit RRGGBBAA alpha suffix —

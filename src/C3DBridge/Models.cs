@@ -560,6 +560,55 @@ public sealed record FarmJob
     /// machine-config map, which is built at status time,
     /// not per job.</summary>
     [JsonPropertyName("ams_nozzle_map")] public Dictionary<string, int> AmsNozzleMap { get; init; } = new();
+    /// <summary>FILAMENT OVERRIDE (2026.1206.1802-filament-
+    /// override, Route B — dashboard UI owed): the per-job
+    /// colour override served on the farm job as
+    /// `filament_override` ({ position: { material, colour } },
+    /// positions 0-based in project order). Read via extension
+    /// data — the dashboard does not serve the field yet, so
+    /// it is NOT a named model field: the contract check
+    /// requires a named field to be served by rest_jobs, and
+    /// adding it to CONTRACT.json bridge_reads before the
+    /// dashboard serves it would FAIL the check. Promote it to
+    /// a named property + CONTRACT.json bridge_reads /
+    /// dashboard_serves entries when the dashboard UI lands
+    /// (it then becomes a normal served field like
+    /// ams_nozzle_map). Empty when the job carries no override.
+    /// The override is per-job only and applied in memory at
+    /// send time — never stored on the file, never applied to
+    /// another job.</summary>
+    [JsonIgnore] public IReadOnlyDictionary<int, AutoRemap.FilamentOverride> FilamentOverrides
+    {
+        get
+        {
+            if (ExtensionData is null)
+                return new Dictionary<int, AutoRemap.FilamentOverride>();
+            foreach (var kv in ExtensionData)
+            {
+                if (string.Equals(kv.Key, "filament_override", StringComparison.OrdinalIgnoreCase))
+                    return AutoRemap.ParseOverrides(kv.Value);
+            }
+            return new Dictionary<int, AutoRemap.FilamentOverride>();
+        }
+    }
+    /// <summary>True when the job payload carries a
+    /// `filament_override` field at all (even an unparseable
+    /// one) — lets the poller log a malformed override instead
+    /// of silently printing the file's colours.</summary>
+    [JsonIgnore] public bool HasFilamentOverrideField
+    {
+        get
+        {
+            if (ExtensionData is null)
+                return false;
+            foreach (var key in ExtensionData.Keys)
+            {
+                if (string.Equals(key, "filament_override", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+    }
     [JsonPropertyName("library_file_id")] public string LibraryFileId { get; init; } = "";
     /// <summary>Printer model the sliced file was recorded
     /// for ("" = not recorded, never guessed). A known

@@ -987,10 +987,50 @@ public sealed class FarmPoller
                 !string.IsNullOrWhiteSpace(job.Material) && !string.IsNullOrWhiteSpace(job.Color))
                 file[p] = new AutoRemap.PlateFilament(job.Material, job.Color);
         }
+        // FILAMENT OVERRIDE (2026.1206.1802-filament-override,
+        // Route B — Marlena Dec 6, 2026): a per-job colour
+        // override from the dashboard replaces the file's
+        // declared filament for that position, IN MEMORY ONLY —
+        // the file is never rewritten and the override never
+        // applies to another job. The override wins over the
+        // file's declaration (and over the single-filament
+        // fallback above) and is matched against live AMS trays
+        // with the same tiered matching as the remap itself, so
+        // "the file says PETG Red, print PETG White" sends the
+        // position to a live tray holding PETG White. A job
+        // with no override gets the file's list back unchanged
+        // (today's behaviour). A field that is present but
+        // unparseable logs a warning and proceeds on the file's
+        // filaments — never a guessed tray, never a silent
+        // wrong colour the dashboard can diagnose from the log.
+        var declaredFile = file;
+        var overrides = job.FilamentOverrides;
+        if (job.HasFilamentOverrideField && overrides.Count == 0)
+            Program.Log($"[farm] Job {job.JobId} carries a filament_override the bridge could not parse — proceeding with the file's declared filaments.");
+        var applied = AutoRemap.ApplyOverrides(file, usedPositions, overrides);
+        file = applied.Effective.ToList();
         var result = AutoRemap.Remap(file, usedPositions, claimed, liveTrays);
         if (!result.Ok)
-            return (false, trayIdx, trayMap, "", result.MissingDetail);
+        {
+            // Name the override when the failing position
+            // carries one: the hold must say it is the user's
+            // override that has no tray, and what the file
+            // says — never just the override's colour, which
+            // would read as if the file wanted it.
+            var holdReason = result.MissingDetail;
+            if (result.FailedPosition is int failedPos && applied.Overridden.Contains(failedPos) &&
+                overrides.TryGetValue(failedPos, out var failedOverride))
+            {
+                var declared = failedPos >= 0 && failedPos < declaredFile.Count ? declaredFile[failedPos] : null;
+                var fileSays = declared is null ? "not declared by the file"
+                    : $"{declared.Material} {AutoRemap.DisplayColor(declared.Color)}";
+                holdReason = $"filament position {failedPos} — your colour override says {failedOverride.Material} {AutoRemap.DisplayColor(failedOverride.Colour)} (file says {fileSays}) — has no live AMS tray holding it. Load {failedOverride.Material} {AutoRemap.DisplayColor(failedOverride.Colour)} or change the override; job left queued";
+            }
+            return (false, trayIdx, trayMap, "", holdReason);
+        }
         var note = result.Changed ? result.Detail : "";
+        if (applied.Note.Length > 0)
+            note = applied.Note + (note.Length > 0 ? "; " + note : "");
         if (trayMap is not null)
             return (true, trayIdx, result.TrayMap, note, null);
         if (usedPositions.Length == 1)
