@@ -67,9 +67,19 @@
 //     bitfield (state bits 4-7, sub-status bits 22-25) + temp /
 //     humidity_raw / dry_time / dry_sf_reason; ParseAms carries the
 //     decoded dry fields; ResolveDryTray skips a code-less match;
-//     ResolveControlAdapter name-first resolution (lights refuses
-//     an IP-only match); BridgeCapabilities lists every executable
-//     command and never `power`.
+//     ResolveControlAdapter serial-first resolution (1811:
+//     serial, then name, then IP; lights accepts a serial
+//     match exactly like a name match and still refuses an
+//     IP-only match); BridgeCapabilities lists every
+//     executable command and never `power`.
+// 1811 adds: serial matching for controls — the U1's
+// bridge-config name is its IP ("10.0.0.231"), so a lights
+// intent naming it "U1" fell to the IP-only path and was
+// refused; the dashboard's serial-key ("lava", the learned
+// Moonraker hostname) now resolves it by identity.
+// FarmControl carries printer_serial; PrinterRegistry
+// indexes by SerialKey (empty keys never match) and
+// Reload() rebuilds that index too.
 //
 // RUN (from the bridge-machine-update dir):
 //   ~/.dotnet/dotnet build -c Release src/C3DBridge/C3DBridge.csproj
@@ -117,7 +127,7 @@ internal static class PrinterControlsHarness
 
         // ---- version + A7 flag default -------------------------------
         var version = (string)typeof(Program).GetField("Version", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
-        Check(version == "2026.1206.1810-firmware-compat-gate", $"version is 2026.1206.1810-firmware-compat-gate (got {version})");
+        Check(version == "2026.1206.1811-serial-matching", $"version is 2026.1206.1811-serial-matching (got {version})");
         Check(new BridgeConfig().HomePowerAllowed, "BridgeConfig defaults home_power_allowed=true (A7 approved Nov 22 19:58 EST)");
 
         // ---- Bambu payload shapes ------------------------------------
@@ -539,18 +549,100 @@ internal static class PrinterControlsHarness
             new PrinterConfig { Name = "X2D", Type = "bambu", Ip = "10.0.0.10" },
             new PrinterConfig { Name = "P2S", Type = "bambu", Ip = "10.0.0.11" },
         });
-        var resName = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, registry, "X2D", "10.0.0.99")!;
+        var resName = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, registry, "X2D", "10.0.0.99", "")!;
         Check(resName.Item1 is not null && resName.Item2,
             "lights resolve: known name wins even with a stale IP (byName=true)");
-        var resIpOnly = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, registry, "Unknown", "10.0.0.11")!;
+        var resIpOnly = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, registry, "Unknown", "10.0.0.11", "")!;
         Check(resIpOnly.Item1 is not null && resIpOnly.Item1.Name == "P2S" && !resIpOnly.Item2,
             "lights resolve: unknown name + known IP resolves the adapter but byName=false (lights refuses)");
-        var resNone = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, registry, "Unknown", "10.0.0.99")!;
+        var resNone = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, registry, "Unknown", "10.0.0.99", "")!;
         Check(resNone.Item1 is null && !resNone.Item2,
             "lights resolve: unknown name + unknown IP -> no adapter (refused)");
-        var resCase = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, registry, "x2d", "10.0.0.10")!;
+        var resCase = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, registry, "x2d", "10.0.0.10", "")!;
         Check(resCase.Item1 is not null && resCase.Item2,
             "lights resolve: name match is case-insensitive (byName=true)");
+
+        // ---- Serial matching (1811) -----------------------------------------
+        // The U1's bridge-config name is its IP, not "U1": a lights
+        // intent naming it "U1" fell to the IP-only path and was
+        // refused. Its serial-key is the learned Moonraker
+        // hostname "lava". The P2S keeps a config serial.
+        // The X2D here has NO serial configured (empty SerialKey)
+        // and must never match any serial.
+        var serialRegistry = new PrinterRegistry(new[]
+        {
+            new PrinterConfig { Name = "10.0.0.231", Type = "snapmaker", Ip = "10.0.0.231", MoonrakerHostname = "lava" },
+            new PrinterConfig { Name = "P2S", Type = "bambu", Ip = "10.0.0.125", Serial = "22E8AJ5C0900458" },
+            new PrinterConfig { Name = "X2D", Type = "bambu", Ip = "10.0.0.10" },
+        });
+        Check(serialRegistry.FindBySerial("lava")?.Name == "10.0.0.231",
+            "serial index: FindBySerial('lava') finds the U1 (Moonraker hostname is the serial-key)");
+        Check(serialRegistry.FindBySerial("LAVA")?.Name == "10.0.0.231",
+            "serial index: FindBySerial is case-insensitive ('LAVA' matches 'lava')");
+        Check(serialRegistry.FindBySerial("  lava  ")?.Name == "10.0.0.231",
+            "serial index: FindBySerial trims surrounding whitespace");
+        Check(serialRegistry.FindBySerial("22E8AJ5C0900458")?.Name == "P2S",
+            "serial index: FindBySerial finds the P2S by its config serial");
+        Check(serialRegistry.FindBySerial("") is null && serialRegistry.FindBySerial("   ") is null,
+            "serial index: empty / blank serial matches nothing");
+        Check(serialRegistry.FindBySerial("no-such-serial") is null,
+            "serial index: unknown serial matches nothing (no substitution)");
+        var resU1Serial = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, serialRegistry, "U1", "10.0.0.231", "lava")!;
+        Check(resU1Serial.Item1 is not null && resU1Serial.Item1.Name == "10.0.0.231" && resU1Serial.Item2,
+            "lights resolve (1811, U1 case): intent name 'U1' mismatches the configured name '10.0.0.231' but serial 'lava' resolves by identity (lights accepts)");
+        var resU1SerialCase = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, serialRegistry, "U1", "10.0.0.231", "LAVA")!;
+        Check(resU1SerialCase.Item1 is not null && resU1SerialCase.Item1.Name == "10.0.0.231" && resU1SerialCase.Item2,
+            "lights resolve (1811): serial match is case-insensitive");
+        var resP2sStaleName = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, serialRegistry, "10.0.0.125", "10.0.0.125", "22E8AJ5C0900458")!;
+        Check(resP2sStaleName.Item1 is not null && resP2sStaleName.Item1.Name == "P2S" && resP2sStaleName.Item2,
+            "lights resolve (1811, P2S case): stale-IP name '10.0.0.125' mismatches but serial resolves by identity (lights accepts)");
+        var resEmptySerialName = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, serialRegistry, "P2S", "10.0.0.99", "")!;
+        Check(resEmptySerialName.Item1 is not null && resEmptySerialName.Item1.Name == "P2S" && resEmptySerialName.Item2,
+            "lights resolve (1811): empty serial falls back to the name match exactly as before");
+        var resEmptySerialIp = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, serialRegistry, "Unknown", "10.0.0.125", "")!;
+        Check(resEmptySerialIp.Item1 is not null && resEmptySerialIp.Item1.Name == "P2S" && !resEmptySerialIp.Item2,
+            "lights resolve (1811): empty serial falls back to the IP match exactly as before (byIdentity=false, lights refuses)");
+        var resUnknownSerial = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, serialRegistry, "Unknown", "10.0.0.99", "no-such-serial")!;
+        Check(resUnknownSerial.Item1 is null && !resUnknownSerial.Item2,
+            "lights resolve (1811): unknown serial + unknown name + unknown IP -> no adapter (no substitution, reported failed)");
+        var resUnknownSerialName = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, serialRegistry, "P2S", "10.0.0.99", "no-such-serial")!;
+        Check(resUnknownSerialName.Item1 is not null && resUnknownSerialName.Item1.Name == "P2S" && resUnknownSerialName.Item2,
+            "lights resolve (1811): unknown serial does not block the name match");
+        var resUnknownSerialIp = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, serialRegistry, "Unknown", "10.0.0.125", "no-such-serial")!;
+        Check(resUnknownSerialIp.Item1 is not null && resUnknownSerialIp.Item1.Name == "P2S" && !resUnknownSerialIp.Item2,
+            "lights resolve (1811): unknown serial does not block the IP fallback (byIdentity=false)");
+        var resEmptyKeySerial = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, serialRegistry, "Unknown", "10.0.0.99", "x2d-serial")!;
+        Check(resEmptyKeySerial.Item1 is null && !resEmptyKeySerial.Item2,
+            "lights resolve (1811): an adapter with an empty SerialKey never matches a serial (X2D has no serial configured)");
+        var resSerialBeatsName = (ValueTuple<IPrinterAdapter?, bool>)Invoke(typeof(FarmPoller), "ResolveControlAdapter", NonPubStatic, serialRegistry, "P2S", "10.0.0.99", "lava")!;
+        Check(resSerialBeatsName.Item1 is not null && resSerialBeatsName.Item1.Name == "10.0.0.231" && resSerialBeatsName.Item2,
+            "lights resolve (1811): serial is tried first — serial 'lava' wins over a matching name 'P2S'");
+        // Reload() must rebuild the serial index too: same config
+        // keeps the serial match; dropping the U1 drops it.
+        serialRegistry.Reload(new[]
+        {
+            new PrinterConfig { Name = "10.0.0.231", Type = "snapmaker", Ip = "10.0.0.231", MoonrakerHostname = "lava" },
+            new PrinterConfig { Name = "P2S", Type = "bambu", Ip = "10.0.0.125", Serial = "22E8AJ5C0900458" },
+            new PrinterConfig { Name = "X2D", Type = "bambu", Ip = "10.0.0.10" },
+        });
+        Check(serialRegistry.FindBySerial("lava")?.Name == "10.0.0.231",
+            "serial index: Reload() with the same config keeps the serial match");
+        serialRegistry.Reload(new[]
+        {
+            new PrinterConfig { Name = "P2S", Type = "bambu", Ip = "10.0.0.125", Serial = "22E8AJ5C0900458" },
+        });
+        Check(serialRegistry.FindBySerial("lava") is null && serialRegistry.FindBySerial("22E8AJ5C0900458")?.Name == "P2S",
+            "serial index: Reload() dropping the U1 drops its serial; the P2S serial survives");
+
+        // ---- Wire names: printer_serial (1811) ------------------------------
+        var serialControl = JsonSerializer.Deserialize<FarmControl>(
+            """{"printer_ip":"10.0.0.231","printer_name":"U1","command":"lights","printer_serial":"lava"}""")!;
+        Check(serialControl.PrinterSerial == "lava" && serialControl.PrinterName == "U1",
+            "FarmControl deserializes printer_serial 'lava' with a lights intent");
+        var serialControlNone = JsonSerializer.Deserialize<FarmControl>(
+            """{"printer_ip":"10.0.0.231","printer_name":"U1","command":"lights"}""")!;
+        Check(serialControlNone.PrinterSerial == "",
+            "FarmControl deserializes printer_serial '' when the dashboard sends none (older record)");
 
         // ---- Capabilities list (1760) ---------------------------------------
         var caps = (string[])typeof(DashboardClient).GetField("BridgeCapabilities", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;

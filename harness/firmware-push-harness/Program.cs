@@ -1002,7 +1002,7 @@ internal static class FirmwarePushHarness
 
     private static async Task<int> Main()
     {
-        Console.WriteLine("firmware-push-harness — 2026.1206.1810-firmware-compat-gate");
+        Console.WriteLine("firmware-push-harness — 2026.1206.1811-serial-matching");
         // Shorten the reboot poll so the mismatch /
         // never-comes-back tests do not wait 10 minutes.
         SetStatic("RebootPollTimeout", TimeSpan.FromSeconds(3));

@@ -1108,6 +1108,19 @@ public sealed record FarmControl
 {
     [JsonPropertyName("printer_ip")] public string PrinterIp { get; init; } = "";
     [JsonPropertyName("printer_name")] public string PrinterName { get; init; } = "";
+    /// <summary>2026.1206.1811-serial-matching (CONTRACT.md
+    /// §F.1): the serial-key the dashboard has for this
+    /// printer (the adapter's SerialKey — the Bambu config
+    /// serial, or the Snapmaker learned Moonraker hostname
+    /// when learned, else the config serial). '' when the
+    /// dashboard sent none — an older dashboard record, or
+    /// a dashboard that has no serial; never guessed. The
+    /// bridge matches controls by serial first, so a control
+    /// naming a printer whose bridge-config name is its IP
+    /// (the U1, configured as "10.0.0.231") still resolves
+    /// by identity instead of falling to the IP-only path
+    /// that `lights` refuses.</summary>
+    [JsonPropertyName("printer_serial")] public string PrinterSerial { get; init; } = "";
     [JsonPropertyName("command")] public string Command { get; init; } = "";
     [JsonPropertyName("set_at")] public string SetAt { get; init; } = "";
     [JsonPropertyName("set_unix")] public long SetUnix { get; init; }

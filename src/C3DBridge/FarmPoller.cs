@@ -2930,13 +2930,17 @@ public sealed class FarmPoller
                 HandleInstallSlicersControl(control);
                 continue;
             }
-            // 2026.1122.1760-heater-real-state: resolve by
-            // NAME first (the farm list), IP only as a
-            // fallback — and the legacy `lights` branch
-            // below refuses an IP-only match (see
-            // ResolveControlAdapter). Every other command
-            // keeps the fallback, unchanged.
-            var (adapter, byName) = ResolveControlAdapter(_printers, control.PrinterName, control.PrinterIp);
+            // 2026.1122.1760-heater-real-state, extended
+            // 2026.1206.1811-serial-matching: resolve by
+            // SERIAL first (the dashboard's serial-key for
+            // the printer), then by NAME (the farm list),
+            // IP only as a fallback — and the legacy
+            // `lights` branch below refuses an IP-only
+            // match (see ResolveControlAdapter). A serial
+            // match counts as identity exactly like a name
+            // match. Every other command keeps the
+            // fallback, unchanged.
+            var (adapter, byIdentity) = ResolveControlAdapter(_printers, control.PrinterName, control.PrinterIp, control.PrinterSerial);
             if (adapter is null)
             {
                 Program.Log($"[farm] Control '{control.Command}' for '{control.PrinterName}' / {control.PrinterIp} has no matching printer on this bridge. No substitution; reported as failed.");
@@ -2946,7 +2950,8 @@ public sealed class FarmPoller
             if (command == "lights")
             {
                 // LEGACY LIGHTS FARM-LIST CHECK
-                // (2026.1122.1760-heater-real-state): `lights`
+                // (2026.1122.1760-heater-real-state, extended
+                // 2026.1206.1811-serial-matching): `lights`
                 // is the oldest control and the only one that
                 // ever resolved by IP alone — an intent naming
                 // a printer that is NOT in this bridge's farm
@@ -2954,10 +2959,11 @@ public sealed class FarmPoller
                 // to match a configured printer. Every newer
                 // command refuses an unknown printer, and
                 // `lights` now does the same: the printer
-                // must resolve BY NAME. A stale dashboard
-                // name (or an empty one) is refused with a
-                // reason, never executed on the IP match.
-                if (!byName)
+                // must resolve BY NAME or BY SERIAL. A stale
+                // dashboard name (or an empty one) with no
+                // matching serial is refused with a reason,
+                // never executed on the IP match.
+                if (!byIdentity)
                 {
                     var unknownName = $"Lights refused: printer '{control.PrinterName}' is not in this bridge's farm list — the IP alone does not identify a farm printer.";
                     Program.Log($"[farm] Control 'lights' for '{control.PrinterName}' / {control.PrinterIp} not executed: {unknownName}");
@@ -4396,17 +4402,27 @@ public sealed class FarmPoller
             : (false, $"Set filament record to {snap.Name} failed: {reason}", "");
     }
 
-    /// <summary>2026.1122.1760-heater-real-state: resolve
-    /// a control intent to an adapter — by NAME first
-    /// (the farm list), by IP only as a fallback. Returns
-    /// whether the match came from the name: the legacy
-    /// `lights` branch refuses an IP-only match (an intent
-    /// naming a printer that is not in the farm list must
-    /// never fire on an IP coincidence), while every other
+    /// <summary>2026.1122.1760-heater-real-state, extended
+    /// 2026.1206.1811-serial-matching: resolve a control
+    /// intent to an adapter — by SERIAL first (the
+    /// adapter's SerialKey, normalized the same way
+    /// Worker matches access-code-verify requests; an
+    /// empty serial never matches), then by NAME (the
+    /// farm list), then by IP / live-IP only as a
+    /// fallback. Returns whether the match came from an
+    /// identity key (name OR serial): the legacy `lights`
+    /// branch refuses an IP-only match (an intent naming
+    /// a printer that is not in the farm list must never
+    /// fire on an IP coincidence), while every other
     /// command keeps the fallback. Internal static so the
     /// harness can pin the resolution without a dashboard.</summary>
-    internal static (IPrinterAdapter? Adapter, bool ByName) ResolveControlAdapter(PrinterRegistry printers, string name, string ip)
+    internal static (IPrinterAdapter? Adapter, bool ByIdentity) ResolveControlAdapter(PrinterRegistry printers, string name, string ip, string serial)
     {
+        if (!string.IsNullOrWhiteSpace(serial))
+        {
+            var bySerial = printers.FindBySerial(serial);
+            if (bySerial is not null) return (bySerial, true);
+        }
         var byName = printers.Find(name);
         if (byName is not null) return (byName, true);
         // IP AUTO-FIX (2026.1130.1780, §F.17): the IP fallback

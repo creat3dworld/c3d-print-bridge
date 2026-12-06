@@ -2,7 +2,7 @@
 // AI failure detection build (2026.1206.1807-failure-detection,
 // Marlena Dec 6, 2026: alerts only to start; auto-pause built
 // but OFF by default; per-print ignore never retriggers).
-// Version check re-pinned for 2026.1206.1810-firmware-compat-gate
+// Version check re-pinned for 2026.1206.1811-serial-matching
 // (the C1 version assertion follows the running version on
 // every version bump — the same mechanical update as the
 // update-notify harness).
@@ -373,8 +373,8 @@ internal static class FailureDetectionHarness
         // ---- C. Wire ----
         Section("C. Wire (version, model, methods)");
 
-        Check("C1 version is 2026.1206.1810-firmware-compat-gate",
-            Program.Version == "2026.1206.1810-firmware-compat-gate", Program.Version);
+        Check("C1 version is 2026.1206.1811-serial-matching",
+            Program.Version == "2026.1206.1811-serial-matching", Program.Version);
 
         string? JsonProp(string propName)
         {

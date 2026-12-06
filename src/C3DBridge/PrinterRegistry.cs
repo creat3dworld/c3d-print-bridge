@@ -15,10 +15,12 @@ public sealed class PrinterRegistry
 {
     private readonly object _gate = new();
     private Dictionary<string, IPrinterAdapter> _byName;
+    private Dictionary<string, IPrinterAdapter> _bySerial;
 
     public PrinterRegistry(IEnumerable<PrinterConfig> printers)
     {
         _byName = Build(printers);
+        _bySerial = BuildSerialIndex(_byName.Values);
     }
 
     private static Dictionary<string, IPrinterAdapter> Build(IEnumerable<PrinterConfig> printers)
@@ -45,6 +47,50 @@ public sealed class PrinterRegistry
     public IPrinterAdapter? Find(string name)
     {
         lock (_gate) { return _byName.TryGetValue(name, out var adapter) ? adapter : null; }
+    }
+
+    /// <summary>2026.1206.1811-serial-matching: the
+    /// normalization Worker.NormSerial uses for the
+    /// access-code-verify match (Worker.cs:444, :954) —
+    /// trim + lowercase. The serial index is keyed on
+    /// this form, so a dashboard serial matches
+    /// regardless of case or surrounding whitespace.</summary>
+    internal static string NormSerialKey(string? serial) => (serial ?? "").Trim().ToLowerInvariant();
+
+    /// <summary>2026.1206.1811-serial-matching: index the
+    /// registry by the adapters' SerialKey, so a control
+    /// can resolve by serial when the dashboard's name for
+    /// the printer does not match the bridge-config name
+    /// (the U1, configured as its IP "10.0.0.231", whose
+    /// serial-key is the learned Moonraker hostname
+    /// "lava"). Adapters whose SerialKey is empty are
+    /// SKIPPED — an empty key must never match anything
+    /// (an unlearned U1 hostname + empty config serial
+    /// matches no serial). On a serial collision the first
+    /// adapter wins; the bridge never substitutes, so a
+    /// duplicate serial is a config error, not a reason
+    /// to pick the later printer.</summary>
+    private static Dictionary<string, IPrinterAdapter> BuildSerialIndex(IEnumerable<IPrinterAdapter> adapters)
+    {
+        var bySerial = new Dictionary<string, IPrinterAdapter>(StringComparer.OrdinalIgnoreCase);
+        foreach (var adapter in adapters)
+        {
+            var serial = NormSerialKey(adapter.SerialKey);
+            if (serial.Length == 0) continue;
+            if (!bySerial.ContainsKey(serial)) bySerial[serial] = adapter;
+        }
+        return bySerial;
+    }
+
+    /// <summary>2026.1206.1811-serial-matching: the adapter
+    /// whose SerialKey matches, normalized. Null for an
+    /// empty serial and for an unknown serial — never a
+    /// substitution.</summary>
+    public IPrinterAdapter? FindBySerial(string serial)
+    {
+        var key = NormSerialKey(serial);
+        if (key.Length == 0) return null;
+        lock (_gate) { return _bySerial.TryGetValue(key, out var adapter) ? adapter : null; }
     }
 
     /// <summary>AUTO-START BUILD — swap the whole adapter
@@ -94,6 +140,6 @@ public sealed class PrinterRegistry
             // Else the disk code changed since this adapter was built:
             // the new disk value stands (see the doc comment).
         }
-        lock (_gate) { _byName = rebuilt; ReloadGeneration++; }
+        lock (_gate) { _byName = rebuilt; _bySerial = BuildSerialIndex(rebuilt.Values); ReloadGeneration++; }
     }
 }
