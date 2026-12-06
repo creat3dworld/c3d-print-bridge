@@ -1,9 +1,9 @@
 {
-  "bridge_version_audited": "2026.1206.1802-filament-override",
+  "bridge_version_audited": "2026.1206.1810-firmware-compat-gate",
   "canonical": "build/CONTRACT.md (dashboard copy rules; bridge copy must match exactly)",
   "contract_version": "1",
-  "dashboard_version_audited": "2026.1206.0379-firmware-push",
-  "date": "2026-12-04",
+  "dashboard_version_audited": "2026.1206.0381-merged",
+  "date": "2026-12-06",
   "endpoints": {
     "GET /wp-json/c3d-lithophane/v1/generation-jobs": {
       "bridge_reads": [
@@ -299,7 +299,8 @@
         "firmware_size",
         "firmware_profile",
         "firmware_channel",
-        "rollout_id"
+        "rollout_id",
+        "firmware_model"
       ],
       "dashboard_serves": [
         "printer_ip",
@@ -332,7 +333,8 @@
         "firmware_size",
         "firmware_profile",
         "firmware_channel",
-        "rollout_id"
+        "rollout_id",
+        "firmware_model"
       ],
       "envelope_serves": [
         "controls"
@@ -1015,7 +1017,9 @@
         "material",
         "color",
         "ams_id",
-        "tag_uid"
+        "tag_uid",
+        "stale",
+        "corrected"
       ],
       "bridge_sends": [
         "bridge_name",
@@ -1137,64 +1141,64 @@
       "printer_fields_sent": [
         "access_code_status",
         "ams",
-        "bed_clean_confirmed_by",
-        "bed_clean_confirmed_unix",
-        "bed_clean_state",
-        "bed_target_temp",
-        "bed_temp",
-        "cache_files",
         "camera_available",
-        "chamber_target_temp",
-        "chamber_temp",
         "current_job_key",
         "declared_file_tool",
         "declared_tool_sequence",
         "detail",
-        "extrude_factor",
-        "fan_speed",
-        "fault_summary",
         "file_nozzle_mm",
         "file_profile",
         "firmware_family",
-        "firmware_modules",
-        "firmware_push_detail",
-        "firmware_push_state",
-        "firmware_ssh_error",
-        "firmware_ssh_reachable",
         "firmware_version",
-        "hms_codes",
-        "hms_descriptions",
-        "hms_full_codes",
         "ip",
         "job_history",
         "light_state",
         "light_verified",
         "light_verified_unix",
-        "model",
         "name",
+        "model",
         "native_state",
         "nozzle_diameters",
-        "nozzle_target_temp",
-        "nozzle_temp",
-        "print_error",
-        "print_error_description",
         "printer_files",
         "progress_percent",
         "remaining_seconds",
         "serial",
-        "speed_factor",
-        "speed_percent",
-        "speed_preset",
         "state",
         "status",
         "thermals",
         "type",
-        "u1_firmware_config",
-        "u1_hostname",
-        "u1_software_version",
-        "upgrade_force",
+        "bed_temp",
+        "chamber_temp",
+        "nozzle_temp",
+        "extrude_factor",
+        "fan_speed",
+        "speed_factor",
+        "speed_preset",
+        "speed_percent",
+        "nozzle_target_temp",
+        "bed_target_temp",
+        "chamber_target_temp",
+        "upgrade_new_version_state",
         "upgrade_new_version",
-        "upgrade_new_version_state"
+        "upgrade_force",
+        "cache_files",
+        "bed_clean_state",
+        "bed_clean_confirmed_unix",
+        "bed_clean_confirmed_by",
+        "fault_summary",
+        "hms_codes",
+        "hms_descriptions",
+        "hms_full_codes",
+        "print_error",
+        "print_error_description",
+        "firmware_modules",
+        "u1_software_version",
+        "u1_hostname",
+        "u1_firmware_config",
+        "firmware_ssh_reachable",
+        "firmware_ssh_error",
+        "firmware_push_state",
+        "firmware_push_detail"
       ],
       "printer_file_fields": [
         "filename",
@@ -1406,20 +1410,20 @@
     },
     "POST /wp-json/c3d-shipping/v1/farm/control-report": {
       "bridge_sends": [
-        "command",
-        "detail",
-        "ok",
         "printer_ip",
-        "rollout_id",
-        "status"
+        "command",
+        "ok",
+        "detail",
+        "status",
+        "rollout_id"
       ],
       "dashboard_reads": [
-        "command",
-        "detail",
-        "ok",
         "printer_ip",
-        "rollout_id",
-        "status"
+        "command",
+        "ok",
+        "detail",
+        "status",
+        "rollout_id"
       ],
       "response_serves": [
         "ok"
@@ -1559,13 +1563,13 @@
           "fail",
           "resume"
         ],
+        "filament_used_g_basis": [
+          "moonraker_mm",
+          ""
+        ],
         "file_total_g_basis": [
           "header",
           "e_sum",
-          ""
-        ],
-        "filament_used_g_basis": [
-          "moonraker_mm",
           ""
         ],
         "file_total_minutes_basis": [
@@ -1754,7 +1758,6 @@
         "snapshot_source",
         "auto_paused"
       ],
-      "notes": "AI failure detection (2026.1206.0378-failure-detection + bridge 2026.1206.1807-failure-detection). Bridge sends one event per confirmed detection (two consecutive confirming frames required; a good print never alerts). Detection runs locally on the shop PC from snapshots taken DURING the print; no cloud service is involved. The snapshot is stored with the event and shown on the job card and printer card. A detection NEVER pauses a print unless failure_detection_auto_pause is true on the job payload. An ignored job (failure_ignored true) is never reported.",
       "response_serves": [
         "ok",
         "job_id",
@@ -1770,7 +1773,8 @@
         "confidence": "integer 0-100",
         "progress_percent": "integer 0-100, 0 = unknown",
         "auto_paused": "boolean — true only when the bridge actually paused the printer for this detection (auto-pause enabled); false in alerts-only mode"
-      }
+      },
+      "notes": "AI failure detection (2026.1206.0378-failure-detection + bridge 2026.1206.1807-failure-detection). Bridge sends one event per confirmed detection (two consecutive confirming frames required; a good print never alerts). Detection runs locally on the shop PC from snapshots taken DURING the print; no cloud service is involved. The snapshot is stored with the event and shown on the job card and printer card. A detection NEVER pauses a print unless failure_detection_auto_pause is true on the job payload. An ignored job (failure_ignored true) is never reported."
     }
   },
   "etsy_sync_off": {
@@ -1898,6 +1902,13 @@
     "field": "second_address — an optional second address per printer (Tailscale / VPN address, or a second LAN address), stored alongside the primary address; blank means none recorded, never guessed; identical to the primary address, or with unexpected characters, is stored as blank",
     "watch_only": "a Bambu printer whose bridge LAN-code verdict is missing (no access code on file) or rejected (stored code refused) shows 'WATCH ONLY - status and camera only, no pause/cancel' on the card with the reason, and its control buttons (Pause / Cancel / Resume / Start next, lights, AMS heater) are not shown at all, never shown dead; no verdict means unknown and the card says nothing about control; non-Bambu live printers are controllable, offline ones unknown"
   },
+  "slice_thumbnail_merge": {
+    "defined_in": "2026.1129.0304-slice-thumbnail-merge (dashboard); bridge side in 2026.1128.1774-bridge-slice-service",
+    "gram_plan": "validated per entry (slot T<n>, tool 0-15, positive grams rounded to 0.1 g, material/color free text; 0 g entries dropped; at most 16 kept) and stored on the slice job as gram_plan; the Slice jobs table shows one line per slot",
+    "no_invention": "a value that does not validate stores nothing and never fails the slice; a job without either key shows an em dash in both columns, never a placeholder image or guessed grams",
+    "reads": "rest_slice_report reads thumbnail_png_base64 and gram_plan from the done report, on both done paths (real plate and plain G-code)",
+    "thumbnail": "validated (strict base64, at most 1 MB decoded, PNG magic bytes) and stored as a Media Library attachment; the slice job keeps only thumbnail_attachment_id; the Slice jobs table shows the image (96 px wide)"
+  },
   "spool_ledger": {
     "booking_rule": "only bridge job events book filament: started reserves the file_total_g estimate, finished settles it, cancelled/failed releases the unused rest",
     "bridge_sends_nothing_new": "job-report started/finished/failed and file_total_g already exist (C, C.1)",
@@ -1909,12 +1920,5 @@
     "learning_visible": "a learned use ratio applies only when an empty spool taught it, is shown wherever applied, and is clamped to 0.5-2.0; a weigh-in with no known empty weight is refused, never guessed",
     "reservation_never_blocks": "booking is record-keeping only; a short, unknown, or missing spool never holds, delays, or re-routes a job",
     "spool_id": "SP-0001, sequential, never reused; the lookup key everywhere the ledger is read"
-  },
-  "slice_thumbnail_merge": {
-    "defined_in": "2026.1129.0304-slice-thumbnail-merge (dashboard); bridge side in 2026.1128.1774-bridge-slice-service",
-    "reads": "rest_slice_report reads thumbnail_png_base64 and gram_plan from the done report, on both done paths (real plate and plain G-code)",
-    "thumbnail": "validated (strict base64, at most 1 MB decoded, PNG magic bytes) and stored as a Media Library attachment; the slice job keeps only thumbnail_attachment_id; the Slice jobs table shows the image (96 px wide)",
-    "gram_plan": "validated per entry (slot T<n>, tool 0-15, positive grams rounded to 0.1 g, material/color free text; 0 g entries dropped; at most 16 kept) and stored on the slice job as gram_plan; the Slice jobs table shows one line per slot",
-    "no_invention": "a value that does not validate stores nothing and never fails the slice; a job without either key shows an em dash in both columns, never a placeholder image or guessed grams"
   }
 }
