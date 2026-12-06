@@ -129,10 +129,14 @@ MQTT/FTPS paths. A printer that answers on NO address still reports
   only; never zips, version-tree dirs, publish-*/src-*/staging-* scratch,
   harness/, bin/, obj/). Push verified by fetching the raw Program.cs and
   reading its Version — the exact check the updater does.
-- Zip: `C3DBridge-2026.1206.1801-serial-camera-fix-source.zip` (top folder +
-  src/C3DBridge + CONTRACT.md + Install/Restart/Watch .ps1 + CHANGES + SPEC
-  + the harnesses run for this build, no bin/obj) → Drive folder
-  "source code 3d" (1eI61RraAXf_f-aCm6trOwDWk45c8GVot).
+- Zip: `C3DBridge-2026.1206.1801-serial-camera-fix-source.zip`, 3,877,268 B,
+  SHA-256 31672064beb9aa7fafb39784efdfc6cecc3965e8f015374053ce1e9c8eba9d7f
+  (189 files: top folder + src/C3DBridge + CONTRACT.md + Install/Restart/
+  Watch .ps1 + CHANGES + SPEC + the 25 harnesses run for this build, no
+  bin/obj; extracted copy diffs byte-identical to src/ + CONTRACT.md).
+- Drive: "source code 3d" (1eI61RraAXf_f-aCm6trOwDWk45c8GVot),
+  file ID 1LxGz13FEB_rFsQFGsYQ40ajFzPx_1NFP. SHA-256-verified by
+  downloading the copy back (3,877,268 B, same SHA-256).
 - **NO DEPLOY.** Bridge installs go via GitHub Get updates only; Marlena
   deploys herself. No Action1 install, no bridge restart on the shop PC.
 
