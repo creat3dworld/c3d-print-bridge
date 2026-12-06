@@ -31,6 +31,21 @@
 //   mqtt_push — a Bambu push arrived within the last 10
 //   minutes; `skip` with a detail when there has been no
 //   push window since connect.
+//   firmware_version (2026.1205-farm-firmware) — read-only
+//   MQTT get_version probe per Bambu printer; `pass` with
+//   the ota sw_ver when the printer answers, `skip` (never
+//   fail) when it does not report one. 2026.1205-0359:
+//   the same check name now also covers the U1 (read-only
+//   Moonraker GET /printer/info — software_version is the
+//   running base firmware version) and the Bambu pass
+//   detail names the raw module count.
+//   firmware_config_page (2026.1205-farm-firmware) —
+//   read-only GET probe of the U1's http://<ip>/
+//   firmware-config page; 2026.1205-0359: it now runs the
+//   adapter's SPA-guarded probe (api/status first, HTML
+//   Status block second, Fluidd SPA fallback refused) and
+//   `pass` names the Status fields found, `skip` (never
+//   fail) when none is found. NEVER posts anything.
 //   slice_service (2026.1128.1774) — the LAN slice-service
 //   listener answers GET /health on 127.0.0.1 within 2 s;
 //   `skip` when disabled in bridge-config.
@@ -131,6 +146,7 @@ public sealed class SelfTestRunner
                 checks.Add(new SelfTestCheck("printer_reachable", deferred.Ip, deferred.Name, "skip", detail));
                 checks.Add(new SelfTestCheck("ftp_cache", deferred.Ip, deferred.Name, "skip", detail));
                 checks.Add(new SelfTestCheck("mqtt_push", deferred.Ip, deferred.Name, "skip", detail));
+                checks.Add(new SelfTestCheck("firmware_version", deferred.Ip, deferred.Name, "skip", detail));
                 continue;
             }
             checks.Add(await CheckPrinterReachableAsync(cfg, adapter, ct, recordedBySerial));
@@ -138,6 +154,12 @@ public sealed class SelfTestRunner
             {
                 checks.Add(await CheckFtpCacheAsync(bambu, ct));
                 checks.Add(CheckMqttPush(bambu, startedUtc));
+                checks.Add(await CheckFirmwareVersionAsync(bambu, ct));
+            }
+            else if (adapter is SnapmakerAdapter snap)
+            {
+                checks.Add(await CheckU1FirmwareVersionAsync(snap, ct));
+                checks.Add(await CheckFirmwareConfigPageAsync(snap, ct));
             }
         }
         var overall = checks.Any(c => c.Result == "fail") ? "fail" : "pass";
@@ -411,5 +433,116 @@ public sealed class SelfTestRunner
                 $"Last live Bambu report arrived {age.TotalSeconds:0}s ago.")
             : new SelfTestCheck("mqtt_push", bambu.Ip, bambu.Name, "fail",
                 $"Last live Bambu report arrived {age.TotalMinutes:0} minutes ago (over 10 minutes).");
+    }
+
+    /// <summary>2026.1205-farm-firmware: read-only
+    /// get_version probe per Bambu printer — the same
+    /// query the status tick caches, run once here so
+    /// the self-test names the installed version (or
+    /// its absence). "Not reported" is a SKIP, never a
+    /// fail: an unreported version is an unknown, not a
+    /// fault, and a fail here would raise a dashboard
+    /// bridge error on every run. Deferred printers
+    /// skip (same rule as mqtt_push). Never throws.
+    /// 2026.1205-0359-mixed-fleet-versions: the pass
+    /// detail now also names how many raw modules the
+    /// reply carried — the dashboard prefers the raw
+    /// info.module[] array, so the self-test proves the
+    /// array arrived, not just the parsed string.</summary>
+    private static async Task<SelfTestCheck> CheckFirmwareVersionAsync(BambuAdapter bambu, CancellationToken ct)
+    {
+        if (bambu.Deferred)
+            return new SelfTestCheck("firmware_version", bambu.Ip, bambu.Name, "skip",
+                $"Printer '{bambu.Name}' ({bambu.Ip}) is deferred to the dashboard-assigned owner — this bridge does not own it, so no connection is attempted.");
+        string version;
+        try
+        {
+            version = await bambu.QueryFirmwareVersionAsync(ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            return new SelfTestCheck("firmware_version", bambu.Ip, bambu.Name, "skip",
+                $"Firmware version probe failed ({ex.Message}); version not reported.");
+        }
+        return string.IsNullOrEmpty(version)
+            ? new SelfTestCheck("firmware_version", bambu.Ip, bambu.Name, "skip",
+                "Firmware version not reported (no ota module in the get_version reply).")
+            : new SelfTestCheck("firmware_version", bambu.Ip, bambu.Name, "pass",
+                $"Installed firmware version (ota sw_ver): {version} ({bambu.FirmwareModules.Count} module(s) in the get_version reply).");
+    }
+
+    /// <summary>2026.1205-0359-mixed-fleet-versions: the
+    /// U1 half of the firmware_version check — the same
+    /// check name, the U1's own live source. Read-only
+    /// Moonraker GET /printer/info via the adapter's
+    /// cached probe (software_version = running base
+    /// firmware version; hostname = the U1's serial-key).
+    /// "Not reported" is a SKIP, never a fail, same as
+    /// the Bambu half. Never throws.</summary>
+    private static async Task<SelfTestCheck> CheckU1FirmwareVersionAsync(SnapmakerAdapter snap, CancellationToken ct)
+    {
+        string sw;
+        string host;
+        try
+        {
+            (sw, host, _) = await snap.QueryU1FirmwareAsync(ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            return new SelfTestCheck("firmware_version", snap.Ip, snap.Name, "skip",
+                $"Firmware version probe failed ({ex.Message}); version not reported.");
+        }
+        return string.IsNullOrEmpty(sw)
+            ? new SelfTestCheck("firmware_version", snap.Ip, snap.Name, "skip",
+                "Firmware version not reported (Moonraker /printer/info returned no software_version).")
+            : new SelfTestCheck("firmware_version", snap.Ip, snap.Name, "pass",
+                $"Installed firmware version (Moonraker software_version): {sw}" + (string.IsNullOrEmpty(host) ? "." : $" (hostname {host})."));
+    }
+
+    /// <summary>2026.1205-farm-firmware: read-only GET
+    /// probe of the U1's firmware-config page
+    /// (http://&lt;ip&gt;/firmware-config, port 80 — NOT
+    /// Moonraker 7125). GET ONLY: never POST, never
+    /// post a file URL, never trigger a flash. Any HTTP
+    /// response is "reachable" — including 401 (the
+    /// page exists, it wants auth) and a redirect (the
+    /// status is recorded verbatim; redirects are NOT
+    /// followed, so a login page is never mistaken for
+    /// the config page). Only a timeout / connection
+    /// failure is "not reachable". Both outcomes are
+    /// pass-or-skip, never fail: a stock-firmware U1
+    /// legitimately has no such page. Never throws.
+    /// 2026.1205-0359-mixed-fleet-versions: the probe now
+    /// runs through the adapter's SPA-guarded
+    /// QueryFirmwareConfigAsync (api/status first, HTML
+    /// Status block second, Fluidd SPA fallback refused)
+    /// and reports WHAT the Status block carries — the
+    /// base version and build tag when present — instead
+    /// of only "reachable". The check name stays
+    /// firmware_config_page.</summary>
+    private static async Task<SelfTestCheck> CheckFirmwareConfigPageAsync(SnapmakerAdapter snap, CancellationToken ct)
+    {
+        IReadOnlyDictionary<string, string> found;
+        try
+        {
+            found = await snap.QueryFirmwareConfigAsync(ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            return new SelfTestCheck("firmware_config_page", snap.Ip, snap.Name, "skip",
+                $"Firmware-config probe failed ({ex.Message}).");
+        }
+        if (found.Count == 0)
+            return new SelfTestCheck("firmware_config_page", snap.Ip, snap.Name, "skip",
+                "No firmware-config Status found (stock firmware, or the page did not answer).");
+        var detail = $"Firmware-config Status found ({found.Count} field(s))";
+        if (found.TryGetValue("base_firmware_version", out var bfv) && !string.IsNullOrEmpty(bfv))
+            detail += $": base firmware version {bfv}";
+        if (found.TryGetValue("build_version", out var bv) && !string.IsNullOrEmpty(bv))
+            detail += $", build {bv}";
+        return new SelfTestCheck("firmware_config_page", snap.Ip, snap.Name, "pass", detail + ".");
     }
 }

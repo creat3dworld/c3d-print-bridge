@@ -1367,6 +1367,82 @@ public sealed class Worker
                             }
                         }
                     }
+                    // 2026.1205-farm-firmware: Bambu
+                    // installed-firmware version overlay —
+                    // same pattern as the nozzle / cache
+                    // overlays above, same per-adapter guard.
+                    // QueryFirmwareVersionAsync is cached
+                    // inside the adapter (60 min when known,
+                    // 10 min retry when unknown) and refuses
+                    // to re-query mid-print, so the tick
+                    // never pays for a second MQTT connect
+                    // and the heartbeat never blocks on it.
+                    // 2026.1205-0359-mixed-fleet-versions:
+                    // the RAW info.module[] array rides
+                    // alongside the parsed version — the
+                    // dashboard prefers the raw array and
+                    // extracts ota.sw_ver itself. The bridge
+                    // NO LONGER assigns a family here (the
+                    // old `FirmwareFamily = "official"`
+                    // hard-assign is REMOVED — cleanly, one
+                    // line): family is dashboard-derived
+                    // (Bambu is always "official" there).
+                    // The U1 reports "" here (its live
+                    // version arrives via the Snapmaker
+                    // overlay below) and gets no query.
+                    foreach (var adapter in _printers.All)
+                    {
+                        if (adapter is C3DBridge.Printers.BambuAdapter bambu &&
+                            statuses.TryGetValue(adapter.Name, out var bst))
+                        {
+                            try
+                            {
+                                var fw = await bambu.QueryFirmwareVersionAsync(ct, bst.State);
+                                if (!string.IsNullOrEmpty(fw))
+                                    statuses[adapter.Name] = bst with { FirmwareVersion = fw, FirmwareModules = bambu.FirmwareModules };
+                                else if (bambu.FirmwareModules.Count > 0)
+                                    statuses[adapter.Name] = bst with { FirmwareModules = bambu.FirmwareModules };
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception ex)
+                            {
+                                Program.Log($"[status] Firmware-version overlay for '{adapter.Name}' failed ({ex.Message}); the tick continues with the last-known values.");
+                            }
+                        }
+                    }
+                    // 2026.1205-0359-mixed-fleet-versions: U1
+                    // installed-firmware version overlay —
+                    // same pattern and per-adapter guard as
+                    // the Bambu overlay above. The adapter
+                    // reads Moonraker /printer/info
+                    // (software_version = running base
+                    // firmware version) + the firmware-config
+                    // Status block (Paxx only) and caches
+                    // both (60 min when known, 10 min retry
+                    // when unknown); the dashboard parses
+                    // the base version and infers the track.
+                    // The bridge forwards the RAW strings
+                    // and never maps them to a version or a
+                    // family itself. An empty read leaves
+                    // the last-known values alone.
+                    foreach (var adapter in _printers.All)
+                    {
+                        if (adapter is C3DBridge.Printers.SnapmakerAdapter snap &&
+                            statuses.TryGetValue(adapter.Name, out var ust))
+                        {
+                            try
+                            {
+                                var (sw, host, cfg) = await snap.QueryU1FirmwareAsync(ct);
+                                if (!string.IsNullOrEmpty(sw) || !string.IsNullOrEmpty(host) || cfg.Count > 0)
+                                    statuses[adapter.Name] = ust with { U1SoftwareVersion = sw, U1Hostname = host, U1FirmwareConfig = cfg };
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception ex)
+                            {
+                                Program.Log($"[status] U1 firmware-version overlay for '{adapter.Name}' failed ({ex.Message}); the tick continues with the last-known values.");
+                            }
+                        }
+                    }
                     if (_dashboard.HasKey)
                     {
                         await _dashboard.PushStatusAsync(statuses.Values.ToList(), queueLength, ct, SliceStatus());

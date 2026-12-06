@@ -772,6 +772,41 @@ public sealed class DashboardClient : IDisposable
                     upgrade_new_version_state = p.UpgradeNewVersionState,
                     upgrade_new_version = p.UpgradeNewVersion,
                     upgrade_force = p.UpgradeForce,
+                    // 2026.1205-farm-firmware: installed
+                    // firmware version + family, live-read
+                    // (CONTRACT.md §D.2). Bambu: ota sw_ver
+                    // via MQTT get_version. U1: "" for these
+                    // two fields (its live version arrives in
+                    // u1_software_version / u1_firmware_config
+                    // below). Empty stays empty, never guessed.
+                    // These ride the STATUS push, not the
+                    // heartbeat: HeartbeatAsync carries no
+                    // per-printer data (the spec §4 "heartbeat
+                    // fields" wording is wrong in wire terms).
+                    // 2026.1205-0359-mixed-fleet-versions:
+                    // family is DASHBOARD-derived now — the
+                    // bridge no longer assigns it, so this
+                    // field is sent as "" and the dashboard
+                    // ignores an empty value. The raw
+                    // firmware_modules array rides alongside
+                    // (the dashboard prefers it and extracts
+                    // ota.sw_ver itself).
+                    firmware_version = p.FirmwareVersion,
+                    firmware_family = p.FirmwareFamily,
+                    firmware_modules = p.FirmwareModules,
+                    // 2026.1205-0359-mixed-fleet-versions: U1
+                    // live-read firmware, raw pass-through
+                    // (CONTRACT.md §D.2). u1_software_version
+                    // is the Moonraker software_version string
+                    // (running base firmware version);
+                    // u1_firmware_config is the raw
+                    // firmware-config Status block (Paxx only).
+                    // The dashboard parses the base version and
+                    // infers the track; the bridge never maps
+                    // these to a version or a family itself.
+                    u1_software_version = p.U1SoftwareVersion,
+                    u1_hostname = p.U1Hostname,
+                    u1_firmware_config = p.U1FirmwareConfig,
                     // 2026.1202.1785-fleet-hub-parity (G11):
                     // bed-confirm state + last confirmation
                     // time (CONTRACT.md §D.2 / §F.1).

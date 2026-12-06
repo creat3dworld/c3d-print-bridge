@@ -143,6 +143,37 @@ public sealed class BambuAdapter : IPrinterAdapter
     private DateTime _verifiedLightUtc = DateTime.MinValue;
     private DateTime _lastLightEnsureUtc = DateTime.MinValue;
     private bool _lastLightEnsureOk;
+    // 2026.1205-farm-firmware: installed firmware
+    // version, live-read via MQTT get_version (see
+    // QueryFirmwareVersionAsync). Cached like the U1
+    // nozzle-diameter cache: a version never changes
+    // mid-print, so the status tick never pays for a
+    // second MQTT connect. _firmwareVersionAt stamps
+    // the last SUCCESSFUL read (refresh at most every
+    // 60 min); _firmwareVersionAttemptAt stamps the
+    // last ATTEMPT (retry an unknown version at most
+    // every 10 min). "" = never reported — never
+    // guessed, never defaulted.
+    private string _firmwareVersion = "";
+    private DateTime _firmwareVersionAt = DateTime.MinValue;
+    private DateTime _firmwareVersionAttemptAt = DateTime.MinValue;
+    /// <summary>Last live-read installed firmware
+    /// version (ota sw_ver), "" when never reported.</summary>
+    public string FirmwareVersion => _firmwareVersion;
+    // 2026.1205-0359-mixed-fleet-versions: the RAW
+    // info.module[] array from the last successful
+    // get_version reply, forwarded verbatim so the
+    // dashboard can extract ota.sw_ver itself. Cached
+    // with the same timestamps as _firmwareVersion (a
+    // version never changes mid-print): populated only
+    // on a successful read, never guessed. The dashboard
+    // prefers this array and falls back to the parsed
+    // FirmwareVersion string.
+    private IReadOnlyList<FirmwareModule> _firmwareModules = Array.Empty<FirmwareModule>();
+    /// <summary>The raw info.module[] entries from the
+    /// last successful get_version reply (name + sw_ver
+    /// per module), empty when never reported.</summary>
+    public IReadOnlyList<FirmwareModule> FirmwareModules => _firmwareModules;
     /// <summary>Chamber-light mode the printer itself last
     /// reported (lights_report): "on" / "off" / "unknown".</summary>
     public string VerifiedLightMode => _verifiedLightMode;
@@ -773,6 +804,112 @@ public sealed class BambuAdapter : IPrinterAdapter
         {
             return (null, "", null);
         }
+    }
+
+    /// <summary>2026.1205-farm-firmware: installed
+    /// firmware version from a get_version reply's
+    /// `info.module[]` list — the entry with `name ==
+    /// "ota"` carries the version in `sw_ver`. Shape is
+    /// X1/P1-era community documentation only (Home
+    /// Assistant Bambu MQTT thread, bambulabs_api) —
+    /// first-use verification on the real P2S/X2D is
+    /// still owed, so this parses defensively: a missing
+    /// `info` / `module` / `ota` entry, a non-string
+    /// `sw_ver`, or any malformed element reads as ""
+    /// (unknown), never a guess. Never throws.</summary>
+    private static string ParseFirmwareVersion(JsonElement root)
+    {
+        try
+        {
+            if (!root.TryGetProperty("info", out var info)
+                || info.ValueKind != JsonValueKind.Object)
+                return "";
+            if (!info.TryGetProperty("module", out var modules)
+                || modules.ValueKind != JsonValueKind.Array)
+                return "";
+            foreach (var m in modules.EnumerateArray())
+            {
+                if (m.ValueKind != JsonValueKind.Object) continue;
+                if (m.TryGetProperty("name", out var name)
+                    && name.ValueKind == JsonValueKind.String
+                    && string.Equals(name.GetString(), "ota", StringComparison.Ordinal)
+                    && m.TryGetProperty("sw_ver", out var ver)
+                    && ver.ValueKind == JsonValueKind.String)
+                    return ver.GetString() ?? "";
+            }
+            return "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    /// <summary>2026.1205-farm-firmware: is this MQTT
+    /// payload a get_version reply (as opposed to a
+    /// routine `print` push)? A version reply carries
+    /// a top-level `info` object with a `module` array.
+    /// Never throws: an unparsable payload is not a
+    /// version reply.</summary>
+    private static bool IsVersionReply(string? payload)
+    {
+        if (string.IsNullOrWhiteSpace(payload)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(payload);
+            var root = doc.RootElement;
+            return root.TryGetProperty("info", out var info)
+                && info.ValueKind == JsonValueKind.Object
+                && info.TryGetProperty("module", out var modules)
+                && modules.ValueKind == JsonValueKind.Array;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>2026.1205-0359-mixed-fleet-versions: the
+    /// RAW `info.module[]` array from a get_version reply,
+    /// verbatim (name + sw_ver per module, string values
+    /// only). The dashboard extracts ota.sw_ver from this
+    /// array itself and owns the comparison — the bridge
+    /// forwards the array and never maps a module to a
+    /// meaning. A missing `info` / `module`, a non-array,
+    /// or an element without string name/sw_ver reads as
+    /// an empty list (unknown), never a guess. Never
+    /// throws. Pure (harness-pinnable) like
+    /// ParseFirmwareVersion.</summary>
+    internal static IReadOnlyList<FirmwareModule> ExtractModules(JsonElement root)
+    {
+        var list = new List<FirmwareModule>();
+        try
+        {
+            if (!root.TryGetProperty("info", out var info)
+                || info.ValueKind != JsonValueKind.Object)
+                return list;
+            if (!info.TryGetProperty("module", out var modules)
+                || modules.ValueKind != JsonValueKind.Array)
+                return list;
+            foreach (var m in modules.EnumerateArray())
+            {
+                if (m.ValueKind != JsonValueKind.Object) continue;
+                if (m.TryGetProperty("name", out var name)
+                    && name.ValueKind == JsonValueKind.String
+                    && m.TryGetProperty("sw_ver", out var ver)
+                    && ver.ValueKind == JsonValueKind.String)
+                    list.Add(new FirmwareModule
+                    {
+                        Name = name.GetString() ?? "",
+                        SwVer = ver.GetString() ?? "",
+                    });
+            }
+        }
+        catch
+        {
+            return list;
+        }
+        return list;
     }
 
     /// <summary>2026.1123.1762-nozzle-sizes-live: live
@@ -1537,6 +1674,202 @@ public sealed class BambuAdapter : IPrinterAdapter
         }
     }
 
+    /// <summary>2026.1205-farm-firmware: one MQTT
+    /// get_version cycle on one address — the
+    /// FetchReportFromAsync shape, but publishing
+    /// {"info":{"command":"get_version"}} and awaiting
+    /// an `info`-module reply instead of a `print`
+    /// push. Read-only: no motion, no setting, no
+    /// print interference — the same class as pushall.
+    /// Returns the raw reply payload, or null when no
+    /// version reply arrives within the wait. Never
+    /// throws: a failed connect / refused login /
+    /// malformed reply is a null, and the caller keeps
+    /// the last-known version. The `ota` / `sw_ver`
+    /// shape is X1/P1-era community docs only —
+    /// first-use verification on the real P2S/X2D is
+    /// still owed after this bridge ships.</summary>
+    private async Task<string?> FetchVersionFromAsync(string host, int port, TimeSpan wait, CancellationToken ct)
+    {
+        // BRIDGE PRIORITY (2026.1111.2142): defense in
+        // depth — same as FetchReportFromAsync: a
+        // deferred printer is never connected to.
+        if (Deferred) return null;
+
+        var factory = new MqttFactory();
+        using var client = factory.CreateMqttClient();
+        // One slot per message, same as the status fetch:
+        // the first message after subscribe is the
+        // broker's retained fragment, and the live
+        // get_version answer arrives behind it — taking
+        // the first message would starve the query.
+        var current = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.ApplicationMessageReceivedAsync += e =>
+        {
+            var payload = Encoding.UTF8.GetString(e.ApplicationMessage.PayloadSegment);
+            DebugCapture.LogInbound(Name, Ip, payload);
+            current.TrySetResult(payload);
+            return Task.CompletedTask;
+        };
+
+        var options = new MqttClientOptionsBuilder()
+            .WithTcpServer(host, port)
+            .WithCredentials("bblp", _cfg.AccessCode)
+            .WithClientId($"c3d-bridge-{Guid.NewGuid():N}"[..24])
+            .WithCleanSession()
+            .WithTlsOptions(o => o
+                .WithCertificateValidationHandler(_ => true)
+                .WithSslProtocols(SslProtocols.Tls12))
+            .Build();
+
+        try
+        {
+            await client.ConnectAsync(options, ct);
+            await client.SubscribeAsync(new MqttClientSubscribeOptionsBuilder()
+                .WithTopicFilter(f => f.WithTopic($"device/{_cfg.Serial}/report"))
+                .Build(), ct);
+            var request = JsonSerializer.Serialize(new
+            {
+                info = new { command = "get_version" },
+            });
+            await client.PublishAsync(new MqttApplicationMessageBuilder()
+                .WithTopic($"device/{_cfg.Serial}/request")
+                .WithPayload(request)
+                .WithQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce)
+                .Build(), ct);
+
+            var deadline = DateTime.UtcNow + wait;
+            while (true)
+            {
+                var remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero) return null;
+                var completed = await Task.WhenAny(current.Task, Task.Delay(remaining, ct));
+                if (completed != current.Task) return null;
+                var payload = await current.Task;
+                // The broker accepted the login, so a
+                // stale code denial is cleared — same as
+                // the status fetch. This is NOT a live
+                // push report, so LastPushUtc /
+                // LastLivePushUtc are untouched: a version
+                // reply must never reset the push-silence
+                // watch.
+                _lastAuthDenied = false;
+                if (IsVersionReply(payload))
+                    return payload;
+                // A routine print push or fragment, not a
+                // version reply: keep waiting for the
+                // get_version answer behind it.
+                current = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+        catch (MQTTnet.Adapter.MqttConnectingFailedException ex) when (ex.ResultCode == MqttClientConnectResultCode.NotAuthorized)
+        {
+            _lastAuthDenied = true;
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            try { await client.DisconnectAsync(); } catch { /* best effort */ }
+        }
+    }
+
+    /// <summary>2026.1205-farm-firmware: the
+    /// get_version query across the address fallback
+    /// (live host first, then configured primary, then
+    /// second address) — the FetchReportWithWaitAsync
+    /// shape, calling FetchVersionFromAsync instead.
+    /// Returns the raw version reply, or null.</summary>
+    private async Task<string?> FetchVersionWithWaitAsync(TimeSpan wait, CancellationToken ct)
+    {
+        if (Deferred) return null;
+        foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp))
+        {
+            var payload = await FetchVersionFromAsync(attempt.Host, attempt.Port, wait, ct);
+            if (payload is null) continue;
+            NoteReportAddress(attempt);
+            return payload;
+        }
+        return null;
+    }
+
+    /// <summary>2026.1205-farm-firmware: the installed
+    /// firmware version for this printer, cached like
+    /// the U1 nozzle-diameter cache. Refresh at most
+    /// every 60 min once a version is known; retry an
+    /// unknown version at most every 10 min. `state`
+    /// is the printer's live state word from this
+    /// tick's status read ("" when the caller does not
+    /// know it, e.g. the self-test startup probe): while
+    /// printing/paused with a known version, the cached
+    /// value is returned and NO query runs — a version
+    /// never changes mid-print, so a re-query then is
+    /// pure risk (an extra MQTT connect competing with
+    /// the status feed). A first-ever query (startup,
+    /// version unknown) runs in any state. Returns the
+    /// cached version, "" when never reported. Never
+    /// throws except on cancellation: a failed query
+    /// keeps the last-known value.</summary>
+    public async Task<string> QueryFirmwareVersionAsync(CancellationToken ct, string state = "")
+    {
+        var now = DateTime.UtcNow;
+        if (_firmwareVersion.Length > 0 && now - _firmwareVersionAt < TimeSpan.FromMinutes(60))
+            return _firmwareVersion;
+        if (_firmwareVersion.Length == 0 && _firmwareVersionAttemptAt != DateTime.MinValue
+            && now - _firmwareVersionAttemptAt < TimeSpan.FromMinutes(10))
+            return _firmwareVersion;
+        if (_firmwareVersion.Length > 0
+            && (string.Equals(state, "printing", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(state, "paused", StringComparison.OrdinalIgnoreCase)))
+            return _firmwareVersion;
+        if (Deferred) return _firmwareVersion;
+        var (ok, _) = CheckIdentity();
+        if (!ok) return _firmwareVersion;
+        _firmwareVersionAttemptAt = now;
+        try
+        {
+            var payload = await FetchVersionWithWaitAsync(TimeSpan.FromSeconds(6), ct);
+            if (payload is null) return _firmwareVersion;
+            string version;
+            try
+            {
+                using var doc = JsonDocument.Parse(payload);
+                version = ParseFirmwareVersion(doc.RootElement);
+                // 2026.1205-0359-mixed-fleet-versions: keep
+                // the raw module array beside the parsed
+                // version — the dashboard prefers it. A reply
+                // with no modules leaves the previous array
+                // alone (a failed/partial read never wipes a
+                // good one); only a reply that HAS modules
+                // replaces it.
+                var modules = ExtractModules(doc.RootElement);
+                if (modules.Count > 0)
+                    _firmwareModules = modules;
+            }
+            catch
+            {
+                return _firmwareVersion;
+            }
+            if (version.Length == 0) return _firmwareVersion;
+            if (!string.Equals(version, _firmwareVersion, StringComparison.Ordinal))
+            {
+                if (_firmwareVersion.Length > 0)
+                    Program.Log($"[firmware] Printer '{Name}': installed version {_firmwareVersion} -> {version} (ota sw_ver).");
+                _firmwareVersion = version;
+            }
+            _firmwareVersionAt = now;
+            return _firmwareVersion;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            return _firmwareVersion;
+        }
+    }
+
     /// <summary>BRIDGE-CONFIG HEALTH (2026.1109.2139):
     /// does the printer's FTP root list a `cache`
     /// directory? FTP LIST the root and look for it —
@@ -1901,24 +2234,6 @@ public sealed class BambuAdapter : IPrinterAdapter
                 // firmware require (proven live Nov 3, 2026: 90MB via curl
                 // succeeded where the built-in uploader failed).
                 var curl = await CurlFtps.UploadAsync(attempt.Host, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
-                if (curl.CurlMissing)
-                {
-                    // curl.exe not present (or it failed to start) - fall back to
-                    // the built-in uploader, which previously failed on large files.
-                    var implicitResult = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
-                    if (implicitResult.Ok)
-                    {
-                        LogUploadTarget(attempt.Host);
-                        Program.Log($"[Bambu] Uploaded '{uploadFileName}' to '/cache/{uploadFileName}' ({new System.IO.FileInfo(localPath).Length} bytes)");
-                        RecordCacheUpload(uploadFileName, localPath);
-                        return implicitResult;
-                    }
-                    firstReason ??= implicitResult.Reason;
-                    Program.Log(hasNext
-                        ? $"[Bambu] FTPS upload to '{Name}' via built-in uploader at {attempt.Host}:990 failed ({implicitResult.Reason}); trying the next address."
-                        : $"[Bambu] FTPS upload to '{Name}' via built-in uploader at {attempt.Host}:990 failed ({implicitResult.Reason}); no more addresses to try.");
-                    continue;
-                }
                 if (curl.Ok)
                 {
                     LogUploadTarget(attempt.Host);
@@ -1926,10 +2241,29 @@ public sealed class BambuAdapter : IPrinterAdapter
                     RecordCacheUpload(uploadFileName, localPath);
                     return (true, "");
                 }
-                firstReason ??= curl.Reason;
+                // FTPS LADDER, SECOND RUNG (2026.1204.1800-ftps-fix):
+                // the curl rung failed (or curl.exe is missing) —
+                // try the built-in SslStream uploader once for this
+                // host before moving to the next address. This
+                // reverses the 1767 rule that forbade ImplicitFtps
+                // as a fallback on curl failure: that rule assumed
+                // curl worked, and curl now fails 100% at the TLS
+                // handshake (Dec 4, SEC_E_INVALID_TOKEN, both
+                // Bambus), while the built-in uploader's Nov 3
+                // defects (no PBSZ/PROT, STOR-before-handshake,
+                // single giant write) are fixed in this build.
+                var implicitResult = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
+                if (implicitResult.Ok)
+                {
+                    LogUploadTarget(attempt.Host);
+                    Program.Log($"[Bambu] Uploaded '{uploadFileName}' to '/cache/{uploadFileName}' ({new System.IO.FileInfo(localPath).Length} bytes) via built-in uploader");
+                    RecordCacheUpload(uploadFileName, localPath);
+                    return implicitResult;
+                }
+                firstReason ??= curl.CurlMissing ? implicitResult.Reason : curl.Reason;
                 Program.Log(hasNext
-                    ? $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed ({curl.Reason}); trying the next address."
-                    : $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed ({curl.Reason}); no more addresses to try.");
+                    ? $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed via curl ({curl.Reason}) and via built-in uploader ({implicitResult.Reason}); trying the next address."
+                    : $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed via curl ({curl.Reason}) and via built-in uploader ({implicitResult.Reason}); no more addresses to try.");
             }
             return (false, $"FTPS upload to printer '{Name}' failed: {firstReason ?? "no address answered"}");
         }
@@ -4473,73 +4807,270 @@ public sealed class BambuAdapter : IPrinterAdapter
 
 /// <summary>Minimal implicit-FTPS uploader (TLS from the first byte,
 /// port 990). Built on SslStream so the bridge needs no extra FTP
-/// dependency. Known Bambu quirk: some printers refuse a fresh
-/// data-channel TLS session — a refusal surfaces as an error here
-/// and fails the job honestly; it is never hidden or retried as a
-/// fake success.</summary>
+/// dependency. FTPS LADDER, SECOND RUNG (2026.1204.1800-ftps-fix):
+/// the curl rung is tried first; this rung runs when curl fails or
+/// is missing. The Nov 3 defects are fixed here: PBSZ 0 + PROT P
+/// are negotiated after login, the data channel's TLS handshake
+/// runs immediately on connect (before STOR/LIST), and files are
+/// streamed in 64 KiB chunks instead of one giant write. A refusal
+/// surfaces as an error here and fails the job honestly; it is
+/// never hidden or retried as a fake success.</summary>
 internal static class ImplicitFtps
 {
+    private const int ConnectTimeoutSeconds = 10;
+    private const int ChunkBytes = 64 * 1024;
+    // A TLS handshake against a printer (or a stub) that never
+    // answers must fail fast, not hang the job: the harness stub
+    // proved a stalled handshake can block ~10 minutes per
+    // attempt before the connection resets, because the
+    // 4-argument AuthenticateAsClientAsync overload takes no
+    // CancellationToken at all. 30 s bounds it; the caller's
+    // step-named catch turns the timeout into a clean error.
+    private const int TlsHandshakeTimeoutSeconds = 30;
+
+    // IPv4-ONLY sockets (2026.1204.1800-ftps-fix): `new TcpClient()`
+    // opens a dual-mode IPv6 socket, and connecting it to an IPv4
+    // address goes through an IPv4-mapped IPv6 address — which the
+    // VM's loopback RSTs outright (harness 37/45, Dec 5 rerun: the
+    // client's connection never reached the stub's accept queue, no
+    // "accepted" log lines while the client stalled). Printers are
+    // IPv4-only on the LAN, so pin the socket to InterNetwork.
+    // On the shop PC (Windows) dual-mode works, so this changes
+    // nothing there — it only stops the mapped-address path.
+    private static TcpClient NewIpv4TcpClient() => new(AddressFamily.InterNetwork);
+
+    private static async Task AuthenticateAsClientWithTimeoutAsync(SslStream stream, string host, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(TlsHandshakeTimeoutSeconds));
+        await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = host,
+            EnabledSslProtocols = SslProtocols.Tls12,
+            // NOTE: no RemoteCertificateValidationCallback here.
+            // Every SslStream passed to this helper is already
+            // constructed with an accept-any-cert callback, and
+            // .NET throws InvalidOperationException if the option
+            // is set on top of a constructor callback.
+        }, timeout.Token);
+    }
     public static async Task<(bool Ok, string Reason)> UploadAsync(
         string host, int port, string user, string password,
         string localPath, string remotePath, CancellationToken ct)
     {
-        using var control = new TcpClient();
-        await control.ConnectAsync(host, port, ct);
-        using var controlStream = new SslStream(control.GetStream(), leaveInnerStreamOpen: false,
-            (sender, cert, chain, errors) => true);
-        await controlStream.AuthenticateAsClientAsync(host, null, SslProtocols.Tls12, checkCertificateRevocation: false);
-
-        async Task<string> ReadReplyAsync()
+        var (controlStream, loginReason) = await ConnectAndLoginAsync(host, port, user, password, ct);
+        if (controlStream is null) return (false, loginReason);
+        using var _ = controlStream;
+        try
         {
-            var sb = new StringBuilder();
-            var buf = new byte[1];
-            while (true)
+            await SendAsync(controlStream, "TYPE I", ct);
+            await ReadReplyAsync(controlStream, ct);
+            await SendAsync(controlStream, "PASV", ct);
+            var pasv = await ReadReplyAsync(controlStream, ct);
+            var (dataHost, dataPort) = ParsePasv(pasv);
+            if (dataPort == 0)
+                return (false, $"FTPS passive-mode reply not understood: {pasv.Trim()}");
+
+            using var data = NewIpv4TcpClient();
+            await ConnectWithTimeoutAsync(data, dataHost, dataPort, ct);
+            using var dataStream = new SslStream(data.GetStream(), leaveInnerStreamOpen: false,
+                (sender, cert, chain, errors) => true);
+            // Implicit FTPS: the data channel is TLS from the
+            // first byte, so its handshake runs immediately on
+            // connect — before STOR. (The old code sent STOR
+            // first, racing the server's data-channel wait.)
+            await AuthenticateAsClientWithTimeoutAsync(dataStream, host, ct);
+            await SendAsync(controlStream, $"STOR {remotePath}", ct);
+            // Stream in 64 KiB chunks — the old code loaded the
+            // whole file and wrote it in one call.
+            await using var file = File.OpenRead(localPath);
+            var buf = new byte[ChunkBytes];
+            int n;
+            while ((n = await file.ReadAsync(buf, ct)) > 0)
+                await dataStream.WriteAsync(buf.AsMemory(0, n), ct);
+            await dataStream.FlushAsync(ct);
+            dataStream.Dispose();
+            data.Dispose();
+            var (storOk, storReply) = await ReadCompletionAsync(controlStream, ct);
+            if (!storOk)
+                return (false, $"FTPS upload not confirmed by the printer: {storReply.Trim()}");
+            return (true, "");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"FTPS upload via built-in uploader failed ({ex.GetType().Name}: {ex.Message})");
+        }
+    }
+
+    /// <summary>FTPS directory listing via the built-in uploader
+    /// (2026.1204.1800-ftps-fix): the second rung of the list
+    /// ladder in CurlFtps.ListAsync. Same login + PBSZ/PROT +
+    /// PASV shape as UploadAsync; reads the listing bytes off
+    /// the data channel, then the control completion reply.
+    /// Returns the same FtpEntry shape as the curl list, so
+    /// callers cannot tell which rung served them.</summary>
+    public static async Task<(bool Ok, List<CurlFtps.FtpEntry> Entries, string Reason)> ListAsync(
+        string host, int port, string user, string password, string path, CancellationToken ct)
+    {
+        var (controlStream, loginReason) = await ConnectAndLoginAsync(host, port, user, password, ct);
+        if (controlStream is null) return (false, new List<CurlFtps.FtpEntry>(), loginReason);
+        using var _ = controlStream;
+        try
+        {
+            await SendAsync(controlStream, "TYPE A", ct);
+            await ReadReplyAsync(controlStream, ct);
+            await SendAsync(controlStream, "PASV", ct);
+            var pasv = await ReadReplyAsync(controlStream, ct);
+            var (dataHost, dataPort) = ParsePasv(pasv);
+            if (dataPort == 0)
+                return (false, new List<CurlFtps.FtpEntry>(), $"FTPS passive-mode reply not understood: {pasv.Trim()}");
+
+            using var data = NewIpv4TcpClient();
+            await ConnectWithTimeoutAsync(data, dataHost, dataPort, ct);
+            using var dataStream = new SslStream(data.GetStream(), leaveInnerStreamOpen: false,
+                (sender, cert, chain, errors) => true);
+            await AuthenticateAsClientWithTimeoutAsync(dataStream, host, ct);
+            await SendAsync(controlStream, $"LIST {path}", ct);
+            using var ms = new MemoryStream();
+            var buf = new byte[8192];
+            int n;
+            while ((n = await dataStream.ReadAsync(buf, ct)) > 0)
+                await ms.WriteAsync(buf.AsMemory(0, n), ct);
+            dataStream.Dispose();
+            data.Dispose();
+            var (listOk, listReply) = await ReadCompletionAsync(controlStream, ct);
+            if (!listOk)
+                return (false, new List<CurlFtps.FtpEntry>(), $"FTPS listing not confirmed by the printer: {listReply.Trim()}");
+            var entries = new List<CurlFtps.FtpEntry>();
+            foreach (var raw in Encoding.UTF8.GetString(ms.ToArray()).Split('\n'))
             {
-                var n = await controlStream.ReadAsync(buf, ct);
-                if (n == 0) break;
-                sb.Append((char)buf[0]);
-                if (sb.ToString().EndsWith("\n")) break;
+                var line = raw.Trim();
+                if (line.Length == 0) continue;
+                // Same parse as CurlFtps.ListAsync: long listing
+                // (name = last token, size = token 4, leading
+                // 'd' = directory) or bare name.
+                var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                var name = parts.Length == 0 ? "" : parts[^1];
+                if (name.Length == 0) continue;
+                var isDir = line.StartsWith('d');
+                long? size = null;
+                if (!isDir && parts.Length >= 9
+                    && long.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var s))
+                    size = s;
+                entries.Add(new CurlFtps.FtpEntry(name, size, isDir));
             }
-            return sb.ToString();
+            return (true, entries, "");
         }
-
-        async Task SendAsync(string line)
+        catch (Exception ex)
         {
-            var bytes = Encoding.ASCII.GetBytes(line + "\r\n");
-            await controlStream.WriteAsync(bytes, ct);
-            await controlStream.FlushAsync(ct);
+            return (false, new List<CurlFtps.FtpEntry>(), $"FTPS listing via built-in uploader failed ({ex.GetType().Name}: {ex.Message})");
         }
+    }
 
-        await ReadReplyAsync(); // greeting
-        await SendAsync($"USER {user}");
-        await ReadReplyAsync();
-        await SendAsync($"PASS {password}");
-        var passReply = await ReadReplyAsync();
-        if (!passReply.StartsWith("230"))
-            return (false, $"FTPS login rejected by the printer: {passReply.Trim()}");
-        await SendAsync("TYPE I");
-        await ReadReplyAsync();
-        await SendAsync("PASV");
-        var pasv = await ReadReplyAsync();
-        var (dataHost, dataPort) = ParsePasv(pasv);
-        if (dataPort == 0)
-            return (false, $"FTPS passive-mode reply not understood: {pasv.Trim()}");
+    // FTPS LADDER SHARED LOGIN (2026.1204.1800-ftps-fix): open the
+    // control connection, TLS it, log in, and negotiate PBSZ/PROT.
+    // The PBSZ/PROT step is the Nov 3 fix: the built-in uploader
+    // used to send neither, and Bambu printers on current firmware
+    // refuse a data transfer without them (BUILD-NOTE.md: proven
+    // live Nov 3 — fresh data session + no PBSZ/PROT refused;
+    // size, folder, and credentials all ruled out). On success the
+    // caller owns the returned stream (disposing it closes the
+    // TCP connection); on failure the stream is already disposed
+    // and the reason names the step that failed.
+    private static async Task<(SslStream? Stream, string Reason)> ConnectAndLoginAsync(
+        string host, int port, string user, string password, CancellationToken ct)
+    {
+        var tcp = NewIpv4TcpClient();
+        try
+        {
+            await ConnectWithTimeoutAsync(tcp, host, port, ct);
+            var stream = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false,
+                (sender, cert, chain, errors) => true);
+            try
+            {
+                await AuthenticateAsClientWithTimeoutAsync(stream, host, ct);
+            }
+            catch (Exception ex)
+            {
+                stream.Dispose();
+                return (null, $"FTPS control-channel TLS to {host}:{port} failed ({ex.GetType().Name}: {ex.Message})");
+            }
+            await ReadReplyAsync(stream, ct); // greeting
+            await SendAsync(stream, $"USER {user}", ct);
+            await ReadReplyAsync(stream, ct);
+            await SendAsync(stream, $"PASS {password}", ct);
+            var passReply = await ReadReplyAsync(stream, ct);
+            if (!passReply.StartsWith("230"))
+            {
+                stream.Dispose();
+                return (null, $"FTPS login rejected by the printer: {passReply.Trim()}");
+            }
+            await SendAsync(stream, "PBSZ 0", ct);
+            var pbsz = await ReadReplyAsync(stream, ct);
+            if (!pbsz.StartsWith("200"))
+            {
+                stream.Dispose();
+                return (null, $"FTPS PBSZ rejected by the printer: {pbsz.Trim()}");
+            }
+            await SendAsync(stream, "PROT P", ct);
+            var prot = await ReadReplyAsync(stream, ct);
+            if (!prot.StartsWith("200"))
+            {
+                stream.Dispose();
+                return (null, $"FTPS PROT rejected by the printer: {prot.Trim()}");
+            }
+            return (stream, "");
+        }
+        catch (Exception ex)
+        {
+            tcp.Dispose();
+            return (null, $"FTPS control connect to {host}:{port} failed: {ex.Message}");
+        }
+    }
 
-        using var data = new TcpClient();
-        await data.ConnectAsync(dataHost, dataPort, ct);
-        using var dataStream = new SslStream(data.GetStream(), leaveInnerStreamOpen: false,
-            (sender, cert, chain, errors) => true);
-        await SendAsync($"STOR {remotePath}");
-        await dataStream.AuthenticateAsClientAsync(host, null, SslProtocols.Tls12, checkCertificateRevocation: false);
-        var fileBytes = await File.ReadAllBytesAsync(localPath, ct);
-        await dataStream.WriteAsync(fileBytes, ct);
-        await dataStream.FlushAsync(ct);
-        dataStream.Dispose();
-        data.Dispose();
-        var storReply = await ReadReplyAsync();
-        if (!storReply.StartsWith("226") && !storReply.StartsWith("250"))
-            return (false, $"FTPS upload not confirmed by the printer: {storReply.Trim()}");
-        return (true, "");
+    // Bounded TCP connect (10 s): a dead printer must fail fast,
+    // never hang a self-test or an upload on the OS default.
+    private static async Task ConnectWithTimeoutAsync(TcpClient tcp, string host, int port, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(ConnectTimeoutSeconds));
+        await tcp.ConnectAsync(host, port, timeout.Token);
+    }
+
+    private static async Task<string> ReadReplyAsync(SslStream stream, CancellationToken ct)
+    {
+        var sb = new StringBuilder();
+        var buf = new byte[1];
+        while (true)
+        {
+            var n = await stream.ReadAsync(buf, ct);
+            if (n == 0) break;
+            sb.Append((char)buf[0]);
+            if (sb.ToString().EndsWith("\n")) break;
+        }
+        return sb.ToString();
+    }
+
+    private static async Task SendAsync(SslStream stream, string line, CancellationToken ct)
+    {
+        var bytes = Encoding.ASCII.GetBytes(line + "\r\n");
+        await stream.WriteAsync(bytes, ct);
+        await stream.FlushAsync(ct);
+    }
+
+    // Reads control replies until a completion (2xx) or error
+    // (4xx/5xx) line; 1xx preliminary replies (e.g. 150 after
+    // STOR/LIST) are skipped. Returns ("", false) on an empty
+    // reply (connection closed).
+    private static async Task<(bool Ok, string Line)> ReadCompletionAsync(SslStream stream, CancellationToken ct)
+    {
+        while (true)
+        {
+            var line = await ReadReplyAsync(stream, ct);
+            if (line.Length == 0) return (false, "");
+            if (line[0] == '1') continue;
+            return (line[0] == '2', line);
+        }
     }
 
     private static (string Host, int Port) ParsePasv(string reply)
@@ -4554,15 +5085,25 @@ internal static class ImplicitFtps
     }
 }
 
-/// <summary>FTPS uploader via curl.exe (primary path since Nov 3, 2026).
-/// curl reuses the control channel's TLS session for the data channel
-/// and negotiates PBSZ/PROT itself, which is what Bambu printers on
-/// current firmware require. The built-in SslStream uploader opens a
-/// fresh data-channel session that those printers refuse by dropping
-/// the connection mid-transfer. Credentials travel only in a temp
-/// curl config file that is deleted afterwards; they never appear on
-/// the command line, and any returned reason has them redacted, so
-/// they cannot leak into the bridge log or the dashboard.</summary>
+/// <summary>FTPS uploader via curl.exe, plus the FTPS ladder
+/// (2026.1204.1800-ftps-fix). curl reuses the control channel's TLS
+/// session for the data channel and negotiates PBSZ/PROT itself,
+/// which is what Bambu printers on current firmware require
+/// (proven live Nov 3, 2026: 90MB via curl succeeded where the
+/// built-in uploader failed). LADDER: the curl used here is
+/// selected by SelectCurlExeAsync — an OpenSSL-backed curl
+/// (e.g. Git for Windows') is preferred over the Windows inbox
+/// Schannel curl, because the Schannel backend fails the TLS
+/// handshake to these printers deterministically (Dec 4, 2026,
+/// SEC_E_INVALID_TOKEN, exit 35, on both Bambus — the 1799 TLS
+/// 1.2 pin changed nothing, so the fault is in curl's Schannel
+/// path, not the negotiated version). When the curl rung fails,
+/// UploadAsync's caller and ListAsync fall through to the
+/// built-in SslStream uploader (ImplicitFtps). Credentials travel
+/// only in a temp curl config file that is deleted afterwards;
+/// they never appear on the command line, and any returned
+/// reason has them redacted, so they cannot leak into the bridge
+/// log or the dashboard.</summary>
 internal static class CurlFtps
 {
     // FTPS UPLOAD RETRY (2026.1126.1767-ftps-upload-retry): the Nov 25
@@ -4585,9 +5126,10 @@ internal static class CurlFtps
         string host, string user, string password,
         string localPath, string remotePath, CancellationToken ct)
     {
-        var curlExe = FindCurlExe();
-        if (curlExe is null) return (false, "curl.exe not found", true);
-        await LogCurlVersionOnceAsync(curlExe, ct);
+        var selection = await SelectCurlExeAsync(ct);
+        if (selection is null) return (false, "curl.exe not found", true);
+        var curlExe = selection.Path;
+        LogCurlVersionOnce(selection);
         long fileLen;
         try { fileLen = new FileInfo(localPath).Length; }
         catch (Exception ex) { return (false, $"cannot read local file: {ex.Message}", false); }
@@ -4737,11 +5279,17 @@ internal static class CurlFtps
     /// call keeps its old shape (names only, sizes null
     /// when the listing omits them).</summary>
     public static async Task<(bool Ok, List<FtpEntry> Entries, string Reason)> ListAsync(
-        string host, string user, string password, CancellationToken ct, string path = "/", bool verbose = false)
+        string host, string user, string password, CancellationToken ct, string path = "/", bool verbose = false, int port = 990)
     {
-        var curlExe = FindCurlExe();
-        if (curlExe is null) return (false, new List<FtpEntry>(), "curl.exe not found");
-        await LogCurlVersionOnceAsync(curlExe, ct);
+        var selection = await SelectCurlExeAsync(ct);
+        if (selection is null)
+        {
+            // No curl at all — the built-in uploader is the only
+            // rung (same ladder as the upload path).
+            return await ImplicitFtps.ListAsync(host, port, user, password, path, ct);
+        }
+        var curlExe = selection.Path;
+        LogCurlVersionOnce(selection);
         var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
         try
         {
@@ -4796,11 +5344,24 @@ internal static class CurlFtps
                     // handshake failure is diagnosable from the log
                     // alone. Timeouts (exit 28) are not re-run —
                     // a stalled list already cost its timeout once.
-                    // The original reason is still what is returned.
-                    try { await ListAsync(host, user, password, ct, path, verbose: true); } catch { /* best effort */ }
+                    // The re-run's result is discarded — it only
+                    // leaves the trace; it does not ladder (the
+                    // outer call ladders below, so the built-in
+                    // uploader is tried exactly once).
+                    try { await ListAsync(host, user, password, ct, path, verbose: true, port: port); } catch { /* best effort */ }
                 }
                 if (err.Length > 300) err = err[..300];
-                return (false, new List<FtpEntry>(), $"curl FTP listing failed (exit {proc.ExitCode}): {err}");
+                var curlReason = $"curl FTP listing failed (exit {proc.ExitCode}): {err}";
+                if (verbose) return (false, new List<FtpEntry>(), curlReason);
+                // FTPS LADDER, SECOND RUNG (2026.1204.1800-ftps-fix):
+                // the curl rung failed — try the built-in uploader
+                // before failing. The curl reason is still what is
+                // returned when both rungs fail (it names the live
+                // address the operator checks first).
+                var (impOk, impEntries, impReason) = await ImplicitFtps.ListAsync(host, port, user, password, path, ct);
+                if (impOk) return (true, impEntries, "");
+                Program.Log($"[CurlFtps] curl list failed ({curlReason}); built-in list failed ({impReason}).");
+                return (false, new List<FtpEntry>(), curlReason);
             }
             var entries = new List<FtpEntry>();
             foreach (var raw in stdout.Split('\n'))
@@ -4838,16 +5399,71 @@ internal static class CurlFtps
         }
     }
 
-    // FTPS TLS FIX (2026.1204.1799-ftps-fix): record which curl
-    // build the bridge is using, once per process, so a future
-    // Windows/curl update that changes the TLS handshake is
-    // attributable from the bridge log. Best effort only — version
-    // logging must never break an upload or a listing.
-    private static bool _curlVersionLogged;
-    private static async Task LogCurlVersionOnceAsync(string curlExe, CancellationToken ct)
+    // FTPS LADDER, CURL SELECTION (2026.1204.1800-ftps-fix): pick
+    // which curl.exe serves the curl rung. An OpenSSL-backed curl
+    // is preferred over the Windows inbox Schannel curl, because
+    // the Schannel backend fails the TLS handshake to these
+    // printers deterministically (Dec 4, 2026, SEC_E_INVALID_TOKEN,
+    // exit 35, both Bambus; the 1799 TLS 1.2 pin changed nothing).
+    // Git for Windows ships an OpenSSL curl at
+    // <ProgramFiles>\Git\mingw64\bin\curl.exe — probed here
+    // alongside PATH + System32. The choice is re-probed on every
+    // call (one --version spawn per existing candidate, ~tens of
+    // ms) so a PATH change is picked up; only the LOG below is
+    // once per process. A candidate is classified by its own
+    // --version output ("OpenSSL" vs "Schannel"); a candidate
+    // whose --version cannot be run is skipped, never selected.
+    internal sealed record CurlSelection(string Path, string Backend, string VersionLine);
+
+    private static async Task<CurlSelection?> SelectCurlExeAsync(CancellationToken ct)
     {
-        if (_curlVersionLogged) return;
-        _curlVersionLogged = true;
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddDir(string? dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return;
+            try
+            {
+                var candidate = Path.Combine(dir.Trim(), "curl.exe");
+                if (seen.Add(candidate)) candidates.Add(candidate);
+            }
+            catch { /* ignore bad PATH entries */ }
+        }
+        var path = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrEmpty(path))
+            foreach (var dir in path.Split(Path.PathSeparator)) AddDir(dir);
+        try { AddDir(Environment.GetFolderPath(Environment.SpecialFolder.System)); } catch { /* best effort */ }
+        foreach (var dir in GitCurlDirs()) AddDir(dir);
+        CurlSelection? schannel = null;
+        CurlSelection? unknown = null;
+        foreach (var candidate in candidates)
+        {
+            if (!File.Exists(candidate)) continue;
+            var version = await ProbeCurlVersionAsync(candidate, ct);
+            if (version is null) continue;
+            var backend = version.Contains("OpenSSL", StringComparison.OrdinalIgnoreCase) ? "OpenSSL"
+                : version.Contains("Schannel", StringComparison.OrdinalIgnoreCase) ? "Schannel" : "Unknown";
+            var sel = new CurlSelection(candidate, backend, version);
+            if (backend == "OpenSSL") return sel;
+            if (backend == "Schannel") schannel ??= sel;
+            else unknown ??= sel;
+        }
+        return schannel ?? unknown;
+    }
+
+    private static IEnumerable<string> GitCurlDirs()
+    {
+        string? pf = null, pf86 = null;
+        try { pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles); } catch { /* best effort */ }
+        try { pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86); } catch { /* best effort */ }
+        if (!string.IsNullOrWhiteSpace(pf)) yield return Path.Combine(pf, "Git", "mingw64", "bin");
+        if (!string.IsNullOrWhiteSpace(pf86)) yield return Path.Combine(pf86, "Git", "mingw64", "bin");
+        // Marlena's rule: installs on 3d1PC go to the D drive.
+        yield return @"D:\C3D-Tools\Git\mingw64\bin";
+    }
+
+    private static async Task<string?> ProbeCurlVersionAsync(string curlExe, CancellationToken ct)
+    {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -4866,10 +5482,24 @@ internal static class CurlFtps
             var output = await proc.StandardOutput.ReadToEndAsync(timeout.Token);
             await proc.WaitForExitAsync(timeout.Token);
             var first = output.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
-            if (!string.IsNullOrWhiteSpace(first))
-                Program.Log($"[CurlFtps] curl: {first}");
+            return string.IsNullOrWhiteSpace(first) ? null : first;
         }
-        catch { /* best effort */ }
+        catch { return null; }
+    }
+
+    // FTPS TLS FIX (2026.1204.1799-ftps-fix): record which curl
+    // build the bridge is using, once per process, so a future
+    // Windows/curl update that changes the TLS handshake is
+    // attributable from the bridge log. The version line comes
+    // from the selection probe (1800) — no second --version
+    // spawn. Best effort only — version logging must never break
+    // an upload or a listing.
+    private static bool _curlVersionLogged;
+    private static void LogCurlVersionOnce(CurlSelection selection)
+    {
+        if (_curlVersionLogged) return;
+        _curlVersionLogged = true;
+        Program.Log($"[CurlFtps] curl: {selection.VersionLine} [backend {selection.Backend}, {selection.Path}]");
     }
 
     // Log the redacted verbose curl trace (tail only — the failure

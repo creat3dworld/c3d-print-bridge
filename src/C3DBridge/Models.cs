@@ -1075,6 +1075,20 @@ public sealed record DashboardJobItem
     [JsonPropertyName("qty")] public int Qty { get; init; } = 1;
 }
 
+/// <summary>2026.1205-0359-mixed-fleet-versions: one
+/// entry of a Bambu get_version reply's raw
+/// `info.module[]` array — the verbatim name + sw_ver
+/// the printer reported. The bridge forwards the array
+/// as-is; the DASHBOARD extracts ota.sw_ver and owns
+/// the comparison (the bridge never maps a module to a
+/// version meaning itself). Empty / missing entries are
+/// never invented.</summary>
+public sealed record FirmwareModule
+{
+    [JsonPropertyName("name")] public string Name { get; init; } = "";
+    [JsonPropertyName("sw_ver")] public string SwVer { get; init; } = "";
+}
+
 /// <summary>Live printer state, reported exactly as observed.
 /// "offline" means the bridge could not reach the printer at all.
 /// Nothing here is ever guessed.
@@ -1314,6 +1328,61 @@ public sealed record PrinterStatus
     [JsonPropertyName("upgrade_new_version_state")] public int? UpgradeNewVersionState { get; init; }
     [JsonPropertyName("upgrade_new_version")] public string UpgradeNewVersion { get; init; } = "";
     [JsonPropertyName("upgrade_force")] public bool? UpgradeForce { get; init; }
+    /// <summary>2026.1205-farm-firmware: the printer's
+    /// INSTALLED firmware version + family, live-read (not
+    /// the offered version in upgrade_* above). Bambu:
+    /// `ota.sw_ver` from the MQTT `get_version` reply
+    /// (BambuAdapter.QueryFirmwareVersionAsync, cached,
+    /// overlaid by the Worker); the raw module array rides
+    /// alongside in FirmwareModules (0359) and the
+    /// DASHBOARD prefers it. Family is DASHBOARD-derived
+    /// since 0359 — Bambu is always "official" there, so
+    /// the bridge no longer assigns it (Worker overlay
+    /// leaves it empty; the dashboard derives it). U1:
+    /// "" for these two fields — the U1's live version
+    /// arrives in U1SoftwareVersion / U1FirmwareConfig
+    /// below, never here. Empty stays empty — never
+    /// guessed, never defaulted.
+    /// Family values: "official" | "paxx12" (U1 only).</summary>
+    [JsonPropertyName("firmware_version")] public string FirmwareVersion { get; init; } = "";
+    [JsonPropertyName("firmware_family")] public string FirmwareFamily { get; init; } = "";
+    /// <summary>2026.1205-0359-mixed-fleet-versions: the
+    /// RAW `info.module[]` array from the Bambu get_version
+    /// reply (name + sw_ver per module), forwarded verbatim
+    /// so the dashboard can extract ota.sw_ver itself. The
+    /// parsed FirmwareVersion string rides alongside during
+    /// the transition; the dashboard prefers this array when
+    /// present. Empty = the printer never answered a
+    /// get_version query. Non-Bambu adapters leave it
+    /// empty.</summary>
+    [JsonPropertyName("firmware_modules")] public IReadOnlyList<FirmwareModule> FirmwareModules { get; init; } = Array.Empty<FirmwareModule>();
+    /// <summary>2026.1205-0359-mixed-fleet-versions: the
+    /// U1's RAW Moonraker `result.software_version` string
+    /// (the running BASE firmware version, e.g.
+    /// 1.2.0.106_20260323113459), forwarded verbatim — the
+    /// DASHBOARD parses the leading X.Y.Z base. "" = never
+    /// reported. Never a Klipper/Moonraker component
+    /// version: the bridge reads ONLY software_version.
+    /// Non-U1 adapters leave it empty.</summary>
+    [JsonPropertyName("u1_software_version")] public string U1SoftwareVersion { get; init; } = "";
+    /// <summary>2026.1205-0359-mixed-fleet-versions: the
+    /// U1's Moonraker hostname from the same /printer/info
+    /// reply (the U1's serial-key is its hostname, `lava`).
+    /// "" = never reported.</summary>
+    [JsonPropertyName("u1_hostname")] public string U1Hostname { get; init; } = "";
+    /// <summary>2026.1205-0359-mixed-fleet-versions: the
+    /// RAW firmware-config Status fields from the U1's
+    /// http://&lt;ip&gt;/firmware-config/api/status (Paxx
+    /// firmware only), forwarded verbatim as key -> value
+    /// strings so the dashboard can read a Paxx build tag
+    /// out of them when one is present. The field NAMES are
+    /// UNVERIFIED (never confirmed against a live printer),
+    /// so the bridge copies whatever string fields the
+    /// Status object carries and never renames or invents
+    /// one. Empty = no firmware-config Status was found
+    /// (stock firmware, or the page did not answer).
+    /// Non-U1 adapters leave it empty.</summary>
+    [JsonPropertyName("u1_firmware_config")] public IReadOnlyDictionary<string, string> U1FirmwareConfig { get; init; } = new Dictionary<string, string>();
     [JsonPropertyName("fan_speed")] public double? FanSpeed { get; init; }
     /// <summary>2026.1122.1759-printer-controls: U1 motion
     /// factors from Moonraker `gcode_move` (`speed_factor`

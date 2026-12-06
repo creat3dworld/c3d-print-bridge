@@ -633,6 +633,23 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             // stale a non-idle state is. (A failed query
             // returns Offline below and never stamps.)
             _lastLiveQueryUtc = DateTime.UtcNow;
+            // 2026.1205-farm-firmware (U1 nozzle
+            // auto-update): offline→online transition — a
+            // cache populated before the printer went
+            // offline is dropped here, so the Worker's
+            // nozzle overlay on this same tick re-reads
+            // the live diameters instead of serving the
+            // pre-swap values for up to another minute.
+            if (_nozzleWasOffline)
+            {
+                _nozzleWasOffline = false;
+                if (_nozzleCache.Count > 0)
+                {
+                    _nozzleCache = new Dictionary<string, double>();
+                    _nozzleCacheAt = DateTime.MinValue;
+                    Program.Log($"[nozzle] Printer '{Name}': nozzle cache cleared on reconnect (offline→online) — the next status tick re-reads live diameters.");
+                }
+            }
             return new PrinterStatus
             {
                 Name = Name,
@@ -702,8 +719,16 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     // "extruder1" toolhead 1, and so on. Any failure,
     // missing section, or non-numeric value yields an
     // EMPTY map (unknown) — never an invented diameter.
-    // Results are cached 10 minutes: nozzle hardware
-    // changes are rare and manual.
+    // Results are cached 60 seconds (2026.1205-farm-
+    // firmware: was 10 minutes — the Dec 5 T0 head swap
+    // hid inside one 10-minute lifetime while the
+    // dashboard showed the stale 0.2; 60 s matches the
+    // filament cache and bounds the blind window to one
+    // minute). A head change is logged, and a cache
+    // populated before an offline period is cleared on
+    // the next successful status read (see
+    // GetStatusAsync) — the swap happens while the
+    // printer is offline.
     // FILAMENT PROBE (same configfile response):
     // configfile section names are scanned for
     // filament-related names. The U1's filament data
@@ -715,11 +740,24 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     // NOT treated as filament state here.
     private Dictionary<string, double> _nozzleCache = new();
     private DateTime _nozzleCacheAt = DateTime.MinValue;
+    // 2026.1205-farm-firmware (U1 nozzle auto-update,
+    // Marlena Dec 5, 16:01: "the dashboard must DETECT
+    // head changes and AUTO-UPDATE — no more manual
+    // edits"): the last map returned, for head-change
+    // detection, and whether the printer has been
+    // offline since the last successful status read —
+    // a head swap happens while the printer is offline,
+    // so a cache populated before the printer went
+    // offline must never survive the reconnect (the
+    // cache is cleared on the next successful
+    // GetStatusAsync; see below).
+    private Dictionary<string, double> _lastNozzleDiameters = new();
+    private bool _nozzleWasOffline;
     private bool _filamentProbeLogged;
 
     public async Task<Dictionary<string, double>> QueryNozzleDiametersAsync(CancellationToken ct)
     {
-        if (_nozzleCache.Count > 0 && DateTime.UtcNow - _nozzleCacheAt < TimeSpan.FromMinutes(10))
+        if (_nozzleCache.Count > 0 && DateTime.UtcNow - _nozzleCacheAt < TimeSpan.FromSeconds(60))
             return new Dictionary<string, double>(_nozzleCache);
         // Live extruder objects first; the configfile
         // fills ONLY toolheads the live objects did not
@@ -737,10 +775,44 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         }
         if (found.Count > 0)
         {
+            // 2026.1205-farm-firmware: a head change is
+            // an event, not a silent value — log every
+            // toolhead whose live diameter moved since
+            // the last map (see LogNozzleChanges). The
+            // live value is read fresh on every cache
+            // refresh (never a static config value), so
+            // if the printer reports the new size the
+            // bridge reports it within 60 s.
+            LogNozzleChanges(found);
             _nozzleCache = new Dictionary<string, double>(found);
             _nozzleCacheAt = DateTime.UtcNow;
         }
         return found;
+    }
+
+    /// <summary>2026.1205-farm-firmware (U1 nozzle
+    /// auto-update): compare a freshly read nozzle map
+    /// against the last map this adapter returned and
+    /// log every toolhead whose diameter moved, so a
+    /// head swap is visible in the bridge log the
+    /// moment the live report lands. The first map (no
+    /// previous) logs nothing. Keys are the 0-based
+    /// tool indices ("0" = T0). Never throws.</summary>
+    private void LogNozzleChanges(Dictionary<string, double> fresh)
+    {
+        try
+        {
+            foreach (var (key, mm) in fresh)
+            {
+                if (_lastNozzleDiameters.TryGetValue(key, out var old) && old != mm)
+                    Program.Log($"[nozzle] Printer '{Name}': T{key} {old} -> {mm} mm (head change detected).");
+            }
+            _lastNozzleDiameters = new Dictionary<string, double>(fresh);
+        }
+        catch
+        {
+            // Logging must never break a status tick.
+        }
     }
 
     /// <summary>2026.1123.1762-nozzle-sizes-live: the
@@ -986,6 +1058,273 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     private AmsState? _filamentCache;
     private DateTime _filamentCacheAt = DateTime.MinValue;
     private string? _lastFilamentDisagreement;
+
+    // 2026.1205-0359-mixed-fleet-versions: U1 installed-
+    // firmware version, live-read. TWO reads, both GET-only,
+    // both cached like the Bambu version (60 min once known,
+    // retry at most every 10 min while unknown — a version
+    // never changes mid-print, and the status tick already
+    // does Moonraker GETs every tick, so no print-state gate
+    // is needed here):
+    //   1. Moonraker GET /printer/info -> result.software_
+    //      version carries the running BASE firmware version
+    //      (e.g. 1.2.0.106_20260323113459 -> base 1.2.0),
+    //      verified from 3dprintforge's production U1 code +
+    //      a build log. result.hostname is the U1's
+    //      serial-key. NOT yet live-verified on the farm
+    //      printer — the dashboard parses the base and
+    //      labels it live-read only when this read answers.
+    //   2. Paxx firmware-config Status: GET http://<ip>/
+    //      firmware-config/api/status (port 80, NOT
+    //      Moonraker 7125), falling back to scraping the
+    //      Status block of GET /firmware-config/. The
+    //      firmware-config page exists ONLY on Paxx (needs
+    //      Advanced Mode + reboot); on stock the same URL
+    //      returns the Fluidd SPA fallback — so the HTML
+    //      read is trusted ONLY after the SPA-fallback
+    //      guard below (Content-Length/ETag vs a known-fake
+    //      path). Auth: none by default; a login redirect
+    //      (web auth enabled, v1.1.1+) is "not trusted",
+    //      never followed. The Status field NAMES are
+    //      UNVERIFIED — the bridge copies whatever string
+    //      fields the Status object carries, verbatim, and
+    //      never renames or invents one.
+    // NEVER POSTs anything; never triggers a flash. A
+    // failed read keeps the last-known values; a first
+    // failure reads ("", "", empty) — unknown, never
+    // guessed. Never throws except on cancellation.
+    // /server/info, /machine/system_info, update_manager,
+    // :8100 API, mDNS/SSDP, HelixScreen are all RULED OUT
+    // or UNVERIFIED as version sources — do not build on
+    // them. Klipper/Moonraker component versions are NEVER
+    // read here: only software_version is forwarded.
+    private (string SoftwareVersion, string Hostname, IReadOnlyDictionary<string, string> FirmwareConfig) _u1FirmwareCache = ("", "", new Dictionary<string, string>());
+    private DateTime _u1FirmwareCacheAt = DateTime.MinValue;
+    private DateTime _u1FirmwareAttemptAt = DateTime.MinValue;
+
+    /// <summary>2026.1205-0359-mixed-fleet-versions: the
+    /// U1's live-read firmware — (raw Moonraker
+    /// software_version string, Moonraker hostname, raw
+    /// firmware-config Status fields). Cached 60 min once
+    /// a version is known, retried at most every 10 min
+    /// while unknown. Never throws except on
+    /// cancellation.</summary>
+    public async Task<(string SoftwareVersion, string Hostname, IReadOnlyDictionary<string, string> FirmwareConfig)> QueryU1FirmwareAsync(CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        if (_u1FirmwareCache.SoftwareVersion.Length > 0 && now - _u1FirmwareCacheAt < TimeSpan.FromMinutes(60))
+            return _u1FirmwareCache;
+        if (_u1FirmwareCache.SoftwareVersion.Length == 0 && _u1FirmwareAttemptAt != DateTime.MinValue
+            && now - _u1FirmwareAttemptAt < TimeSpan.FromMinutes(10))
+            return _u1FirmwareCache;
+        _u1FirmwareAttemptAt = now;
+        try
+        {
+            var (sw, host) = await QueryPrinterInfoAsync(ct);
+            var cfg = await QueryFirmwareConfigAsync(ct);
+            if (sw.Length == 0 && host.Length == 0 && cfg.Count == 0)
+                return _u1FirmwareCache;
+            var prev = _u1FirmwareCache.SoftwareVersion;
+            _u1FirmwareCache = (sw, host, cfg);
+            _u1FirmwareCacheAt = now;
+            if (!string.Equals(sw, prev, StringComparison.Ordinal) && sw.Length > 0)
+                Program.Log($"[firmware] Printer '{Name}': installed version {(prev.Length > 0 ? prev : "(unknown)")} -> {sw} (Moonraker software_version).");
+            return _u1FirmwareCache;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            return _u1FirmwareCache;
+        }
+    }
+
+    /// <summary>2026.1205-0359-mixed-fleet-versions: GET
+    /// /printer/info via the Moonraker address fallback
+    /// (SendMoonrakerAsync, same as the nozzle queries).
+    /// Returns (software_version, hostname), "" for either
+    /// when the reply carries no string there. Never
+    /// throws.</summary>
+    private async Task<(string SoftwareVersion, string Hostname)> QueryPrinterInfoAsync(CancellationToken ct)
+    {
+        try
+        {
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/printer/info"), ct);
+            if (res is null)
+                return ("", "");
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return ("", "");
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("result", out var result)
+                || result.ValueKind != JsonValueKind.Object)
+                return ("", "");
+            var sw = result.TryGetProperty("software_version", out var sv) && sv.ValueKind == JsonValueKind.String
+                ? sv.GetString() ?? "" : "";
+            var host = result.TryGetProperty("hostname", out var hn) && hn.ValueKind == JsonValueKind.String
+                ? hn.GetString() ?? "" : "";
+            return (sw, host);
+        }
+        catch
+        {
+            return ("", "");
+        }
+    }
+
+    /// <summary>2026.1205-0359-mixed-fleet-versions: the
+    /// Paxx firmware-config Status block, read-only GETs
+    /// on port 80 (NOT Moonraker 7125). Primary: GET
+    /// /firmware-config/api/status — a JSON reply with a
+    /// Status object (or a flat object) has its string /
+    /// numeric fields copied verbatim. Fallback: GET
+    /// /firmware-config/ and scrape the Status block for
+    /// "Base firmware version" / "Build version" — but
+    /// ONLY after the SPA-fallback guard proves the page
+    /// is real (see IsSpaFallbackAsync). A JSON reply can
+    /// never be the SPA fallback (the SPA serves HTML),
+    /// so the guard applies to the HTML read only.
+    /// Redirects are NOT followed (AllowAutoRedirect =
+    /// false): a login redirect is "not trusted", never a
+    /// version. Returns the raw fields (at most 20, values
+    /// capped at 200 chars), empty when nothing real was
+    /// found. Never throws except on cancellation.</summary>
+    internal async Task<IReadOnlyDictionary<string, string>> QueryFirmwareConfigAsync(CancellationToken ct)
+    {
+        var found = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var api = await GetPort80Async("/firmware-config/api/status", ct);
+            if (api is not null && api.Value.StatusCode == System.Net.HttpStatusCode.OK && api.Value.Body is not null)
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(api.Value.Body);
+                    var root = doc.RootElement;
+                    if (root.ValueKind == JsonValueKind.Object)
+                    {
+                        JsonElement status = root;
+                        if (root.TryGetProperty("Status", out var st) && st.ValueKind == JsonValueKind.Object)
+                            status = st;
+                        else if (root.TryGetProperty("result", out var rs) && rs.ValueKind == JsonValueKind.Object)
+                            status = rs;
+                        foreach (var prop in status.EnumerateObject())
+                        {
+                            if (found.Count >= 20) break;
+                            string? val = prop.Value.ValueKind switch
+                            {
+                                JsonValueKind.String => prop.Value.GetString(),
+                                JsonValueKind.Number => prop.Value.GetRawText(),
+                                JsonValueKind.True => "true",
+                                JsonValueKind.False => "false",
+                                _ => null,
+                            };
+                            if (val is null || val.Length == 0) continue;
+                            found[prop.Name.Trim()] = val.Length > 200 ? val[..200] : val;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Not JSON: the API path answered
+                    // something else — fall through to the
+                    // HTML read below.
+                    found.Clear();
+                }
+                if (found.Count > 0)
+                    return found;
+            }
+            // HTML fallback, SPA-guarded.
+            if (await IsSpaFallbackAsync(ct))
+                return found;
+            var page = await GetPort80Async("/firmware-config/", ct);
+            if (page is null || page.Value.StatusCode != System.Net.HttpStatusCode.OK || page.Value.Body is null)
+                return found;
+            var text = System.Text.RegularExpressions.Regex.Replace(page.Value.Body, "<[^>]+>", " ");
+            var baseMatch = System.Text.RegularExpressions.Regex.Match(text,
+                @"Base firmware version\s*[:：]?\s*([0-9]+\.[0-9]+\.[0-9]+[^\s<]*)");
+            if (baseMatch.Success)
+                found["base_firmware_version"] = baseMatch.Groups[1].Value.Trim();
+            var buildMatch = System.Text.RegularExpressions.Regex.Match(text,
+                @"Build version(?: and profile)?\s*[:：]?\s*([A-Za-z0-9._\-+]+)");
+            if (buildMatch.Success)
+                found["build_version"] = buildMatch.Groups[1].Value.Trim();
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            // A failed probe reads empty — unknown, never
+            // a guess, and never a tick failure.
+        }
+        return found;
+    }
+
+    /// <summary>2026.1205-0359-mixed-fleet-versions: one
+    /// port-80 GET with redirects disabled (a login
+    /// redirect must never be mistaken for the page).
+    /// Returns null when nothing answered. Never throws
+    /// except on cancellation.</summary>
+    private async Task<(System.Net.HttpStatusCode StatusCode, string? Body, long? ContentLength, string? ETag)?> GetPort80Async(string path, CancellationToken ct)
+    {
+        try
+        {
+            // The live-verified host first (IP auto-fix,
+            // 2026.1130.1780 §F.17): a moved printer's
+            // firmware-config page is at its live address,
+            // not necessarily the configured one.
+            var host = LiveIp ?? _cfg.Ip;
+            using var handler = new HttpClientHandler { AllowAutoRedirect = false };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+            using var response = await http.GetAsync($"http://{host}{path}", ct);
+            var body = await response.Content.ReadAsStringAsync(ct);
+            long? len = response.Content.Headers.ContentLength;
+            string? etag = response.Headers.ETag?.Tag;
+            return (response.StatusCode, body, len, etag);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>2026.1205-0359-mixed-fleet-versions: the
+    /// SPA-fallback guard. On stock firmware the U1's web
+    /// server answers EVERY /firmware-config/* path with
+    /// the Fluidd SPA (HTTP 200, same bytes) — so a 200
+    /// from /firmware-config/ proves nothing on its own.
+    /// This fetches a KNOWN-FAKE path first and compares
+    /// Content-Length + ETag: when the fake path ALSO
+    /// answers 200 with the same length (and the same
+    /// ETag, when both carry one), the server is serving
+    /// the SPA for any path and the real page cannot be
+    /// trusted. True = SPA fallback (do not trust a 200);
+    /// false = the server distinguishes paths (a 200 is a
+    /// real page) or nothing answered. Never throws except
+    /// on cancellation.</summary>
+    private async Task<bool> IsSpaFallbackAsync(CancellationToken ct)
+    {
+        try
+        {
+            var fake = await GetPort80Async("/firmware-config/__c3d_not_a_page__", ct);
+            if (fake is null || fake.Value.StatusCode != System.Net.HttpStatusCode.OK)
+                return false;
+            var page = await GetPort80Async("/firmware-config/", ct);
+            if (page is null || page.Value.StatusCode != System.Net.HttpStatusCode.OK)
+                return false;
+            if (fake.Value.ContentLength.HasValue && page.Value.ContentLength.HasValue
+                && fake.Value.ContentLength.Value != page.Value.ContentLength.Value)
+                return false;
+            if (!string.IsNullOrEmpty(fake.Value.ETag) && !string.IsNullOrEmpty(page.Value.ETag)
+                && !string.Equals(fake.Value.ETag, page.Value.ETag, StringComparison.Ordinal))
+                return false;
+            return true;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            return false;
+        }
+    }
 
     public async Task<AmsState> QueryFilamentAsync(CancellationToken ct)
     {
@@ -2759,17 +3098,29 @@ return PostGcodeScriptAsync(BuildFilamentRecordScript(trayIndex.Value, type, rgb
         }
     }
 
-    private PrinterStatus Offline(string detail) => new()
+    private PrinterStatus Offline(string detail)
     {
-        Name = Name,
-        Type = Type,
-        Ip = Ip,
-        Serial = SerialKey,
-        State = "offline",
-        Detail = detail,
-        Ams = new AmsState { Known = false, Detail = "Printer unreachable; AMS unknown." },
-        CameraAvailable = false,
-    };
+        // 2026.1205-farm-firmware (U1 nozzle
+        // auto-update): any offline verdict marks the
+        // nozzle cache as pre-offline — a head swap
+        // happens while the printer is offline, so the
+        // cache must not survive the reconnect. The
+        // next successful GetStatusAsync clears it (see
+        // below) and the Worker's overlay re-reads live
+        // on that same tick.
+        _nozzleWasOffline = true;
+        return new()
+        {
+            Name = Name,
+            Type = Type,
+            Ip = Ip,
+            Serial = SerialKey,
+            State = "offline",
+            Detail = detail,
+            Ams = new AmsState { Known = false, Detail = "Printer unreachable; AMS unknown." },
+            CameraAvailable = false,
+        };
+    }
 
     private static string Trim(string s) => s.Length <= 200 ? s : s[..200] + "…";
 }
