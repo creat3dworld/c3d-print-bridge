@@ -271,6 +271,7 @@
       "bridge_reads": [
         "printer_ip",
         "printer_name",
+        "printer_serial",
         "command",
         "set_at",
         "set_unix",
@@ -305,6 +306,7 @@
       "dashboard_serves": [
         "printer_ip",
         "printer_name",
+        "printer_serial",
         "command",
         "set_at",
         "set_unix",

@@ -484,6 +484,7 @@ Controls served (envelope `{ controls }`); the bridge reads the fields below.
 |---|---|
 | printer_ip | |
 | printer_name | |
+| printer_serial | String, the serial-key of the printer the control is for (2026.1206.0382-serial-matching). Bambu: the factory serial. Snapmaker: the Moonraker hostname (`lava` for the U1). Present on every control intent; `''` when no serial is known — never guessed, never a fallback to name or IP. The bridge matches the control by this serial first, falling back to name/IP only when it is empty (an older dashboard's intent). The dashboard resolves it serial-first at record time: the caller's serial when passed, else the live farm row's serial when a row matches, else `''`. |
 | command | `home` / `lights` / `lights_off` / `power` / `reboot` / `load_filament` / `unload_filament` / `ams_dry_start` / `ams_dry_stop` / `set_temp` / `set_fan` / `set_speed` / `set_flow` / `skip_object` / `exclude_object` / `clear_error` / `calibrate` / `set_z_offset` / `motors_off` / `set_filament_record` / `emergency_stop` / `restart` / `firmware_restart` / `raw_gcode` / `set_filament` / `bed_clean` / `install_slicers` / `firmware_push` |
 | set_at | MySQL time string |
 | set_unix | Unix seconds |
