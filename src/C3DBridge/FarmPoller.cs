@@ -79,6 +79,7 @@
 //  - Never substitutes another printer, never guesses a
 //    file from a title, never slices anything.
 
+using System.Collections.Concurrent;
 using System.Globalization;
 using C3DBridge.Printers;
 
@@ -108,8 +109,17 @@ public sealed class FarmPoller
     /// of spamming a missing endpoint every poll, exactly
     /// like the bed-snapshot rule.</summary>
     private bool _safetyEndpointMissing;
-    private readonly HashSet<string> _startedFarm = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, FarmActive> _activeFarm = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _startedFarm = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, FarmActive> _activeFarm = new(StringComparer.OrdinalIgnoreCase);
+    // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the
+    // send (cache check -> upload -> start) runs on a
+    // BACKGROUND task so a wedged upload can never stall
+    // the poll loop or the health tick — so _startedFarm
+    // and _activeFarm are now concurrent (the background
+    // task writes them while the poll loop reads them),
+    // and _sendingFarm guards against a second send for
+    // the same job while one is in flight.
+    private readonly ConcurrentDictionary<string, byte> _sendingFarm = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _lightStates = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>BRIDGE-READS BUILD: last streaming G-code parse
     /// per printer name, for the Worker status overlay (same
@@ -684,7 +694,7 @@ public sealed class FarmPoller
                 if (adapter is null)
                     continue;
                 _activeFarm[name] = new FarmActive(job, adapter, DateTime.UtcNow, true, DateTime.UtcNow, false);
-                _startedFarm.Add(job.JobId);
+                _startedFarm.TryAdd(job.JobId, 0);
                 Program.Log($"[farm] Adopted unstarted job {job.JobId} ('{job.Title}') on '{name}' — printer already printing; monitoring for finish.");
                 continue;
             }
@@ -1388,7 +1398,15 @@ public sealed class FarmPoller
         // A job already handed to a printer (this run) is
         // monitored, never re-started — even if its
         // 'started' report POST failed on the last poll.
-        if (_startedFarm.Contains(job.JobId))
+        if (_startedFarm.ContainsKey(job.JobId))
+            return;
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): a send already in flight
+        // for this job (background task) — the poll loop
+        // must not prep or launch a second one. Silent:
+        // the launch logged when the send started, and a
+        // per-poll log line would spam every tick while
+        // an upload is in flight.
+        if (_sendingFarm.ContainsKey(job.JobId))
             return;
         // Only queued / pending jobs start. A printing job
         // still carries its start dispatch until its
@@ -2419,21 +2437,51 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {job.JobId} pre-send verification passed ({verdict.Detail}).");
             }
         }
-        // 2026.1202.1785-fleet-hub-parity (G1): cached-file
-        // reprint — the printer may already hold this exact
-        // file, so skip the upload. The check is EXACT, not
-        // name+size: a fresh live listing must still show the
-        // repaired name at the exact byte size AND the upload
-        // journal must hold this bridge's own upload of the
-        // same bytes (full-file MD5 match — see
-        // CachedFileReprint). It runs AFTER the pre-send
-        // verification above, so a skipped upload is still a
-        // verified plate. Any doubt uploads exactly as today.
-        // The skip is logged and reported with the started
-        // report (printed_from_cache).
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking):
+        // the cache-check -> upload -> start region runs on
+        // a BACKGROUND task, not the poll loop. A wedged
+        // FTPS upload (Dec 7: the christmas-bell upload
+        // logged its args and then nothing for 10-12 min —
+        // no upload result, no health tick) burned the
+        // watchdog's whole 3-restart/hour budget and left
+        // the farm down with no automatic recovery
+        // (NEEDS-HUMAN). The poll loop must keep polling
+        // and the health tick must keep stamping while a
+        // send is in flight — so the send is launched here
+        // and this method returns at once. The background
+        // task owns the cache check, the upload, the start,
+        // the cleanup and the started bookkeeping, and it
+        // re-validates the job against the dashboard just
+        // before StartPrint, so a pause/cancel that lands
+        // mid-send is honoured. _sendingFarm (checked at
+        // the top of this method) stops a second send for
+        // the same job.
+        _sendingFarm.TryAdd(job.JobId, 0);
+        Program.Log($"[farm] Job {job.JobId} ('{job.Title}') send launched in the background to '{adapter.Name}' (poll loop continues).");
+        _ = SendFarmJobInBackgroundAsync(job, adapter, startPath, fileName,
+            trayIdx, trayMap, bedDelegated, remapSatisfiedGate, remapNote,
+            autoRemapNote, CleanupStartFiles, ct);
+    }
+
+    // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the
+    // send, off the poll loop. Owns the cache check, the
+    // upload, the start, the cleanup and the started
+    // bookkeeping. Never throws: every failure is logged
+    // and reported, and the in-flight marker is always
+    // cleared in the finally so a failed send can be
+    // re-dispatched on a later poll. The upload itself is
+    // also bounded (CurlFtps 240 s + built-in 240 s per
+    // host, 10 min overall), so even a wedged upload
+    // fails instead of hanging this task forever.
+    private async Task SendFarmJobInBackgroundAsync(
+        FarmJob job, IPrinterAdapter adapter, string startPath, string fileName,
+        int? trayIdx, int?[]? trayMap, bool bedDelegated,
+        bool remapSatisfiedGate, string remapNote, string autoRemapNote,
+        Action cleanupStartFiles, CancellationToken ct)
+    {
         // UPDATE-WHILE-PRINTING (2026.1206.1806): this
-        // cache-check → upload → start region IS the send —
-        // mark it (same gate as Worker.ExecuteReadyJobsAsync)
+        // cache-check -> upload -> start region IS the send
+        // — mark it (same gate as Worker.ExecuteReadyJobsAsync)
         // so an update install waits it out instead of
         // restarting mid-transfer. printedFromCache is
         // declared outside the try: it is read after the
@@ -2442,48 +2490,101 @@ public sealed class FarmPoller
         Worker.BeginSend($"upload of farm job {job.JobId} to '{adapter.Name}'");
         try
         {
-        try
+            try
+            {
+                // 2026.1202.1785-fleet-hub-parity (G1):
+                // cached-file reprint — the printer may
+                // already hold this exact file, so skip the
+                // upload. The check is EXACT, not name+size:
+                // a fresh live listing must still show the
+                // repaired name at the exact byte size AND
+                // the upload journal must hold this bridge's
+                // own upload of the same bytes (full-file
+                // MD5 match — see CachedFileReprint). It runs
+                // AFTER the pre-send verification (done on the
+                // poll loop before launch), so a skipped
+                // upload is still a verified plate. Any doubt
+                // uploads exactly as today. The skip is
+                // logged and reported with the started report
+                // (printed_from_cache).
+                var (cacheHit, cacheDetail) = await C3DBridge.Printers.CachedFileReprint.TrySkipUploadAsync(adapter, startPath, fileName, ct);
+                Program.Log($"[farm] Job {job.JobId} {cacheDetail}");
+                printedFromCache = cacheHit;
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"[farm] Job {job.JobId} cache check failed ({ex.Message}) — upload proceeds.");
+                printedFromCache = false;
+            }
+            var upOk = printedFromCache;
+            var upReason = "";
+            if (!printedFromCache)
+            {
+                (upOk, upReason) = await adapter.UploadFileAsync(startPath, fileName, ct);
+            }
+            if (!upOk)
+            {
+                cleanupStartFiles();
+                Program.Log($"[farm] Job {job.JobId} upload to '{adapter.Name}' failed: {upReason}");
+                await _dashboard.ReportFarmJobAsync(job.JobId, "failed", upReason, null, ct);
+                // BRIDGE-CONFIG HEALTH (2026.1109.2139): an
+                // FTPS upload failure is an error report too
+                // (upload_failed, source upload, with job_id) —
+                // alongside the farm job report, not instead.
+                await _errors.ReportAsync("upload_failed", "error", "upload",
+                    $"Upload of farm job {job.JobId} to '{adapter.Name}' failed.", upReason, job.JobId, "", ct);
+                return;
+            }
+            // WEDGE (2026.1207.0137-ftps-upload-nonblocking): re-validate against
+            // the dashboard JUST before StartPrint — the
+            // job may have been paused, cancelled or moved
+            // on while the upload was in flight, and a
+            // start must never outrun the dashboard's
+            // current dispatch. A re-validation that cannot
+            // confirm (dashboard unreachable, job gone)
+            // aborts the start without a failure report —
+            // the job stays queued and the next poll retries.
+            if (!await RevalidateJobForStartAsync(job, ct))
+            {
+                cleanupStartFiles();
+                Program.Log($"[farm] Job {job.JobId} start aborted after upload: the dashboard no longer shows it queued with dispatch=start (paused, cancelled or moved on). Upload already on the printer; job left queued.");
+                return;
+            }
+            var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx, trayMap);
+            if (!startOk)
+            {
+                cleanupStartFiles();
+                Program.Log($"[farm] Job {job.JobId} start on '{adapter.Name}' failed: {startReason}");
+                await _dashboard.ReportFarmJobAsync(job.JobId, "failed", startReason, null, ct);
+                return;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            var (cacheHit, cacheDetail) = await C3DBridge.Printers.CachedFileReprint.TrySkipUploadAsync(adapter, startPath, fileName, ct);
-            Program.Log($"[farm] Job {job.JobId} {cacheDetail}");
-            printedFromCache = cacheHit;
+            // Shutdown mid-send: the finally below clears
+            // the marker; nothing to report — the job stays
+            // queued and the next bridge run retries it.
+            Program.Log($"[farm] Job {job.JobId} background send cancelled by shutdown.");
+            return;
         }
         catch (Exception ex)
         {
-            Program.Log($"[farm] Job {job.JobId} cache check failed ({ex.Message}) — upload proceeds.");
-            printedFromCache = false;
-        }
-        var upOk = printedFromCache;
-        var upReason = "";
-        if (!printedFromCache)
-        {
-            (upOk, upReason) = await adapter.UploadFileAsync(startPath, fileName, ct);
-        }
-        if (!upOk)
-        {
-            CleanupStartFiles();
-            Program.Log($"[farm] Job {job.JobId} upload to '{adapter.Name}' failed: {upReason}");
-            await _dashboard.ReportFarmJobAsync(job.JobId, "failed", upReason, null, ct);
-            // BRIDGE-CONFIG HEALTH (2026.1109.2139): an
-            // FTPS upload failure is an error report too
-            // (upload_failed, source upload, with job_id) —
-            // alongside the farm job report, not instead.
-            await _errors.ReportAsync("upload_failed", "error", "upload",
-                $"Upload of farm job {job.JobId} to '{adapter.Name}' failed.", upReason, job.JobId, "", ct);
+            // A send must never die silently: log it, report
+            // the job failed, and let the finally clear the
+            // in-flight marker so the next poll can retry.
+            cleanupStartFiles();
+            Program.Log($"[farm] Job {job.JobId} background send failed unexpectedly: {ex.Message}");
+            try { await _dashboard.ReportFarmJobAsync(job.JobId, "failed", $"Background send failed: {ex.Message}", null, ct); } catch { /* best effort */ }
+            try { await _errors.ReportAsync("background_send_failed", "error", "farm", $"Background send of farm job {job.JobId} failed.", ex.Message, job.JobId, "", ct); } catch { /* best effort */ }
             return;
         }
-        var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx, trayMap);
-        if (!startOk)
+        finally
         {
-            CleanupStartFiles();
-            Program.Log($"[farm] Job {job.JobId} start on '{adapter.Name}' failed: {startReason}");
-            await _dashboard.ReportFarmJobAsync(job.JobId, "failed", startReason, null, ct);
-            return;
+            Worker.EndSend();
+            _sendingFarm.TryRemove(job.JobId, out _);
         }
-        }
-        finally { Worker.EndSend(); }
-        CleanupStartFiles();
-        _startedFarm.Add(job.JobId);
+        cleanupStartFiles();
+        _startedFarm.TryAdd(job.JobId, 0);
         // QUEUE-CLEARING (2026.1206.1803, item 8): the
         // dispatch's remap note rides FarmActive.StartedNote
         // so the bed-watch monitor's "started" report can
@@ -2537,6 +2638,38 @@ public sealed class FarmPoller
             Program.Log(reported
                 ? $"[farm] Job {job.JobId} ('{job.Title}') started on '{adapter.Name}'."
                 : $"[farm] Job {job.JobId} ('{job.Title}') start command sent to '{adapter.Name}', but the 'started' report did not reach the dashboard — the job is monitored here and its finish will still be reported.");
+        }
+    }
+
+    // WEDGE (2026.1207.0137-ftps-upload-nonblocking): re-read the job from the
+    // dashboard just before StartPrint. True only when
+    // the job is still queued / pending_bridge_confirmation
+    // with dispatch=start. False when the dashboard moved
+    // on (paused, cancelled, re-queued to another printer)
+    // or when the re-read itself fails (dashboard
+    // unreachable) — both abort the start without a
+    // failure report, so the next poll retries cleanly.
+    private async Task<bool> RevalidateJobForStartAsync(FarmJob job, CancellationToken ct)
+    {
+        try
+        {
+            var (jobs, _) = await _dashboard.PollFarmJobsAsync(ct);
+            if (jobs is null) return false;
+            foreach (var fresh in jobs)
+            {
+                if (!string.Equals(fresh.JobId, job.JobId, StringComparison.Ordinal)) continue;
+                var status = (fresh.Status ?? "").Trim().ToLowerInvariant();
+                if (status != "queued" && status != "pending_bridge_confirmation") return false;
+                var dispatch = (fresh.Dispatch ?? "").Trim().ToLowerInvariant();
+                return dispatch == "start";
+            }
+            return false;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            Program.Log($"[farm] Job {job.JobId} re-validation before start failed ({ex.Message}) — start aborted.");
+            return false;
         }
     }
 
@@ -2655,8 +2788,8 @@ public sealed class FarmPoller
             // goes idle. A re-dispatched start for this job
             // id is also unblocked (the status guard still
             // blocks any start while the job reads printing).
-            _activeFarm.Remove(adapter.Name);
-            _startedFarm.Remove(job.JobId);
+            _activeFarm.TryRemove(adapter.Name, out _);
+            _startedFarm.TryRemove(job.JobId, out _);
             Program.Log($"[farm] Job {job.JobId} stopped on '{adapter.Name}'.");
             // 2026.1202.1785-fleet-hub-parity (G11): the print
             // was stopped by bridge command — the bed may hold
@@ -2745,8 +2878,8 @@ public sealed class FarmPoller
                 !string.Equals(live.State, "printing", StringComparison.OrdinalIgnoreCase) &&
                 HasForeignObjectHms(live))
             {
-                _activeFarm.Remove(printerName);
-                _startedFarm.Remove(active.Job.JobId);
+                _activeFarm.TryRemove(printerName, out _);
+                _startedFarm.TryRemove(active.Job.JobId, out _);
                 var bedReason = $"Printer '{printerName}' reports foreign objects on the build plate (HMS 0300-8017) — the printer's own start-time bed check found the bed occupied. Job failed; the bed was never confirmed empty.";
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — {bedReason}");
                 var (bedCodes, bedError) = FaultFields(live);
@@ -2805,8 +2938,8 @@ public sealed class FarmPoller
             }
             if (live.State == "idle" && active.PrintConfirmed)
             {
-                _activeFarm.Remove(printerName);
-                _startedFarm.Remove(active.Job.JobId);
+                _activeFarm.TryRemove(printerName, out _);
+                _startedFarm.TryRemove(active.Job.JobId, out _);
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': finished — printer idle after printing.");
                 var (finGrams, finBasis) = MeasuredGrams(live, active.Job, active.PrintConfirmed);
                 await _dashboard.ReportFarmJobAsync(active.Job.JobId, "finished", "Print finished (printer idle after printing).", finGrams, ct, filamentUsedGBasis: finBasis);
@@ -2819,8 +2952,8 @@ public sealed class FarmPoller
             }
             if (live.State == "error")
             {
-                _activeFarm.Remove(printerName);
-                _startedFarm.Remove(active.Job.JobId);
+                _activeFarm.TryRemove(printerName, out _);
+                _startedFarm.TryRemove(active.Job.JobId, out _);
                 // FARM REWRITE (2026.1117.2136, B3): the monitor
                 // reports the full fault detail — print_error +
                 // full 16-digit HMS codes — never the bare
@@ -2861,8 +2994,8 @@ public sealed class FarmPoller
             {
                 if (DateTime.UtcNow - active.LastSeenOnline >= TimeSpan.FromMinutes(10))
                 {
-                    _activeFarm.Remove(printerName);
-                    _startedFarm.Remove(active.Job.JobId);
+                    _activeFarm.TryRemove(printerName, out _);
+                    _startedFarm.TryRemove(active.Job.JobId, out _);
                     Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — lost contact for over 10 minutes during a print.");
                     await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", $"Lost contact with printer '{printerName}' for over 10 minutes during a print.", null, ct);
                 }
@@ -2871,8 +3004,8 @@ public sealed class FarmPoller
             if (live.State == "idle" && !active.PrintConfirmed &&
                 DateTime.UtcNow - active.StartedAt >= TimeSpan.FromMinutes(2))
             {
-                _activeFarm.Remove(printerName);
-                _startedFarm.Remove(active.Job.JobId);
+                _activeFarm.TryRemove(printerName, out _);
+                _startedFarm.TryRemove(active.Job.JobId, out _);
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — printer did not start printing within 2 minutes of the start command.");
                 var (noStartCodes, noStartError) = FaultFields(live);
                 await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", $"Printer '{printerName}' did not start printing within 2 minutes of the start command.", null, ct, noStartCodes, noStartError);

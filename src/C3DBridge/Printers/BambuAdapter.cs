@@ -2307,11 +2307,25 @@ public sealed class BambuAdapter : IPrinterAdapter
         // returned: it names the live/configured address the
         // operator checks first.
         string? firstReason = null;
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the whole upload — all
+        // hosts, both rungs — is bounded (10 min). Each
+        // host's ladder is already bounded (curl 240 s +
+        // built-in 240 s), but without an overall bound a
+        // multi-host failure spirals past the watchdog's
+        // grace. Stop before a host once 9 min have passed;
+        // the job fails with the first host's reason and
+        // can be re-dispatched on the next poll.
+        var uploadStarted = DateTime.UtcNow;
         try
         {
             var targets = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp);
             for (var i = 0; i < targets.Count; i++)
             {
+                if (DateTime.UtcNow - uploadStarted >= TimeSpan.FromMinutes(9))
+                {
+                    Program.Log($"[Bambu] FTPS upload to printer '{Name}' stopped: overall 10 min budget reached after {i} host(s); job fails instead of spiralling.");
+                    break;
+                }
                 var attempt = targets[i];
                 var hasNext = i + 1 < targets.Count;
                 // Primary path: curl reuses the control channel TLS session
@@ -4997,6 +5011,21 @@ internal static class ImplicitFtps
     // CancellationToken at all. 30 s bounds it; the caller's
     // step-named catch turns the timeout into a clean error.
     private const int TlsHandshakeTimeoutSeconds = 30;
+    // WEDGE (2026.1207.0137-ftps-upload-nonblocking): a control
+    // reply that never arrives used to hang forever — the
+    // Dec 7 wedge stalled on a server silent after login, and
+    // the data-transfer loops awaited on the shutdown token
+    // only, so a printer that stops reading mid-upload held
+    // the poll loop (and the health tick) until the watchdog
+    // killed the bridge. Every control reply is now bounded
+    // (60 s), and every upload/list carries a TOTAL budget
+    // (240 s / 180 s) enforced by a linked token, so a silent
+    // or stalled printer fails with a named stage instead of
+    // wedging the bridge. The harness overrides the budget
+    // (totalBudgetOverride) to prove the bound quickly.
+    private const int ReplyTimeoutSeconds = 60;
+    private const int UploadTotalBudgetSeconds = 240;
+    private const int ListTotalBudgetSeconds = 180;
 
     // IPv4-ONLY sockets (2026.1204.1800-ftps-fix): `new TcpClient()`
     // opens a dual-mode IPv6 socket, and connecting it to an IPv4
@@ -5013,22 +5042,70 @@ internal static class ImplicitFtps
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(TlsHandshakeTimeoutSeconds));
-        await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the handshake's own 30 s
+        // timeout surfaces as a TimeoutException (not the
+        // bare OperationCanceledException the token throws),
+        // so a stalled handshake names itself instead of
+        // being misread as the total-budget timeout by the
+        // caller's cancellation catch. A cancelled caller
+        // token still propagates as OperationCanceledException.
+        try
         {
-            TargetHost = host,
-            EnabledSslProtocols = SslProtocols.Tls12,
-            // NOTE: no RemoteCertificateValidationCallback here.
-            // Every SslStream passed to this helper is already
-            // constructed with an accept-any-cert callback, and
-            // .NET throws InvalidOperationException if the option
-            // is set on top of a constructor callback.
-        }, timeout.Token);
+            await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = host,
+                EnabledSslProtocols = SslProtocols.Tls12,
+                // NOTE: no RemoteCertificateValidationCallback here.
+                // Every SslStream passed to this helper is already
+                // constructed with an accept-any-cert callback, and
+                // .NET throws InvalidOperationException if the option
+                // is set on top of a constructor callback.
+            }, timeout.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"FTPS TLS handshake timed out after {TlsHandshakeTimeoutSeconds}s");
+        }
     }
     public static async Task<(bool Ok, string Reason)> UploadAsync(
         string host, int port, string user, string password,
-        string localPath, string remotePath, CancellationToken ct)
+        string localPath, string remotePath, CancellationToken ct,
+        TimeSpan? totalBudgetOverride = null)
     {
-        var (controlStream, loginReason) = await ConnectAndLoginAsync(host, port, user, password, ct);
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the whole upload — login,
+        // PASV, data connect, handshake, STOR, transfer,
+        // completion — runs under ONE total budget (240 s
+        // by default). The budget token replaces the
+        // caller's token inside this method (callerCt keeps
+        // the original, so the cancellation catch below can
+        // tell a real shutdown from a budget expiry). A
+        // budget expiry returns a timeout reason naming the
+        // stage; a shutdown still propagates.
+        var callerCt = ct;
+        var budget = totalBudgetOverride ?? TimeSpan.FromSeconds(UploadTotalBudgetSeconds);
+        using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budgetCts.CancelAfter(budget);
+        ct = budgetCts.Token;
+        var stage = "login";
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking):
+        // the login runs BEFORE the try below, so a budget
+        // expiry mid-login needs its own cancellation catch
+        // here — otherwise it escapes as an unhandled
+        // OperationCanceledException (the harness proved it:
+        // a server silent after login faulted the whole run).
+        // A shutdown still propagates; a budget expiry
+        // returns a timeout naming the login stage.
+        SslStream? controlStream = null;
+        string loginReason = "";
+        try
+        {
+            (controlStream, loginReason) = await ConnectAndLoginAsync(host, port, user, password, ct);
+        }
+        catch (OperationCanceledException) when (callerCt.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException)
+        {
+            return (false, $"FTPS upload via built-in uploader timed out after {budget.TotalSeconds:F0}s at login");
+        }
         if (controlStream is null) return (false, loginReason);
         using var _ = controlStream;
         // QUEUE-CLEARING (2026.1206.1803, item B7): the
@@ -5041,9 +5118,9 @@ internal static class ImplicitFtps
         // read the same, and the diagnosis had to guess the
         // stage. The login stages are already named inside
         // ConnectAndLoginAsync; these are the steps after it.
-        var stage = "TYPE I";
         try
         {
+            stage = "TYPE I";
             await SendAsync(controlStream, "TYPE I", ct);
             await ReadReplyAsync(controlStream, ct);
             stage = "PASV";
@@ -5083,6 +5160,16 @@ internal static class ImplicitFtps
                 return (false, $"FTPS upload not confirmed by the printer: {storReply.Trim()}");
             return (true, "");
         }
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): a cancelled caller token is
+        // a real shutdown — it propagates, never a reason.
+        // A budget expiry returns a timeout naming the
+        // stage, so the poll loop (and the health tick) keep
+        // moving instead of wedging on a silent printer.
+        catch (OperationCanceledException) when (callerCt.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException)
+        {
+            return (false, $"FTPS upload via built-in uploader timed out after {budget.TotalSeconds:F0}s at {stage}");
+        }
         catch (Exception ex)
         {
             return (false, $"FTPS upload via built-in uploader failed at {stage} ({ex.GetType().Name}: {ex.Message})");
@@ -5097,27 +5184,56 @@ internal static class ImplicitFtps
     /// Returns the same FtpEntry shape as the curl list, so
     /// callers cannot tell which rung served them.</summary>
     public static async Task<(bool Ok, List<CurlFtps.FtpEntry> Entries, string Reason)> ListAsync(
-        string host, int port, string user, string password, string path, CancellationToken ct)
+        string host, int port, string user, string password, string path, CancellationToken ct,
+        TimeSpan? totalBudgetOverride = null)
     {
-        var (controlStream, loginReason) = await ConnectAndLoginAsync(host, port, user, password, ct);
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): same total budget as the
+        // upload (180 s by default) — see UploadAsync.
+        var callerCt = ct;
+        var budget = totalBudgetOverride ?? TimeSpan.FromSeconds(ListTotalBudgetSeconds);
+        using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budgetCts.CancelAfter(budget);
+        ct = budgetCts.Token;
+        var stage = "login";
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking):
+        // same pre-try login-cancellation catch as UploadAsync
+        // — a budget expiry mid-login must return a timeout,
+        // never escape as an unhandled OperationCanceledException.
+        SslStream? controlStream = null;
+        string loginReason = "";
+        try
+        {
+            (controlStream, loginReason) = await ConnectAndLoginAsync(host, port, user, password, ct);
+        }
+        catch (OperationCanceledException) when (callerCt.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException)
+        {
+            return (false, new List<CurlFtps.FtpEntry>(), $"FTPS listing via built-in uploader timed out after {budget.TotalSeconds:F0}s at login");
+        }
         if (controlStream is null) return (false, new List<CurlFtps.FtpEntry>(), loginReason);
         using var _ = controlStream;
         try
         {
+            stage = "TYPE A";
             await SendAsync(controlStream, "TYPE A", ct);
             await ReadReplyAsync(controlStream, ct);
+            stage = "PASV";
             await SendAsync(controlStream, "PASV", ct);
             var pasv = await ReadReplyAsync(controlStream, ct);
             var (dataHost, dataPort) = ParsePasv(pasv);
             if (dataPort == 0)
                 return (false, new List<CurlFtps.FtpEntry>(), $"FTPS passive-mode reply not understood: {pasv.Trim()}");
 
+            stage = "data-channel TCP connect";
             using var data = NewIpv4TcpClient();
             await ConnectWithTimeoutAsync(data, dataHost, dataPort, ct);
             using var dataStream = new SslStream(data.GetStream(), leaveInnerStreamOpen: false,
                 (sender, cert, chain, errors) => true);
+            stage = "data-channel TLS handshake";
             await AuthenticateAsClientWithTimeoutAsync(dataStream, host, ct);
+            stage = "LIST";
             await SendAsync(controlStream, $"LIST {path}", ct);
+            stage = "data transfer";
             using var ms = new MemoryStream();
             var buf = new byte[8192];
             int n;
@@ -5125,6 +5241,7 @@ internal static class ImplicitFtps
                 await ms.WriteAsync(buf.AsMemory(0, n), ct);
             dataStream.Dispose();
             data.Dispose();
+            stage = "listing completion reply";
             var (listOk, listReply) = await ReadCompletionAsync(controlStream, ct);
             if (!listOk)
                 return (false, new List<CurlFtps.FtpEntry>(), $"FTPS listing not confirmed by the printer: {listReply.Trim()}");
@@ -5147,6 +5264,13 @@ internal static class ImplicitFtps
                 entries.Add(new CurlFtps.FtpEntry(name, size, isDir));
             }
             return (true, entries, "");
+        }
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): shutdown propagates; a
+        // budget expiry returns a timeout naming the stage.
+        catch (OperationCanceledException) when (callerCt.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException)
+        {
+            return (false, new List<CurlFtps.FtpEntry>(), $"FTPS listing via built-in uploader timed out after {budget.TotalSeconds:F0}s at {stage}");
         }
         catch (Exception ex)
         {
@@ -5184,6 +5308,18 @@ internal static class ImplicitFtps
             try
             {
                 await AuthenticateAsClientWithTimeoutAsync(stream, host, ct);
+            }
+            // WEDGE (2026.1207.0137-ftps-upload-nonblocking): a cancelled token
+            // (budget or shutdown) is NOT a handshake
+            // failure — it propagates so the caller's
+            // cancellation catch names the budget or lets
+            // the shutdown through. A TimeoutException
+            // (the handshake's own 30 s) still converts
+            // to a reason below.
+            catch (OperationCanceledException)
+            {
+                stream.Dispose();
+                throw;
             }
             catch (Exception ex)
             {
@@ -5234,6 +5370,13 @@ internal static class ImplicitFtps
                 return (null, $"FTPS PROT rejected by the printer: {prot.Trim()}");
             }
             return (stream, "");
+        }
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): same as the handshake
+        // catch above — a cancelled token propagates.
+        catch (OperationCanceledException)
+        {
+            tcp.Dispose();
+            throw;
         }
         catch (Exception ex)
         {
@@ -5487,16 +5630,46 @@ internal static class ImplicitFtps
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(ConnectTimeoutSeconds));
-        await tcp.ConnectAsync(host, port, timeout.Token);
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the connect's own 10 s
+        // timeout used to surface as a bare
+        // OperationCanceledException — which the live
+        // built-in list read as a cancellation and the
+        // caller's catch could not tell from a shutdown.
+        // It now names itself; a cancelled caller token
+        // still propagates as OperationCanceledException.
+        try
+        {
+            await tcp.ConnectAsync(host, port, timeout.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"TCP connect to {host}:{port} timed out after {ConnectTimeoutSeconds}s");
+        }
     }
 
     private static async Task<string> ReadReplyAsync(SslStream stream, CancellationToken ct)
     {
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): a control reply that
+        // never arrives used to hang forever — the Dec 7
+        // wedge stalled on a server silent after login.
+        // Each reply is now bounded (60 s) and a stalled
+        // reply names itself; a cancelled caller token
+        // still propagates as OperationCanceledException.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(ReplyTimeoutSeconds));
         var sb = new StringBuilder();
         var buf = new byte[1];
         while (true)
         {
-            var n = await stream.ReadAsync(buf, ct);
+            int n;
+            try
+            {
+                n = await stream.ReadAsync(buf, timeout.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException($"FTPS control reply timed out after {ReplyTimeoutSeconds}s (no reply from the printer)");
+            }
             if (n == 0) break;
             sb.Append((char)buf[0]);
             if (sb.ToString().EndsWith("\n")) break;
@@ -5583,10 +5756,86 @@ internal static class CurlFtps
     // and the caller falls back to ImplicitFtps once, as before.
     private const int MaxUploadAttempts = 3;
     private const int RetryDelaySeconds = 5;
+    // WEDGE (2026.1207.0137-ftps-upload-nonblocking):
+    // per-attempt wall-clock timeout for one curl run
+    // (120 s) and the total budget for a whole upload
+    // (240 s) / list (180 s) across all attempts and
+    // rungs. curl's own --max-time 300 cannot bound a
+    // wedged curl (it is only checked in the transfer
+    // loop, not during a blocked pipe write), so the
+    // wall-clock timeout is the real bound.
+    private const int UploadAttemptTimeoutSeconds = 120;
+    private const int UploadTotalBudgetSeconds = 240;
+    private const int ListAttemptTimeoutSeconds = 60;
+    private const int ListTotalBudgetSeconds = 180;
+    // Exit-code sentinel for a wall-clock timeout —
+    // distinct from any real curl exit code, so the
+    // retry loop never mistakes a timeout for a
+    // handshake failure (no explicit-FTPS retry).
+    private const int CurlTimeoutExitCode = -2;
+
+    // WEDGE (2026.1207.0137-ftps-upload-nonblocking): ONE curl process spawn,
+    // shared by the upload and list paths. The old code
+    // drained stdout to end FIRST, then stderr, then
+    // waited for exit — a verbose curl that floods stderr
+    // past the pipe buffer blocks writing it while the
+    // parent waits on stdout EOF, and curl's --max-time
+    // never fires because it is only checked in the
+    // transfer loop, not during a blocked write(). That
+    // is the Dec 7 wedge: the christmas-bell upload
+    // logged its args and then nothing for 10-12 minutes
+    // (no upload result, no health tick) until the
+    // watchdog killed the bridge — and three such wedges
+    // burned the watchdog's whole 3-restart/hour budget
+    // (NEEDS-HUMAN, no automatic recovery). Both streams
+    // are now drained CONCURRENTLY from the start, and
+    // the wait is bounded by a wall-clock timeout
+    // independent of curl's own max-time: on expiry the
+    // process tree is killed and the attempt fails with
+    // the timeout sentinel instead of hanging the poll
+    // loop. A cancelled caller token propagates as
+    // OperationCanceledException.
+    private static async Task<(int ExitCode, string Stdout, string Stderr, bool TimedOut)> RunCurlProcessAsync(
+        string curlExe, string configPath, TimeSpan timeout, CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = curlExe,
+            Arguments = "-K \"" + configPath + "\"",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        using var proc = new Process { StartInfo = psi };
+        proc.Start();
+        using var reg = ct.Register(() => { try { proc.Kill(entireProcessTree: true); } catch { /* best effort */ } });
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        var exitTask = proc.WaitForExitAsync(ct);
+        var all = Task.WhenAll(stdoutTask, stderrTask, exitTask);
+        var winner = await Task.WhenAny(all, Task.Delay(timeout));
+        if (winner != all)
+        {
+            // Timeout: kill the tree, then give the drains
+            // a short grace to finish (the pipes close when
+            // the process dies). Whatever was read is kept
+            // for the trace; unread streams read as empty.
+            try { proc.Kill(entireProcessTree: true); } catch { /* best effort */ }
+            await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(5)));
+            ct.ThrowIfCancellationRequested();
+            var stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : "";
+            var stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : "";
+            return (CurlTimeoutExitCode, stdout, stderr, true);
+        }
+        await all;
+        return (proc.ExitCode, await stdoutTask, await stderrTask, false);
+    }
 
     public static async Task<(bool Ok, string Reason, bool CurlMissing)> UploadAsync(
         string host, string user, string password,
-        string localPath, string remotePath, CancellationToken ct)
+        string localPath, string remotePath, CancellationToken ct,
+        TimeSpan? totalBudgetOverride = null)
     {
         var selection = await SelectCurlExeAsync(ct);
         if (selection is null) return (false, "curl.exe not found", true);
@@ -5595,10 +5844,26 @@ internal static class CurlFtps
         long fileLen;
         try { fileLen = new FileInfo(localPath).Length; }
         catch (Exception ex) { return (false, $"cannot read local file: {ex.Message}", false); }
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the whole upload ladder
+        // runs under ONE total budget (240 s by default),
+        // so a dead printer costs at most the budget, not
+        // 3 x 300 s + an explicit retry + the built-in
+        // rung's unbounded waits. The harness overrides
+        // the budget to prove the bound quickly.
+        var budget = totalBudgetOverride ?? TimeSpan.FromSeconds(UploadTotalBudgetSeconds);
+        var budgetStarted = DateTime.UtcNow;
+        TimeSpan RemainingBudget() => budget - (DateTime.UtcNow - budgetStarted);
         string lastReason = "";
         var lastExitCode = -1;
         for (var attempt = 1; attempt <= MaxUploadAttempts; attempt++)
         {
+            if (RemainingBudget() <= TimeSpan.Zero)
+            {
+                lastReason = $"curl FTPS upload timed out after {budget.TotalSeconds:F0}s (total budget; {attempt - 1} attempt(s))";
+                Program.Log($"[CurlFtps] Upload budget exhausted after {budget.TotalSeconds:F0}s: {lastReason}");
+                break;
+            }
+            var attemptTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
             var started = DateTime.UtcNow;
             // FTPS TLS FIX (2026.1204.1799-ftps-fix): the final
             // attempt runs verbose when an earlier attempt already
@@ -5612,7 +5877,7 @@ internal static class CurlFtps
             // traces at most per host per upload (attempts 1 and
             // 3), each tail-only and redacted.
             var verbose = attempt == 1 || attempt == MaxUploadAttempts;
-            var (ok, reason, exitCode) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, attempt == 1, explicitFtps: false, ct);
+            var (ok, reason, exitCode) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, attempt == 1, explicitFtps: false, attemptTimeout, ct);
             var elapsed = DateTime.UtcNow - started;
             if (ok)
             {
@@ -5623,8 +5888,8 @@ internal static class CurlFtps
             lastReason = reason;
             lastExitCode = exitCode;
             Program.Log($"[CurlFtps] Upload attempt {attempt} of {MaxUploadAttempts} failed after {elapsed.TotalSeconds:F1}s: {reason}");
-            if (attempt < MaxUploadAttempts)
-                await Task.Delay(TimeSpan.FromSeconds(RetryDelaySeconds), ct);
+            if (attempt < MaxUploadAttempts && RemainingBudget() > TimeSpan.Zero)
+                await Task.Delay(TimeSpan.FromSeconds(Math.Min(RetryDelaySeconds, RemainingBudget().TotalSeconds)), ct);
         }
         // FTPS HANDSHAKE (2026.1206.2307-ftps-handshake):
         // every implicit attempt failed at the TLS handshake
@@ -5637,11 +5902,14 @@ internal static class CurlFtps
         // gets no explicit retry. A deterministic exit-35
         // server costs 3 fast implicit attempts + 1 explicit
         // attempt per host, then the caller ladders to the
-        // built-in uploader as before.
-        if (lastExitCode == 35)
+        // built-in uploader as before. Only while budget
+        // remains — a budget-exhausted ladder does not
+        // spend another attempt.
+        if (lastExitCode == 35 && RemainingBudget() > TimeSpan.Zero)
         {
             var started = DateTime.UtcNow;
-            var (expOk, expReason, _) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose: true, logArgs: true, explicitFtps: true, ct);
+            var explicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
+            var (expOk, expReason, _) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose: true, logArgs: true, explicitFtps: true, explicitTimeout, ct);
             var elapsed = DateTime.UtcNow - started;
             if (expOk)
             {
@@ -5668,7 +5936,7 @@ internal static class CurlFtps
     // change in this build.
     private static async Task<(bool Ok, string Reason, int ExitCode)> UploadOnceAsync(
         string curlExe, string host, string user, string password,
-        string localPath, string remotePath, long fileLen, bool verbose, bool logArgs, bool explicitFtps, CancellationToken ct)
+        string localPath, string remotePath, long fileLen, bool verbose, bool logArgs, bool explicitFtps, TimeSpan attemptTimeout, CancellationToken ct)
     {
         var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
         try
@@ -5734,22 +6002,27 @@ internal static class CurlFtps
                         "user = \"" + Esc(user) + ":****\"", StringComparison.Ordinal)
                         .Replace("\n", " | ", StringComparison.Ordinal));
             await File.WriteAllTextAsync(configPath, config, ct);
-            var psi = new ProcessStartInfo
+            // WEDGE (2026.1207.0137-ftps-upload-nonblocking): concurrent stream
+            // drains + a wall-clock timeout (see
+            // RunCurlProcessAsync) — the old sequential
+            // drains deadlocked on a verbose curl flooding
+            // stderr, and curl's --max-time never fired.
+            var (exitCode, stdout, stderr, timedOut) = await RunCurlProcessAsync(curlExe, configPath, attemptTimeout, ct);
+            if (timedOut)
             {
-                FileName = curlExe,
-                Arguments = "-K \"" + configPath + "\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            using var proc = new Process { StartInfo = psi };
-            proc.Start();
-            using var reg = ct.Register(() => { try { proc.Kill(entireProcessTree: true); } catch { /* best effort */ } });
-            var stdout = await proc.StandardOutput.ReadToEndAsync(ct);
-            var stderr = await proc.StandardError.ReadToEndAsync(ct);
-            await proc.WaitForExitAsync(ct);
-            if (proc.ExitCode != 0)
+                // The attempt hit its wall-clock timeout —
+                // the printer never answered (or curl wedged
+                // writing stderr). Sentinel exit code -2, so
+                // the retry loop does NOT treat this as a
+                // handshake failure (no explicit-FTPS retry)
+                // and the caller ladders to the built-in
+                // uploader. The partial stderr (if any) still
+                // leaves its trace when verbose.
+                if (verbose) LogTlsTrace(explicitFtps ? "upload-explicit" : "upload", stderr, password);
+                var timeoutMode = explicitFtps ? "explicit FTPS upload" : "curl FTPS upload";
+                return (false, $"{timeoutMode} timed out after {attemptTimeout.TotalSeconds:F0}s (no reply from the printer — curl process killed)", CurlTimeoutExitCode);
+            }
+            if (exitCode != 0)
             {
                 var err = OneLine(Redact(stderr.Trim(), password));
                 // The verbose final attempt leaves its handshake
@@ -5772,7 +6045,7 @@ internal static class CurlFtps
                 // and the dashboard reason are single-line.
                 if (err.Length > 2000) err = err[..2000];
                 var mode = explicitFtps ? "explicit FTPS upload" : "curl FTPS upload";
-                return (false, $"{mode} failed (exit {proc.ExitCode}): {err}", proc.ExitCode);
+                return (false, $"{mode} failed (exit {exitCode}): {err}", exitCode);
             }
             if (!long.TryParse(stdout.Trim(), out var uploaded) || uploaded != fileLen)
                 return (false, $"curl FTPS upload size mismatch (uploaded {stdout.Trim()} of {fileLen} bytes)", 0);
@@ -5813,18 +6086,27 @@ internal static class CurlFtps
     /// call keeps its old shape (names only, sizes null
     /// when the listing omits them).</summary>
     public static async Task<(bool Ok, List<FtpEntry> Entries, string Reason)> ListAsync(
-        string host, string user, string password, CancellationToken ct, string path = "/", bool verbose = false, int port = 990)
+        string host, string user, string password, CancellationToken ct, string path = "/", bool verbose = false, int port = 990,
+        TimeSpan? totalBudgetOverride = null)
     {
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the whole list ladder
+        // runs under ONE total budget (180 s by default),
+        // shared by the curl attempts and the built-in
+        // rung — a dead printer costs at most the budget.
+        var budget = totalBudgetOverride ?? TimeSpan.FromSeconds(ListTotalBudgetSeconds);
+        var budgetStarted = DateTime.UtcNow;
+        TimeSpan RemainingBudget() => budget - (DateTime.UtcNow - budgetStarted);
+        TimeSpan AttemptTimeout() => TimeSpan.FromSeconds(Math.Min(ListAttemptTimeoutSeconds, Math.Max(1, RemainingBudget().TotalSeconds)));
         var selection = await SelectCurlExeAsync(ct);
         if (selection is null)
         {
             // No curl at all — the built-in uploader is the only
             // rung (same ladder as the upload path).
-            return await ImplicitFtps.ListAsync(host, port, user, password, path, ct);
+            return await ImplicitFtps.ListAsync(host, port, user, password, path, ct, totalBudgetOverride: budget);
         }
         var curlExe = selection.Path;
         LogCurlVersionOnce(selection);
-        var (ok, entries, reason, exitCode) = await ListOnceAsync(curlExe, host, user, password, path, verbose, explicitFtps: false, port, ct);
+        var (ok, entries, reason, exitCode) = await ListOnceAsync(curlExe, host, user, password, path, verbose, explicitFtps: false, port, AttemptTimeout(), ct);
         if (ok) return (true, entries, "");
         if (verbose) return (false, new List<FtpEntry>(), reason);
         // FTPS HANDSHAKE (2026.1206.2307-ftps-handshake):
@@ -5834,10 +6116,10 @@ internal static class CurlFtps
         // list already cost its timeout once). Then ONE
         // explicit FTPS retry: the server sends a plaintext
         // greeting first, which implicit TLS cannot read.
-        if (exitCode == 35)
+        if (exitCode == 35 && RemainingBudget() > TimeSpan.Zero)
         {
-            try { await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: false, port, ct); } catch { /* best effort */ }
-            var (expOk, expEntries, expReason, _) = await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: true, port, ct);
+            try { await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: false, port, AttemptTimeout(), ct); } catch { /* best effort */ }
+            var (expOk, expEntries, expReason, _) = await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: true, port, AttemptTimeout(), ct);
             if (expOk) return (true, expEntries, "");
             reason = $"{reason}; {expReason}";
         }
@@ -5845,9 +6127,11 @@ internal static class CurlFtps
         // the curl rung failed — try the built-in uploader
         // before failing. The curl reason is still what is
         // returned when both rungs fail (it names the live
-        // address the operator checks first).
+        // address the operator checks first). The built-in
+        // rung gets only the budget that is left.
         var curlReason = reason;
-        var (impOk, impEntries, impReason) = await ImplicitFtps.ListAsync(host, port, user, password, path, ct);
+        var (impOk, impEntries, impReason) = await ImplicitFtps.ListAsync(host, port, user, password, path, ct,
+            totalBudgetOverride: RemainingBudget() > TimeSpan.Zero ? RemainingBudget() : TimeSpan.FromSeconds(1));
         if (impOk) return (true, impEntries, "");
         Program.Log($"[CurlFtps] curl list failed ({curlReason}); built-in list failed ({OneLine(impReason)}).");
         return (false, new List<FtpEntry>(), curlReason);
@@ -5861,7 +6145,7 @@ internal static class CurlFtps
     // exit code so the caller can tell a handshake failure
     // (35) from a timeout (28) or anything else.
     private static async Task<(bool Ok, List<FtpEntry> Entries, string Reason, int ExitCode)> ListOnceAsync(
-        string curlExe, string host, string user, string password, string path, bool verbose, bool explicitFtps, int port, CancellationToken ct)
+        string curlExe, string host, string user, string password, string path, bool verbose, bool explicitFtps, int port, TimeSpan timeout, CancellationToken ct)
     {
         var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
         try
@@ -5869,6 +6153,16 @@ internal static class CurlFtps
             string Esc(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");
             var urlPath = "/" + string.Join("/", path.Split('/', StringSplitOptions.RemoveEmptyEntries)
                 .Select(Uri.EscapeDataString));
+            // WEDGE (2026.1207.0137-ftps-upload-nonblocking): a directory listing URL
+            // MUST end in '/' — without it curl sends SIZE +
+            // RETR for a file that does not exist (the
+            // printer answers 550, exit 78) instead of CWD +
+            // LIST. Proven Dec 7 against a stub: no slash
+            // -> RETR -> 550 -> exit 78 (the live /cache
+            // failure on both Bambus); with slash -> LIST,
+            // exit 0. The built-in rung sends LIST {path}
+            // explicitly and needs no change.
+            if (!urlPath.EndsWith('/')) urlPath += "/";
             var scheme = explicitFtps ? "ftp" : "ftps";
             var config = string.Join("\n",
                 "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
@@ -5887,22 +6181,18 @@ internal static class CurlFtps
                 "show-error");
             if (verbose) config += "\nverbose";
             await File.WriteAllTextAsync(configPath, config, ct);
-            var psi = new ProcessStartInfo
+            // WEDGE (2026.1207.0137-ftps-upload-nonblocking): concurrent stream
+            // drains + a wall-clock timeout (see
+            // RunCurlProcessAsync) — same deadlock as the
+            // upload path.
+            var (exitCode, stdout, stderr, timedOut) = await RunCurlProcessAsync(curlExe, configPath, timeout, ct);
+            if (timedOut)
             {
-                FileName = curlExe,
-                Arguments = "-K \"" + configPath + "\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            using var proc = new Process { StartInfo = psi };
-            proc.Start();
-            using var reg = ct.Register(() => { try { proc.Kill(entireProcessTree: true); } catch { /* best effort */ } });
-            var stdout = await proc.StandardOutput.ReadToEndAsync(ct);
-            var stderr = await proc.StandardError.ReadToEndAsync(ct);
-            await proc.WaitForExitAsync(ct);
-            if (proc.ExitCode != 0)
+                if (verbose) LogTlsTrace(explicitFtps ? "list-explicit" : "list", stderr, password);
+                var timeoutMode = explicitFtps ? "explicit FTPS listing" : "curl FTP listing";
+                return (false, new List<FtpEntry>(), $"{timeoutMode} timed out after {timeout.TotalSeconds:F0}s (no reply from the printer — curl process killed)", CurlTimeoutExitCode);
+            }
+            if (exitCode != 0)
             {
                 var err = OneLine(Redact(stderr.Trim(), password));
                 if (verbose)
@@ -5921,7 +6211,7 @@ internal static class CurlFtps
                 // below must stay one line.
                 if (err.Length > 2000) err = err[..2000];
                 var mode = explicitFtps ? "explicit FTPS listing" : "curl FTP listing";
-                return (false, new List<FtpEntry>(), $"{mode} failed (exit {proc.ExitCode}): {err}", proc.ExitCode);
+                return (false, new List<FtpEntry>(), $"{mode} failed (exit {exitCode}): {err}", exitCode);
             }
             var entries = new List<FtpEntry>();
             foreach (var raw in stdout.Split('\n'))

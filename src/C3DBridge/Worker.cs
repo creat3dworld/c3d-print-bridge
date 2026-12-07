@@ -1405,6 +1405,16 @@ public sealed class Worker
         _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
         _health.Printers = BuildHealthPrinters(_lastStatuses);
         BridgeHealth.Write(_health);
+        // WEDGE (2026.1207.0137-ftps-upload-nonblocking):
+        // state the health file's exact path once at startup,
+        // so a "bridge-health.json does not exist" check can
+        // be answered from the log alone: the bridge writes
+        // Config.AppDir (the exe's own folder) and the
+        // watchdog reads <InstallDir>\app (the same folder
+        // when the watchdog task points at this install).
+        // A missing file with this line present means the
+        // write itself failed — grep "[health] WARNING".
+        Program.Log($"[health] bridge-health.json at {BridgeHealth.HealthPath} (written at startup and on every completed tick; the watchdog reads last_tick_utc from it).");
         _ = BridgeWatchdog.EnsureAsync();
         // Non-3D printers (Oct 24, 2026): logged only. They are
         // not in _printers, so no 3D job path can ever pick one.
