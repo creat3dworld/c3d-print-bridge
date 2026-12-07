@@ -245,8 +245,8 @@ internal static class UpdateWhilePrintingHarness
 
         // ---- E. Version ----
         Section("E. Version");
-        Check("E1 version is 2026.1206.2158-failure-detector-early-print",
-            Program.Version == "2026.1206.2158-failure-detector-early-print", Program.Version);
+        Check("E1 version is 2026.1206.2214-failure-detector-early-adhesion",
+            Program.Version == "2026.1206.2214-failure-detector-early-adhesion", Program.Version);
 
         Console.WriteLine($"\n{_pass} passed, {_fail} failed.");
         if (_fail > 0)

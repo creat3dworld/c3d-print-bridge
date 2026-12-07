@@ -22,20 +22,37 @@
 // Rules that keep a good print silent:
 //   * No baseline = no alert, ever. The first frame for a print only
 //     becomes the baseline; it can never itself alert.
-//   * Frames below 2% progress are ignored entirely — at print
-//     start (line 3, progress ~0) there is no print on the bed
-//     yet, only the machine: the moving head, the purge bin.
-//     A baseline taken there is the head, not the print, and
-//     the head moving away reads as "detached" (false positive
-//     on the U1 6-hangers job, Dec 6, 2026, 21:41 — alert at
-//     progress 0). Absent-from-start must never alert.
+//   * There is NO progress gate: a part that detaches in
+//     the first layer fails at progress ~0 (the U1
+//     6-hangers job, Dec 6, 2026 — the 21:51 alert at
+//     progress 0 was a TRUE positive, the print really had
+//     come off the bed and gone spaghetti, caught sooner
+//     than the eye could see). A progress threshold would
+//     blind the detector for the whole first-layer
+//     adhesion window, which is where adhesion failures
+//     happen. What separates a real early detachment from
+//     the moving head is the arming rule below, not
+//     progress: the head never stays put long enough to
+//     arm (frames arrive at most every 2 minutes and the
+//     head moves continuously while printing), while a
+//     print on the bed persists across frames and arms.
+//     Absent-from-start must never alert — and arming is
+//     what enforces that, not a progress number.
 //   * A baseline is only TRUSTED once a later frame shows the
 //     same silhouette substantially still there (overlap >=
 //     half): the print was observed on the bed first. Until
 //     then the baseline may be the moving head, and a
 //     disappearance is a re-baseline, never a detached
 //     candidate. Detached / air-printing can only fire on an
-//     armed (observed) baseline.
+//     armed (observed) baseline. This — not a progress
+//     threshold — is what keeps the moving head from
+//     alerting: the head never stays put across two frames
+//     (frames arrive at most every 2 minutes, the head moves
+//     continuously while printing), so a head baseline never
+//     arms. Residual: a head parked 4+ minutes mid-print can
+//     still arm and then read as detached when it moves away
+//     (a trained local model behind the IFailureDetector seam
+//     is the real fix for that case).
 //   * A detection counts ONLY when TWO consecutive frames confirm the
 //     same failure type. A single bad frame (or the print head passing
 //     through) never alerts.
@@ -111,11 +128,6 @@ public sealed class FailureDetector : IFailureDetector
     // Air printing: progress advanced at least this many points
     // since the baseline while the silhouette did not grow.
     private const int AirProgressAdvanceMin = 10;
-    // Frames below this progress are ignored entirely (no
-    // baseline, no classification): the print has not started
-    // laying down material yet, so there is nothing on the bed
-    // to baseline — only the moving head and the purge bin.
-    private const int MinProgressPercent = 2;
     // A baseline is only trusted ("armed") once a later frame
     // still shows at least this share of its silhouette: the
     // print was observed on the bed first. Below this the
@@ -145,14 +157,6 @@ public sealed class FailureDetector : IFailureDetector
     public FailureDetection? AnalyzeFrame(LuminanceFrame frame, int progressPercent)
     {
         progressPercent = Math.Clamp(progressPercent, 0, 100);
-
-        // Early print: nothing on the bed yet — ignore the
-        // frame entirely. It must not become a baseline (a
-        // baseline of the moving head reads as "detached" the
-        // moment the head moves away) and it must not be
-        // classified.
-        if (progressPercent < MinProgressPercent)
-            return null;
 
         var grid = Normalize(frame);
         if (grid is null) return null;

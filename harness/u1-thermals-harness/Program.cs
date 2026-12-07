@@ -82,8 +82,8 @@ internal static class U1ThermalsHarness
     private static int Main()
     {
         Console.WriteLine("## Version");
-        Check("V1 version is 2026.1206.2158-failure-detector-early-print",
-            Program.Version == "2026.1206.2158-failure-detector-early-print", Program.Version);
+        Check("V1 version is 2026.1206.2214-failure-detector-early-adhesion",
+            Program.Version == "2026.1206.2214-failure-detector-early-adhesion", Program.Version);
 
         Console.WriteLine("\n## Discovery (IsWantedThermalObject)");
         Check("D1 extruder is wanted", IsWanted("extruder"));

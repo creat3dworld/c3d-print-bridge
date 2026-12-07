@@ -2,7 +2,7 @@
 // AI failure detection build (2026.1206.1807-failure-detection,
 // Marlena Dec 6, 2026: alerts only to start; auto-pause built
 // but OFF by default; per-print ignore never retriggers).
-// Version check re-pinned for 2026.1206.2158-failure-detector-early-print
+// Version check re-pinned for 2026.1206.2214-failure-detector-early-adhesion
 // (the C1 version assertion follows the running version on
 // every version bump — the same mechanical update as the
 // update-notify harness).
@@ -22,13 +22,16 @@
 //      alerts; spaghetti / detached / layer_shift /
 //      air_printing each DO alert with the right type; a
 //      single anomalous frame does NOT alert; the first
-//      frame (no baseline yet) never alerts; frames below 2%
-//      progress are ignored entirely (no baseline, no alert
-//      — the Dec 6 6-hangers false positive: head-only frames
-//      at progress 0 read as "detached"); a baseline is only
-//      trusted once a later frame shows it still there
-//      (arming) — a silhouette that vanishes immediately
-//      re-baselines instead of alerting detached;
+//      frame (no baseline yet) never alerts; there is NO
+//      progress gate — an early adhesion failure at progress
+//      0 (the Dec 6 6-hangers TRUE positive: the print came
+//      off at line 3 and went spaghetti) must alert, and
+//      arming — not a progress number — is what keeps the
+//      moving head from alerting (head-only frames at
+//      progress 0 re-baseline instead of alerting); a
+//      baseline is only trusted once a later frame shows it
+//      still there (arming) — a silhouette that vanishes
+//      immediately re-baselines instead of alerting detached;
 //   B. the watch (FailureWatch): an ignored job produces NO
 //      detection and NO report; auto-pause OFF produces NO
 //      pause call and reports auto_paused=false; auto-pause
@@ -209,7 +212,8 @@ internal static class FailureDetectionHarness
     // Decode markers the watch tests feed as "jpeg" bytes:
     // 0 baseline, 1 good growth, 2 spaghetti, 3 detached,
     // 4 shifted, 5 identical-to-baseline (air-printing),
-    // 6 head-only (no print yet), 7 head moved.
+    // 6 head-only (no print yet), 7 head moved,
+    // 8 blank (empty bed — the print came off).
     private static LuminanceFrame? DecodeMarker(byte[] jpeg) => jpeg[0] switch
     {
         0 => Lum(BaselineFrame()),
@@ -220,6 +224,7 @@ internal static class FailureDetectionHarness
         5 => Lum(BaselineFrame()),
         6 => Lum(HeadFrame()),
         7 => Lum(HeadMovedFrame()),
+        8 => Lum(Blank()),
         _ => null,
     };
 
@@ -313,22 +318,50 @@ internal static class FailureDetectionHarness
         Check("A18b transient baseline: confirming frame on the new baseline, still no alert",
             dTransient.AnalyzeFrame(Lum(DetachedFrame()), 14) is null);
 
-        // A19: the progress gate — sub-threshold frames never
-        // set a baseline. A full print at progress 1 is
-        // ignored; the first frame at progress 10 then sets
-        // the baseline, and the moved frames after it follow
-        // the arming rule (re-baseline, then confirm, no alert).
+        // A19: low-progress frames are handled by arming, not
+        // by a gate (the 2% gate was removed: it blinded the
+        // detector to first-layer adhesion failures, the Dec
+        // 6 6-hangers true positive). A full print at progress
+        // 1 sets the baseline; the moved frames after it
+        // follow the arming rule (re-baseline, then confirm,
+        // no alert). The progress advance is kept small on
+        // purpose: the air-printing rule (A11/A12) would
+        // rightly fire on a silhouette that never changes
+        // while progress advances 10+ points, and that is
+        // not what this sequence tests.
         var dGate = new FailureDetector();
-        Check("A19 progress gate: full print at progress 1 is ignored",
+        Check("A19 low progress: full print at progress 1 sets the baseline, no alert",
             dGate.AnalyzeFrame(Lum(BaselineFrame()), 1) is null);
-        Check("A19b progress gate: moved frame at progress 1 is ignored",
+        Check("A19b low progress: moved frame at progress 1 re-baselines, no alert",
             dGate.AnalyzeFrame(Lum(DetachedFrame()), 1) is null);
-        Check("A19c progress gate: first frame at progress 10 sets the baseline, no alert",
-            dGate.AnalyzeFrame(Lum(DetachedFrame()), 10) is null);
-        Check("A19d progress gate: identical frame arms the new baseline, no alert",
-            dGate.AnalyzeFrame(Lum(DetachedFrame()), 12) is null);
-        Check("A19e progress gate: further identical frame, still no alert",
-            dGate.AnalyzeFrame(Lum(DetachedFrame()), 14) is null);
+        Check("A19c low progress: frame at progress 2 arms the re-baseline, no alert",
+            dGate.AnalyzeFrame(Lum(DetachedFrame()), 2) is null);
+        Check("A19d low progress: identical frame on the armed baseline, no alert",
+            dGate.AnalyzeFrame(Lum(DetachedFrame()), 3) is null);
+        Check("A19e low progress: further identical frame, still no alert",
+            dGate.AnalyzeFrame(Lum(DetachedFrame()), 4) is null);
+
+        // A20: the Dec 6 6-hangers TRUE positive, replayed —
+        // an early adhesion failure at progress 0. The print
+        // IS on the bed (baseline), a later frame confirms it
+        // still there (arming), then it comes off (the bed is
+        // empty) and two consecutive gone frames must alert
+        // "detached". Under the 2% progress gate this never
+        // alerted: every sub-2% frame was ignored, so a part
+        // that detaches at line 3 was never observed on the
+        // bed at all. Without the gate, arming (not progress)
+        // is what separates this from the head-only false
+        // positive: the head never stays put long enough to
+        // arm, the print does.
+        var dEarlyAdh = new FailureDetector();
+        dEarlyAdh.AnalyzeFrame(Lum(BaselineFrame()), 0);
+        Check("A20 early adhesion: good frame at progress 0 arms the baseline, no alert",
+            dEarlyAdh.AnalyzeFrame(Lum(GoodFrame(1)), 0) is null);
+        Check("A20b early adhesion: first gone frame at progress 0 does NOT alert (needs two)",
+            dEarlyAdh.AnalyzeFrame(Lum(Blank()), 0) is null);
+        var earlyAdh = dEarlyAdh.AnalyzeFrame(Lum(Blank()), 0);
+        Check("A20c early adhesion: second gone frame at progress 0 alerts as detached",
+            earlyAdh?.FailureType == "detached", earlyAdh?.FailureType ?? "null");
 
         // ---- B. Watch ----
         Section("B. Watch (fake adapter / reporter / pause)");
@@ -475,11 +508,29 @@ internal static class FailureDetectionHarness
             h1 is null && h2 is null && h3 is null && reportsHead.Count == 0,
             $"reports={reportsHead.Count}");
 
+        // B17: the Dec 6 6-hangers true positive end to end
+        // through the watch — a print on the bed at progress
+        // 0 that comes off must report detached. The 2% gate
+        // suppressed this: the watch never saw a frame below
+        // 2%, so the failure was invisible to it.
+        var reportsAdh = new List<FailureDetectionEvent>();
+        var watchAdh = new FailureWatch(DecodeMarker,
+            (evt, _) => { reportsAdh.Add(evt); return Task.FromResult((true, HttpStatusCode.OK)); },
+            (a, ct) => ((FakeAdapter)a).PausePrintAsync(ct));
+        var jobAdh = Job("job-adh");
+        await watchAdh.ProcessAsync(jobAdh, new FakeAdapter(), new byte[] { 0 }, 0, BaseNow, CancellationToken.None);
+        await watchAdh.ProcessAsync(jobAdh, new FakeAdapter(), new byte[] { 1 }, 0, BaseNow, CancellationToken.None);
+        await watchAdh.ProcessAsync(jobAdh, new FakeAdapter(), new byte[] { 8 }, 0, BaseNow, CancellationToken.None);
+        var evtAdh = await watchAdh.ProcessAsync(jobAdh, new FakeAdapter(), new byte[] { 8 }, 0, BaseNow, CancellationToken.None);
+        Check("B17 early adhesion through the watch: print on bed then gone at progress 0, reports detached",
+            evtAdh is not null && evtAdh.FailureType == "detached" && reportsAdh.Count == 1,
+            $"reports={reportsAdh.Count} type={evtAdh?.FailureType}");
+
         // ---- C. Wire ----
         Section("C. Wire (version, model, methods)");
 
-        Check("C1 version is 2026.1206.2158-failure-detector-early-print",
-            Program.Version == "2026.1206.2158-failure-detector-early-print", Program.Version);
+        Check("C1 version is 2026.1206.2214-failure-detector-early-adhesion",
+            Program.Version == "2026.1206.2214-failure-detector-early-adhesion", Program.Version);
 
         string? JsonProp(string propName)
         {
