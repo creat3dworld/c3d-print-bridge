@@ -2387,10 +2387,16 @@ public sealed class Worker
     private Dictionary<string, PrinterStatus> _lastStatuses = new(StringComparer.OrdinalIgnoreCase);
     // Bed View (2274): last bed-snapshot attempt per printer, and
     // whether the dashboard Bed View route is missing (404).
-    // Snapshots are idle-printers only, at most once a minute
-    // per printer: a bed picture is only useful as bed-vacant
-    // evidence when the printer is idle, and a printing
-    // printer's bed is occupied by definition.
+    // The AUTOMATIC snapshot cadence is idle-printers only,
+    // at most once a minute per printer: a bed picture is
+    // only useful as bed-vacant evidence when the printer is
+    // idle, and a printing printer's bed is occupied by
+    // definition. An EXPLICIT admin refresh request is the
+    // exception (2026.1207.0741-snapshot-while-printing): it
+    // is served in any state, because the admin asked for a
+    // current picture to watch the print — the picture is a
+    // view, never bed evidence (confirm_bed_from_view still
+    // requires the printer idle).
     private readonly Dictionary<string, DateTime> _lastBedSnapshotAttempt = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _cameraRefreshServed = new(StringComparer.OrdinalIgnoreCase);
     // AUTO BED CHECK (2026.1118.2137, B3): last camera-discovery
@@ -2758,11 +2764,45 @@ public sealed class Worker
         }
     }
 
+    /// <summary>2026.1207.0741-snapshot-while-printing: the
+    /// bed-snapshot attempt gate, public so the harness
+    /// tests the real decision (no InternalsVisibleTo in
+    /// this repo; harnesses use public members only). An
+    /// explicit admin refresh request is served in ANY
+    /// printer state (idle, printing, paused, or no live
+    /// status at all) — the admin asked for a current
+    /// picture, and the grab works in any state (the
+    /// print-watch path already grabs frames from printing
+    /// printers). The automatic once-a-minute cadence stays
+    /// idle-only: with no unserved request, only an idle
+    /// printer past its 1-minute throttle is attempted. A
+    /// refresh request bypasses the throttle exactly once,
+    /// as before.
+    /// Bed safety is unchanged: a snapshot arriving at the
+    /// dashboard NEVER confirms a bed on its own, and the
+    /// dashboard's confirm_bed_from_view still requires the
+    /// printer idle, the job queued/paused, a fresh snapshot,
+    /// and the admin attesting from the image itself — so a
+    /// printing snapshot (which shows the print on the bed)
+    /// can never be misread as vacant-bed proof.</summary>
+    public static bool ShouldAttemptBedSnapshot(string? state, bool refreshRequested, DateTime? lastAttempt, DateTime now)
+    {
+        if (refreshRequested) return true;
+        if (!string.Equals(state, "idle", StringComparison.OrdinalIgnoreCase)) return false;
+        if (lastAttempt.HasValue && now - lastAttempt.Value < TimeSpan.FromMinutes(1)) return false;
+        return true;
+    }
+
     /// <summary>Bed View capture (2274, source labels 2275). For each adapter
-    /// whose printer is currently idle, at most once a minute,
-    /// try the adapter's snapshot URL (owner-set, or
-    /// auto-discovered in 2275) and push the
-    /// JPEG to the dashboard bed-snapshot route. A null return
+    /// — at most once a minute while its printer is idle, or at
+    /// once on an explicit admin refresh request, in any state
+    /// (2026.1207.0741-snapshot-while-printing) — try the
+    /// adapter's snapshot URL (owner-set, or auto-discovered
+    /// in 2275) and push the
+    /// JPEG to the dashboard bed-snapshot route. An explicit
+    /// admin refresh request is served in ANY state, not just
+    /// idle — the admin asked for a current picture to watch
+    /// the print, and the grab works while printing. A null return
     /// (no snapshot URL, unreachable URL, non-JPEG, too large)
     /// means no snapshot is sent — never a placeholder. A
     /// snapshot arriving at the dashboard NEVER confirms a bed
@@ -2788,12 +2828,17 @@ public sealed class Worker
         try { refreshRequests = await _dashboard.GetCameraRefreshRequestsAsync(ct); } catch { refreshRequests = null; }
         foreach (var adapter in _printers.All)
         {
-            if (!statuses.TryGetValue(adapter.Name, out var live) ||
-                !string.Equals(live.State, "idle", StringComparison.OrdinalIgnoreCase))
-                continue;
-            // A fresh (unserved) refresh request for this
-            // printer bypasses the once-a-minute throttle
-            // exactly once; normal cadence applies otherwise.
+            // 2026.1207.0741-snapshot-while-printing: an explicit
+            // admin refresh request is checked BEFORE the idle
+            // gate and is served in ANY printer state — the
+            // admin asked for a current picture (to watch the
+            // print), and the grab works in any state (the
+            // print-watch path already grabs frames from
+            // printing printers every 2 minutes). The automatic
+            // once-a-minute cadence stays idle-only. A fresh
+            // (unserved) refresh request bypasses the
+            // once-a-minute throttle exactly once; normal
+            // cadence applies otherwise.
             var refreshRequested = false;
             if (refreshRequests is not null &&
                 refreshRequests.TryGetValue(adapter.Ip.ToLowerInvariant(), out var reqUnix) &&
@@ -2802,9 +2847,9 @@ public sealed class Worker
                 refreshRequested = true;
                 _cameraRefreshServed[adapter.Ip.ToLowerInvariant()] = reqUnix;
             }
-            if (!refreshRequested &&
-                _lastBedSnapshotAttempt.TryGetValue(adapter.Name, out var last) &&
-                now - last < TimeSpan.FromMinutes(1))
+            statuses.TryGetValue(adapter.Name, out var live);
+            DateTime? lastAttempt = _lastBedSnapshotAttempt.TryGetValue(adapter.Name, out var last) ? last : null;
+            if (!ShouldAttemptBedSnapshot(live?.State, refreshRequested, lastAttempt, now))
                 continue;
             _lastBedSnapshotAttempt[adapter.Name] = now;
             // AUTO BED CHECK (2026.1118.2137, B3): a snapshot
@@ -2885,7 +2930,7 @@ public sealed class Worker
                 SnapshotSource = adapter.SnapshotSource,
                 FeedType = adapter.FeedType,
                 FeedUrl = adapter.FeedUrl,
-                CameraAvailable = live.CameraAvailable,
+                CameraAvailable = live?.CameraAvailable ?? false,
             }, ct);
             if (!ok && status == System.Net.HttpStatusCode.NotFound)
             {
@@ -2927,9 +2972,12 @@ public sealed class Worker
     /// evidence — and a failed ensure logs and the grab
     /// still runs. A null / non-JPEG / oversize snapshot is
     /// skipped silently: no frame, no verdict, no false
-    /// alarm. The bed-snapshot path is untouched — it stays
-    /// idle-only. A confirmed detection is logged by the
-    /// watch itself.</summary>
+    /// alarm. The bed-snapshot path is untouched by this
+    /// one — its AUTOMATIC cadence stays idle-only (an
+    /// explicit admin refresh request is the only exception,
+    /// served in any state since
+    /// 2026.1207.0741-snapshot-while-printing). A confirmed
+    /// detection is logged by the watch itself.</summary>
     private async Task CapturePrintSnapshotsAsync(
         IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {

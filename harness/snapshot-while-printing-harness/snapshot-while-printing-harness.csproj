@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- Replica/unit harness for the 2026.1207.0741-snapshot-while-printing build.
+         Direct DLL reference to the Release bridge build. Tests the REAL
+         Worker.ShouldAttemptBedSnapshot gate (a refresh request is served
+         in any printer state; the automatic cadence stays idle-only and
+         throttled) and the REAL BambuAdapter.TryGetSnapshotAsync against a
+         stub HTTP camera on loopback (the exact camera frame is returned,
+         byte-identical, valid JPEG; a 404 path returns null, never a
+         placeholder). Exit code 0 = all pass. No printer, no dashboard,
+         no network beyond loopback. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="C3DBridge">
+      <HintPath>../../src/C3DBridge/bin/Release/net8.0-windows/C3DBridge.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>
