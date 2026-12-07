@@ -2227,48 +2227,55 @@ public sealed class BambuAdapter : IPrinterAdapter
             return fileName;
         return fileName.Replace("_", "-", StringComparison.Ordinal);
     }
-    /// <summary>FTPS UPLOAD vs LIST (2026.1206.1803,
-    /// FTPS exit-35 systemic): the upload and the /cache
-    /// listing use the SAME curl handle and config — the
-    /// source was read line by line and the "different
-    /// handle/config" hypothesis does NOT hold. Both call
-    /// SelectCurlExeAsync fresh (same binary/backend
-    /// selection, OpenSSL preferred, Schannel fallback),
-    /// both set insecure + ssl-reqd + tlsv1.2 + tls-max 1.2
-    /// + connect-timeout 30 + max-time 300 + silent +
-    /// show-error, both invoke curl with -K and a temp
-    /// config file. The IPv4-only setting (1800) is a .NET
-    /// TcpClient setting — it cannot apply to curl at all.
-    /// No client cert is configured on either path, so a
-    /// missing-cert theory fails too (the listing works
-    /// without one). The ONLY curl-side differences are the
-    /// operation: the upload adds ftp-create-dirs +
-    /// upload-file + write-out and a /cache/&lt;file&gt; URL;
-    /// the list has neither and lists / or /cache. The
-    /// built-in rung is the same story: same
-    /// ConnectAndLoginAsync, then TYPE I + STOR (write) vs
-    /// TYPE A + LIST (read), same data-channel TLS setup.
-    /// So when the listing works and the upload fails with
-    /// curl exit 35 (schannel SEC_E_INVALID_TOKEN,
-    /// 0x80090308), the fault is in the HANDSHAKE the
-    /// upload performs that the listing does not reach — the
-    /// verbose trace (LogTlsTrace, whole when short) shows
-    /// which one by its connection markers: a failure
-    /// before any FTP command is the CONTROL handshake; a
-    /// failure after PASV is the DATA handshake (curl reuses
-    /// the control session for it). 0x80090308 means the
-    /// token the server sent was invalid to schannel — read
-    /// the trace for which of the three it is: (a) the
-    /// printer closed the connection (trace ends with a
-    /// receive failure / 0 bytes, no ServerHello); (b) the
-    /// printer sent a TLS alert (trace names the alert);
-    /// (c) the printer sent a handshake message schannel
-    /// cannot parse (a ServerHello is present but the next
-    /// InitializeSecurityContext fails on it). The live
-    /// failure names the Schannel backend, so no OpenSSL
-    /// curl was found on the PC (SelectCurlExeAsync probes
-    /// PATH + System32 + Git dirs) — that alone is a
-    /// finding the trace's backend line confirms.</summary>
+    /// <summary>FTPS HANDSHAKE (2026.1206.2307-ftps-handshake):
+    /// the printers' port-990 server sends a PLAINTEXT FTP
+    /// greeting ("220 ...") before TLS — it behaves like
+    /// explicit FTPS on the implicit port. Both upload rungs
+    /// used to start TLS immediately on connect, so both
+    /// choked on the greeting bytes: curl/schannel
+    /// SEC_E_INVALID_TOKEN (0x80090308, exit 35) and the
+    /// built-in SslStream "Cannot determine the frame size
+    /// or a corrupted frame was received"
+    /// (AuthenticationException). THE EVIDENCE (Dec 6,
+    /// fetched before the 2112 update wiped bridge.log):
+    /// all three Dec 6 P2S failures (09:57:56
+    /// farm_1796524934_4081, 10:45:16 farm_1796571042_7751,
+    /// 11:14:11 farm_4081) show BOTH rungs failing at the
+    /// CONTROL-channel TLS handshake, before any FTP
+    /// command. That refutes the old "fault is in curl's
+    /// Schannel backend" claim — the .NET SslStream fails
+    /// identically, and the same SslStream stack with the
+    /// same TLS 1.2 pin works live to the same printers'
+    /// MQTT port 8883 (live AMS data). The fault is the
+    /// server's FIRST BYTES on 990, not any client stack.
+    /// A TLS version/cipher/SNI refusal would arrive as a
+    /// parseable TLS alert record — a different error than
+    /// a corrupted frame — so (b) older TLS, (c) SNI, and
+    /// (d) session reuse are refuted by the error strings
+    /// themselves; only (a) non-TLS bytes first fits both.
+    /// CORRECTION to the 1803 comment this replaces: its
+    /// "listing works, upload fails" premise never held —
+    /// the LIST failed too (self-test ftp_cache 8/11 on
+    /// BOTH Bambus all day Dec 4). Both paths do the same
+    /// control handshake and both fail at it; there is no
+    /// upload-vs-list discriminator at the handshake. What
+    /// changed: FTPS worked Dec 3 ~23:40 with the
+    /// identical binary and config and broke Dec 4
+    /// daytime — a printer-side (firmware) change to the
+    /// 990 server, not a bridge change. THE FIX, both
+    /// rungs adaptive so EITHER server behaviour works:
+    /// built-in rung probes for the greeting before TLS
+    /// (ImplicitFtps.ConnectAndLoginAsync: consume it,
+    /// send AUTH TLS, then TLS; a pure-implicit server
+    /// that sends nothing is untouched); curl rung tries
+    /// implicit first and, on exit 35 only, retries once
+    /// as explicit FTPS (ftp:// + ssl-reqd reads the
+    /// greeting and sends AUTH TLS itself). If the live
+    /// printer turns out to be something else entirely
+    /// (no greeting, a real TLS break), both rungs now
+    /// fail with a reason naming the exact stage, and
+    /// nothing here regresses the pure-implicit path —
+    /// the harness proves both server shapes.</summary>
     public async Task<(bool Ok, string Reason)> UploadFileAsync(string localPath, string fileName, CancellationToken ct)
     {
         var (ok, reason) = CheckIdentity();
@@ -5164,7 +5171,15 @@ internal static class ImplicitFtps
         try
         {
             await ConnectWithTimeoutAsync(tcp, host, port, ct);
-            var stream = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false,
+            // FTPS HANDSHAKE (2026.1206.2307-ftps-handshake):
+            // the printers' 990 server sends a plaintext
+            // greeting before TLS. Probe for it BEFORE the
+            // TLS handshake: a pure-implicit server sends
+            // nothing and is untouched; a greeting-first
+            // server gets its greeting consumed + AUTH TLS,
+            // so the handshake starts clean.
+            var (transport, greetingConsumed, greetingNote) = await PrepareControlTransportAsync(tcp, ct);
+            var stream = new SslStream(transport, leaveInnerStreamOpen: false,
                 (sender, cert, chain, errors) => true);
             try
             {
@@ -5173,9 +5188,28 @@ internal static class ImplicitFtps
             catch (Exception ex)
             {
                 stream.Dispose();
-                return (null, $"FTPS control-channel TLS to {host}:{port} failed ({ex.GetType().Name}: {ex.Message})");
+                var greetingTail = greetingNote is null ? "" : $"; {greetingNote}";
+                return (null, $"FTPS control-channel TLS to {host}:{port} failed ({ex.GetType().Name}: {ex.Message}){greetingTail}");
             }
-            await ReadReplyAsync(stream, ct); // greeting
+            if (greetingConsumed)
+            {
+                // The plaintext greeting was already consumed
+                // pre-TLS, so there is no greeting to read
+                // here — but some servers re-greet after TLS.
+                // Drain one line if it arrives promptly; a
+                // stale re-greeting left in the stream would
+                // be read as the USER reply and break the
+                // login below (the PASS check would see
+                // "331" instead of "230"). Nothing arriving
+                // in 500 ms means no re-greeting; proceed.
+                var extra = await ReadReplyAvailableAsync(stream, TimeSpan.FromMilliseconds(PostTlsGreetingDrainMilliseconds), ct);
+                if (extra is not null)
+                    Program.Log($"[ImplicitFtps] Post-TLS greeting drained ('{extra.Trim()}')");
+            }
+            else
+            {
+                await ReadReplyAsync(stream, ct); // greeting
+            }
             await SendAsync(stream, $"USER {user}", ct);
             await ReadReplyAsync(stream, ct);
             await SendAsync(stream, $"PASS {password}", ct);
@@ -5205,6 +5239,245 @@ internal static class ImplicitFtps
         {
             tcp.Dispose();
             return (null, $"FTPS control connect to {host}:{port} failed: {ex.Message}");
+        }
+    }
+
+    // FTPS HANDSHAKE (2026.1206.2307-ftps-handshake): the
+    // greeting probe. A pure-implicit server sends nothing
+    // before TLS; the printers' 990 server sends a plaintext
+    // "220 ..." greeting first. Read ONE byte with a short
+    // timeout: nothing in 1 s means pure-implicit (a
+    // greeting, sent at accept time on a LAN, arrives in
+    // milliseconds when it exists). A 0x16 byte is already
+    // a TLS record — replay it untouched. Printable ASCII
+    // is the greeting: consume its lines, send AUTH TLS,
+    // then TLS. A timeout here costs the pure-implicit path
+    // 1 s per control connection and changes nothing else
+    // about it.
+    private const int GreetingProbeTimeoutSeconds = 1;
+    private const int GreetingByteTimeoutSeconds = 5;
+    private const int PostTlsGreetingDrainMilliseconds = 500;
+
+    private static async Task<(Stream Transport, bool GreetingConsumed, string? Note)> PrepareControlTransportAsync(
+        TcpClient tcp, CancellationToken ct)
+    {
+        var raw = tcp.GetStream();
+        var first = await ReadByteWithTimeoutAsync(raw, TimeSpan.FromSeconds(GreetingProbeTimeoutSeconds), ct);
+        if (first is null) return (raw, false, null);
+        if (first.Value == 0x16 || first.Value < 0x20 || first.Value > 0x7E)
+        {
+            // Already TLS bytes (or an alert): replay the byte
+            // into the TLS handshake, untouched.
+            return (new PrefixedStream(raw, new[] { first.Value }), false, null);
+        }
+        // Plaintext greeting: consume its lines. Multi-line
+        // FTP replies continue while a line starts with
+        // "220-"; the final line is "220 ".
+        var prefix = new List<byte> { first.Value };
+        var lines = new List<string>();
+        string? line;
+        do
+        {
+            line = await ReadRawLineAsync(raw, prefix, ct);
+            if (line is not null) lines.Add(line);
+        }
+        while (line is not null && line.StartsWith("220-", StringComparison.Ordinal));
+        var greeting = lines.Count == 0 ? "(unreadable greeting)" : string.Join(" | ", lines);
+        // Explicit FTPS: ask for TLS. A "234" means the
+        // server does AUTH TLS; anything else means it sent
+        // the greeting but wants a raw ClientHello next
+        // (greeting-then-implicit) — try TLS anyway, the
+        // greeting bytes are already consumed so the
+        // handshake now starts clean either way. But first
+        // try the legacy spelling: real curl sends AUTH SSL,
+        // not AUTH TLS (probed: curl 8.5.0, with and without
+        // the tlsv1.2 pin), so a server that only knows the
+        // legacy spelling refuses AUTH TLS and accepts
+        // AUTH SSL — the second attempt covers it.
+        string note;
+        try
+        {
+            var authReply = await SendAuthAsync(raw, prefix, "AUTH TLS", ct);
+            if (authReply is not null && authReply.StartsWith("234"))
+            {
+                note = $"plaintext greeting consumed ('{greeting}'), AUTH TLS accepted ('{authReply.Trim()}')";
+            }
+            else
+            {
+                var sslReply = await SendAuthAsync(raw, prefix, "AUTH SSL", ct);
+                note = sslReply is not null && sslReply.StartsWith("234")
+                    ? $"plaintext greeting consumed ('{greeting}'), AUTH TLS refused ('{(authReply ?? "(no reply)").Trim()}'), AUTH SSL accepted ('{sslReply.Trim()}')"
+                    : $"plaintext greeting consumed ('{greeting}'), AUTH TLS refused ('{(authReply ?? "(no reply)").Trim()}'), AUTH SSL refused ('{(sslReply ?? "(no reply)").Trim()}'), trying raw TLS";
+            }
+        }
+        catch (Exception ex)
+        {
+            note = $"plaintext greeting consumed ('{greeting}'), AUTH TLS send/read failed ({ex.GetType().Name}: {ex.Message}), trying raw TLS";
+        }
+        Program.Log($"[ImplicitFtps] {note}");
+        return (raw, true, note);
+    }
+
+    // Sends one AUTH command on the raw (pre-TLS) stream and
+    // reads its reply line; null when no reply arrives.
+    private static async Task<string?> SendAuthAsync(NetworkStream raw, List<byte> prefix, string command, CancellationToken ct)
+    {
+        var authBytes = Encoding.ASCII.GetBytes(command + "\r\n");
+        await raw.WriteAsync(authBytes, ct);
+        await raw.FlushAsync(ct);
+        return await ReadRawLineAsync(raw, prefix, ct);
+    }
+
+    // Reads one CRLF-terminated ASCII line from the raw
+    // (pre-TLS) stream, draining `prefix` first (bytes
+    // already read by the probe). Returns null when the
+    // stream closes or no byte arrives within the per-byte
+    // timeout before any byte of the line; a partial line
+    // is returned as-is when the timeout hits mid-line.
+    private static async Task<string?> ReadRawLineAsync(NetworkStream stream, List<byte> prefix, CancellationToken ct)
+    {
+        var sb = new StringBuilder();
+        while (true)
+        {
+            byte b;
+            if (prefix.Count > 0)
+            {
+                b = prefix[0];
+                prefix.RemoveAt(0);
+            }
+            else
+            {
+                var got = await ReadByteWithTimeoutAsync(stream, TimeSpan.FromSeconds(GreetingByteTimeoutSeconds), ct);
+                if (got is null) return sb.Length == 0 ? null : sb.ToString();
+                b = got.Value;
+            }
+            if (b == (byte)'\n') break;
+            if (b != (byte)'\r') sb.Append((char)b);
+        }
+        return sb.ToString();
+    }
+
+    private static async Task<byte?> ReadByteWithTimeoutAsync(NetworkStream stream, TimeSpan timeout, CancellationToken ct)
+    {
+        var buf = new byte[1];
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(timeout);
+        try
+        {
+            var n = await stream.ReadAsync(buf, timeoutCts.Token);
+            return n == 0 ? null : buf[0];
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    // Reads one control reply line if it arrives within
+    // `wait`; null when nothing arrives in time (no bytes
+    // consumed). Once the first byte arrives the line is
+    // read to completion under the caller's token — the
+    // server is mid-send, so it completes. Used only for
+    // the post-TLS greeting drain.
+    private static async Task<string?> ReadReplyAvailableAsync(SslStream stream, TimeSpan wait, CancellationToken ct)
+    {
+        var buf = new byte[1];
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(wait);
+        byte first;
+        try
+        {
+            var n = await stream.ReadAsync(buf, timeoutCts.Token);
+            if (n == 0) return null;
+            first = buf[0];
+        }
+        catch (OperationCanceledException) { return null; }
+        var sb = new StringBuilder();
+        sb.Append((char)first);
+        if (first == (byte)'\n') return sb.ToString();
+        while (true)
+        {
+            var n = await stream.ReadAsync(buf, ct);
+            if (n == 0) break;
+            sb.Append((char)buf[0]);
+            if (sb.ToString().EndsWith("\n")) break;
+        }
+        return sb.ToString();
+    }
+
+    // A stream that serves buffered prefix bytes first,
+    // then the inner stream — so a TLS byte the probe
+    // already read is replayed into the SslStream
+    // handshake instead of being lost. Disposing it
+    // disposes the inner stream (the TCP connection).
+    private sealed class PrefixedStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly byte[] _prefix;
+        private int _pos;
+
+        public PrefixedStream(Stream inner, byte[] prefix)
+        {
+            _inner = inner;
+            _prefix = prefix;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => _inner.Flush();
+        public override Task FlushAsync(CancellationToken ct) => _inner.FlushAsync(ct);
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_pos < _prefix.Length)
+            {
+                var n = Math.Min(count, _prefix.Length - _pos);
+                Array.Copy(_prefix, _pos, buffer, offset, n);
+                _pos += n;
+                return n;
+            }
+            return _inner.Read(buffer, offset, count);
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            if (_pos < _prefix.Length)
+            {
+                var n = Math.Min(buffer.Length, _prefix.Length - _pos);
+                _prefix.AsMemory(_pos, n).CopyTo(buffer);
+                _pos += n;
+                return n;
+            }
+            return await _inner.ReadAsync(buffer, ct);
+        }
+
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+        {
+            if (_pos < _prefix.Length)
+            {
+                var n = Math.Min(count, _prefix.Length - _pos);
+                Array.Copy(_prefix, _pos, buffer, offset, n);
+                _pos += n;
+                return n;
+            }
+            return await _inner.ReadAsync(buffer, offset, count, ct);
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
+            => _inner.WriteAsync(buffer, ct);
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+            => _inner.WriteAsync(buffer, offset, count, ct);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _inner.Dispose();
+            base.Dispose(disposing);
         }
     }
 
@@ -5276,14 +5549,23 @@ internal static class ImplicitFtps
 /// Schannel curl, because the Schannel backend fails the TLS
 /// handshake to these printers deterministically (Dec 4, 2026,
 /// SEC_E_INVALID_TOKEN, exit 35, on both Bambus — the 1799 TLS
-/// 1.2 pin changed nothing, so the fault is in curl's Schannel
-/// path, not the negotiated version). When the curl rung fails,
-/// UploadAsync's caller and ListAsync fall through to the
-/// built-in SslStream uploader (ImplicitFtps). Credentials travel
-/// only in a temp curl config file that is deleted afterwards;
-/// they never appear on the command line, and any returned
-/// reason has them redacted, so they cannot leak into the bridge
-/// log or the dashboard.</summary>
+/// 1.2 pin changed nothing). CORRECTION (2026.1206.2307-
+/// ftps-handshake): that Dec 4 reading was wrong — the Dec 6
+/// evidence shows the built-in SslStream rung failing at the
+/// same control handshake, so the fault is NOT in curl's
+/// Schannel path; the printers' 990 server sends a plaintext
+/// greeting before TLS, which every implicit-TLS client
+/// chokes on. The OpenSSL preference stays (it is still the
+/// better backend), and the curl rung now retries once as
+/// EXPLICIT FTPS (ftp:// + ssl-reqd: read the greeting, send
+/// AUTH TLS) when the implicit attempt fails with exit 35.
+/// When the curl rung fails, UploadAsync's caller and
+/// ListAsync fall through to the built-in SslStream uploader
+/// (ImplicitFtps). Credentials travel only in a temp curl
+/// config file that is deleted afterwards; they never appear
+/// on the command line, and any returned reason has them
+/// redacted, so they cannot leak into the bridge log or the
+/// dashboard.</summary>
 internal static class CurlFtps
 {
     // FTPS UPLOAD RETRY (2026.1126.1767-ftps-upload-retry): the Nov 25
@@ -5314,6 +5596,7 @@ internal static class CurlFtps
         try { fileLen = new FileInfo(localPath).Length; }
         catch (Exception ex) { return (false, $"cannot read local file: {ex.Message}", false); }
         string lastReason = "";
+        var lastExitCode = -1;
         for (var attempt = 1; attempt <= MaxUploadAttempts; attempt++)
         {
             var started = DateTime.UtcNow;
@@ -5329,7 +5612,7 @@ internal static class CurlFtps
             // traces at most per host per upload (attempts 1 and
             // 3), each tail-only and redacted.
             var verbose = attempt == 1 || attempt == MaxUploadAttempts;
-            var (ok, reason) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, attempt == 1, ct);
+            var (ok, reason, exitCode) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, attempt == 1, explicitFtps: false, ct);
             var elapsed = DateTime.UtcNow - started;
             if (ok)
             {
@@ -5338,9 +5621,35 @@ internal static class CurlFtps
                 return (true, "", false);
             }
             lastReason = reason;
+            lastExitCode = exitCode;
             Program.Log($"[CurlFtps] Upload attempt {attempt} of {MaxUploadAttempts} failed after {elapsed.TotalSeconds:F1}s: {reason}");
             if (attempt < MaxUploadAttempts)
                 await Task.Delay(TimeSpan.FromSeconds(RetryDelaySeconds), ct);
+        }
+        // FTPS HANDSHAKE (2026.1206.2307-ftps-handshake):
+        // every implicit attempt failed at the TLS handshake
+        // (exit 35) — the server sends a plaintext greeting
+        // first, which implicit TLS cannot read. ONE explicit
+        // FTPS retry (ftp:// + ssl-reqd): curl reads the
+        // greeting and sends AUTH TLS itself. Only on exit 35
+        // — a timeout (28), a size mismatch (exit 0), or any
+        // other failure is not a handshake-shape failure and
+        // gets no explicit retry. A deterministic exit-35
+        // server costs 3 fast implicit attempts + 1 explicit
+        // attempt per host, then the caller ladders to the
+        // built-in uploader as before.
+        if (lastExitCode == 35)
+        {
+            var started = DateTime.UtcNow;
+            var (expOk, expReason, _) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose: true, logArgs: true, explicitFtps: true, ct);
+            var elapsed = DateTime.UtcNow - started;
+            if (expOk)
+            {
+                Program.Log($"[CurlFtps] Upload succeeded via explicit FTPS (AUTH TLS) after implicit exit 35, in {elapsed.TotalSeconds:F1}s");
+                return (true, "", false);
+            }
+            lastReason = $"{lastReason}; {expReason}";
+            Program.Log($"[CurlFtps] Explicit FTPS retry failed after {elapsed.TotalSeconds:F1}s: {expReason}");
         }
         return (false, lastReason, false);
     }
@@ -5357,9 +5666,9 @@ internal static class CurlFtps
     // these printers is untested, so forcing PASV could regress the
     // upload; it stays a hypothesis to test live after deploy, not a
     // change in this build.
-    private static async Task<(bool Ok, string Reason)> UploadOnceAsync(
+    private static async Task<(bool Ok, string Reason, int ExitCode)> UploadOnceAsync(
         string curlExe, string host, string user, string password,
-        string localPath, string remotePath, long fileLen, bool verbose, bool logArgs, CancellationToken ct)
+        string localPath, string remotePath, long fileLen, bool verbose, bool logArgs, bool explicitFtps, CancellationToken ct)
     {
         var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
         try
@@ -5368,33 +5677,40 @@ internal static class CurlFtps
             var segments = remotePath.Split('/', StringSplitOptions.RemoveEmptyEntries)
                 .Select(Uri.EscapeDataString);
             var urlPath = "/" + string.Join("/", segments);
+            // FTPS HANDSHAKE (2026.1206.2307-ftps-handshake):
+            // explicitFtps switches the URL scheme from ftps://
+            // (implicit TLS: handshake immediately) to ftp://
+            // (explicit TLS: curl reads the plaintext greeting,
+            // sends AUTH TLS, then handshakes). ssl-reqd still
+            // requires TLS either way — a plaintext fallback
+            // is impossible. Everything else in the config is
+            // identical between the two modes.
+            var scheme = explicitFtps ? "ftp" : "ftps";
             var config = string.Join("\n",
                 "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                 "insecure",
                 "ssl-reqd",
                 // FTPS TLS PIN (2026.1204.1799-ftps-fix): curl on
                 // Windows negotiates TLS 1.3 by default through
-                // schannel, and the printers' embedded TLS servers
-                // fail that handshake with SEC_E_INVALID_TOKEN
-                // (curl exit 35) — Dec 4, 2026, both Bambus,
-                // deterministic on every attempt, in UploadAsync
-                // and in ListAsync (self-test ftp_cache). Every
-                // other TLS path in this bridge pins TLS 1.2
-                // (MQTT, ImplicitFtps) and works; curl is pinned
-                // to exactly TLS 1.2 to match. What flipped it
-                // on Dec 4 is not recorded anywhere the bridge
-                // can see (FTPS worked Dec 3 evening with this
-                // same binary and config) — LogCurlVersionOnce
-                // records the curl build so the next flip is
-                // attributable, and the verbose trace on the
-                // final failed attempt shows the handshake.
+                // schannel. The pin was built on the theory that
+                // the printers' embedded TLS servers fail a TLS
+                // 1.3 handshake with SEC_E_INVALID_TOKEN — but
+                // the pin changed nothing live (self-test still
+                // 8/11 after 1799), and the Dec 6 evidence shows
+                // the built-in SslStream rung failing at the same
+                // handshake, so the fault was never the TLS
+                // version: it is the plaintext greeting the
+                // server sends before TLS. The pin stays — it
+                // matches every other TLS path in this bridge
+                // (MQTT, ImplicitFtps) and costs nothing — but
+                // it is not the fix; the explicit retry is.
                 "tlsv1.2",
                 "tls-max = 1.2",
                 "connect-timeout = 30",
                 "max-time = 300",
                 "ftp-create-dirs",
                 "upload-file = \"" + Esc(localPath) + "\"",
-                "url = \"ftps://" + host + ":990" + urlPath + "\"",
+                "url = \"" + scheme + "://" + host + ":990" + urlPath + "\"",
                 "silent",
                 "show-error",
                 "write-out = \"%{size_upload}\"");
@@ -5413,7 +5729,7 @@ internal static class CurlFtps
             // like "1.2"). One line per upload, newlines
             // flattened.
             if (logArgs)
-                Program.Log($"[CurlFtps] Upload args ({fileLen} bytes -> ftps://{host}:990{urlPath}): " +
+                Program.Log($"[CurlFtps] Upload args ({fileLen} bytes -> {scheme}://{host}:990{urlPath}): " +
                     config.Replace("user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                         "user = \"" + Esc(user) + ":****\"", StringComparison.Ordinal)
                         .Replace("\n", " | ", StringComparison.Ordinal));
@@ -5440,7 +5756,10 @@ internal static class CurlFtps
                 // trace in the bridge log (redacted, tail only —
                 // the failure is at the end), so the next TLS
                 // failure is diagnosable from the log alone.
-                if (verbose) LogTlsTrace("upload", stderr, password);
+                // The explicit retry logs under "upload-explicit"
+                // so its trace is distinguishable from the
+                // implicit attempts' traces.
+                if (verbose) LogTlsTrace(explicitFtps ? "upload-explicit" : "upload", stderr, password);
                 // FTPS CAPTURE (2026.1206.2112-ftps-capture): the
                 // old 300-char cap clipped the diagnostic tail.
                 // The Dec 6 stderr was 299 chars — it fit by ONE
@@ -5452,15 +5771,16 @@ internal static class CurlFtps
                 // flattened (OneLine) so the both-rung log line
                 // and the dashboard reason are single-line.
                 if (err.Length > 2000) err = err[..2000];
-                return (false, $"curl FTPS upload failed (exit {proc.ExitCode}): {err}");
+                var mode = explicitFtps ? "explicit FTPS upload" : "curl FTPS upload";
+                return (false, $"{mode} failed (exit {proc.ExitCode}): {err}", proc.ExitCode);
             }
             if (!long.TryParse(stdout.Trim(), out var uploaded) || uploaded != fileLen)
-                return (false, $"curl FTPS upload size mismatch (uploaded {stdout.Trim()} of {fileLen} bytes)");
-            return (true, "");
+                return (false, $"curl FTPS upload size mismatch (uploaded {stdout.Trim()} of {fileLen} bytes)", 0);
+            return (true, "", 0);
         }
         catch (Exception ex)
         {
-            return (false, $"curl FTPS upload failed: {OneLine(Redact(ex.Message, password))}");
+            return (false, $"curl FTPS upload failed: {OneLine(Redact(ex.Message, password))}", -1);
         }
         finally
         {
@@ -5504,12 +5824,52 @@ internal static class CurlFtps
         }
         var curlExe = selection.Path;
         LogCurlVersionOnce(selection);
+        var (ok, entries, reason, exitCode) = await ListOnceAsync(curlExe, host, user, password, path, verbose, explicitFtps: false, port, ct);
+        if (ok) return (true, entries, "");
+        if (verbose) return (false, new List<FtpEntry>(), reason);
+        // FTPS HANDSHAKE (2026.1206.2307-ftps-handshake):
+        // exit 35 only. First the diagnostic verbose re-run
+        // (its result is discarded — it only leaves the
+        // handshake trace; timeouts are not re-run, a stalled
+        // list already cost its timeout once). Then ONE
+        // explicit FTPS retry: the server sends a plaintext
+        // greeting first, which implicit TLS cannot read.
+        if (exitCode == 35)
+        {
+            try { await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: false, port, ct); } catch { /* best effort */ }
+            var (expOk, expEntries, expReason, _) = await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: true, port, ct);
+            if (expOk) return (true, expEntries, "");
+            reason = $"{reason}; {expReason}";
+        }
+        // FTPS LADDER, SECOND RUNG (2026.1204.1800-ftps-fix):
+        // the curl rung failed — try the built-in uploader
+        // before failing. The curl reason is still what is
+        // returned when both rungs fail (it names the live
+        // address the operator checks first).
+        var curlReason = reason;
+        var (impOk, impEntries, impReason) = await ImplicitFtps.ListAsync(host, port, user, password, path, ct);
+        if (impOk) return (true, impEntries, "");
+        Program.Log($"[CurlFtps] curl list failed ({curlReason}); built-in list failed ({OneLine(impReason)}).");
+        return (false, new List<FtpEntry>(), curlReason);
+    }
+
+    // One curl listing invocation: fresh temp config file,
+    // fresh curl process. explicitFtps switches the URL
+    // scheme from ftps:// to ftp:// (explicit TLS: curl
+    // reads the plaintext greeting, sends AUTH TLS, then
+    // handshakes) — see UploadOnceAsync. Returns the curl
+    // exit code so the caller can tell a handshake failure
+    // (35) from a timeout (28) or anything else.
+    private static async Task<(bool Ok, List<FtpEntry> Entries, string Reason, int ExitCode)> ListOnceAsync(
+        string curlExe, string host, string user, string password, string path, bool verbose, bool explicitFtps, int port, CancellationToken ct)
+    {
         var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
         try
         {
             string Esc(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");
             var urlPath = "/" + string.Join("/", path.Split('/', StringSplitOptions.RemoveEmptyEntries)
                 .Select(Uri.EscapeDataString));
+            var scheme = explicitFtps ? "ftp" : "ftps";
             var config = string.Join("\n",
                 "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                 "insecure",
@@ -5522,7 +5882,7 @@ internal static class CurlFtps
                 "tls-max = 1.2",
                 "connect-timeout = 30",
                 "max-time = 300",
-                "url = \"ftps://" + host + ":990" + urlPath + "\"",
+                "url = \"" + scheme + "://" + host + ":990" + urlPath + "\"",
                 "silent",
                 "show-error");
             if (verbose) config += "\nverbose";
@@ -5547,22 +5907,12 @@ internal static class CurlFtps
                 var err = OneLine(Redact(stderr.Trim(), password));
                 if (verbose)
                 {
-                    // Diagnostic re-run: leave the handshake trace
+                    // Diagnostic run: leave the handshake trace
                     // in the bridge log (redacted, tail only).
-                    LogTlsTrace("list", stderr, password);
-                }
-                else if (proc.ExitCode == 35)
-                {
-                    // TLS failure with no trace yet: one diagnostic
-                    // re-list with verbose on, so a deterministic
-                    // handshake failure is diagnosable from the log
-                    // alone. Timeouts (exit 28) are not re-run —
-                    // a stalled list already cost its timeout once.
-                    // The re-run's result is discarded — it only
-                    // leaves the trace; it does not ladder (the
-                    // outer call ladders below, so the built-in
-                    // uploader is tried exactly once).
-                    try { await ListAsync(host, user, password, ct, path, verbose: true, port: port); } catch { /* best effort */ }
+                    // The explicit retry logs under
+                    // "list-explicit" so its trace is
+                    // distinguishable from the implicit one.
+                    LogTlsTrace(explicitFtps ? "list-explicit" : "list", stderr, password);
                 }
                 // FTPS CAPTURE (2026.1206.2112-ftps-capture): same
                 // 300 -> 2000 cap raise and OneLine flattening as
@@ -5570,17 +5920,8 @@ internal static class CurlFtps
                 // same handshake tail, and the combined log line
                 // below must stay one line.
                 if (err.Length > 2000) err = err[..2000];
-                var curlReason = $"curl FTP listing failed (exit {proc.ExitCode}): {err}";
-                if (verbose) return (false, new List<FtpEntry>(), curlReason);
-                // FTPS LADDER, SECOND RUNG (2026.1204.1800-ftps-fix):
-                // the curl rung failed — try the built-in uploader
-                // before failing. The curl reason is still what is
-                // returned when both rungs fail (it names the live
-                // address the operator checks first).
-                var (impOk, impEntries, impReason) = await ImplicitFtps.ListAsync(host, port, user, password, path, ct);
-                if (impOk) return (true, impEntries, "");
-                Program.Log($"[CurlFtps] curl list failed ({curlReason}); built-in list failed ({OneLine(impReason)}).");
-                return (false, new List<FtpEntry>(), curlReason);
+                var mode = explicitFtps ? "explicit FTPS listing" : "curl FTP listing";
+                return (false, new List<FtpEntry>(), $"{mode} failed (exit {proc.ExitCode}): {err}", proc.ExitCode);
             }
             var entries = new List<FtpEntry>();
             foreach (var raw in stdout.Split('\n'))
@@ -5606,11 +5947,11 @@ internal static class CurlFtps
                     size = s;
                 entries.Add(new FtpEntry(name, size, isDir));
             }
-            return (true, entries, "");
+            return (true, entries, "", 0);
         }
         catch (Exception ex)
         {
-            return (false, new List<FtpEntry>(), $"curl FTP listing failed: {OneLine(Redact(ex.Message, password))}");
+            return (false, new List<FtpEntry>(), $"curl FTP listing failed: {OneLine(Redact(ex.Message, password))}", -1);
         }
         finally
         {
@@ -5624,6 +5965,13 @@ internal static class CurlFtps
     // the Schannel backend fails the TLS handshake to these
     // printers deterministically (Dec 4, 2026, SEC_E_INVALID_TOKEN,
     // exit 35, both Bambus; the 1799 TLS 1.2 pin changed nothing).
+    // CORRECTION (2026.1206.2307-ftps-handshake): the Dec 6
+    // evidence shows the built-in SslStream rung failing at the
+    // same handshake, so the fault is the printers' plaintext
+    // greeting before TLS, not the Schannel backend — but the
+    // OpenSSL preference stays: an OpenSSL curl is the more
+    // forgiving TLS stack, and the explicit-FTPS retry below is
+    // what actually addresses the greeting, on either backend.
     // Git for Windows ships an OpenSSL curl at
     // <ProgramFiles>\Git\mingw64\bin\curl.exe — probed here
     // alongside PATH + System32. The choice is re-probed on every
