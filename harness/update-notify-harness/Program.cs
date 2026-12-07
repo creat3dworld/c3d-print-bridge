@@ -5,10 +5,13 @@
 // Marlena Dec 6, 2026): the 1805 rule "install only when
 // idle" is GONE. Under 1806 the install fires while a
 // print is running, as long as no file transfer or slice
-// fixtures re-pinned for the running version on every version bump
-// (1811: running version is now 2026.1206.1811-serial-matching, so the
-// "newer" fixtures move to 1812/1813/1814 and the "same version"
-// fixtures move to 1811 — the same mechanical update the 1807 build did).
+// fixtures are DERIVED from the running version, not
+// hardcoded: under the date+time version rule (Marlena,
+// Dec 6, 2026) the running core moves on every build, so
+// hardcoded "newer" fixtures (1812/1813/1814) went stale
+// the moment the running version passed them — that is
+// exactly the 20 failures the 2040 build found. Deriving
+// them here means no future build has to re-pin them.
 // is in progress — and waits while one is.
 //
 // RUN (from the bridge-machine-update dir):
@@ -145,13 +148,29 @@ internal static class UpdateNotifyHarness
     {
         Console.WriteLine($"Running version: {Program.Version}");
 
+        // Fixtures derived from the running version (see the
+        // header): the core is YYYY.MMDD.HHMM, and +1/+2/+3 on
+        // the HHMM part always sorts newer (SortableVersion
+        // compares the numeric parts ordinally; 2060 sorts
+        // after 2059 even though it is not a real clock time,
+        // and these are fixtures, never real versions).
+        var core = Program.Version.Split('-')[0];
+        var coreParts = core.Split('.');
+        var hhmm = int.Parse(coreParts[2]);
+        string Newer(int n) => $"{coreParts[0]}.{coreParts[1]}.{hhmm + n:D4}";
+        var newer1 = Newer(1);
+        var newer2 = Newer(2);
+        var newer3 = Newer(3);
+        var sameMinute = core + ".1";
+        var sameCoreSlug = core + "-other-slug";
+
         // ---- A. Updater.IsUpdateAvailable ----
         Section("A. IsUpdateAvailable (vs running " + Program.Version + ")");
-        Check("A1 newer version is an update", Updater.IsUpdateAvailable("2026.1206.1812-x"));
+        Check("A1 newer version is an update", Updater.IsUpdateAvailable(newer1 + "-x"));
         Check("A2 same version is not an update", !Updater.IsUpdateAvailable(Program.Version));
-        Check("A3 same core, different slug is not an update", !Updater.IsUpdateAvailable("2026.1206.1811-other-slug"));
+        Check("A3 same core, different slug is not an update", !Updater.IsUpdateAvailable(sameCoreSlug));
         Check("A4 older version is not an update", !Updater.IsUpdateAvailable("2026.1206.1805-update-notify"));
-        Check("A5 same-minute .N is an update", Updater.IsUpdateAvailable("2026.1206.1811.1"));
+        Check("A5 same-minute .N is an update", Updater.IsUpdateAvailable(sameMinute));
         Check("A6 null is not an update", !Updater.IsUpdateAvailable(null));
         Check("A7 empty is not an update", !Updater.IsUpdateAvailable("   "));
         Check("A8 garbage is not an update (and does not throw)", !Updater.IsUpdateAvailable("garbage"));
@@ -191,65 +210,65 @@ internal static class UpdateNotifyHarness
         balloons.Clear(); installs.Clear(); verifyCalls = 0;
         BridgeUpdateNotifier.OnUpdateAvailable = v => balloons.Add(v);
         BridgeUpdateNotifier.OnInstallReady = v => installs.Add(v);
-        SetVerifyStub(() => Task.FromResult(Available("2026.1206.1812")), () => verifyCalls++);
+        SetVerifyStub(() => Task.FromResult(Available(newer1)), () => verifyCalls++);
         SetAutoUpdateStub(true);
         SetAnyPrinting(true);
         var c1 = NewClient();
-        FeedStatusBody(c1, """{"bridge_version_latest":"2026.1206.1812-x","bridge_update_available":true}""");
+        FeedStatusBody(c1, $$"""{"bridge_version_latest":"{{newer1}}-x","bridge_update_available":true}""");
         await BridgeUpdateNotifier.CheckAsync(c1);
-        Check("C1 pending set after verified update", BridgeUpdateNotifier.PendingVersion == "2026.1206.1812");
-        Check("C1 balloon fired once", balloons.Count == 1 && balloons[0] == "2026.1206.1812");
-        Check("C1 install fires while printing (no transfer)", installs.Count == 1 && installs[0] == "2026.1206.1812");
+        Check("C1 pending set after verified update", BridgeUpdateNotifier.PendingVersion == newer1);
+        Check("C1 balloon fired once", balloons.Count == 1 && balloons[0] == newer1);
+        Check("C1 install fires while printing (no transfer)", installs.Count == 1 && installs[0] == newer1);
         Check("C1 verify called once", verifyCalls == 1);
 
         // C2: same state again -> throttle, no second verify, no second balloon, no second install.
         await BridgeUpdateNotifier.CheckAsync(c1);
         Check("C2 verify throttled (still once)", verifyCalls == 1);
         Check("C2 balloon still once", balloons.Count == 1);
-        Check("C2 pending unchanged", BridgeUpdateNotifier.PendingVersion == "2026.1206.1812");
+        Check("C2 pending unchanged", BridgeUpdateNotifier.PendingVersion == newer1);
         Check("C2 install still once", installs.Count == 1);
 
         // C3 (1809): an upload in progress blocks the
         // install; when the upload ends, the next cycle
-        // fires it. Fresh version (1812) because C1's
+        // fires it. Fresh version (newer2) because C1's
         // install is deduped per version.
         NotifierReset();
         balloons.Clear(); installs.Clear(); verifyCalls = 0;
         BridgeUpdateNotifier.OnUpdateAvailable = v => balloons.Add(v);
         BridgeUpdateNotifier.OnInstallReady = v => installs.Add(v);
-        SetVerifyStub(() => Task.FromResult(Available("2026.1206.1813")), () => verifyCalls++);
+        SetVerifyStub(() => Task.FromResult(Available(newer2)), () => verifyCalls++);
         SetAutoUpdateStub(true);
         SetAnyPrinting(true);
         BeginHarnessSend();
         var c3 = NewClient();
-        FeedStatusBody(c3, """{"bridge_version_latest":"2026.1206.1813-x","bridge_update_available":true}""");
+        FeedStatusBody(c3, $$"""{"bridge_version_latest":"{{newer2}}-x","bridge_update_available":true}""");
         await BridgeUpdateNotifier.CheckAsync(c3);
-        Check("C3 pending set while uploading", BridgeUpdateNotifier.PendingVersion == "2026.1206.1813");
+        Check("C3 pending set while uploading", BridgeUpdateNotifier.PendingVersion == newer2);
         Check("C3 balloon fired while uploading", balloons.Count == 1);
         Check("C3 install NOT fired while uploading", installs.Count == 0);
         EndHarnessSend();
         await BridgeUpdateNotifier.CheckAsync(c3);
-        Check("C3 install fires once the upload ends", installs.Count == 1 && installs[0] == "2026.1206.1813");
+        Check("C3 install fires once the upload ends", installs.Count == 1 && installs[0] == newer2);
 
         // C3b (1809): same for a slice — blocked while
         // slicing, fires once the slice ends. Fresh version
-        // (1813) for the same dedup reason.
+        // (newer3) for the same dedup reason.
         NotifierReset();
         balloons.Clear(); installs.Clear(); verifyCalls = 0;
         BridgeUpdateNotifier.OnUpdateAvailable = v => balloons.Add(v);
         BridgeUpdateNotifier.OnInstallReady = v => installs.Add(v);
-        SetVerifyStub(() => Task.FromResult(Available("2026.1206.1814")), () => verifyCalls++);
+        SetVerifyStub(() => Task.FromResult(Available(newer3)), () => verifyCalls++);
         SetAutoUpdateStub(true);
         SetAnyPrinting(false);
         SetSlicing(true);
         var c3b = NewClient();
-        FeedStatusBody(c3b, """{"bridge_version_latest":"2026.1206.1814-x","bridge_update_available":true}""");
+        FeedStatusBody(c3b, $$"""{"bridge_version_latest":"{{newer3}}-x","bridge_update_available":true}""");
         await BridgeUpdateNotifier.CheckAsync(c3b);
-        Check("C3b pending set while slicing", BridgeUpdateNotifier.PendingVersion == "2026.1206.1814");
+        Check("C3b pending set while slicing", BridgeUpdateNotifier.PendingVersion == newer3);
         Check("C3b install NOT fired while slicing", installs.Count == 0);
         SetSlicing(false);
         await BridgeUpdateNotifier.CheckAsync(c3b);
-        Check("C3b install fires once the slice ends", installs.Count == 1 && installs[0] == "2026.1206.1814");
+        Check("C3b install fires once the slice ends", installs.Count == 1 && installs[0] == newer3);
 
         // C4: still idle, still pending -> no second install fire.
         await BridgeUpdateNotifier.CheckAsync(c3b);
@@ -279,7 +298,7 @@ internal static class UpdateNotifyHarness
         SetAutoUpdateStub(true);
         SetAnyPrinting(false);
         var c6 = NewClient();
-        FeedStatusBody(c6, """{"bridge_version_latest":"2026.1206.1812-x","bridge_update_available":true}""");
+        FeedStatusBody(c6, $$"""{"bridge_version_latest":"{{newer1}}-x","bridge_update_available":true}""");
         await BridgeUpdateNotifier.CheckAsync(c6);
         Check("C6 GitHub up-to-date overrides the hint", BridgeUpdateNotifier.PendingVersion is null && balloons.Count == 0 && installs.Count == 0);
 
@@ -288,13 +307,13 @@ internal static class UpdateNotifyHarness
         balloons.Clear(); installs.Clear(); verifyCalls = 0;
         BridgeUpdateNotifier.OnUpdateAvailable = v => balloons.Add(v);
         BridgeUpdateNotifier.OnInstallReady = v => installs.Add(v);
-        SetVerifyStub(() => Task.FromResult(Available("2026.1206.1812")), () => verifyCalls++);
+        SetVerifyStub(() => Task.FromResult(Available(newer1)), () => verifyCalls++);
         SetAutoUpdateStub(false);
         SetAnyPrinting(false);
         var c7 = NewClient();
-        FeedStatusBody(c7, """{"bridge_version_latest":"2026.1206.1812-x","bridge_update_available":true}""");
+        FeedStatusBody(c7, $$"""{"bridge_version_latest":"{{newer1}}-x","bridge_update_available":true}""");
         await BridgeUpdateNotifier.CheckAsync(c7);
-        Check("C7 auto-update OFF: pending + balloon", BridgeUpdateNotifier.PendingVersion == "2026.1206.1812" && balloons.Count == 1);
+        Check("C7 auto-update OFF: pending + balloon", BridgeUpdateNotifier.PendingVersion == newer1 && balloons.Count == 1);
         Check("C7 auto-update OFF: install never fires", installs.Count == 0);
         await BridgeUpdateNotifier.CheckAsync(c7);
         Check("C7 auto-update OFF: still no install on re-check", installs.Count == 0);
@@ -308,7 +327,7 @@ internal static class UpdateNotifyHarness
         SetAutoUpdateStub(true);
         SetAnyPrinting(false);
         var c8 = NewClient();
-        FeedStatusBody(c8, """{"bridge_version_latest":"2026.1206.1812-x","bridge_update_available":true}""");
+        FeedStatusBody(c8, $$"""{"bridge_version_latest":"{{newer1}}-x","bridge_update_available":true}""");
         await BridgeUpdateNotifier.CheckAsync(c8);
         Check("C8 failed verify: nothing pending", BridgeUpdateNotifier.PendingVersion is null && balloons.Count == 0);
 
@@ -319,13 +338,13 @@ internal static class UpdateNotifyHarness
         balloons.Clear(); installs.Clear();
         BridgeUpdateNotifier.OnUpdateAvailable = v => balloons.Add(v);
         BridgeUpdateNotifier.OnInstallReady = v => installs.Add(v);
-        SetVerifyStub(() => Task.FromResult(Available("2026.1206.1812")));
+        SetVerifyStub(() => Task.FromResult(Available(newer1)));
         SetAutoUpdateStub(true);
         SetAnyPrinting(true);
         var c9 = NewClient();
-        FeedStatusBody(c9, """{"bridge_version_latest":"2026.1206.1812-x","bridge_update_available":true}""");
+        FeedStatusBody(c9, $$"""{"bridge_version_latest":"{{newer1}}-x","bridge_update_available":true}""");
         await BridgeUpdateNotifier.CheckAsync(c9);
-        Check("C9 pending set first", BridgeUpdateNotifier.PendingVersion == "2026.1206.1812");
+        Check("C9 pending set first", BridgeUpdateNotifier.PendingVersion == newer1);
         Check("C9 install fires while printing (no transfer)", installs.Count == 1);
         FeedStatusBody(c9, """{"bridge_version_latest":"2026.1206.1809-firmware-push","bridge_update_available":false}""");
         await BridgeUpdateNotifier.CheckAsync(c9);

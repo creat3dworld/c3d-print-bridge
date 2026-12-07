@@ -2339,7 +2339,7 @@ public sealed class BambuAdapter : IPrinterAdapter
                     return implicitResult;
                 }
                 firstReason ??= curl.CurlMissing
-                    ? implicitResult.Reason
+                    ? CurlFtps.OneLine(implicitResult.Reason)
                     // QUEUE-CLEARING (2026.1206.1803, item B7):
                     // the returned reason names BOTH rungs — the
                     // curl reason first (the existing shape,
@@ -2352,10 +2352,18 @@ public sealed class BambuAdapter : IPrinterAdapter
                     // what the server answered) stayed in the
                     // bridge log only. The per-host log line
                     // below still carries both reasons in full.
-                    : curl.Reason + "; built-in uploader: " + implicitResult.Reason;
+                    // FTPS CAPTURE (2026.1206.2112-ftps-capture):
+                    // the combined reason is flattened (OneLine)
+                    // so the returned reason and the log line
+                    // below are single-line — the built-in
+                    // reason can carry newlines from an
+                    // exception message, and the Dec 6 both-rung
+                    // line proved a multi-line entry is only
+                    // half-retrieved by a pattern grep.
+                    : CurlFtps.OneLine(curl.Reason + "; built-in uploader: " + implicitResult.Reason);
                 Program.Log(hasNext
-                    ? $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed via curl ({curl.Reason}) and via built-in uploader ({implicitResult.Reason}); trying the next address."
-                    : $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed via curl ({curl.Reason}) and via built-in uploader ({implicitResult.Reason}); no more addresses to try.");
+                    ? $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed via curl ({curl.Reason}) and via built-in uploader ({CurlFtps.OneLine(implicitResult.Reason)}); trying the next address."
+                    : $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed via curl ({curl.Reason}) and via built-in uploader ({CurlFtps.OneLine(implicitResult.Reason)}); no more addresses to try.");
             }
             return (false, $"FTPS upload to printer '{Name}' failed: {firstReason ?? "no address answered"}");
         }
@@ -5427,13 +5435,23 @@ internal static class CurlFtps
             await proc.WaitForExitAsync(ct);
             if (proc.ExitCode != 0)
             {
-                var err = Redact(stderr.Trim(), password);
+                var err = OneLine(Redact(stderr.Trim(), password));
                 // The verbose final attempt leaves its handshake
                 // trace in the bridge log (redacted, tail only —
                 // the failure is at the end), so the next TLS
                 // failure is diagnosable from the log alone.
                 if (verbose) LogTlsTrace("upload", stderr, password);
-                if (err.Length > 300) err = err[..300];
+                // FTPS CAPTURE (2026.1206.2112-ftps-capture): the
+                // old 300-char cap clipped the diagnostic tail.
+                // The Dec 6 stderr was 299 chars — it fit by ONE
+                // char, and the SEC_E_INVALID_TOKEN suffix lives
+                // at the end. 2000 keeps the whole handshake
+                // failure; the dashboard stores the reason
+                // verbatim (c3d_bridge_errors, no cap), so no
+                // dashboard change is needed. The reason is
+                // flattened (OneLine) so the both-rung log line
+                // and the dashboard reason are single-line.
+                if (err.Length > 2000) err = err[..2000];
                 return (false, $"curl FTPS upload failed (exit {proc.ExitCode}): {err}");
             }
             if (!long.TryParse(stdout.Trim(), out var uploaded) || uploaded != fileLen)
@@ -5442,7 +5460,7 @@ internal static class CurlFtps
         }
         catch (Exception ex)
         {
-            return (false, $"curl FTPS upload failed: {Redact(ex.Message, password)}");
+            return (false, $"curl FTPS upload failed: {OneLine(Redact(ex.Message, password))}");
         }
         finally
         {
@@ -5526,7 +5544,7 @@ internal static class CurlFtps
             await proc.WaitForExitAsync(ct);
             if (proc.ExitCode != 0)
             {
-                var err = Redact(stderr.Trim(), password);
+                var err = OneLine(Redact(stderr.Trim(), password));
                 if (verbose)
                 {
                     // Diagnostic re-run: leave the handshake trace
@@ -5546,7 +5564,12 @@ internal static class CurlFtps
                     // uploader is tried exactly once).
                     try { await ListAsync(host, user, password, ct, path, verbose: true, port: port); } catch { /* best effort */ }
                 }
-                if (err.Length > 300) err = err[..300];
+                // FTPS CAPTURE (2026.1206.2112-ftps-capture): same
+                // 300 -> 2000 cap raise and OneLine flattening as
+                // UploadOnceAsync — the list reason carries the
+                // same handshake tail, and the combined log line
+                // below must stay one line.
+                if (err.Length > 2000) err = err[..2000];
                 var curlReason = $"curl FTP listing failed (exit {proc.ExitCode}): {err}";
                 if (verbose) return (false, new List<FtpEntry>(), curlReason);
                 // FTPS LADDER, SECOND RUNG (2026.1204.1800-ftps-fix):
@@ -5556,7 +5579,7 @@ internal static class CurlFtps
                 // address the operator checks first).
                 var (impOk, impEntries, impReason) = await ImplicitFtps.ListAsync(host, port, user, password, path, ct);
                 if (impOk) return (true, impEntries, "");
-                Program.Log($"[CurlFtps] curl list failed ({curlReason}); built-in list failed ({impReason}).");
+                Program.Log($"[CurlFtps] curl list failed ({curlReason}); built-in list failed ({OneLine(impReason)}).");
                 return (false, new List<FtpEntry>(), curlReason);
             }
             var entries = new List<FtpEntry>();
@@ -5587,7 +5610,7 @@ internal static class CurlFtps
         }
         catch (Exception ex)
         {
-            return (false, new List<FtpEntry>(), $"curl FTP listing failed: {Redact(ex.Message, password)}");
+            return (false, new List<FtpEntry>(), $"curl FTP listing failed: {OneLine(Redact(ex.Message, password))}");
         }
         finally
         {
@@ -5698,6 +5721,22 @@ internal static class CurlFtps
         Program.Log($"[CurlFtps] curl: {selection.VersionLine} [backend {selection.Backend}, {selection.Path}]");
     }
 
+    // FTPS CAPTURE (2026.1206.2112-ftps-capture): flatten a
+    // multi-line string to ONE log line. The Dec 6 failures
+    // proved the trap: the TLS trace and the failure Reasons
+    // carried embedded newlines, so a pattern grep on the PC
+    // (Action1 Select-String) returned only the first physical
+    // line — "* Trying 10.0.0.127:990..." — and the rest of
+    // the trace and the reason, including the built-in rung's
+    // verdict, sat on following lines nobody fetched. One
+    // line per entry makes the whole trace retrievable by one
+    // pattern, the same convention the Upload-args line
+    // already uses (" | " separators).
+    internal static string OneLine(string s) =>
+        s.Replace("\r\n", "\n", StringComparison.Ordinal)
+         .Replace('\r', '\n')
+         .Replace("\n", " | ", StringComparison.Ordinal);
+
     // Log the redacted verbose curl trace, so the next TLS
     // failure is diagnosable from the bridge log alone: the
     // trace shows whether the server sent anything at all,
@@ -5710,9 +5749,14 @@ internal static class CurlFtps
     // distinction lives in the EARLY lines (connection
     // markers, FTP command sequence), which a tail-only
     // log would cut. Only a long trace is tail-truncated.
+    // FTPS CAPTURE (2026.1206.2112-ftps-capture): the trace
+    // is flattened to one line (OneLine) — the Dec 6 trace
+    // was logged multi-line and a pattern grep returned only
+    // its first line, so the control-vs-data distinction it
+    // carried was never retrieved.
     private static void LogTlsTrace(string what, string stderr, string password)
     {
-        var trace = Redact(stderr.Trim(), password);
+        var trace = OneLine(Redact(stderr.Trim(), password));
         if (trace.Length > 8000) trace = "...(truncated, tail only)..." + trace[^2000..];
         Program.Log($"[CurlFtps] TLS trace ({what}, {trace.Length} chars): {trace}");
     }
