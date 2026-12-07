@@ -2489,10 +2489,68 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     // and keep their last good values on a transient failure;
     // null means never successfully fetched (dashboard
     // renders "Not available").
+    //
+    // THERMALS FIX (2026.1206.2158, Marlena Dec 6): the old
+    // discovery rule StartsWith("extruder") also caught
+    // `extruder_offset_calibration` — a Klipper calibration
+    // object with no temperature field — which then became a
+    // ThermalReading with null actual/target and rendered on
+    // the dashboard Temperature table as
+    // "Extruder_offset_calibration | Actual: Unknown". Two
+    // layers stop it: IsWantedThermalObject matches exact
+    // heater names (extruder, extruder + digits only), and
+    // ParseThermalStatus drops any object with no temperature
+    // number, so a non-thermal object can never become a
+    // reading even if discovery ever admits one.
     private List<PrinterFile>? _filesCache;
     private DateTime _filesCacheAt = DateTime.MinValue;
     private List<JobHistoryEntry>? _historyCache;
     private DateTime _historyCacheAt = DateTime.MinValue;
+
+    /// <summary>Whether a Moonraker object name is a real
+    /// heater / temperature sensor worth querying. Extruder
+    /// heaters are exactly `extruder` or `extruder` followed
+    /// by digits only (extruder1–extruder3 on the U1) — never
+    /// a prefix match, which also catches calibration
+    /// objects such as `extruder_offset_calibration`.</summary>
+    internal static bool IsWantedThermalObject(string name)
+    {
+        if (name == "heater_bed") return true;
+        if (name == "extruder") return true;
+        if (name.StartsWith("extruder", StringComparison.Ordinal))
+        {
+            var rest = name["extruder".Length..];
+            if (rest.Length > 0 && rest.All(char.IsDigit)) return true;
+        }
+        if (name.StartsWith("temperature_sensor", StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    /// <summary>Parse a Moonraker objects/query `status`
+    /// object into thermal readings. An object with no
+    /// `temperature` number is not a thermal object (e.g. a
+    /// calibration object) and is skipped — it must never
+    /// become a reading with a null actual that renders
+    /// "Unknown" on the dashboard. Target stays null for
+    /// sensors, which have no target.</summary>
+    internal static List<ThermalReading> ParseThermalStatus(JsonElement status)
+    {
+        var found = new List<ThermalReading>();
+        foreach (var obj in status.EnumerateObject())
+        {
+            if (obj.Value.ValueKind != JsonValueKind.Object)
+                continue;
+            double? actual = null, target = null;
+            if (obj.Value.TryGetProperty("temperature", out var t) && t.ValueKind == JsonValueKind.Number && t.TryGetDouble(out var td))
+                actual = td;
+            if (obj.Value.TryGetProperty("target", out var tg) && tg.ValueKind == JsonValueKind.Number && tg.TryGetDouble(out var tgd))
+                target = tgd;
+            if (actual is null)
+                continue;
+            found.Add(new ThermalReading { Name = ThermalDisplayName(obj.Name), Actual = actual, Target = target });
+        }
+        return found;
+    }
 
     private static string ThermalDisplayName(string obj)
     {
@@ -2525,8 +2583,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             foreach (var o in objects.EnumerateArray())
             {
                 var name = o.GetString() ?? "";
-                if (name == "heater_bed" || name.StartsWith("extruder", StringComparison.Ordinal) ||
-                    name.StartsWith("temperature_sensor", StringComparison.Ordinal))
+                if (IsWantedThermalObject(name))
                     wanted.Add(name);
             }
             if (wanted.Count == 0)
@@ -2543,17 +2600,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             if (!doc.RootElement.TryGetProperty("result", out var result) ||
                 !result.TryGetProperty("status", out var status))
                 return found;
-            foreach (var obj in status.EnumerateObject())
-            {
-                if (obj.Value.ValueKind != JsonValueKind.Object)
-                    continue;
-                double? actual = null, target = null;
-                if (obj.Value.TryGetProperty("temperature", out var t) && t.ValueKind == JsonValueKind.Number && t.TryGetDouble(out var td))
-                    actual = td;
-                if (obj.Value.TryGetProperty("target", out var tg) && tg.ValueKind == JsonValueKind.Number && tg.TryGetDouble(out var tgd))
-                    target = tgd;
-                found.Add(new ThermalReading { Name = ThermalDisplayName(obj.Name), Actual = actual, Target = target });
-            }
+            found.AddRange(ParseThermalStatus(status));
         }
         catch
         {

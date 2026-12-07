@@ -2,7 +2,7 @@
 // AI failure detection build (2026.1206.1807-failure-detection,
 // Marlena Dec 6, 2026: alerts only to start; auto-pause built
 // but OFF by default; per-print ignore never retriggers).
-// Version check re-pinned for 2026.1206.2112-ftps-capture
+// Version check re-pinned for 2026.1206.2158-failure-detector-early-print
 // (the C1 version assertion follows the running version on
 // every version bump — the same mechanical update as the
 // update-notify harness).
@@ -22,7 +22,13 @@
 //      alerts; spaghetti / detached / layer_shift /
 //      air_printing each DO alert with the right type; a
 //      single anomalous frame does NOT alert; the first
-//      frame (no baseline yet) never alerts;
+//      frame (no baseline yet) never alerts; frames below 2%
+//      progress are ignored entirely (no baseline, no alert
+//      — the Dec 6 6-hangers false positive: head-only frames
+//      at progress 0 read as "detached"); a baseline is only
+//      trusted once a later frame shows it still there
+//      (arming) — a silhouette that vanishes immediately
+//      re-baselines instead of alerting detached;
 //   B. the watch (FailureWatch): an ignored job produces NO
 //      detection and NO report; auto-pause OFF produces NO
 //      pause call and reports auto_paused=false; auto-pause
@@ -125,6 +131,25 @@ internal static class FailureDetectionHarness
         return f;
     }
 
+    // The Dec 6 6-hangers false positive, modelled: the print
+    // head (a 21x7 blob at the top of the frame), no print on
+    // the bed yet — then the head moved to the other side.
+    // Under the old logic the first frame baselined the head
+    // and the move read as "detached".
+    private static byte[] HeadFrame()
+    {
+        var f = Blank();
+        Rect(f, 10, 4, 30, 10);
+        return f;
+    }
+
+    private static byte[] HeadMovedFrame()
+    {
+        var f = Blank();
+        Rect(f, 34, 4, 54, 10);
+        return f;
+    }
+
     // Layer shift: the same print shifted 6px right (overlap
     // 0.71, centroid moved 6).
     private static byte[] ShiftedFrame()
@@ -183,7 +208,8 @@ internal static class FailureDetectionHarness
 
     // Decode markers the watch tests feed as "jpeg" bytes:
     // 0 baseline, 1 good growth, 2 spaghetti, 3 detached,
-    // 4 shifted, 5 identical-to-baseline (air-printing).
+    // 4 shifted, 5 identical-to-baseline (air-printing),
+    // 6 head-only (no print yet), 7 head moved.
     private static LuminanceFrame? DecodeMarker(byte[] jpeg) => jpeg[0] switch
     {
         0 => Lum(BaselineFrame()),
@@ -192,6 +218,8 @@ internal static class FailureDetectionHarness
         3 => Lum(DetachedFrame()),
         4 => Lum(ShiftedFrame()),
         5 => Lum(BaselineFrame()),
+        6 => Lum(HeadFrame()),
+        7 => Lum(HeadMovedFrame()),
         _ => null,
     };
 
@@ -215,11 +243,17 @@ internal static class FailureDetectionHarness
         Check("A6 spaghetti: confidence in range 55-100",
             spag is not null && spag.Confidence >= 55 && spag.Confidence <= 100, spag?.Confidence.ToString() ?? "null");
 
+        // Detached needs an ARMED baseline: the baseline frame
+        // alone is not trusted (it may be the moving head).
+        // A good frame first proves the print is on the bed;
+        // only then does a move count as detached.
         var dDet = new FailureDetector();
         dDet.AnalyzeFrame(Lum(BaselineFrame()), 10);
-        Check("A7 detached: first moved frame does NOT alert",
-            dDet.AnalyzeFrame(Lum(DetachedFrame()), 12) is null);
-        var det = dDet.AnalyzeFrame(Lum(DetachedFrame()), 14);
+        Check("A7 detached: good frame arms the baseline, no alert",
+            dDet.AnalyzeFrame(Lum(GoodFrame(1)), 12) is null);
+        Check("A7b detached: first moved frame after arming does NOT alert",
+            dDet.AnalyzeFrame(Lum(DetachedFrame()), 14) is null);
+        var det = dDet.AnalyzeFrame(Lum(DetachedFrame()), 16);
         Check("A8 detached: second moved frame alerts as detached",
             det?.FailureType == "detached", det?.FailureType ?? "null");
 
@@ -251,6 +285,50 @@ internal static class FailureDetectionHarness
             dNoBase.AnalyzeFrame(Lum(SpaghettiFrame()), 10) is null);
         Check("A16 detector implements the IFailureDetector seam (model swappable later)",
             dNoBase is IFailureDetector);
+
+        // A17: the Dec 6 6-hangers false positive, replayed.
+        // Head-only frames at progress 0 (line 3, nothing on
+        // the bed yet): the old logic baselined the head and
+        // alerted "detached" on the second moved frame. Now
+        // every sub-2% frame is ignored — no baseline, no
+        // alert, ever.
+        var dEarly = new FailureDetector();
+        Check("A17 early print: head frame at progress 0, no alert",
+            dEarly.AnalyzeFrame(Lum(HeadFrame()), 0) is null);
+        Check("A17b early print: head moved at progress 0, no alert",
+            dEarly.AnalyzeFrame(Lum(HeadMovedFrame()), 0) is null);
+        Check("A17c early print: head still away at progress 0, STILL no alert (was the false positive)",
+            dEarly.AnalyzeFrame(Lum(HeadMovedFrame()), 0) is null);
+
+        // A18: a baseline that vanishes immediately was never
+        // the print — it re-baselines instead of alerting.
+        // (Baseline at 10, print "slides away" at 12 before
+        // any frame confirmed it present: no alert, and the
+        // slid print becomes the new baseline, which the next
+        // frame then confirms — still no alert.)
+        var dTransient = new FailureDetector();
+        dTransient.AnalyzeFrame(Lum(BaselineFrame()), 10);
+        Check("A18 transient baseline: vanished silhouette re-baselines, no alert",
+            dTransient.AnalyzeFrame(Lum(DetachedFrame()), 12) is null);
+        Check("A18b transient baseline: confirming frame on the new baseline, still no alert",
+            dTransient.AnalyzeFrame(Lum(DetachedFrame()), 14) is null);
+
+        // A19: the progress gate — sub-threshold frames never
+        // set a baseline. A full print at progress 1 is
+        // ignored; the first frame at progress 10 then sets
+        // the baseline, and the moved frames after it follow
+        // the arming rule (re-baseline, then confirm, no alert).
+        var dGate = new FailureDetector();
+        Check("A19 progress gate: full print at progress 1 is ignored",
+            dGate.AnalyzeFrame(Lum(BaselineFrame()), 1) is null);
+        Check("A19b progress gate: moved frame at progress 1 is ignored",
+            dGate.AnalyzeFrame(Lum(DetachedFrame()), 1) is null);
+        Check("A19c progress gate: first frame at progress 10 sets the baseline, no alert",
+            dGate.AnalyzeFrame(Lum(DetachedFrame()), 10) is null);
+        Check("A19d progress gate: identical frame arms the new baseline, no alert",
+            dGate.AnalyzeFrame(Lum(DetachedFrame()), 12) is null);
+        Check("A19e progress gate: further identical frame, still no alert",
+            dGate.AnalyzeFrame(Lum(DetachedFrame()), 14) is null);
 
         // ---- B. Watch ----
         Section("B. Watch (fake adapter / reporter / pause)");
@@ -370,11 +448,38 @@ internal static class FailureDetectionHarness
             await watchBad.ProcessAsync(Job("job-bad"), new FakeAdapter(), new byte[] { 9 }, 10, BaseNow, CancellationToken.None) is null
             && reportsBad.Count == 0);
 
+        // B15/B16: the Dec 6 6-hangers false positive, end to
+        // end through the watch — head-only frames must never
+        // produce a report, at progress 0 (the actual alert)
+        // or at progress 10+ (the re-baseline path).
+        var reportsEarly = new List<FailureDetectionEvent>();
+        var watchEarly = new FailureWatch(DecodeMarker,
+            (evt, _) => { reportsEarly.Add(evt); return Task.FromResult((true, HttpStatusCode.OK)); },
+            (a, ct) => ((FakeAdapter)a).PausePrintAsync(ct));
+        var jobEarly = Job("job-early");
+        var e1 = await watchEarly.ProcessAsync(jobEarly, new FakeAdapter(), new byte[] { 6 }, 0, BaseNow, CancellationToken.None);
+        var e2 = await watchEarly.ProcessAsync(jobEarly, new FakeAdapter(), new byte[] { 7 }, 0, BaseNow, CancellationToken.None);
+        var e3 = await watchEarly.ProcessAsync(jobEarly, new FakeAdapter(), new byte[] { 7 }, 0, BaseNow, CancellationToken.None);
+        Check("B15 early print through the watch: head frames at progress 0, no report",
+            e1 is null && e2 is null && e3 is null && reportsEarly.Count == 0,
+            $"reports={reportsEarly.Count}");
+        var reportsHead = new List<FailureDetectionEvent>();
+        var watchHead = new FailureWatch(DecodeMarker,
+            (evt, _) => { reportsHead.Add(evt); return Task.FromResult((true, HttpStatusCode.OK)); },
+            (a, ct) => ((FakeAdapter)a).PausePrintAsync(ct));
+        var jobHead = Job("job-head");
+        var h1 = await watchHead.ProcessAsync(jobHead, new FakeAdapter(), new byte[] { 6 }, 10, BaseNow, CancellationToken.None);
+        var h2 = await watchHead.ProcessAsync(jobHead, new FakeAdapter(), new byte[] { 7 }, 12, BaseNow, CancellationToken.None);
+        var h3 = await watchHead.ProcessAsync(jobHead, new FakeAdapter(), new byte[] { 7 }, 14, BaseNow, CancellationToken.None);
+        Check("B16 head-only frames at progress 10+: transient baseline re-baselines, no report",
+            h1 is null && h2 is null && h3 is null && reportsHead.Count == 0,
+            $"reports={reportsHead.Count}");
+
         // ---- C. Wire ----
         Section("C. Wire (version, model, methods)");
 
-        Check("C1 version is 2026.1206.2112-ftps-capture",
-            Program.Version == "2026.1206.2112-ftps-capture", Program.Version);
+        Check("C1 version is 2026.1206.2158-failure-detector-early-print",
+            Program.Version == "2026.1206.2158-failure-detector-early-print", Program.Version);
 
         string? JsonProp(string propName)
         {

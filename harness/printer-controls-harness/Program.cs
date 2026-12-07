@@ -127,7 +127,7 @@ internal static class PrinterControlsHarness
 
         // ---- version + A7 flag default -------------------------------
         var version = (string)typeof(Program).GetField("Version", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
-        Check(version == "2026.1206.2112-ftps-capture", $"version is 2026.1206.2112-ftps-capture (got {version})");
+        Check(version == "2026.1206.2158-failure-detector-early-print", $"version is 2026.1206.2158-failure-detector-early-print (got {version})");
         Check(new BridgeConfig().HomePowerAllowed, "BridgeConfig defaults home_power_allowed=true (A7 approved Nov 22 19:58 EST)");
 
         // ---- Bambu payload shapes ------------------------------------

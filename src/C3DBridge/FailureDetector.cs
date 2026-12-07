@@ -22,6 +22,20 @@
 // Rules that keep a good print silent:
 //   * No baseline = no alert, ever. The first frame for a print only
 //     becomes the baseline; it can never itself alert.
+//   * Frames below 2% progress are ignored entirely — at print
+//     start (line 3, progress ~0) there is no print on the bed
+//     yet, only the machine: the moving head, the purge bin.
+//     A baseline taken there is the head, not the print, and
+//     the head moving away reads as "detached" (false positive
+//     on the U1 6-hangers job, Dec 6, 2026, 21:41 — alert at
+//     progress 0). Absent-from-start must never alert.
+//   * A baseline is only TRUSTED once a later frame shows the
+//     same silhouette substantially still there (overlap >=
+//     half): the print was observed on the bed first. Until
+//     then the baseline may be the moving head, and a
+//     disappearance is a re-baseline, never a detached
+//     candidate. Detached / air-printing can only fire on an
+//     armed (observed) baseline.
 //   * A detection counts ONLY when TWO consecutive frames confirm the
 //     same failure type. A single bad frame (or the print head passing
 //     through) never alerts.
@@ -97,6 +111,16 @@ public sealed class FailureDetector : IFailureDetector
     // Air printing: progress advanced at least this many points
     // since the baseline while the silhouette did not grow.
     private const int AirProgressAdvanceMin = 10;
+    // Frames below this progress are ignored entirely (no
+    // baseline, no classification): the print has not started
+    // laying down material yet, so there is nothing on the bed
+    // to baseline — only the moving head and the purge bin.
+    private const int MinProgressPercent = 2;
+    // A baseline is only trusted ("armed") once a later frame
+    // still shows at least this share of its silhouette: the
+    // print was observed on the bed first. Below this the
+    // baseline was transient (the head moved) and is discarded.
+    private const double ArmOverlapMin = 0.5;
 
     private byte[]? _baselineLuminance;
     private bool[]? _baselineForeground;
@@ -104,6 +128,7 @@ public sealed class FailureDetector : IFailureDetector
     private int _baselineMinX, _baselineMaxX, _baselineMinY, _baselineMaxY;
     private double _baselineCentroidX;
     private int _baselineProgress;
+    private bool _armed;
     private string? _pendingType;
     private int _pendingCount;
 
@@ -114,11 +139,21 @@ public sealed class FailureDetector : IFailureDetector
         _baselineMass = 0;
         _pendingType = null;
         _pendingCount = 0;
+        _armed = false;
     }
 
     public FailureDetection? AnalyzeFrame(LuminanceFrame frame, int progressPercent)
     {
         progressPercent = Math.Clamp(progressPercent, 0, 100);
+
+        // Early print: nothing on the bed yet — ignore the
+        // frame entirely. It must not become a baseline (a
+        // baseline of the moving head reads as "detached" the
+        // moment the head moves away) and it must not be
+        // classified.
+        if (progressPercent < MinProgressPercent)
+            return null;
+
         var grid = Normalize(frame);
         if (grid is null) return null;
 
@@ -127,10 +162,31 @@ public sealed class FailureDetector : IFailureDetector
         if (_baselineLuminance is null)
         {
             SetBaseline(grid, progressPercent);
+            _armed = false;
             return null;
         }
 
         var stats = Measure(grid);
+
+        // The baseline is only trusted once a later frame shows
+        // it substantially still there — the print was observed
+        // on the bed first. If it vanished immediately, it was
+        // never the print (the head moved): discard it and
+        // re-baseline from this frame instead of counting a
+        // detached candidate.
+        if (!_armed)
+        {
+            var overlap = _baselineMass > 0 ? (double)stats.OverlapBaseline / _baselineMass : 0;
+            if (overlap < ArmOverlapMin)
+            {
+                SetBaseline(grid, progressPercent);
+                _pendingType = null;
+                _pendingCount = 0;
+                return null;
+            }
+            _armed = true;
+        }
+
         var candidate = Classify(stats, progressPercent);
         if (candidate is null)
         {
@@ -184,6 +240,10 @@ public sealed class FailureDetector : IFailureDetector
         // Detached first: the baseline silhouette is largely
         // gone. (A print that slid off still has mass — just
         // not where it was — so mass alone cannot tell this.)
+        // Classify only runs on an armed baseline (see
+        // AnalyzeFrame): the silhouette was observed present
+        // on the bed first, so a disappearance now means the
+        // print came off — not the head moving away.
         if (overlap < DetachedOverlapMax)
         {
             var confidence = 55 + (int)Math.Round(40 * (1 - overlap));
