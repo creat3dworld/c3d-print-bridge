@@ -2352,6 +2352,19 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     /// unknown, never guessed. Fresh on every call (the
     /// values move during a print); only the discovery is
     /// cached.
+    // 2026.1206.2252-fan-active-toolhead — the PART fan
+    // reported is the ACTIVE toolhead's, not `fan` by
+    // default. The live U1 (objects/list, Nov 23, 2026)
+    // has FOUR part-cooling fans: `fan` (toolhead 0 /
+    // extruder) + `fan_generic e1_fan` / `e2_fan` /
+    // `e3_fan` (toolheads 1–3). The old code read `fan`
+    // whenever present and only fell back when `fan` was
+    // ABSENT — so a print on T1–T3 reported T0's fan (0
+    // while T0 idles) and the card showed "Fan 0%" while
+    // the real part fan ran. The old fallback also took
+    // the FIRST fan_generic in query order, which on the
+    // live U1 is `cavity_fan` — a chamber fan, not a part
+    // fan. See ParseMotion / PartFanSpeed below.
     public sealed record U1Motion(double? SpeedFactor, double? ExtrudeFactor, double? FanPercent, string ActiveExtruder);
 
     private List<string> _fanObjectCache = new();
@@ -2444,26 +2457,65 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
             if (status.TryGetProperty("toolhead", out var th) && th.ValueKind == JsonValueKind.Object &&
                 th.TryGetProperty("extruder", out var ex) && ex.ValueKind == JsonValueKind.String)
                 active = ex.GetString() ?? "";
-            if (status.TryGetProperty("fan", out var fanObj) && fanObj.ValueKind == JsonValueKind.Object)
-                fan = FanSpeed(fanObj);
-            if (fan is null)
-            {
-                foreach (var prop in status.EnumerateObject())
-                {
-                    if (prop.Name.StartsWith("fan_generic", StringComparison.OrdinalIgnoreCase) &&
-                        prop.Value.ValueKind == JsonValueKind.Object)
-                    {
-                        fan = FanSpeed(prop.Value);
-                        if (fan is not null) break;
-                    }
-                }
-            }
+            // 2026.1206.2252-fan-active-toolhead: the ACTIVE
+            // toolhead's part fan (PartFanSpeed below), never
+            // `fan` by default — see the comment there.
+            fan = PartFanSpeed(status, active);
             return new U1Motion(speed, extrude, fan, active);
         }
         catch
         {
             return new U1Motion(null, null, null, "");
         }
+    }
+
+    /// <summary>2026.1206.2252-fan-active-toolhead: the
+    /// part-cooling fan speed for the ACTIVE toolhead.
+    /// The live U1 (Moonraker objects/list, Nov 23, 2026)
+    /// has FOUR part fans: `fan` (toolhead 0 / extruder)
+    /// + `fan_generic e1_fan` / `e2_fan` / `e3_fan`
+    /// (toolheads 1–3). The old code read `fan` whenever
+    /// present and only fell back when `fan` was ABSENT,
+    /// so a print on T1–T3 reported T0's fan — 0 while
+    /// T0 idles — and the card showed "Fan 0%" while the
+    /// real part fan ran (Dec 6, 2026: the 6-hangers print
+    /// ran on T2 with its part fan going, card stuck at
+    /// Fan 0%). The old fallback also took the FIRST
+    /// fan_generic in query order, which on the live U1
+    /// is `cavity_fan` — a chamber fan, not a part fan.
+    /// Now: the active toolhead's part fan; if that
+    /// object is absent (or carries no speed), the first
+    /// PART fan in toolhead order (`fan`, e1_fan, e2_fan,
+    /// e3_fan). `cavity_fan` / `exhaust_fan` /
+    /// `circulation_fan` are never part fans and are
+    /// never reported here. A part fan that is genuinely
+    /// off reports 0 (first layers) — 0 is a real value,
+    /// not a fallback trigger. Null = no part fan
+    /// reported, never a guessed value.</summary>
+    private static double? PartFanSpeed(JsonElement status, string activeExtruder)
+    {
+        var wanted = activeExtruder switch
+        {
+            "extruder1" => "fan_generic e1_fan",
+            "extruder2" => "fan_generic e2_fan",
+            "extruder3" => "fan_generic e3_fan",
+            _ => "fan",
+        };
+        if (status.TryGetProperty(wanted, out var wantObj) && wantObj.ValueKind == JsonValueKind.Object)
+        {
+            var v = FanSpeed(wantObj);
+            if (v is not null) return v;
+        }
+        foreach (var name in new[] { "fan", "fan_generic e1_fan", "fan_generic e2_fan", "fan_generic e3_fan" })
+        {
+            if (string.Equals(name, wanted, StringComparison.Ordinal)) continue;
+            if (status.TryGetProperty(name, out var obj) && obj.ValueKind == JsonValueKind.Object)
+            {
+                var v = FanSpeed(obj);
+                if (v is not null) return v;
+            }
+        }
+        return null;
     }
 
     private static double? FanSpeed(JsonElement fanObj)
@@ -3122,8 +3174,9 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     /// — one conversion for both brands); the dashboard
     /// never sends a raw S value. Only FarmPoller may call
     /// this (printing, or idle for a test). VERIFY first
-    /// use. Readback: the `fan` speed on the next status
-    /// tick (QueryMotionAsync).</summary>
+    /// use. Readback: the ACTIVE toolhead's part fan speed
+    /// on the next status tick (QueryMotionAsync,
+    /// 2026.1206.2252-fan-active-toolhead).</summary>
     public Task<(bool Ok, string Reason)> SetFanAsync(int? percent, CancellationToken ct)
     {
         if (percent is null)

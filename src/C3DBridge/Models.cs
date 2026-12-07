@@ -1555,7 +1555,10 @@ public sealed record PrinterStatus
     /// scale, converted to percent). U1: overlaid by the
     /// Worker from the Moonraker thermals + motion queries
     /// (active toolhead's nozzle, heater_bed, chamber/cavity
-    /// sensor when one is discovered, `fan` speed × 100).
+    /// sensor when one is discovered, the ACTIVE toolhead's
+    /// part fan — `fan` for extruder, `fan_generic e1_fan`
+    /// / `e2_fan` / `e3_fan` for extruder1–3, 2026.1206.
+    /// 2251-fan-active-toolhead — speed × 100).
     /// Null = the printer did not report it, never a
     /// guessed value. Older dashboards ignore unknown JSON
     /// fields, so this is backward compatible.</summary>

@@ -127,7 +127,7 @@ internal static class PrinterControlsHarness
 
         // ---- version + A7 flag default -------------------------------
         var version = (string)typeof(Program).GetField("Version", BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
-        Check(version == "2026.1206.2214-failure-detector-early-adhesion", $"version is 2026.1206.2214-failure-detector-early-adhesion (got {version})");
+        Check(version == "2026.1206.2252-fan-active-toolhead", $"version is 2026.1206.2252-fan-active-toolhead (got {version})");
         Check(new BridgeConfig().HomePowerAllowed, "BridgeConfig defaults home_power_allowed=true (A7 approved Nov 22 19:58 EST)");
 
         // ---- Bambu payload shapes ------------------------------------
@@ -323,9 +323,36 @@ internal static class PrinterControlsHarness
         Check(motion.SpeedFactor == 1.5 && motion.ExtrudeFactor == 0.9 && motion.FanPercent == 50 && motion.ActiveExtruder == "extruder1",
             "u1 motion: speed 1.5, extrude 0.9, fan 0.5 -> 50%, active extruder1");
         var motion2 = (SnapmakerAdapter.U1Motion)Invoke(snap, "ParseMotion", NonPubStatic,
+            Parse("""{"gcode_move":{"speed_factor":1.0,"extrude_factor":1.0},"toolhead":{"extruder":"extruder"},"fan_generic cavity_fan":{"speed":0.25},"fan_generic e1_fan":{"speed":0.6}}"""))!;
+        Check(motion2.FanPercent == 60 && motion2.ActiveExtruder == "extruder",
+            "u1 motion: fallback skips cavity_fan (chamber fan, never a part fan) and takes first part fan e1_fan 0.6 -> 60%");
+        var motion2b = (SnapmakerAdapter.U1Motion)Invoke(snap, "ParseMotion", NonPubStatic,
             Parse("""{"gcode_move":{"speed_factor":1.0,"extrude_factor":1.0},"toolhead":{"extruder":"extruder"},"fan_generic cavity_fan":{"speed":0.25}}"""))!;
-        Check(motion2.FanPercent == 25 && motion2.ActiveExtruder == "extruder",
-            "u1 motion: fan_generic fallback 0.25 -> 25%");
+        Check(motion2b.FanPercent is null && motion2b.ActiveExtruder == "extruder",
+            "u1 motion: only a non-part fan (cavity_fan) present -> fan unknown, never reported");
+        // 2026.1206.2252-fan-active-toolhead — REPLAY of the
+        // Dec 6, 2026 report ("Fan 0% even while printing"):
+        // the 6-hangers print ran on T2 (extruder2) with
+        // its part fan going; the old code read `fan`
+        // (T0's fan, 0 while T0 idles) and the card showed
+        // Fan 0%. The live U1 objects/list (Nov 23, 2026)
+        // has `fan` + fan_generic e1_fan / e2_fan / e3_fan.
+        var motionFanT2 = (SnapmakerAdapter.U1Motion)Invoke(snap, "ParseMotion", NonPubStatic,
+            Parse("""{"gcode_move":{"speed_factor":1.0,"extrude_factor":1.0},"toolhead":{"extruder":"extruder2"},"fan":{"speed":0},"fan_generic e2_fan":{"speed":0.8}}"""))!;
+        Check(motionFanT2.FanPercent == 80 && motionFanT2.ActiveExtruder == "extruder2",
+            "u1 motion REPLAY: active extruder2, fan 0, e2_fan 0.8 -> 80% (was 0% before the fix)");
+        var motionFanT3 = (SnapmakerAdapter.U1Motion)Invoke(snap, "ParseMotion", NonPubStatic,
+            Parse("""{"gcode_move":{"speed_factor":1.0,"extrude_factor":1.0},"toolhead":{"extruder":"extruder3"},"fan":{"speed":0},"fan_generic e3_fan":{"speed":1.0}}"""))!;
+        Check(motionFanT3.FanPercent == 100 && motionFanT3.ActiveExtruder == "extruder3",
+            "u1 motion: active extruder3, fan 0, e3_fan 1.0 -> 100%");
+        var motionFanT2Fallback = (SnapmakerAdapter.U1Motion)Invoke(snap, "ParseMotion", NonPubStatic,
+            Parse("""{"gcode_move":{"speed_factor":1.0,"extrude_factor":1.0},"toolhead":{"extruder":"extruder2"},"fan":{"speed":0.3}}"""))!;
+        Check(motionFanT2Fallback.FanPercent == 30 && motionFanT2Fallback.ActiveExtruder == "extruder2",
+            "u1 motion: active extruder2, e2_fan absent, fan 0.3 -> 30% (fallback to the first part fan)");
+        var motionFanT0Off = (SnapmakerAdapter.U1Motion)Invoke(snap, "ParseMotion", NonPubStatic,
+            Parse("""{"gcode_move":{"speed_factor":1.0,"extrude_factor":1.0},"toolhead":{"extruder":"extruder"},"fan":{"speed":0},"fan_generic e1_fan":{"speed":0.9}}"""))!;
+        Check(motionFanT0Off.FanPercent == 0 && motionFanT0Off.ActiveExtruder == "extruder",
+            "u1 motion: active extruder's own fan genuinely off (first layers) reports 0 even while another toolhead's fan runs");
         var motion3 = (SnapmakerAdapter.U1Motion)Invoke(snap, "ParseMotion", NonPubStatic, Parse("""{}"""))!;
         Check(motion3.SpeedFactor is null && motion3.FanPercent is null && motion3.ActiveExtruder == "",
             "u1 motion empty -> all unknown");
