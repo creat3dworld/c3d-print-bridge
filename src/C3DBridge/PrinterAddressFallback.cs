@@ -176,29 +176,40 @@ public static class PrinterAddressFallback
     /// configured 10.0.0.125 while the printer was live at
     /// 10.0.0.127, because the upload tried the configured
     /// address only). Live-verified host first, then the
-    /// configured primary, then the recorded second address;
-    /// a host is tried at most once. Every entry carries the
+    /// dashboard-recorded address (2026.1207, Dec 7 live
+    /// case: the P2S's local config still held the stale
+    /// 10.0.0.125, the fresh bridge had no live report
+    /// yet, and the upload timed out — curl exit 28 —
+    /// against the dead .125 without ever trying the
+    /// dashboard-known .127; the recorded rung is the
+    /// machine-config printer_ip, serial-matched, refreshed
+    /// on every snapshot attempt), then the configured
+    /// primary, then the recorded second address; a host
+    /// is tried at most once. Every entry carries the
     /// FTPS port (990 by default): a ":port" suffix on the
     /// second address or the live address names the MQTT /
     /// Moonraker port, never FTPS, so it is stripped — an
     /// upload to 10.0.0.127:8883 would never answer FTPS.
     /// The live host is trusted because it is where the
     /// printer's own serial-verified report came from; the
-    /// second address is dashboard-recorded, matched by
-    /// serial (§F.12). Never throws.</summary>
+    /// recorded address is trusted because it is the
+    /// dashboard's serial-matched machine-config address;
+    /// the second address is dashboard-recorded, matched
+    /// by serial (§F.12). Never throws.</summary>
     public static IReadOnlyList<AttemptAddress> UploadAddresses(
-        string primaryIp, string? secondAddress, string? liveHost, int ftpsPort = 990)
+        string primaryIp, string? secondAddress, string? liveHost, string? recordedHost = null, int ftpsPort = 990)
     {
         var list = new List<AttemptAddress>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        void Add(string? candidate)
+        void Add(string? candidate, bool isRecorded = false)
         {
             var h = HostPart(candidate);
             if (string.IsNullOrWhiteSpace(h)) return;
             if (!seen.Add(h)) return;
-            list.Add(new AttemptAddress(h, ftpsPort, IsSecond: false));
+            list.Add(new AttemptAddress(h, ftpsPort, IsSecond: false, IsRecorded: isRecorded));
         }
         Add(liveHost);
+        Add(recordedHost, isRecorded: true);
         Add(primaryIp);
         var second = NormalizeSecondAddress(secondAddress, primaryIp);
         if (second is not null)

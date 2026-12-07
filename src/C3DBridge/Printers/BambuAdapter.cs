@@ -1575,8 +1575,14 @@ public sealed class BambuAdapter : IPrinterAdapter
         // IP AUTO-FIX (2026.1130.1780, §F.17): the live-verified
         // host is tried first — a printer that moved answers
         // there at once instead of burning the wait on a dead
-        // configured address first.
-        foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp))
+        // configured address first. The dashboard-recorded
+        // address (2026.1207, Dec 7 live case) is second:
+        // on a fresh restart with no live report yet, the
+        // recorded rung is what reaches a printer whose
+        // local config is still stale — without it MQTT
+        // never learns the live address and LiveIp stays
+        // null, which is what orphaned the FTPS upload.
+        foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp, RecordedIp))
         {
             var payload = await FetchReportFromAsync(attempt.Host, attempt.Port, wait, ct);
             if (payload is null) continue;
@@ -1815,14 +1821,15 @@ public sealed class BambuAdapter : IPrinterAdapter
 
     /// <summary>2026.1205-farm-firmware: the
     /// get_version query across the address fallback
-    /// (live host first, then configured primary, then
-    /// second address) — the FetchReportWithWaitAsync
-    /// shape, calling FetchVersionFromAsync instead.
+    /// (live host first, then the dashboard-recorded address,
+    /// then configured primary, then second address) — the
+    /// FetchReportWithWaitAsync shape, calling
+    /// FetchVersionFromAsync instead.
     /// Returns the raw version reply, or null.</summary>
     private async Task<string?> FetchVersionWithWaitAsync(TimeSpan wait, CancellationToken ct)
     {
         if (Deferred) return null;
-        foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp))
+        foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp, RecordedIp))
         {
             var payload = await FetchVersionFromAsync(attempt.Host, attempt.Port, wait, ct);
             if (payload is null) continue;
@@ -1919,10 +1926,11 @@ public sealed class BambuAdapter : IPrinterAdapter
         if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
             return (false, $"Printer '{Name}': no LAN access code in config — FTP /cache cannot be checked.");
         // IP AUTO-FIX (2026.1130.1780, §F.17): list the FTP root
-        // at the first upload address (live host first), not the
+        // at the first upload address (live host first, then
+        // the dashboard-recorded address), not the
         // configured address only — a moved printer's /cache is
         // at the live address.
-        var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp)[0].Host;
+        var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp)[0].Host;
         var (ok, entries, reason) = await CurlFtps.ListAsync(host, "bblp", _cfg.AccessCode, ct);
         if (!ok)
             return (false, $"Printer '{Name}': FTP root listing failed ({reason}).");
@@ -1963,7 +1971,7 @@ public sealed class BambuAdapter : IPrinterAdapter
             Program.Log($"[Bambu] Printer '{Name}': no LAN access code in config — /cache cannot be listed.");
             return forceRefresh ? null : _cacheFiles;
         }
-        var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp)[0].Host;
+        var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp)[0].Host;
         var (ok, entries, reason) = await CurlFtps.ListAsync(host, "bblp", _cfg.AccessCode, ct, "/cache");
         if (!ok)
         {
@@ -2125,10 +2133,11 @@ public sealed class BambuAdapter : IPrinterAdapter
         // one the operator checks first.
         string? firstReason = null;
         // IP AUTO-FIX (2026.1130.1780, §F.17): a command goes
-        // to the live-verified host first, then the primary,
+        // to the live-verified host first, then the
+        // dashboard-recorded address, then the primary,
         // then the recorded second address — same order as
         // the status fetch.
-        foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp))
+        foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp, RecordedIp))
         {
             var (attemptOk, attemptReason) = await PublishCommandToAsync(command, attempt.Host, attempt.Port, ct);
             if (attemptOk)
@@ -2295,14 +2304,21 @@ public sealed class BambuAdapter : IPrinterAdapter
         // sat live and idle at the new one. The upload now tries
         // the addresses in order — the live-verified host first
         // (where the printer's serial-proven MQTT reports come
-        // from), then the configured primary, then the recorded
-        // second address (§F.12) — all on FTPS port 990. A host
-        // that answers takes the file; a host that fails falls
-        // through to the next instead of failing the job. The
-        // curl retry (3 attempts, 1767) still runs per host, so
-        // a dead primary costs its bounded retries before the
-        // next host is tried; with a live host known — the
-        // normal running case — the first host answers at once.
+        // from), then the dashboard-recorded address (the
+        // machine-config printer_ip, serial-matched — 2026.1207,
+        // Dec 7 live case: the P2S's local config still held
+        // the stale 10.0.0.125, the fresh bridge had no live
+        // report yet, and the upload timed out against the dead
+        // .125 without ever trying the dashboard-known .127;
+        // the recorded rung closes that window), then the
+        // configured primary, then the recorded second address
+        // (§F.12) — all on FTPS port 990. A host that answers
+        // takes the file; a host that fails falls through to
+        // the next instead of failing the job. The curl retry
+        // (3 attempts, 1767) still runs per host, so a dead
+        // primary costs its bounded retries before the next
+        // host is tried; with a live host known — the normal
+        // running case — the first host answers at once.
         // When every host fails, the FIRST host's reason is
         // returned: it names the live/configured address the
         // operator checks first.
@@ -2318,7 +2334,7 @@ public sealed class BambuAdapter : IPrinterAdapter
         var uploadStarted = DateTime.UtcNow;
         try
         {
-            var targets = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp);
+            var targets = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp);
             for (var i = 0; i < targets.Count; i++)
             {
                 if (DateTime.UtcNow - uploadStarted >= TimeSpan.FromMinutes(9))
