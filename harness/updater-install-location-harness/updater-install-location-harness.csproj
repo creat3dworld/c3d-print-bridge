@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- Replica/unit harness for the 2026.1203.1791-updater-fix
+         bridge build. Direct DLL reference to the Release bridge build,
+         like two-filament-slice-harness. Build the bridge Release FIRST,
+         then this. Tests the REAL updater script generation
+         (BuildUpdateScript via reflection): install in place at
+         D:, C:, and an arbitrary E: location, no config/key copy,
+         DefaultInstallRoot, and the version string. No printer,
+         no dashboard, no network. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="C3DBridge">
+      <HintPath>../../src/C3DBridge/bin/Release/net8.0-windows/C3DBridge.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

@@ -1982,17 +1982,15 @@ public sealed class SliceService
             ?? filaments.Select(f => Resolve(f, "filament")).FirstOrDefault(e => e is not null);
     }
 
-    private string? SlicerExe(string slicer)
-    {
-        var path = slicer switch
-        {
-            "orcaslicer" => _config.SlicerOrcaslicerPath,
-            "snapmaker-orca" => _config.SlicerSnapmakerOrcaPath,
-            "bambu-studio" => _config.SlicerBambuStudioPath,
-            _ => null,
-        };
-        return string.IsNullOrWhiteSpace(path) || !File.Exists(path) ? null : path;
-    }
+    private string? SlicerExe(string slicer) =>
+        // SLICER LOCATION DETECTION (2026.1207): the resolver's
+        // full order — the configured path when it exists, else
+        // detection (registry, known locations, PATH). A stale
+        // configured path pointing at a moved/deleted install
+        // falls through to the real one instead of failing the
+        // slice, and a slicer that was never configured still
+        // slices when it is installed.
+        SlicerResolver.ResolvePath(slicer, _config);
 
     private bool SlicerConfigured(string slicer) => SlicerExe(slicer) is not null;
 

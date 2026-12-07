@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- Replica/unit harness for the 2026.1207.0816-slicer-location-detect build.
+         Direct DLL reference to the Release bridge build. Tests the REAL
+         SlicerResolver (configured path, registry entries, known locations,
+         PATH, detection order, exe-name variants), the REAL slicer_status
+         map (found / not_found / not_set, never a path), and the wiring
+         (SlicerInstaller.FindInstalledExe, SlicerSetup.FindSlicerExe,
+         MachineInfo.SlicersPresent, BuildSliceMachineBlock). Exit code 0 =
+         all pass. No printer, no dashboard, no network. Runs on Linux:
+         the registry step is exercised through synthetic uninstall entries
+         and the real enumeration returns empty off Windows. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="C3DBridge">
+      <HintPath>../../src/C3DBridge/bin/Release/net8.0-windows/C3DBridge.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

@@ -78,6 +78,13 @@ public static class MachineInfo
             os = hw.Os,
             slicers = SlicersPresent(cfg),
             slice_status = status,
+            // SLICER LOCATION DETECTION (2026.1207, contract
+            // §Q.2): one status word per known slicer plus
+            // "fallback" — "found" / "not_found" / "not_set".
+            // No resolved path is ever sent here: the
+            // dashboard does not need paths (Marlena Dec 7,
+            // 2026), the status is the whole report.
+            slicer_status = SlicerResolver.SlicerStatus(cfg),
             // BRIDGE-CONFIG HEALTH (2026.1109.2139,
             // CONTRACT.md §Q.2): one entry per known slicer
             // with its configured path, whether the exe is
@@ -297,13 +304,20 @@ public static class MachineInfo
     /// the dashboard lists them.</summary>
     public static readonly string[] KnownSlicers = { "bambu-studio", "snapmaker-orca", "orcaslicer" };
 
-    /// <summary>Exe file name for a slicer word — the name
-    /// the slicer's own installer puts on disk.</summary>
+    /// <summary>Exe file name for a slicer word — the PRIMARY
+    /// name the slicer's own installer puts on disk.
+    /// OrcaSlicer's is the hyphenated orca-slicer.exe (the
+    /// unhyphenated orcaslicer.exe is a fallback variant in
+    /// SlicerInstaller.Specs, not the primary — Dec 3, 2026:
+    /// the installer looked for the unhyphenated name only
+    /// and falsely reported OrcaSlicer FAILED when it was
+    /// installed). Single-name callers (SlicerSetup) must use
+    /// SlicerResolver for every variant, never this alone.</summary>
     public static string ExeNameFor(string slicer) => slicer switch
     {
         "bambu-studio" => "bambu-studio.exe",
         "snapmaker-orca" => "snapmaker-orca.exe",
-        "orcaslicer" => "orcaslicer.exe",
+        "orcaslicer" => "orca-slicer.exe",
         _ => "",
     };
 
@@ -364,16 +378,22 @@ public static class MachineInfo
 
     /// <summary>Which of the three known slicers are actually
     /// installed on this PC, by the dashboard's slicer keys.
-    /// Read from the configured executable paths — a path
-    /// that is not configured, or a file that is not there,
-    /// is not present. Checked live on every heartbeat, so a
-    /// slicer installed mid-run shows up without a restart.</summary>
+    /// Detection-based (SlicerResolver): a slicer counts as
+    /// present when its exe is located — configured path or
+    /// detected (registry, known locations, PATH) — so an
+    /// installed slicer that was never configured still
+    /// shows up, and a stale configured path pointing at a
+    /// moved/deleted install does not hide the real one.
+    /// Checked live on every heartbeat, so a slicer
+    /// installed mid-run shows up without a restart.</summary>
     public static List<string> SlicersPresent(BridgeConfig cfg)
     {
         var list = new List<string>();
-        if (SlicerExists(cfg.SlicerBambuStudioPath)) list.Add("bambu-studio");
-        if (SlicerExists(cfg.SlicerSnapmakerOrcaPath)) list.Add("snapmaker-orca");
-        if (SlicerExists(cfg.SlicerOrcaslicerPath)) list.Add("orcaslicer");
+        foreach (var slicer in KnownSlicers)
+        {
+            if (SlicerResolver.ResolvePath(slicer, cfg) is not null)
+                list.Add(slicer);
+        }
         return list;
     }
 

@@ -1020,6 +1020,17 @@ The bridge reports one entry per known slicer inside the `slice_machine` block i
 | version | Exe file version string, or `''` when unknown |
 | status | `ok` = path set and exe exists; `not_configured` = no path; `missing` = path set but exe not found |
 
+**Slicer install-location detection — `slicer_status` (2026.1207.0816-slicer-location-detect, bridge half; Marlena Dec 7, 2026: "Don't need to know where each bridge software is installed. The bridge will know and should detect it.")**
+
+The bridge detects each slicer's install location itself and reports only a status word per slicer — never a path. Inside the `slice_machine` block it already sends on every heartbeat/status push, under the key `slicer_status` (an object), the bridge reports one entry per known slicer plus `fallback`. The dashboard shows only found / not-found status, never install paths.
+
+Detection order, per slicer (SlicerResolver): (1) the configured path, IF the file exists — a configured path pointing at a missing file does not count, detection falls through to the real install; (2) the Windows registry uninstall entries (HKLM/HKCU Uninstall, including WOW6432Node, matched by DisplayName; the InstallLocation — else the DisplayIcon directory — searched for every known exe name); (3) known install locations (the dashboard default location + slicer subfolders, Program Files\<Display>, Program Files (x86)\<Display>, D:\C3D-Tools\Slicers\<folders>); (4) PATH. Every known exe-name variant is tried, from SlicerInstaller.Specs' ExeNames table (the single source of truth). OrcaSlicer's primary exe name is the hyphenated `orca-slicer.exe`; the unhyphenated `orcaslicer.exe` is a fallback variant only. Slicing uses the detected path, so a slice works even when no path is configured, and a stale configured path no longer breaks slicing. A detected path is written into the local bridge config only when the configured path is blank or points at a missing exe — a working configured path is never overwritten. A resolved path is never logged in full (log: slicer key + found/not-found + source label only) and never sent to the dashboard.
+
+| Key | Values / notes |
+|---|---|
+| `bambu-studio` / `snapmaker-orca` / `orcaslicer` | `found` = the exe was located (configured or detected). `not_found` = a path was configured but the file is missing and no install was detected, OR nothing was configured/detected but a fallback directory IS set. `not_set` = no configured path, no install detected, AND no fallback directory set. |
+| `fallback` | `found` = a fallback install directory is set and exists; `not_found` = set but the directory does not exist; `not_set` = no fallback directory set. |
+
 ### Q.3 Self-test — POST /wp-json/c3d-shipping/v1/bridge/self-test
 
 Bridge sends; dashboard reads. The bridge runs the self-test on startup, on reconnect (heartbeat re-established after a failure), and when the machine config version changes. Response: `{ ok: true }`.

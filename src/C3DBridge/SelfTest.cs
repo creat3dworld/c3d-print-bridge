@@ -242,11 +242,22 @@ public sealed class SelfTestRunner
             "orcaslicer" => "slicer_orcaslicer",
             _ => "slicer_" + slicer.Replace("-", "_", StringComparison.Ordinal),
         };
-        var path = (MachineInfo.ConfiguredPathFor(cfg, slicer) ?? "").Trim();
-        if (path.Length == 0)
-            return new SelfTestCheck(check, "", "", "fail", $"Slicer '{slicer}' is not configured (no executable path in bridge-config.json).");
-        if (!File.Exists(path))
-            return new SelfTestCheck(check, "", "", "fail", $"Slicer '{slicer}' is configured at '{path}' but the executable was not found.");
+        var resolved = SlicerResolver.Resolve(slicer, cfg);
+        var path = resolved.Path;
+        if (path is null)
+        {
+            // Detection ran and found nothing. A configured
+            // path that points at a missing file is a
+            // different failure from nothing ever configured
+            // — and neither detail names a path: the dashboard
+            // does not need install locations (Marlena Dec 7,
+            // 2026).
+            var configured = (MachineInfo.ConfiguredPathFor(cfg, slicer) ?? "").Trim();
+            var reason = configured.Length > 0
+                ? $"Slicer '{slicer}' is configured but the executable was not found, and no install was detected."
+                : $"Slicer '{slicer}' is not configured and no install was detected on this PC.";
+            return new SelfTestCheck(check, "", "", "fail", reason);
+        }
         // 2026.1111.2141 — an unreadable file version does
         // NOT fail the check. orca-slicer.exe is a launcher
         // stub with no readable file version, and the live
@@ -258,7 +269,7 @@ public sealed class SelfTestRunner
         // exe, or one that cannot be started, still fails.
         string version;
         try { version = System.Diagnostics.FileVersionInfo.GetVersionInfo(path).FileVersion ?? ""; }
-        catch (Exception ex) { Program.Log($"[self-test] Slicer '{slicer}' at '{path}': file version unreadable ({ex.Message}) — continuing to the runnable check."); version = ""; }
+        catch (Exception ex) { Program.Log($"[self-test] Slicer '{slicer}': file version unreadable ({ex.Message}) — continuing to the runnable check."); version = ""; }
         var versionDisplay = string.IsNullOrWhiteSpace(version) ? "unknown (file version unreadable)" : version;
         // Runnable: start it hidden and watch briefly. GUI
         // slicers stay running (that counts as runnable);
@@ -278,10 +289,10 @@ public sealed class SelfTestRunner
         }
         catch (Exception ex)
         {
-            return new SelfTestCheck(check, "", "", "fail", $"Slicer '{slicer}' at '{path}' could not be started ({ex.Message}).");
+            return new SelfTestCheck(check, "", "", "fail", $"Slicer '{slicer}' could not be started ({ex.Message}).");
         }
         if (proc is null)
-            return new SelfTestCheck(check, "", "", "fail", $"Slicer '{slicer}' at '{path}' could not be started (no process).");
+            return new SelfTestCheck(check, "", "", "fail", $"Slicer '{slicer}' could not be started (no process).");
         try
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);

@@ -116,43 +116,13 @@ public static class SlicerInstaller
     }
 
     /// <summary>Find an installed exe for a slicer without
-    /// touching the config: the configured path first
-    /// (when it exists), then the dashboard default
-    /// location (directly under it, in a slicer-word /
-    /// display-name / no-space subfolder), then the
-    /// C:\Program Files fallback paths. Every known exe
-    /// name variant is tried. Returns the first path that
+    /// touching the config: the resolver's full order
+    /// (configured path if it exists, registry uninstall
+    /// entries, known install locations, PATH), every known
+    /// exe name variant tried. Returns the first path that
     /// actually exists, or null.</summary>
-    public static string? FindInstalledExe(SlicerSpec spec, BridgeConfig cfg)
-    {
-        var configured = MachineInfo.ConfiguredPathFor(cfg, spec.Key);
-        if (!string.IsNullOrWhiteSpace(configured))
-        {
-            try { if (File.Exists(configured.Trim())) return configured.Trim(); } catch { /* a miss, not a crash */ }
-        }
-        var locations = new List<string>();
-        if (cfg.SlicerDefaultLocations.TryGetValue(spec.Key, out var loc)
-            && !string.IsNullOrWhiteSpace(loc))
-        {
-            var l = loc.Trim();
-            locations.Add(l);
-            locations.Add(Path.Combine(l, spec.Key));
-            locations.Add(Path.Combine(l, spec.Display));
-            locations.Add(Path.Combine(l, spec.Display.Replace(" ", "")));
-        }
-        locations.Add(Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            spec.Display));
-        foreach (var dir in locations)
-        {
-            foreach (var exe in spec.ExeNames)
-            {
-                var candidate = Path.Combine(dir, exe);
-                try { if (File.Exists(candidate)) return candidate; } catch { /* a miss, not a crash */ }
-            }
-        }
-        return null;
-    }
+    public static string? FindInstalledExe(SlicerSpec spec, BridgeConfig cfg) =>
+        SlicerResolver.ResolvePath(spec, cfg);
 
     /// <summary>Installed exe's file version, or null when
     /// it cannot be read (no exe, or no version resource).

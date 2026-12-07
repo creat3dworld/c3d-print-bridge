@@ -357,43 +357,48 @@ public sealed class SlicePoller
         // the scripts first, then slice on the update.
         await _scripts.EnsureCurrentAsync(ct);
         var slicer = (job.Slicer ?? "").Trim().ToLowerInvariant();
-        var exe = slicer switch
-        {
-            "orcaslicer" => _config.SlicerOrcaslicerPath,
-            "snapmaker-orca" => _config.SlicerSnapmakerOrcaPath,
-            "bambu-studio" => _config.SlicerBambuStudioPath,
-            _ => null,
-        };
+        // SLICER LOCATION DETECTION (2026.1207): the resolver's
+        // full order — the configured path when it exists, else
+        // detection (registry, known locations, PATH). It only
+        // ever returns a path that actually exists, so a stale
+        // configured path falls through to the real install
+        // instead of failing the slice.
+        var slicerResolved = SlicerResolver.Resolve(slicer, _config);
+        var exe = slicerResolved.Path;
         if (slicer != "orcaslicer" && slicer != "snapmaker-orca" && slicer != "bambu-studio")
         {
             Program.Log($"[slice] Job {job.SliceJobId}: unknown slicer '{job.Slicer}'. Failing honestly, nothing sliced.");
             await ReportSliceFailedAsync(job, $"Unknown slicer '{job.Slicer}'.", ct);
             return;
         }
-        if (string.IsNullOrWhiteSpace(exe))
+        if (exe is null)
         {
-            // BRIDGE-CONFIG HEALTH (2026.1109.2139): a slice
-            // attempted with no exe path at all is
-            // slicer_not_configured (not slice_failed alone)
-            // — the Nov 2–6 failure mode that sat unnoticed
-            // for 8 days.
-            Program.Log($"[slice] Job {job.SliceJobId}: slicer '{slicer}' is not configured (no executable path in bridge-config). Failing honestly, nothing sliced.");
-            var (reported, reportProblem, _) = await _dashboard.ReportSliceAsync(job.SliceJobId, "failed", $"Slicer '{slicer}' is not configured on this bridge (no executable path). Run the slice pilot to discover and configure it.", null, null, null, ct);
-            if (!reported)
-                Program.Log($"[slice] Job {job.SliceJobId}: the 'failed' report did not reach the dashboard ({reportProblem}); the slice job stays pending.");
-            await _errors.ReportAsync("slicer_not_configured", "error", "slice",
-                $"Slice job {job.SliceJobId}: slicer '{slicer}' is not configured.",
-                "No executable path is configured for this slicer in bridge-config.json.", "", job.SliceJobId, ct);
-            return;
-        }
-        if (!File.Exists(exe))
-        {
-            // A path is set but the exe is gone: slicer_missing.
-            Program.Log($"[slice] Job {job.SliceJobId}: slicer '{slicer}' is configured at '{exe}' but the executable was not found. Failing honestly, nothing sliced.");
-            await ReportSliceFailedAsync(job, $"Slicer '{slicer}' is configured at '{exe}' but the executable was not found.", ct);
-            await _errors.ReportAsync("slicer_missing", "error", "slicer_config",
-                $"Slicer '{slicer}' is missing on this bridge.",
-                $"The configured executable path '{exe}' does not exist.", "", job.SliceJobId, ct);
+            // No exe anywhere (detection ran). A configured
+            // path that points at a missing file is
+            // slicer_missing; nothing configured and nothing
+            // detected is slicer_not_configured — the Nov 2–6
+            // failure mode that sat unnoticed for 8 days.
+            // Neither message names a path: the dashboard does
+            // not need install locations (Marlena Dec 7, 2026).
+            var configured = (MachineInfo.ConfiguredPathFor(_config, slicer) ?? "").Trim();
+            if (configured.Length > 0)
+            {
+                Program.Log($"[slice] Job {job.SliceJobId}: slicer '{slicer}' is configured but the executable was not found, and no install was detected. Failing honestly, nothing sliced.");
+                await ReportSliceFailedAsync(job, $"Slicer '{slicer}' is configured but the executable was not found, and no install was detected.", ct);
+                await _errors.ReportAsync("slicer_missing", "error", "slicer_config",
+                    $"Slicer '{slicer}' is missing on this bridge.",
+                    "The configured executable path does not exist, and no install was detected.", "", job.SliceJobId, ct);
+            }
+            else
+            {
+                Program.Log($"[slice] Job {job.SliceJobId}: slicer '{slicer}' is not configured and no install was detected. Failing honestly, nothing sliced.");
+                var (reported, reportProblem, _) = await _dashboard.ReportSliceAsync(job.SliceJobId, "failed", $"Slicer '{slicer}' is not configured on this bridge and no install was detected.", null, null, null, ct);
+                if (!reported)
+                    Program.Log($"[slice] Job {job.SliceJobId}: the 'failed' report did not reach the dashboard ({reportProblem}); the slice job stays pending.");
+                await _errors.ReportAsync("slicer_not_configured", "error", "slice",
+                    $"Slice job {job.SliceJobId}: slicer '{slicer}' is not configured.",
+                    "No executable path is configured for this slicer, and no install was detected.", "", job.SliceJobId, ct);
+            }
             return;
         }
         if (string.IsNullOrWhiteSpace(_config.SlicerPresetsDir) || !Directory.Exists(_config.SlicerPresetsDir))

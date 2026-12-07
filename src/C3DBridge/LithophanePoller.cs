@@ -129,23 +129,21 @@ public sealed class LithophanePoller
         // the scripts first, then generate on the update.
         await _scripts.EnsureCurrentAsync(ct);
         var slicer = (job.Slicer ?? "").Trim().ToLowerInvariant();
-        var exe = slicer switch
-        {
-            "orcaslicer" => _config.SlicerOrcaslicerPath,
-            "snapmaker-orca" => _config.SlicerSnapmakerOrcaPath,
-            "bambu-studio" => _config.SlicerBambuStudioPath,
-            _ => null,
-        };
+        // SLICER LOCATION DETECTION (2026.1207): the resolver's
+        // full order — the configured path when it exists, else
+        // detection (registry, known locations, PATH). It only
+        // ever returns a path that actually exists.
+        var exe = SlicerResolver.ResolvePath(slicer, _config);
         if (slicer != "orcaslicer" && slicer != "snapmaker-orca" && slicer != "bambu-studio")
         {
             Program.Log($"[litho] Job {job.JobId}: unknown slicer '{job.Slicer}'. Failing honestly, nothing generated.");
             await ReportFailedAsync(job, $"Unknown slicer '{job.Slicer}'.", ct);
             return;
         }
-        if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
+        if (exe is null)
         {
-            Program.Log($"[litho] Job {job.JobId}: slicer '{slicer}' is not configured (no executable path in bridge-config) or the path does not exist. Failing honestly.");
-            await ReportFailedAsync(job, $"Slicer '{slicer}' is not configured on this bridge (no executable path).", ct);
+            Program.Log($"[litho] Job {job.JobId}: slicer '{slicer}' was not found on this bridge (no configured path and no install detected). Failing honestly.");
+            await ReportFailedAsync(job, $"Slicer '{slicer}' was not found on this bridge (no configured path and no install detected).", ct);
             return;
         }
         if (string.IsNullOrWhiteSpace(_config.SlicerPresetsDir) || !Directory.Exists(_config.SlicerPresetsDir))
