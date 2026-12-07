@@ -119,7 +119,11 @@ public static class Config
         if (File.Exists(ConfigPath)) return;
         var example = new BridgeConfig
         {
-            DashboardBaseUrl = "https://creat3dworld.com",
+            // NO hardcoded dashboard URL (2026.1207.1648):
+            // the URL comes from the dashboard download
+            // package (bridge-setup.json) or the Configure
+            // window. A blank URL means setup is incomplete.
+            DashboardBaseUrl = "",
             BridgeName = "shop-pc",
             Printers = new()
             {

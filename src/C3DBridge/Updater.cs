@@ -1,5 +1,22 @@
 // C3D Print Bridge — "Get updates" (tray menu, v1.1.0).
 //
+// UPDATE PATHS (2026.1207.1648, CONTRACT.md §Y): TWO paths,
+// in this order.
+//   1. DASHBOARD-SERVED (buyer-facing): the bridge asks its
+//      configured dashboard (GET bridge/update, Bearer bridge
+//      key, channel stable|beta from config) for the latest
+//      version + download URL, and pulls the update from
+//      there. A buyer bridge must never need GitHub.
+//   2. GITHUB (internal/dev + fallback): the public raw
+//      Program.cs fetch (+ gh CLI fallback), as before. Used
+//      when the dashboard cannot answer (404/not-implemented/
+//      network/invalid) and for her own shop's dev builds.
+//      The GitHub repo owner (creat3dworld) stays as the
+//      dev/update source identifier — NOT as a buyer-facing
+//      default and NOT as a dashboard domain.
+// The check never reports "up to date" when neither path
+// could answer.
+//
 // PUBLIC-FIRST DESIGN (owner decision, Oct 20, 2026: the repo is
 // being moved from private to public; the flip was in progress,
 // not confirmed, when this was written, so both paths exist):
@@ -55,7 +72,7 @@ public enum UpdateCheckResultKind
     ReinstallLatest,
 }
 
-public sealed record UpdateCheckResult(UpdateCheckResultKind Kind, string CurrentVersion, string? LatestVersion, string Detail);
+public sealed record UpdateCheckResult(UpdateCheckResultKind Kind, string CurrentVersion, string? LatestVersion, string Detail, string? DownloadUrl = null, string Source = "github");
 
 public static class Updater
 {
@@ -212,6 +229,77 @@ public static class Updater
         }
     }
 
+    /// <summary>DASHBOARD-SERVED UPDATES (2026.1207.1648,
+    /// CONTRACT.md §Y): ask the configured dashboard for
+    /// the latest bridge version + download URL. GitHub
+    /// stays the internal/dev channel and the fallback; a
+    /// buyer bridge must never need GitHub. Returns (ok,
+    /// latestVersion, downloadUrl, detail). ok=false means
+    /// the dashboard could not answer (404/not-implemented/
+    /// network/invalid) — the caller falls back to the
+    /// GitHub check and logs plainly. Never throws; never
+    /// reports up-to-date on a failed check.</summary>
+    public static async Task<(bool Ok, string? LatestVersion, string? DownloadUrl, string Detail)> CheckForDashboardUpdateAsync(
+        string dashboardBaseUrl, string? apiKey, string channel, CancellationToken ct = default)
+    {
+        var current = Program.Version;
+        var baseUrl = (dashboardBaseUrl ?? "").Trim().TrimEnd('/');
+        if (baseUrl.Length == 0)
+            return (false, null, null, "no dashboard URL configured");
+        var safeChannel = string.IsNullOrWhiteSpace(channel) ? "stable" : channel.Trim().ToLowerInvariant();
+        if (safeChannel is not ("stable" or "beta")) safeChannel = "stable";
+        var url = $"{baseUrl}/wp-json/c3d-shipping/v1/bridge/update?channel={Uri.EscapeDataString(safeChannel)}&current={Uri.EscapeDataString(current)}";
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            if (!string.IsNullOrWhiteSpace(apiKey))
+                http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey.Trim());
+            using var res = await http.GetAsync(url, ct);
+            if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
+                return (false, null, null, "dashboard update endpoint not implemented (404)");
+            if (!res.IsSuccessStatusCode)
+                return (false, null, null, $"dashboard update check got HTTP {(int)res.StatusCode}");
+            var json = await res.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var latest = root.TryGetProperty("latest_version", out var lv) ? lv.GetString() : null;
+            var downloadUrl = root.TryGetProperty("download_url", out var du) ? du.GetString() : null;
+            if (string.IsNullOrWhiteSpace(latest))
+                return (false, null, null, "dashboard answered but gave no usable latest_version");
+            return (true, latest.Trim(), string.IsNullOrWhiteSpace(downloadUrl) ? null : downloadUrl.Trim(),
+                $"Dashboard ({safeChannel} channel) reports latest v{latest.Trim()}.");
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            return (false, null, null, $"dashboard update check failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>DASHBOARD-SERVED UPDATES (2026.1207.1648,
+    /// §Y): the combined check — dashboard first, GitHub
+    /// fallback. A buyer bridge updates from its own
+    /// dashboard; a dev build still comes from GitHub when
+    /// the dashboard cannot answer. The result's Source
+    /// says which path answered ("dashboard" | "github");
+    /// DownloadUrl is set only on a dashboard Available.</summary>
+    public static async Task<UpdateCheckResult> CheckForUpdateWithDashboardAsync(
+        string dashboardBaseUrl, string? apiKey, string channel, CancellationToken ct = default)
+    {
+        var current = Program.Version;
+        var (ok, latest, downloadUrl, detail) = await CheckForDashboardUpdateAsync(dashboardBaseUrl, apiKey, channel, ct);
+        if (!ok)
+        {
+            Program.Log($"Update check: {detail}; falling back to the GitHub check.");
+            return await CheckForUpdateAsync();
+        }
+        if (CompareVersions(latest!, current) <= 0)
+            return new UpdateCheckResult(UpdateCheckResultKind.UpToDate, current, latest,
+                $"Already up to date (v{current}) — checked against your dashboard.", null, "dashboard");
+        return new UpdateCheckResult(UpdateCheckResultKind.Available, current, latest,
+            $"Version v{latest} is available from your dashboard (you have v{current}).", downloadUrl, "dashboard");
+    }
+
     public static async Task<UpdateCheckResult> CheckForUpdateAsync()
     {
         var current = Program.Version;
@@ -341,9 +429,12 @@ public static class Updater
     /// latestVersion is null for a reinstall-latest (the version
     /// could not be read): the script then verifies the new exe
     /// reports ANY version instead of matching a specific one.
-    /// Returns false (with a reason) when the update cannot even
-    /// be started; a started update reports its own outcome.</summary>
-    public static bool StartUpdate(string? latestVersion, out string reason)
+    /// downloadUrl (dashboard-served update, §Y) replaces the
+    /// git-pull/GitHub-zip source: the script downloads that zip
+    /// (self-authenticating URL) instead. Returns false (with a
+    /// reason) when the update cannot even be started; a started
+    /// update reports its own outcome.</summary>
+    public static bool StartUpdate(string? latestVersion, out string reason, string? downloadUrl = null)
     {
         reason = "";
         try
@@ -365,7 +456,7 @@ public static class Updater
                 Program.Log("Update: no installer in the source folder; the update script will download the repo first.");
             }
             var scriptPath = Path.Combine(Path.GetTempPath(), "C3DBridge-update.ps1");
-            var script = BuildUpdateScript(parent, sourceDir, installer, appDir, latestVersion);
+            var script = BuildUpdateScript(parent, sourceDir, installer, appDir, latestVersion, downloadUrl);
             File.WriteAllText(scriptPath, script);
             // PROMPT-FREE UPDATES (2026.1206.1806): record
             // whether this process is elevated before the
@@ -402,18 +493,57 @@ public static class Updater
         }
     }
 
-    private static string BuildUpdateScript(string installRoot, string sourceDir, string installer, string appDir, string? latestVersion)
+    private static string BuildUpdateScript(string installRoot, string sourceDir, string installer, string appDir, string? latestVersion, string? downloadUrl = null)
     {
         // No secrets in this script: public repo URLs only, plus
         // local paths. The private-repo fallback (gh) is not used
         // here: if the repo was still private, the check above
         // already required gh sign-in, and git/gh then use that
         // sign-in for the fetch. A public repo needs no auth.
+        // A dashboard download URL (§Y) is self-authenticating
+        // (short-lived token in the query string) and needs no
+        // header either — it is the ONLY source when set: the
+        // git-pull branch is skipped, because the dashboard zip
+        // is authoritative for that update. The zip shape must
+        // match the GitHub archive: a single top-level folder
+        // containing the source tree with
+        // src/C3DBridge/C3DBridge.csproj + the installer.
         // latestVersion is null for a reinstall-latest (the
         // version could not be read): the script then verifies
         // the new exe reports ANY version instead of matching
         // a specific one.
-        var zipUrl = $"https://github.com/{RepoOwner}/{RepoName}/archive/refs/heads/{Branch}.zip";
+        var zipUrl = $@"https://github.com/{RepoOwner}/{RepoName}/archive/refs/heads/{Branch}.zip";
+        var dashboardZipUrl = string.IsNullOrWhiteSpace(downloadUrl) ? null : downloadUrl.Trim().Replace("'", "''");
+        var sourceStep = dashboardZipUrl is null
+            ? $@"
+if (Test-Path '{sourceDir}\\.git') {{
+    Write-Host 'Updating the bridge source (git pull)...'
+    git -C '{sourceDir}' pull
+}} else {{
+    Write-Host 'Refreshing the bridge source (public download)...'
+    $zip = Join-Path $env:TEMP 'c3d-bridge-update.zip'
+    Invoke-WebRequest -Uri '{zipUrl}' -OutFile $zip -UseBasicParsing
+    $tmp = Join-Path $env:TEMP 'c3d-bridge-update-src'
+    if (Test-Path $tmp) {{ Remove-Item $tmp -Recurse -Force }}
+    Expand-Archive $zip $tmp
+    $inner = Get-ChildItem $tmp -Directory | Select-Object -First 1
+    if (Test-Path '{sourceDir}') {{ Remove-Item '{sourceDir}' -Recurse -Force }}
+    Move-Item $inner.FullName '{sourceDir}'
+    Remove-Item $zip -Force -ErrorAction SilentlyContinue
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}}"
+            : $@"
+Write-Host 'Downloading the bridge update from the dashboard...'
+$zip = Join-Path $env:TEMP 'c3d-bridge-update.zip'
+Invoke-WebRequest -Uri '{dashboardZipUrl}' -OutFile $zip -UseBasicParsing
+$tmp = Join-Path $env:TEMP 'c3d-bridge-update-src'
+if (Test-Path $tmp) {{ Remove-Item $tmp -Recurse -Force }}
+Expand-Archive $zip $tmp
+$inner = Get-ChildItem $tmp -Directory | Select-Object -First 1
+if (Test-Path '{sourceDir}') {{ Remove-Item '{sourceDir}' -Recurse -Force }}
+Move-Item $inner.FullName '{sourceDir}'
+Remove-Item $zip -Force -ErrorAction SilentlyContinue
+Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue";
         var versionLabel = latestVersion is null ? "the latest version" : $"v{latestVersion}";
         var versionMatch = latestVersion is null ? @"C3D Print Bridge \d" : Regex.Escape(latestVersion);
         var successText = latestVersion is null
@@ -468,22 +598,7 @@ if ($LASTEXITCODE -ne 0) {{
 Start-Sleep -Seconds 3
 Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
-if (Test-Path '{sourceDir}\.git') {{
-    Write-Host 'Updating the bridge source (git pull)...'
-    git -C '{sourceDir}' pull
-}} else {{
-    Write-Host 'Refreshing the bridge source (public download)...'
-    $zip = Join-Path $env:TEMP 'c3d-bridge-update.zip'
-    Invoke-WebRequest -Uri '{zipUrl}' -OutFile $zip -UseBasicParsing
-    $tmp = Join-Path $env:TEMP 'c3d-bridge-update-src'
-    if (Test-Path $tmp) {{ Remove-Item $tmp -Recurse -Force }}
-    Expand-Archive $zip $tmp
-    $inner = Get-ChildItem $tmp -Directory | Select-Object -First 1
-    if (Test-Path '{sourceDir}') {{ Remove-Item '{sourceDir}' -Recurse -Force }}
-    Move-Item $inner.FullName '{sourceDir}'
-    Remove-Item $zip -Force -ErrorAction SilentlyContinue
-    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-}}
+{sourceStep}
 if (-not (Test-Path '{sourceDir}\src\C3DBridge\C3DBridge.csproj')) {{
     $foundProj = Get-ChildItem '{sourceDir}' -Recurse -Filter 'C3DBridge.csproj' -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $foundProj) {{

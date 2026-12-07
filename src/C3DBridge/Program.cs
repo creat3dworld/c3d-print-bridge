@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1207.0816-slicer-location-detect";
+    public const string Version = "2026.1207.1648-farm-discovery-offline";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -234,6 +234,11 @@ public static class Program
                 Config.AppDir, BridgeLogBackup.BackupRootForAppDir(Config.AppDir),
                 Version, BridgeLogBackup.DefaultMaxLogBytes);
             _ = rotated;
+            // PRE-DEPLOY LOG ARCHIVE (2026.1207.1648, §F.22):
+            // prune old archives after a rotation, so the
+            // backup folder keeps the last 5 of each kind
+            // instead of growing forever.
+            BridgeLogBackup.PruneOldBackups(BridgeLogBackup.BackupRootForAppDir(Config.AppDir));
             if (rotateMessage.Contains("rotated at", StringComparison.Ordinal) ||
                 rotateMessage.Contains("skipped", StringComparison.Ordinal))
                 Log($"[backup] {rotateMessage}");
@@ -254,7 +259,9 @@ public static class Program
             var (loadedCfg, _) = Config.Load();
             var cfgForForm = loadedCfg ?? new BridgeConfig
             {
-                DashboardBaseUrl = "https://creat3dworld.com",
+                // NO hardcoded dashboard URL (2026.1207.1648):
+                // the buyer enters their own in the form.
+                DashboardBaseUrl = "",
                 BridgeName = "shop-pc",
                 Printers = new(),
             };
@@ -298,6 +305,27 @@ public static class Program
             Config.StoreKey(key);
             Console.WriteLine("Bridge API key stored in the restricted local key file on this PC.");
             Console.WriteLine("It is not in the repo, not in the config file, and was not printed back.");
+            // NO hardcoded dashboard URL (2026.1207.1648): a
+            // manual key setup still needs the owner's own
+            // dashboard URL. When the config has none, ask
+            // for it now and save it; a blank answer leaves
+            // setup incomplete, stated plainly — the bridge
+            // will not start until the URL is set (Configure).
+            var (loadedCfg, _) = Config.Load();
+            if (loadedCfg is not null && string.IsNullOrWhiteSpace(loadedCfg.DashboardBaseUrl))
+            {
+                Console.Write("Enter your dashboard URL (e.g. https://your-shop.com): ");
+                var url = FirstRunProvisioning.NormalizeDashboardUrl(Console.ReadLine());
+                if (url is null)
+                {
+                    Console.WriteLine("No dashboard URL set — the bridge will not start until one is set. Run C3DBridge --configure and enter your dashboard URL.");
+                }
+                else
+                {
+                    Config.Save(loadedCfg with { DashboardBaseUrl = url });
+                    Console.WriteLine($"Dashboard URL saved ({url}).");
+                }
+            }
             return 0;
         }
 
@@ -355,6 +383,15 @@ public static class Program
         }
 
         var apiKey = Config.ReadKey();
+        // STARTUP CHECK (2026.1207.1648, §F.23): validate the
+        // setup in plain words before the Worker starts — a
+        // missing URL/key/printers is logged as a problem to
+        // fix, never a stack trace, and never a silent fail.
+        // The bridge still starts (the tray Configure window
+        // is the fix path); a missing dashboard URL means the
+        // dashboard calls simply cannot run until it is set.
+        foreach (var problem in StartupCheck.Validate(cfg, apiKey))
+            Log($"STARTUP: {problem}");
         using var dashboard = new DashboardClient(cfg.DashboardBaseUrl, cfg.BridgeName, apiKey, cfg);
         var registry = new PrinterRegistry(cfg.Printers);
         using var cts = new CancellationTokenSource();
@@ -508,6 +545,7 @@ public static class Program
             Console.WriteLine($"Bridge log backup FAILED: {error}");
             return 1;
         }
+        BridgeLogBackup.PruneOldBackups(root);
         Console.WriteLine($"Bridge log backup OK: {dir}");
         return 0;
     }

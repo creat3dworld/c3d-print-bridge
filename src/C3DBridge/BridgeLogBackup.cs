@@ -184,6 +184,35 @@ public static class BridgeLogBackup
         }
     }
 
+    /// <summary>PRE-DEPLOY LOG ARCHIVE (2026.1207.1648,
+    /// §F.22): retention pruning for the backup root — keep
+    /// the last 5 pre-deploy (`pre-*`) + 5 startup
+    /// (`startup-*`) archives, oldest first, so a deploy
+    /// stops wiping the evidence of what broke WITHOUT the
+    /// backup folder growing forever. Call after a
+    /// successful Backup/Rotate. Never throws; a prune
+    /// failure is logged by the caller, never fatal.</summary>
+    public static void PruneOldBackups(string backupRoot, int keepPerKind = 5)
+    {
+        try
+        {
+            if (!Directory.Exists(backupRoot)) return;
+            foreach (var prefix in new[] { "pre-", "startup-" })
+            {
+                var dirs = Directory.GetDirectories(backupRoot, prefix + "*")
+                    .Select(d => new DirectoryInfo(d))
+                    .OrderByDescending(d => d.CreationTimeUtc)
+                    .ToList();
+                foreach (var old in dirs.Skip(keepPerKind))
+                {
+                    try { old.Delete(recursive: true); }
+                    catch { /* one stubborn dir never blocks the prune */ }
+                }
+            }
+        }
+        catch { /* never fault the caller */ }
+    }
+
     private static void RemovePartial(string dir)
     {
         try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { /* best effort */ }

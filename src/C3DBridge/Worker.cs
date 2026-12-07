@@ -58,6 +58,15 @@ public sealed class Worker
     /// 2273 changes file, not hidden.</summary>
     public static bool AnyPrinting { get; private set; }
 
+    /// <summary>TRAY STATUS AT A GLANCE (2026.1207.1648,
+    /// §F.23): the current job for the tray tooltip —
+    /// "printer · file · 42%" for the first printing/paused
+    /// printer, "" when nothing is printing. Updated every
+    /// status tick from the live statuses + the farm
+    /// poller's tracked job titles; truncated by the tray
+    /// to fit the 63-char tooltip cap.</summary>
+    public static string CurrentJobSummary { get; private set; } = "";
+
     /// <summary>UPDATE-WHILE-PRINTING (2026.1206.1806,
     /// Marlena Dec 6, 2026): the install gate is NO LONGER
     /// "no printer running" — on a farm that prints around
@@ -205,6 +214,27 @@ public sealed class Worker
     private readonly DashboardClient _dashboard;
     private readonly FarmPoller _farmPoller;
     private readonly IpReconciler _ipReconciler;
+    private readonly NetworkDiscovery _networkDiscovery;
+    private readonly LastKnownStateStore _lastKnownStore;
+    private readonly OfflineAlertTracker _offlineAlertTracker;
+    private readonly OfflineReasonClassifier _offlineReasonClassifier;
+    private readonly DailyFarmSummary _dailySummary;
+    // NETWORK DISCOVERY (2026.1207.1648, §F.18): cadence
+    // state for the listener tick (every 5 min) and the
+    // classifier tick (every 5 min), plus the startup scan
+    // (once, fire-and-forget, on the first tick).
+    private DateTime _lastListenerTickUtc = DateTime.MinValue;
+    private DateTime _lastReasonTickUtc = DateTime.MinValue;
+    private bool _startupScanDone;
+    // NETWORK DISCOVERY (2026.1207.1648, §F.18): the latest
+    // status set, for the discovery's StatusesProvider (the
+    // scan checks it before probing or moving a printer).
+    private IReadOnlyDictionary<string, PrinterStatus> _lastStatuses = new Dictionary<string, PrinterStatus>();
+    /// <summary>DIAGNOSTICS BUNDLE (2026.1207.1648, §F.22):
+    /// the last tick's printer statuses, for the tray's
+    /// diagnostics bundle (the tray holds no Worker
+    /// reference). Updated whenever _lastStatuses is.</summary>
+    public static IReadOnlyList<PrinterStatus> LastStatusesSnapshot { get; private set; } = Array.Empty<PrinterStatus>();
     private SlicePoller _slicePoller;
     private SliceService? _sliceService;
     private bool _sliceServiceStarted;
@@ -385,6 +415,22 @@ public sealed class Worker
         _mqttWatchdog = new MqttPushWatchdog(_errorReporter);
         _farmPoller = new FarmPoller(dashboard, printers, cfg, _errorReporter);
         _ipReconciler = new IpReconciler(dashboard, printers);
+        // NETWORK DISCOVERY (2026.1207.1648, §F.18/§F.19/
+        // §F.20/§F.21/§F.24): the subnet scan + new-device
+        // listener, the offline-alert tracker, the offline-
+        // reason classifier, the last-known store, and the
+        // daily farm summary. Built here (after the
+        // reconciler, which the discovery needs) and wired
+        // into the farm poller below.
+        _networkDiscovery = new NetworkDiscovery(dashboard, printers, _ipReconciler);
+        _lastKnownStore = LastKnownStateStore.ForAppDir(Config.AppDir);
+        _offlineAlertTracker = new OfflineAlertTracker();
+        _offlineAlertTracker.Seed(_lastKnownStore.LastSeenBySerial());
+        _offlineReasonClassifier = new OfflineReasonClassifier();
+        _dailySummary = DailyFarmSummary.ForAppDir(Config.AppDir);
+        _networkDiscovery.StatusesProvider = () => _lastStatuses;
+        _farmPoller.NetworkDiscovery = _networkDiscovery;
+        _farmPoller.DailySummary = _dailySummary;
         _bridgeScriptsSync = new BridgeScriptsSync(dashboard);
         // SCRIPT VERSIONS (2026.1116.0211, contract §T.3):
         // the heartbeat slice_machine block reports the
@@ -510,7 +556,7 @@ public sealed class Worker
         ApplyOwnership();
         var afterSetup = await SlicerSetup.EnsureSlicersConfiguredAsync(_errorReporter, ct);
         if (afterSetup is not null) ApplyUpdatedConfig(afterSetup);
-        await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService, _machineConfigSync.RecordedPrinters);
+        await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService, _machineConfigSync.RecordedPrinters, _networkDiscovery);
     }
 
     /// <summary>BRIDGE PRIORITY (2026.1111.2142): push the
@@ -607,7 +653,7 @@ public sealed class Worker
         if (ApplyOwnership())
         {
             Program.Log("[machine-config] Printer ownership changed; running the bridge self-test.");
-            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService, _machineConfigSync.RecordedPrinters);
+            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService, _machineConfigSync.RecordedPrinters, _networkDiscovery);
         }
         // SCRIPT VERSIONS (2026.1116.0211, contract §T.3):
         // the 2-minute recheck is the backstop for a
@@ -1339,6 +1385,39 @@ public sealed class Worker
         return null;
     }
 
+    /// <summary>OFFLINE REASON (2026.1207.1648, §F.20):
+    /// classify every offline printer this tick (the
+    /// classifier caches per serial for 5 minutes, so a
+    /// re-classify is a cheap cache hit until the window
+    /// passes). Fire-and-forget from the tick — the probes
+    /// run on the thread pool, never on the poll path.
+    /// Never throws.</summary>
+    private async Task ClassifyOfflineReasonsAsync(IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
+        try
+        {
+            foreach (var st in statuses.Values)
+            {
+                if (!string.Equals(st.State, "offline", StringComparison.OrdinalIgnoreCase)) continue;
+                var adapter = _printers.All.FirstOrDefault(a =>
+                    string.Equals(a.Name, st.Name, StringComparison.OrdinalIgnoreCase));
+                var cfg = _cfg.Printers.FirstOrDefault(p =>
+                    string.Equals(p.Name, st.Name, StringComparison.OrdinalIgnoreCase));
+                var code = adapter is not null && cfg is not null
+                    ? IpReconciler.EffectiveAccessCode(adapter, cfg)
+                    : null;
+                var key = string.IsNullOrWhiteSpace(st.Serial) ? st.Name : st.Serial;
+                var known = _lastKnownStore.Get(key);
+                await _offlineReasonClassifier.ClassifyAsync(st.Ip, st.Type, st.Serial, code, known?.Ip ?? st.Ip, ct);
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            Program.Log($"[status] Offline-reason classification failed ({ex.Message}); the tick continues.");
+        }
+    }
+
     private async Task RequestAccessCodesAsync(Dictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
         if (!_dashboard.HasKey) return;
@@ -1934,9 +2013,115 @@ public sealed class Worker
                             }
                         }
                     }
+                    // NETWORK DISCOVERY (2026.1207.1648,
+                    // §F.18/§F.19/§F.20/§F.21/§F.24): enrich the
+                    // statuses before the push — feed the
+                    // last-known store from live observations,
+                    // attach last-known + offline reason +
+                    // last-seen to each printer — then run the
+                    // discovery cadence (startup scan once,
+                    // listener + classifier every 5 min, alert
+                    // tick, daily summary tick). Every step is
+                    // guarded: a failure here never faults the
+                    // tick or delays the push.
+                    _lastStatuses = statuses;
+                    LastStatusesSnapshot = statuses.Values.ToList();
+                    try
+                    {
+                        foreach (var st in statuses.Values)
+                            _lastKnownStore.Feed(st, DateTime.UtcNow);
+                    }
+                    catch (Exception ex)
+                    {
+                        Program.Log($"[status] Last-known feed failed ({ex.Message}); the tick continues.");
+                    }
+                    foreach (var adapter in _printers.All)
+                    {
+                        if (!statuses.TryGetValue(adapter.Name, out var st)) continue;
+                        var key = string.IsNullOrWhiteSpace(st.Serial) ? st.Name : st.Serial;
+                        var known = _lastKnownStore.Get(key);
+                        var reason = _offlineReasonClassifier.Cached(key) ?? _offlineReasonClassifier.Cached(st.Ip);
+                        var isLive = !string.Equals(st.State, "offline", StringComparison.OrdinalIgnoreCase);
+                        statuses[adapter.Name] = st with
+                        {
+                            LastKnown = known,
+                            OfflineReason = reason?.Reason ?? "",
+                            OfflineReasonUnix = reason?.ClassifiedUnix ?? 0,
+                            LastSeenIp = isLive ? st.Ip : (known?.Ip ?? st.Ip),
+                            LastSeenUnix = isLive
+                                ? DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                                : (known?.LastSeenUnix ?? 0),
+                        };
+                    }
+                    if (!_startupScanDone)
+                    {
+                        _startupScanDone = true;
+                        _ = _networkDiscovery.ScanAsync("startup", CancellationToken.None);
+                    }
+                    if (DateTime.UtcNow - _lastListenerTickUtc >= TimeSpan.FromMinutes(5))
+                    {
+                        _lastListenerTickUtc = DateTime.UtcNow;
+                        _ = _networkDiscovery.ListenerTickAsync(CancellationToken.None);
+                    }
+                    if (DateTime.UtcNow - _lastReasonTickUtc >= TimeSpan.FromMinutes(5))
+                    {
+                        _lastReasonTickUtc = DateTime.UtcNow;
+                        _ = ClassifyOfflineReasonsAsync(statuses, CancellationToken.None);
+                    }
+                    try { _dailySummary.Tick(statuses, DateTime.UtcNow); }
+                    catch (Exception ex)
+                    {
+                        Program.Log($"[status] Daily summary tick failed ({ex.Message}); the tick continues.");
+                    }
+                    // TRAY STATUS AT A GLANCE (2026.1207.1648,
+                    // §F.23): the first printing/paused printer's
+                    // job for the tray tooltip.
+                    var printing = statuses.Values.FirstOrDefault(s =>
+                        string.Equals(s.State, "printing", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(s.State, "paused", StringComparison.OrdinalIgnoreCase));
+                    CurrentJobSummary = printing is null ? "" :
+                        $"{printing.Name} · {_farmPoller.JobTitleForPrinter(printing.Name) ?? printing.CurrentJobKey ?? "print"} · " +
+                        (printing.ProgressPercent is double p ? $"{p:0}%" : "?");
                     if (_dashboard.HasKey)
                     {
                         await _dashboard.PushStatusAsync(statuses.Values.ToList(), queueLength, ct, SliceStatus());
+                        // NETWORK DISCOVERY (2026.1207.1648,
+                        // §F.19): report this tick's offline
+                        // alerts; a successful delivery is
+                        // confirmed with the tracker (an
+                        // unconfirmed alert is re-emitted at
+                        // most every 10 minutes — see the
+                        // tracker — never lost, never spammed).
+                        try
+                        {
+                            foreach (var alert in _offlineAlertTracker.Tick(statuses, DateTime.UtcNow))
+                            {
+                                if (await _dashboard.ReportPrinterAlertAsync(alert, ct))
+                                    _offlineAlertTracker.Confirm(alert);
+                                else
+                                    Program.Log($"[status] Offline alert '{alert.Event}' for '{alert.PrinterName}' could not be delivered (dashboard endpoint not implemented yet, or unreachable); it will be retried within 10 minutes.");
+                            }
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex)
+                        {
+                            Program.Log($"[status] Offline alert tick failed ({ex.Message}); the tick continues.");
+                        }
+                        // DAILY FARM SUMMARY (2026.1207.1648,
+                        // §F.24): once a day after 06:00 local,
+                        // report yesterday's summary. Marked
+                        // reported only after a successful send.
+                        try
+                        {
+                            if (_dailySummary.DueForReport(DateTime.Now) &&
+                                await _dashboard.ReportDailySummaryAsync(_dailySummary.BuildReport(DateTime.Now), ct))
+                                _dailySummary.MarkReported(DateTime.Now);
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex)
+                        {
+                            Program.Log($"[status] Daily summary report failed ({ex.Message}); it will be retried tomorrow.");
+                        }
                         // 2026.1206.1805-update-notify — the dashboard advertises its latest
                         // bridge version on every status response; check it once per status
                         // cycle. Fire-and-forget: the notifier never throws and never blocks
@@ -2020,7 +2205,7 @@ public sealed class Worker
                 else
                 {
                     // Reuse the last known state between status ticks.
-                    statuses = _lastStatuses;
+                    statuses = new Dictionary<string, PrinterStatus>(_lastStatuses, StringComparer.OrdinalIgnoreCase);
                 }
                 // 2026.1129.1777 STALL RESILIENCE — runs every
                 // tick, outside the interval gate above, so it
@@ -2120,7 +2305,7 @@ public sealed class Worker
                         {
                             _heartbeatFailed = false;
                             Program.Log("Heartbeat re-established after a failure; running the bridge self-test.");
-                            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService, _machineConfigSync.RecordedPrinters);
+                            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService, _machineConfigSync.RecordedPrinters, _networkDiscovery);
                         }
                         // First successful heartbeat: fetch the
                         // dashboard-held machine config, auto-
@@ -2332,6 +2517,7 @@ public sealed class Worker
                 if (_dashboard.HasKey && !_dashboard.KeyRejected && !_failureDetectionEndpointMissing)
                     await CapturePrintSnapshotsAsync(statuses, ct);
                 _lastStatuses = statuses;
+                LastStatusesSnapshot = statuses.Values.ToList();
                 // 2026.1204.1795-watchdog — one health stamp
                 // per completed tick. A tick that throws never
                 // reaches this line, so its last_tick_utc goes
@@ -2384,7 +2570,6 @@ public sealed class Worker
         BridgeHealth.Write(_health);
     }
 
-    private Dictionary<string, PrinterStatus> _lastStatuses = new(StringComparer.OrdinalIgnoreCase);
     // Bed View (2274): last bed-snapshot attempt per printer, and
     // whether the dashboard Bed View route is missing (404).
     // The AUTOMATIC snapshot cadence is idle-printers only,

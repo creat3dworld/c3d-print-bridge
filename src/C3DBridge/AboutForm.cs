@@ -44,24 +44,21 @@ public sealed class AboutForm : Form
         Controls.Add(ok);
     }
 
-    // General licence of use, disclaimer, and legal notes for
-    // Creat3d World's own shop software. This is a general
-    // notice for the tool itself, not legal advice, and it does
-    // not change any term of sale for Creat3d World products.
+    // General licence of use, disclaimer, and legal notes
+    // for the bridge. This is a general notice for the tool
+    // itself, not legal advice, and it does not change any
+    // term of sale for any shop's products.
     public static string AboutText => $@"C3D Print Bridge
 Version {Program.Version}
 © 2026 Creat3d World, USA
-creat3dworld.com
 
 LICENCE OF USE
-C3D Print Bridge is licensed for use by Creat3d World on its
-own shop computers, to connect its own printers to its own
-shipping dashboard. It may not be redistributed, resold,
-rented, or used by any other person or business without
-written permission from Creat3d World. The licence covers
-use of the software as provided; it does not transfer
-ownership of the software, and it does not grant any right
-to Creat3d World's product files, designs, or trademarks.
+C3D Print Bridge is licensed for use with the shipping
+dashboard it was set up for, to connect that shop's
+printers to its dashboard. The licence covers use of the
+software as provided; it does not transfer ownership of
+the software, and it does not grant any right to Creat3d
+World's product files, designs, or trademarks.
 
 DISCLAIMER
 This software is provided ""as is"", without warranty of any

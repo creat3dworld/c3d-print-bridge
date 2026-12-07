@@ -701,6 +701,106 @@ public sealed class IpReconciler
         await FlushMoveReportsAsync(ct);
     }
 
+    /// <summary>NETWORK DISCOVERY (2026.1207.1648, §F.18):
+    /// apply ONE scan-found move: a printer this bridge knows
+    /// by serial was heard at a new IP. Verifies the serial at
+    /// the new address (Bambu pushall on the serial topic,
+    /// Snapmaker Moonraker hostname) and, on proof, promotes
+    /// the local config onto it and reports printer-moved
+    /// (§F.2). Returns false when nothing was applied — not
+    /// in config, already there, deferred to another bridge,
+    /// PRINTING (a printing printer is never MQTT-probed for
+    /// a move), or not verified. Never throws.</summary>
+    public async Task<bool> ApplyKnownMoveAsync(string serial, string newIp, string evidence,
+        IReadOnlyDictionary<string, PrinterStatus>? statuses, CancellationToken ct)
+    {
+        try
+        {
+            var (loaded, loadError) = Config.Load();
+            if (loaded is null)
+            {
+                Program.Log($"[discovery] Scan-found move for {serial} -> {newIp} skipped: could not reload the local config ({loadError}).");
+                return false;
+            }
+            var printers = loaded.Printers.ToList();
+            var idx = printers.FindIndex(p =>
+            {
+                var key = string.Equals(p.Type, "snapmaker", StringComparison.OrdinalIgnoreCase)
+                    ? (!string.IsNullOrWhiteSpace(p.MoonrakerHostname) ? p.MoonrakerHostname : (p.Serial ?? ""))
+                    : (p.Serial ?? "");
+                return string.Equals(key, serial, StringComparison.OrdinalIgnoreCase);
+            });
+            if (idx < 0)
+            {
+                Program.Log($"[discovery] Scan-found move for {serial} -> {newIp} skipped: no such printer in the local config (it is a new printer, not a move).");
+                return false;
+            }
+            var cfg = printers[idx];
+            if (string.Equals(cfg.Ip, newIp, StringComparison.OrdinalIgnoreCase)) return false;
+            var adapter = _printers.All.FirstOrDefault(a =>
+                string.Equals(a.Name, cfg.Name, StringComparison.OrdinalIgnoreCase));
+            if (adapter is null)
+            {
+                Program.Log($"[discovery] Scan-found move for '{cfg.Name}' ({serial}) -> {newIp} skipped: no live adapter for it.");
+                return false;
+            }
+            if (adapter is BambuAdapter deferredBambu && deferredBambu.Deferred)
+            {
+                Program.Log($"[discovery] Scan-found move for '{cfg.Name}' skipped: deferred to the dashboard-assigned owner.");
+                return false;
+            }
+            if (statuses is not null && statuses.TryGetValue(adapter.Name, out var live) &&
+                string.Equals(live.State, "printing", StringComparison.OrdinalIgnoreCase))
+            {
+                Program.Log($"[discovery] Scan-found move for '{cfg.Name}' ({serial}) -> {newIp} deferred: the printer is printing — a move is never probed or applied mid-print.");
+                return false;
+            }
+            if (string.Equals(adapter.Type, "bambu", StringComparison.OrdinalIgnoreCase) &&
+                (string.IsNullOrWhiteSpace(cfg.Serial) || string.IsNullOrWhiteSpace(EffectiveAccessCode(adapter, cfg))))
+            {
+                Program.Log($"[discovery] Scan-found move for '{cfg.Name}' skipped: no serial/access code to verify it by.");
+                return false;
+            }
+            if (string.Equals(adapter.Type, "snapmaker", StringComparison.OrdinalIgnoreCase) &&
+                string.IsNullOrWhiteSpace(cfg.MoonrakerHostname) &&
+                !string.Equals(cfg.MoonrakerHostname, serial, StringComparison.OrdinalIgnoreCase))
+            {
+                Program.Log($"[discovery] Scan-found move for '{cfg.Name}' skipped: no Moonraker hostname was ever learned for it.");
+                return false;
+            }
+            var (verified, _) = await VerifyCandidateAsync(adapter, cfg, newIp, ct);
+            if (!verified)
+            {
+                Program.Log($"[discovery] Scan-found move for '{cfg.Name}' ({serial}) -> {newIp} did not verify by serial; left alone — not guessing.");
+                return false;
+            }
+            var before = printers[idx];
+            var move = ApplyMove(printers, idx, newIp, evidence);
+            if (!printers[idx].Equals(before))
+            {
+                try
+                {
+                    Config.Save(loaded with { Printers = printers });
+                    _printers.Reload(printers);
+                    Program.Log("[discovery] Local bridge config updated and registry reloaded in place (no restart needed).");
+                }
+                catch (Exception ex)
+                {
+                    Program.Log($"[discovery] Move verified for '{cfg.Name}' but the local config could not be saved ({ex.Message}). The dashboard is still notified.");
+                }
+            }
+            _pendingMoveReports.Add(move);
+            await FlushMoveReportsAsync(ct);
+            return true;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            Program.Log($"[discovery] Scan-found move for {serial} -> {newIp} failed ({ex.Message}); left alone.");
+            return false;
+        }
+    }
+
     /// <summary>§F.4 identity check at one address (the
     /// production default for RescanOnlineAsync): Bambu =
     /// a pushall report on the printer's serial topic at

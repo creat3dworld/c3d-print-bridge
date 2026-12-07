@@ -417,6 +417,22 @@ public static class Discovery
         return lines;
     }
 
+    /// <summary>2026.1207.1648-farm-discovery-offline
+    /// (§F.18): the local /24 subnets this PC sits on, as
+    /// "10.0.0.0/24" strings — what a scan covers, for the
+    /// discovery report. Local subnets only, never guessed.</summary>
+    public static List<string> LocalSubnets()
+    {
+        var subnets = new List<string>();
+        foreach (var local in LocalIpv4s())
+        {
+            var b = local.GetAddressBytes();
+            var subnet = $"{b[0]}.{b[1]}.{b[2]}.0/24";
+            if (!subnets.Contains(subnet)) subnets.Add(subnet);
+        }
+        return subnets;
+    }
+
     private static List<IPAddress> LocalIpv4s()
     {
         var list = new List<IPAddress>();

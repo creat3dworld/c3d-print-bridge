@@ -780,6 +780,24 @@ public sealed class SlicePoller
             JobLabel: job.SliceJobId,
             ArrangeCopies: arrangeCopies,
             ArrangeMinXMm: job.ArrangeMinXMm);
+        // MULTI-BRIDGE (2026.1207.1648-farm-discovery-offline):
+        // claim FIRST, before the slicer starts — the old code
+        // launched the slicer and claimed after, so two bridges
+        // could both slice the same job. A 4xx refusal means the
+        // dashboard already gave the job to another bridge: abort
+        // (no slice, no report — the owning bridge reports it).
+        // A transport failure (no HTTP status) means the dashboard
+        // could not be reached at all: proceed, because the job is
+        // assigned to this machine and the running slice still
+        // reports done/failed when it finishes.
+        var (claimed, claimProblem, claimStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "started", "", null, null, null, ct);
+        if (!claimed && claimStatus >= 400 && claimStatus < 500)
+        {
+            Program.Log($"[slice] Job {job.SliceJobId}: the 'started' claim was refused by the dashboard (HTTP {claimStatus}: {claimProblem}) — another bridge owns this slice; not slicing.");
+            return;
+        }
+        if (!claimed)
+            Program.Log($"[slice] Job {job.SliceJobId}: the 'started' claim did not reach the dashboard ({claimProblem}); slicing anyway — the job is assigned to this machine and will report done/failed when it finishes.");
         var (run, startError) = SliceEngine.Start(request);
         if (run is null)
         {
@@ -791,20 +809,6 @@ public sealed class SlicePoller
         _running = run;
         _runningJob = job;
         Program.Log($"[slice] Job {job.SliceJobId}: slicing started with '{slicer}' for model '{job.TargetModel}', plate {job.Plate}{(quantity > 1 ? $" (quantity {quantity} copies{(sliceAsIs ? ", plate sliced as-is" : "")})" : "")}{(effectiveTargetTool != 0 ? $" (target tool T{effectiveTargetTool})" : "")}{(AuxReach.EffectiveArrangeMinX(job.ArrangeMinXMm) is { } arrangeMinX ? $" (aux-reach: arrange min X {AuxReach.FormatCoord(arrangeMinX)} mm)" : "")}{(filamentPresetPaths.Count > 1 ? $" ({filamentPresetPaths.Count} filament presets: {string.Join(", ", filamentPresetPaths.Select(Path.GetFileName))})" : "")} (runs in the background; status polls continue).");
-        // MULTI-BRIDGE (2026.1108): claim the job the moment
-        // slicing starts, so the dashboard marks it 'slicing'
-        // and no second bridge can take it (first claim wins).
-        // The claim carries this bridge's machine_id when
-        // configured; in legacy mode it carries none and the
-        // job keeps its assignment (or stays unassigned, as
-        // today). A claim that fails to reach the dashboard
-        // is logged, not fatal: the job is assigned to this
-        // machine, so the next poll serves it to this bridge
-        // only, and the running slice still reports
-        // done/failed when it finishes.
-        var (claimed, claimProblem, _) = await _dashboard.ReportSliceAsync(job.SliceJobId, "started", "", null, null, null, ct);
-        if (!claimed)
-            Program.Log($"[slice] Job {job.SliceJobId}: the 'started' claim did not reach the dashboard ({claimProblem}); the slice is still running locally and will report done/failed when it finishes.");
     }
 
     private async Task CheckRunningAsync(CancellationToken ct)

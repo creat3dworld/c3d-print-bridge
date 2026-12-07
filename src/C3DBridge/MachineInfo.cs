@@ -123,7 +123,15 @@ public static class MachineInfo
         [property: JsonPropertyName("printer_name")] string PrinterName,
         [property: JsonPropertyName("is_default")] bool IsDefault,
         [property: JsonPropertyName("offers_4x6")] bool Offers4x6,
-        [property: JsonPropertyName("paper_sizes")] IReadOnlyList<LocalPaperSize> PaperSizes);
+        [property: JsonPropertyName("paper_sizes")] IReadOnlyList<LocalPaperSize> PaperSizes,
+        /// <summary>THERMAL PRINTER STATUS (2026.1207.1648,
+        /// §S.6): the spooler state — "online" | "offline" |
+        /// "out_of_paper" | "paused" | "error" | "unknown" —
+        /// read at enumeration time (cached 5 min with the
+        /// list). "unknown" when the state could not be read.
+        /// The dashboard card shows it; the bridge never
+        /// hardcodes a printer name here.</summary>
+        [property: JsonPropertyName("status")] string Status = "unknown");
 
     // LOCAL PRINTER DETECTION (2026.1115.2147, contract
     // §Q.6): the installed-printer list, cached for 5
@@ -254,7 +262,8 @@ public static class MachineInfo
                     name,
                     string.Equals(name, defaultName, StringComparison.OrdinalIgnoreCase),
                     offers,
-                    sizes));
+                    sizes,
+                    ThermalPrinterState.GetState(name).Status));
             }
             catch (Exception ex)
             {

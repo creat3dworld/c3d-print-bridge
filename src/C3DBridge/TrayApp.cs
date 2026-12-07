@@ -52,6 +52,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     // Approved" / "Bridge: Pending approval" / "Bridge:
     // Revoked"), refreshed every time the menu opens.
     private ToolStripMenuItem? _statusItem;
+    private ToolStripMenuItem? _openDashboardItem;
     // UI thread context, captured in the constructor (which runs
     // on the UI thread). The auto-update timer runs on a
     // thread-pool thread, so the Action1 auto-check is posted
@@ -80,6 +81,16 @@ public sealed class TrayApplicationContext : ApplicationContext
         // toggle — approval happens on the dashboard.
         _statusItem = new ToolStripMenuItem("Bridge: status unknown") { Enabled = false };
         menu.Items.Add(_statusItem);
+        // OPEN DASHBOARD (2026.1207.1648): opens the owner's
+        // own dashboard in the default browser — the URL
+        // comes from bridge-config.json only, never a
+        // hardcoded site. DISABLED (not hidden) when no URL
+        // is configured, so the owner can see the item exists
+        // and fix it in Configure instead of wondering where
+        // it went.
+        _openDashboardItem = new ToolStripMenuItem("Open Dashboard");
+        _openDashboardItem.Click += (_, _) => OpenDashboard();
+        menu.Items.Add(_openDashboardItem);
         var configureItem = new ToolStripMenuItem("Configure…");
         configureItem.Click += (_, _) => ShowConfigure();
         var selfTestItem = new ToolStripMenuItem("Self-test");
@@ -91,6 +102,16 @@ public sealed class TrayApplicationContext : ApplicationContext
         // running.
         var installSlicersItem = new ToolStripMenuItem("Install Slicers");
         installSlicersItem.Click += (_, _) => RunInstallSlicers();
+        // DIAGNOSTICS BUNDLE + CONFIG BACKUP (2026.1207.1648,
+        // §F.22): one click builds the support bundle (logs +
+        // status + version + scrubbed config, never secrets);
+        // export/import move a secret-free setup to a new PC.
+        var diagnosticsItem = new ToolStripMenuItem("Diagnostics bundle…");
+        diagnosticsItem.Click += (_, _) => BuildDiagnosticsBundle();
+        var exportSetupItem = new ToolStripMenuItem("Export setup…");
+        exportSetupItem.Click += (_, _) => ExportSetup();
+        var importSetupItem = new ToolStripMenuItem("Import setup…");
+        importSetupItem.Click += (_, _) => ImportSetup();
         var updatesItem = new ToolStripMenuItem("Get updates…");
         updatesItem.Click += async (_, _) => await GetUpdatesAsync();
         // Auto-update option (2273): a tray toggle mirroring the
@@ -105,6 +126,9 @@ public sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add(configureItem);
         menu.Items.Add(selfTestItem);
         menu.Items.Add(installSlicersItem);
+        menu.Items.Add(diagnosticsItem);
+        menu.Items.Add(exportSetupItem);
+        menu.Items.Add(importSetupItem);
         menu.Items.Add(updatesItem);
         menu.Items.Add(_autoUpdateItem);
         // Action1 client (2277): a checkable tray menu item. The
@@ -208,6 +232,28 @@ public sealed class TrayApplicationContext : ApplicationContext
         RefreshAction1Menu();
         RefreshDriveMenu();
         RegisterUpdateNotifier();
+        RegisterPrintNotifier();
+    }
+
+    /// <summary>PRINT-DONE TOAST (2026.1207.1648): the farm
+    /// monitor's finished/failed/interrupted events show as
+    /// a Windows balloon tip (printer + file + outcome).
+    /// Toast only, never a modal dialog — a headless
+    /// scheduled-task bridge has no tray to pop one on, and
+    /// a balloon never blocks. Same _uiContext pattern as
+    /// the update notifier above.</summary>
+    private void RegisterPrintNotifier()
+    {
+        BridgePrintNotifier.OnPrintEvent = (title, text) =>
+        {
+            void Show()
+            {
+                try { _icon.ShowBalloonTip(10000, $"C3D Print Bridge — {title}", text, ToolTipIcon.Info); }
+                catch (Exception ex) { Program.Log($"[print-notify] balloon failed: {ex.Message}"); }
+            }
+            if (_uiContext is null) Show();
+            else _uiContext.Post(_ => Show(), null);
+        };
     }
 
     // Creat3d World logo (rounded logo) as the tray + application icon.
@@ -1820,7 +1866,10 @@ public sealed class TrayApplicationContext : ApplicationContext
             // the form still opens. Save writes a real config.
             cfg = new BridgeConfig
             {
-                DashboardBaseUrl = "https://creat3dworld.com",
+                // NO hardcoded dashboard URL (2026.1207.1648):
+                // the form opens blank and the owner enters
+                // their own. Saving writes a real config.
+                DashboardBaseUrl = "",
                 BridgeName = "shop-pc",
                 Printers = new(),
             };
@@ -1881,6 +1930,166 @@ public sealed class TrayApplicationContext : ApplicationContext
     /// version string alone is already 50. A null client
     /// (relay not running) reads "unknown", never a
     /// guessed status.</summary>
+    /// <summary>OPEN DASHBOARD (2026.1207.1648): opens the
+    /// owner's own dashboard in the default browser. The URL
+    /// comes from bridge-config.json only (via the pure
+    /// DashboardLink builder) — never a hardcoded site. The
+    /// item is disabled when no URL is configured, so this
+    /// guard is belt-and-braces; a click with no URL says so
+    /// plainly instead of opening a broken link.</summary>
+    private void OpenDashboard()
+    {
+        var (cfg, _) = Config.Load();
+        var url = DashboardLink.BuildDashboardUrl(cfg?.DashboardBaseUrl);
+        if (url is null)
+        {
+            MessageBox.Show("No dashboard URL is configured — open Configure and enter your dashboard URL (it comes from your dashboard download package).",
+                "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"Open Dashboard failed ({ex.Message}).");
+            MessageBox.Show($"Could not open the dashboard: {ex.Message}",
+                "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>DIAGNOSTICS BUNDLE (2026.1207.1648, §F.22):
+    /// one click builds the support bundle on the Desktop
+    /// (logs + status + version + scrubbed config — never
+    /// secrets). Balloon + log, never a modal on a headless
+    /// bridge.</summary>
+    private void BuildDiagnosticsBundle()
+    {
+        try
+        {
+            var (cfg, _) = Config.Load();
+            if (cfg is null)
+            {
+                Program.Log("[diagnostics] Bundle not built: the bridge config could not be loaded.");
+                ShowBalloon("Diagnostics bundle not built", "The bridge config could not be loaded.");
+                return;
+            }
+            var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            var (ok, path, detail) = DiagnosticsBundle.Build(Config.AppDir, cfg,
+                Worker.LastStatusesSnapshot, Program.Version, desktop);
+            if (!ok)
+            {
+                Program.Log($"[diagnostics] Bundle failed: {detail}");
+                ShowBalloon("Diagnostics bundle failed", detail);
+                return;
+            }
+            Program.Log($"[diagnostics] Bundle saved to {path}");
+            ShowBalloon("Diagnostics bundle ready", $"Saved to {Path.GetFileName(path)} on the Desktop — email it to support.");
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[diagnostics] Bundle failed: {ex.Message}");
+            MessageBox.Show($"Could not build the diagnostics bundle: {ex.Message}",
+                "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>CONFIG BACKUP — EXPORT (2026.1207.1648,
+    /// §F.22): writes the scrubbed setup (no secrets of any
+    /// kind) to a file the owner picks, so a new PC can be
+    /// set up from it.</summary>
+    private void ExportSetup()
+    {
+        try
+        {
+            using var dlg = new SaveFileDialog
+            {
+                Title = "Export bridge setup (no secrets)",
+                Filter = "Bridge setup (*.json)|*.json|All files (*.*)|*.*",
+                FileName = "c3d-bridge-setup.json",
+                InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
+            };
+            if (dlg.ShowDialog() != DialogResult.OK) return;
+            var (cfg, _) = Config.Load();
+            if (cfg is null)
+            {
+                Program.Log("[config-backup] Export failed: the bridge config could not be loaded.");
+                MessageBox.Show("Could not export the setup: the bridge config could not be loaded.",
+                    "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            var (ok, detail) = ConfigBackup.Export(cfg, dlg.FileName);
+            if (!ok)
+            {
+                Program.Log($"[config-backup] Export failed: {detail}");
+                MessageBox.Show(detail, "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            Program.Log($"[config-backup] Setup exported to {dlg.FileName} (no secrets).");
+            ShowBalloon("Setup exported", "The bridge setup was exported without any secrets.");
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[config-backup] Export failed: {ex.Message}");
+            MessageBox.Show($"Could not export the setup: {ex.Message}",
+                "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>CONFIG BACKUP — IMPORT (2026.1207.1648,
+    /// §F.22): reads a setup file back, refuses secrets and
+    /// a missing/invalid dashboard URL, then saves it and
+    /// restarts the relay loop. The API key is never in an
+    /// export, so the owner pairs/keys the bridge after an
+    /// import when no key is stored yet.</summary>
+    private void ImportSetup()
+    {
+        try
+        {
+            using var dlg = new OpenFileDialog
+            {
+                Title = "Import bridge setup",
+                Filter = "Bridge setup (*.json)|*.json|All files (*.*)|*.*",
+                InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
+            };
+            if (dlg.ShowDialog() != DialogResult.OK) return;
+            var (imported, problem) = ConfigBackup.Import(dlg.FileName);
+            if (imported is null)
+            {
+                // A refused import never restarts the relay
+                // loop and never claims success: the problem
+                // is shown in plain words instead.
+                Program.Log($"[config-backup] Import refused: {problem}");
+                MessageBox.Show(problem ?? "The setup file could not be imported.",
+                    "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            Config.Save(imported);
+            Program.Log($"[config-backup] Setup imported from {dlg.FileName}; restarting the relay loop.");
+            RestartWorker();
+            RefreshAutoUpdateMenu();
+            ShowBalloon("Setup imported", "The bridge setup was imported. Pair the bridge if it asks for a key.");
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[config-backup] Import failed: {ex.Message}");
+            MessageBox.Show($"Could not import the setup: {ex.Message}",
+                "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void ShowBalloon(string title, string text)
+    {
+        void Show()
+        {
+            try { _icon.ShowBalloonTip(10000, $"C3D Print Bridge — {title}", text, ToolTipIcon.Info); }
+            catch (Exception ex) { Program.Log($"[tray] balloon failed: {ex.Message}"); }
+        }
+        if (_uiContext is null) Show();
+        else _uiContext.Post(_ => Show(), null);
+    }
+
     private void RefreshStatusMenu()
     {
         var status = _dashboard?.AuthorizationStatus ?? "";
@@ -1913,7 +2122,26 @@ public sealed class TrayApplicationContext : ApplicationContext
             "Approved" => "Approved",
             _ => "Unknown",
         };
-        try { _icon.Text = $"C3D Print Bridge {Program.Version} — {shortWord}"; } catch { /* over 63 chars: keep the old tooltip */ }
+        // OPEN DASHBOARD (2026.1207.1648): enabled only when
+        // a dashboard URL is configured; the URL is re-read
+        // every time the menu opens (Configure may have
+        // changed it). Disabled, never hidden.
+        if (_openDashboardItem is not null)
+        {
+            var (cfg, _) = Config.Load();
+            _openDashboardItem.Enabled = DashboardLink.BuildDashboardUrl(cfg?.DashboardBaseUrl) is not null;
+        }
+        // TRAY STATUS AT A GLANCE (2026.1207.1648, §F.23):
+        // version + dashboard state + current job (printer +
+        // file + percent), refreshing as it changes. The
+        // 63-char NotifyIcon cap is enforced by truncation;
+        // the try/catch keeps the old tooltip on overflow.
+        var job = Worker.CurrentJobSummary;
+        var tooltip = $"C3D Print Bridge {Program.Version} — {shortWord}";
+        if (!string.IsNullOrWhiteSpace(job))
+            tooltip += $" — {job}";
+        if (tooltip.Length > 63) tooltip = tooltip[..63];
+        try { _icon.Text = tooltip; } catch { /* keep the old tooltip */ }
     }
 
     // Auto-update (2273). The option lives in bridge-config.json
@@ -2231,8 +2459,10 @@ public sealed class TrayApplicationContext : ApplicationContext
             // The install itself needs no fresh elevation prompt when this bridge
             // already runs elevated (1806: the scheduled task runs at Highest);
             // a non-elevated bridge still prompts once, via the update script.
+            // 2026.1207.1648 (§Y): the dashboard download URL rides along when the
+            // dashboard verified the update; otherwise the GitHub path runs.
             if (_autoUpdateRunning || _exitRequested) return;
-            if (!Updater.StartUpdate(version, out var reason))
+            if (!Updater.StartUpdate(version, out var reason, BridgeUpdateNotifier.PendingDownloadUrl))
             {
                 Program.Log($"[update-notify] update could not start: {reason}");
                 return;
@@ -2300,13 +2530,17 @@ public sealed class TrayApplicationContext : ApplicationContext
                     await tcs.Task;
                 }
             }
-            var result = await Updater.CheckForUpdateAsync();
+            // DASHBOARD-SERVED UPDATES (2026.1207.1648, §Y):
+            // dashboard first (channel from config), GitHub
+            // fallback — the check itself decides the source.
+            var result = await Updater.CheckForUpdateWithDashboardAsync(
+                cfg.DashboardBaseUrl, Config.ReadKey(), cfg.UpdateChannel);
             switch (result.Kind)
             {
                 case UpdateCheckResultKind.Available:
                     Program.Log($"Auto-update: {result.Detail} Updating now.");
                     if (!await WaitForInstallReadyAsync()) break;
-                    if (!Updater.StartUpdate(result.LatestVersion!, out var reason))
+                    if (!Updater.StartUpdate(result.LatestVersion!, out var reason, result.DownloadUrl))
                     {
                         Program.Log($"Auto-update could not start: {reason}");
                         break;
@@ -2381,7 +2615,12 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         try
         {
-            var result = await Updater.CheckForUpdateAsync();
+            // DASHBOARD-SERVED UPDATES (2026.1207.1648, §Y):
+            // dashboard first (channel from config), GitHub
+            // fallback — the check itself decides the source.
+            var (cfg, _) = Config.Load();
+            var result = await Updater.CheckForUpdateWithDashboardAsync(
+                cfg?.DashboardBaseUrl ?? "", Config.ReadKey(), cfg?.UpdateChannel ?? "stable");
             switch (result.Kind)
             {
                 case UpdateCheckResultKind.UpToDate:
@@ -2410,7 +2649,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                         $"{result.Detail}\n\nUpdate now? The bridge will close so the installer can replace it, then start again with your config and key preserved.",
                         "C3D Print Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                     if (answer != DialogResult.Yes) break;
-                    if (!Updater.StartUpdate(result.LatestVersion!, out var reason))
+                    if (!Updater.StartUpdate(result.LatestVersion!, out var reason, result.DownloadUrl))
                     {
                         MessageBox.Show($"Update could not start: {reason}", "C3D Print Bridge",
                             MessageBoxButtons.OK, MessageBoxIcon.Warning);

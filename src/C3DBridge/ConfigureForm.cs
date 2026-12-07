@@ -109,7 +109,8 @@ public sealed class ConfigureForm : Form
         Left = wa.Left + Math.Max(0, (wa.Width - Width) / 2);
         Top = wa.Top + Math.Max(0, (wa.Height - Height) / 2);
 
-        // Top bar: logo top-left (clickable to creat3dworld.com),
+        // Top bar: logo top-left (clickable to the configured
+        // dashboard URL — never a hardcoded site),
         // title, and the auto-save note. No Save / Cancel here.
         var topBar = new Panel { Dock = DockStyle.Top, Height = 48, BackColor = System.Drawing.Color.White };
         var accentBar = new Panel { Dock = DockStyle.Top, Height = 4, BackColor = System.Drawing.Color.FromArgb(0, 150, 136) };
@@ -119,7 +120,18 @@ public sealed class ConfigureForm : Form
             using var logoStream = new System.IO.MemoryStream(logoBytes);
             var logoImg = System.Drawing.Image.FromStream(logoStream);
             var logoBox = new PictureBox { Image = logoImg, Left = 8, Top = 10, Width = 32, Height = 32, SizeMode = PictureBoxSizeMode.StretchImage, Cursor = Cursors.Hand };
-            logoBox.Click += (_, _) => { try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://creat3dworld.com") { UseShellExecute = true }); } catch { } };
+            logoBox.Click += (_, _) =>
+            {
+                // NO hardcoded dashboard URL (2026.1207.1648):
+                // the logo opens the dashboard URL the owner
+                // entered in this form (or the config it
+                // opened with). Blank = no link — never any
+                // default site.
+                var url = DashboardLink.BuildDashboardUrl(_target.Text)
+                    ?? DashboardLink.BuildDashboardUrl(_initial.DashboardBaseUrl);
+                if (url is null) return;
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+            };
             topBar.Controls.Add(logoBox);
         } catch { }
         var titleLabel = new Label { Text = "C3D Print Bridge — Configure", Left = 48, Top = 6, Width = 400, Height = 20, Font = new System.Drawing.Font("Segoe UI", 11, System.Drawing.FontStyle.Bold) };

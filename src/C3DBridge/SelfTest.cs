@@ -113,7 +113,8 @@ public sealed class SelfTestRunner
     /// live + primary + second addresses only.</summary>
     public async Task RunAsync(BridgeConfig cfg, IReadOnlyList<IPrinterAdapter> adapters,
         DateTime startedUtc, CancellationToken ct, SliceService? sliceService = null,
-        IReadOnlyDictionary<string, MachineConfigPrinter>? recordedBySerial = null)
+        IReadOnlyDictionary<string, MachineConfigPrinter>? recordedBySerial = null,
+        NetworkDiscovery? discovery = null)
     {
         var checks = new List<SelfTestCheck>();
         foreach (var slicer in MachineInfo.KnownSlicers)
@@ -124,6 +125,13 @@ public sealed class SelfTestRunner
         // `fail` when it should be running and is not, or
         // when /health does not answer 200 in 2 s.
         checks.Add(await CheckSliceServiceAsync(cfg, sliceService, ct));
+        // NETWORK DISCOVERY (2026.1207.1648, §F.18): the
+        // scan entry. Runs a scan when none ran in the last
+        // 10 minutes (the scan reports its own findings to
+        // farm/printer-discovery); otherwise reports the
+        // last scan's summary. `skip` when no discovery is
+        // wired on this bridge.
+        checks.Add(await CheckNetworkDiscoveryAsync(discovery, ct));
         foreach (var adapter in adapters)
         {
             // BRIDGE PRIORITY (2026.1111.2142): a deferred
@@ -230,6 +238,42 @@ public sealed class SelfTestRunner
         catch (Exception ex)
         {
             return new SelfTestCheck(check, "", "", "fail", $"Slice service /health on 127.0.0.1:{port} did not answer within 2 s ({ex.Message}).");
+        }
+    }
+
+    /// <summary>NETWORK DISCOVERY (2026.1207.1648, §F.18):
+    /// the `network_discovery` self-test entry. Runs a scan
+    /// when none ran in the last 10 minutes (the scan reports
+    /// its own findings to farm/printer-discovery); otherwise
+    /// reports the last scan's summary. `skip` when no
+    /// discovery is wired on this bridge. A scan that finds
+    /// nothing is a pass — an empty LAN is not a failure.</summary>
+    private static async Task<SelfTestCheck> CheckNetworkDiscoveryAsync(NetworkDiscovery? discovery, CancellationToken ct)
+    {
+        const string check = "network_discovery";
+        if (discovery is null)
+            return new SelfTestCheck(check, "", "", "skip", "Network discovery is not available on this bridge.");
+        try
+        {
+            if (discovery.LastScan is not null &&
+                DateTime.UtcNow - discovery.LastScanUtc < TimeSpan.FromMinutes(10))
+            {
+                var last = discovery.LastScan;
+                return new SelfTestCheck(check, "", "", "pass",
+                    $"Last scan ({last.Trigger}, {last.Finished:HH:mm} UTC) found {last.Discovered.Count} new printer(s) on {string.Join(", ", last.Subnets)}; {last.KnownSeen.Count} known printer(s) seen.");
+            }
+            var (result, throttled) = await discovery.ScanAsync("self_test", ct);
+            if (throttled is not null)
+                return new SelfTestCheck(check, "", "", "skip", $"Scan not run: {throttled}");
+            if (result is null)
+                return new SelfTestCheck(check, "", "", "fail", "Network scan did not run (no result, no reason).");
+            return new SelfTestCheck(check, "", "", "pass",
+                $"Scan found {result.Discovered.Count} new printer(s) on {string.Join(", ", result.Subnets)}; {result.KnownSeen.Count} known printer(s) seen.");
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            return new SelfTestCheck(check, "", "", "fail", $"Network scan failed: {ex.Message}");
         }
     }
 

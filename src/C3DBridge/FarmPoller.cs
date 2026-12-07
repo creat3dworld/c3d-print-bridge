@@ -111,6 +111,45 @@ public sealed class FarmPoller
     private bool _safetyEndpointMissing;
     private readonly ConcurrentDictionary<string, byte> _startedFarm = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, FarmActive> _activeFarm = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>NETWORK DISCOVERY (2026.1207.1648, §F.18):
+    /// set by the Worker after construction (the discovery
+    /// needs the IpReconciler, built after this poller). Null
+    /// means no discovery on this bridge; a scan_now intent
+    /// then reports failed plainly instead of being dropped.</summary>
+    public NetworkDiscovery? NetworkDiscovery { get; set; }
+
+    /// <summary>DAILY FARM SUMMARY (2026.1207.1648, §F.24):
+    /// set by the Worker after construction. Null means the
+    /// day's counters are not kept on this bridge.</summary>
+    public DailyFarmSummary? DailySummary { get; set; }
+
+    /// <summary>BED-STILL-OCCUPIED NUDGE (2026.1207.1648,
+    /// §F.26): last finished print per printer (job id +
+    /// finish time), for the single 30-minute reminder.
+    /// _bedNudged keys are printer + finish-tick, so one
+    /// finished print nudges exactly once.</summary>
+    private readonly Dictionary<string, (string JobId, DateTime FinishedUtc)> _lastFinishedByPrinter = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _bedNudged = new(StringComparer.OrdinalIgnoreCase);
+    // A nudge whose delivery failed retries at most every 10
+    // minutes (the dashboard endpoint may be in a deploy
+    // window) — never per-tick spam, never silently lost.
+    private readonly Dictionary<string, DateTime> _bedNudgeFailedAt = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>TRAY STATUS AT A GLANCE (2026.1207.1648,
+    /// §F.23): the tracked farm job's title for one printer,
+    /// or null when no farm job is tracked on it (a print
+    /// started outside the bridge). The tray falls back to
+    /// the printer's current-job key then.</summary>
+    public string? JobTitleForPrinter(string printerName) =>
+        _activeFarm.TryGetValue(printerName, out var active) ? active.Job.Title : null;
+
+    /// <summary>SCAN NOW (2026.1207.1648, §F.18): a scan
+    /// already running for a scan_now intent. The intent
+    /// stays pending on the dashboard until the running
+    /// scan's completion reports it — a re-served intent
+    /// while one runs is ignored, never a second scan.</summary>
+    private bool _scanNowRunning;
     // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the
     // send (cache check -> upload -> start) runs on a
     // BACKGROUND task so a wedged upload can never stall
@@ -215,7 +254,15 @@ public sealed class FarmPoller
         // bed-delegated Bambu job's resolution never reached
         // the dashboard. The same carrying pattern as
         // PrintedFromCache above.
-        string StartedNote = "");
+        string StartedNote = "",
+        // 2026.1207.1648-farm-discovery-offline: last progress
+        // the printer reported while printing + when it last
+        // CHANGED (for the stuck-job flag and the interrupted
+        // report's "last progress"), and whether the stuck
+        // flag was already reported for this job (once only).
+        double? LastProgressPercent = null,
+        DateTime? LastProgressChangeUtc = null,
+        bool StuckReported = false);
 
     /// <summary>2026.1202.1785-fleet-hub-parity (G11):
     /// the bed-confirm hold is bounded to 30 minutes:
@@ -412,6 +459,12 @@ public sealed class FarmPoller
         // finish/start observations this tick are already
         // in. The U1 never enters it (Bambu only).
         await RecheckBedsAsync(jobs, ct);
+        // 2026.1207.1648 (§F.26): the bed-still-occupied
+        // nudge runs last — a finished print that has sat
+        // on the bed for 30 minutes gets one reminder
+        // event. The finish this tick is already in
+        // _lastFinishedByPrinter by now.
+        await CheckBedOccupiedNudgeAsync(ct);
         // 2026.1203.1793-bedstate-ip: persist outstanding
         // holds so the next restart restores them with
         // their true finish time. Runs last, after every
@@ -2851,9 +2904,40 @@ public sealed class FarmPoller
     private static (double? Grams, string? Basis) MeasuredGrams(PrinterStatus live, FarmJob job, bool printConfirmed)
     {
         if (!printConfirmed) return (null, null);
-        if (live.FilamentUsedMm is not double mm) return (null, null);
+        // 2026.1207.1648: a confirmed print with no reading
+        // (Bambu never reports one) is "not_reported" — the
+        // dashboard must know the usage was NOT measured,
+        // never silently treat it as zero or an estimate.
+        if (live.FilamentUsedMm is not double mm) return (null, "not_reported");
         var grams = SnapmakerAdapter.FilamentGramsFromMm(mm, job.Material);
-        return grams is null ? (null, null) : (grams, "moonraker_mm");
+        return grams is null ? (null, "not_reported") : (grams, "moonraker_mm");
+    }
+
+    /// <summary>POWER-LOSS / VANISH (2026.1207.1648): when a
+    /// printer has been silent for 10 minutes during a print
+    /// — reported offline OR missing from the status set —
+    /// report the job INTERRUPTED (not failed) with the
+    /// exact percent reached and the last-seen time, toast
+    /// it, and count it in the daily summary. Returns true
+    /// when it reported (and removed the job from tracking).
+    /// Before the 10-minute grace the job stays tracked:
+    /// a printer that comes back resumes normally. Never
+    /// throws.</summary>
+    private async Task<bool> ReportInterruptedIfSilentAsync(FarmActive active, string printerName, CancellationToken ct)
+    {
+        if (DateTime.UtcNow - active.LastSeenOnline < TimeSpan.FromMinutes(10)) return false;
+        _activeFarm.TryRemove(printerName, out _);
+        _startedFarm.TryRemove(active.Job.JobId, out _);
+        var percent = active.LastProgressPercent is double pct
+            ? $"{pct:0.#}% complete"
+            : "at an unknown point (no progress was ever reported)";
+        var lastSeen = active.LastSeenOnline.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+        var reason = $"Printer '{printerName}' stopped responding during the print — last seen {lastSeen} at {percent}. The print was interrupted, not finished; re-queue it from that point or restart it.";
+        Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': interrupted — {reason}");
+        await _dashboard.ReportFarmJobAsync(active.Job.JobId, "interrupted", reason, null, ct);
+        DailySummary?.RecordInterrupted();
+        BridgePrintNotifier.PrintInterrupted(printerName, active.Job.Title, reason);
+        return true;
     }
 
     private async Task MonitorFarmActiveAsync(IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
@@ -2861,8 +2945,18 @@ public sealed class FarmPoller
         foreach (var printerName in _activeFarm.Keys.ToList())
         {
             var active = _activeFarm[printerName];
+            // 2026.1207.1648-farm-discovery-offline: a printer
+            // MISSING from the statuses dict is offline by the
+            // same rule as a reported-offline printer — the old
+            // code skipped it forever, so a job whose printer
+            // vanished from the status set sat PRINTING STALE.
+            // The 10-minute silence clock runs on
+            // LastSeenOnline either way.
             if (!statuses.TryGetValue(printerName, out var live))
+            {
+                await ReportInterruptedIfSilentAsync(active, printerName, ct);
                 continue;
+            }
             // BED WATCH BUILD (2026.1109): a delegated Bambu
             // job whose printer reports HMS 0300-8017 before
             // the print is confirmed started has failed the
@@ -2884,6 +2978,8 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — {bedReason}");
                 var (bedCodes, bedError) = FaultFields(live);
                 await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", bedReason, null, ct, bedCodes, bedError);
+                DailySummary?.RecordFailed();
+                BridgePrintNotifier.PrintFailed(printerName, active.Job.Title, bedReason);
                 await _errors.ReportAsync("printer_fault", "error", "printer",
                     $"Farm job {active.Job.JobId} failed: printer '{printerName}' reports foreign objects on the build plate (HMS 0300-8017).",
                     bedReason, active.Job.JobId, "", ct);
@@ -2898,7 +2994,32 @@ public sealed class FarmPoller
             if (live.State == "printing")
             {
                 var wasBedWatch = active.BedWatchPending;
-                _activeFarm[printerName] = active with { PrintConfirmed = true, BedWatchPending = false, LastSeenOnline = DateTime.UtcNow };
+                // 2026.1207.1648-farm-discovery-offline:
+                // track the last reported progress + when it
+                // last CHANGED (feeds the interrupted report's
+                // "last progress" and the stuck flag). A null
+                // progress is "unknown", never 0.
+                var updated = active with { PrintConfirmed = true, BedWatchPending = false, LastSeenOnline = DateTime.UtcNow };
+                if (live.ProgressPercent is double pct)
+                {
+                    if (updated.LastProgressPercent is not double lastPct || Math.Abs(pct - lastPct) > 0.001)
+                        updated = updated with { LastProgressPercent = pct, LastProgressChangeUtc = DateTime.UtcNow };
+                }
+                // STUCK-JOB FLAG (2026.1207.1648): still at 0%
+                // five minutes after a successful send gets
+                // flagged STUCK once (with how long it has
+                // been stuck), not left looking fine. Null
+                // progress never flags — it cannot be told
+                // from a printer that does not report one.
+                if (!updated.StuckReported && live.ProgressPercent is 0 &&
+                    DateTime.UtcNow - active.StartedAt >= TimeSpan.FromMinutes(5))
+                {
+                    updated = updated with { StuckReported = true };
+                    var stuckReason = $"Print '{active.Job.Title}' on '{printerName}' is stuck at 0% — {Math.Round((DateTime.UtcNow - active.StartedAt).TotalMinutes)} minutes since the send with no progress reported.";
+                    Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': stuck — {stuckReason}");
+                    await _dashboard.ReportFarmJobAsync(active.Job.JobId, "stuck", stuckReason, null, ct);
+                }
+                _activeFarm[printerName] = updated;
                 // 2026.1202.1785-fleet-hub-parity (G11): the
                 // print confirmed started — the printer's own
                 // start-time foreign-object check passed, so
@@ -2943,6 +3064,12 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': finished — printer idle after printing.");
                 var (finGrams, finBasis) = MeasuredGrams(live, active.Job, active.PrintConfirmed);
                 await _dashboard.ReportFarmJobAsync(active.Job.JobId, "finished", "Print finished (printer idle after printing).", finGrams, ct, filamentUsedGBasis: finBasis);
+                // 2026.1207.1648: the finish feeds the daily
+                // summary (measured grams only), the print-done
+                // toast, and the bed-occupied nudge clock.
+                DailySummary?.RecordFinished(finGrams);
+                BridgePrintNotifier.PrintFinished(printerName, active.Job.Title);
+                _lastFinishedByPrinter[printerName] = (active.Job.JobId, DateTime.UtcNow);
                 // 2026.1202.1785-fleet-hub-parity (G11): a
                 // print finished — the bed now awaits
                 // confirmation before the next Bambu job.
@@ -2972,6 +3099,8 @@ public sealed class FarmPoller
                 // the previous print's figure.
                 var (errGrams, errBasis) = MeasuredGrams(live, active.Job, active.PrintConfirmed);
                 await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", reason, errGrams, ct, faultCodes, faultError, filamentUsedGBasis: errBasis);
+                DailySummary?.RecordFailed();
+                BridgePrintNotifier.PrintFailed(printerName, active.Job.Title, reason);
                 // 2026.1202.1785-fleet-hub-parity (G11): a
                 // print failed — the bed may hold its remains,
                 // so it awaits confirmation before the next
@@ -2992,13 +3121,16 @@ public sealed class FarmPoller
             }
             if (live.State == "offline")
             {
-                if (DateTime.UtcNow - active.LastSeenOnline >= TimeSpan.FromMinutes(10))
-                {
-                    _activeFarm.TryRemove(printerName, out _);
-                    _startedFarm.TryRemove(active.Job.JobId, out _);
-                    Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — lost contact for over 10 minutes during a print.");
-                    await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", $"Lost contact with printer '{printerName}' for over 10 minutes during a print.", null, ct);
-                }
+                // POWER-LOSS / VANISH (2026.1207.1648): the old
+                // code reported "failed" after 10 minutes — a
+                // printer that LOST POWER mid-print is not a
+                // failed print, it is an INTERRUPTED one, and
+                // the report names the exact percent reached
+                // and the last-seen time, so the dashboard can
+                // re-queue it from that point (or restart it).
+                // The same rule applies when the printer is
+                // missing from the status set entirely.
+                await ReportInterruptedIfSilentAsync(active, printerName, ct);
                 continue;
             }
             if (live.State == "idle" && !active.PrintConfirmed &&
@@ -3009,6 +3141,8 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — printer did not start printing within 2 minutes of the start command.");
                 var (noStartCodes, noStartError) = FaultFields(live);
                 await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", $"Printer '{printerName}' did not start printing within 2 minutes of the start command.", null, ct, noStartCodes, noStartError);
+                DailySummary?.RecordFailed();
+                BridgePrintNotifier.PrintFailed(printerName, active.Job.Title, $"Printer '{printerName}' did not start printing within 2 minutes of the start command.");
                 continue;
             }
             if (live.State != "offline")
@@ -3061,6 +3195,19 @@ public sealed class FarmPoller
                 // stalls the poll loop; the task reports the
                 // per-slicer outcome when it finishes.
                 HandleInstallSlicersControl(control);
+                continue;
+            }
+            if (command == "scan_now")
+            {
+                // NETWORK DISCOVERY (2026.1207.1648, §F.18):
+                // machine-level, no printer — handled BEFORE
+                // adapter resolution, like install_slicers.
+                // Runs on a background task so the ~10 s scan
+                // never stalls the poll loop; the task reports
+                // the control outcome when the scan finishes,
+                // and the discovery findings travel on their
+                // own report (farm/printer-discovery).
+                HandleScanNowControl(control);
                 continue;
             }
             // 2026.1122.1760-heater-real-state, extended
@@ -3761,6 +3908,119 @@ public sealed class FarmPoller
                 return;
             }
             _installSlicersTask = RunInstallSlicersAndReportAsync(control);
+        }
+    }
+
+    /// <summary>NETWORK DISCOVERY (2026.1207.1648, §F.18):
+    /// run a scan_now intent on a background task. A scan
+    /// already running swallows the new intent (the running
+    /// scan's completion reports it). The scan reports its
+    /// findings to farm/printer-discovery (the dashboard
+    /// adds discovered printers) and the control outcome to
+    /// farm/controls/report (done when the scan ran, failed
+    /// when it could not). A scan NEVER interrupts a running
+    /// print: the scan only probes ports/SSDP and never
+    /// touches a printer's MQTT session.</summary>
+    private void HandleScanNowControl(FarmControl control)
+    {
+        if (_scanNowRunning)
+        {
+            Program.Log("[farm] A network scan is already running; the new scan_now intent waits for it.");
+            return;
+        }
+        _scanNowRunning = true;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var discovery = NetworkDiscovery;
+                if (discovery is null)
+                {
+                    Program.Log("[farm] scan_now failed: network discovery is not available on this bridge.");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, "network discovery is not available on this bridge", CancellationToken.None);
+                    return;
+                }
+                var (scanResult, throttled) = await discovery.ScanNowAsync(CancellationToken.None);
+                if (throttled is not null)
+                {
+                    Program.Log($"[farm] scan_now not run: {throttled}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, throttled, CancellationToken.None);
+                    return;
+                }
+                if (scanResult is null)
+                {
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, "scan did not run", CancellationToken.None);
+                    return;
+                }
+                if (scanResult.Discovered.Count > 0)
+                    Program.Log($"[farm] Scan now finished: {scanResult.Discovered.Count} printer(s) found on {string.Join(", ", scanResult.Subnets)}.");
+                else
+                    Program.Log("[farm] Scan now finished: no new printers found.");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, true,
+                    scanResult.Discovered.Count == 0
+                        ? "scan finished — no new printers found"
+                        : $"scan finished — {scanResult.Discovered.Count} new printer(s) found", CancellationToken.None);
+            }
+            catch (OperationCanceledException)
+            {
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, "scan was cancelled", CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"[farm] scan_now failed: {ex.Message}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, $"scan failed: {ex.Message}", CancellationToken.None);
+            }
+            finally
+            {
+                _scanNowRunning = false;
+            }
+        });
+    }
+
+    /// <summary>BED-STILL-OCCUPIED NUDGE (2026.1207.1648,
+    /// §F.26): when a finished print has sat on the bed for
+    /// 30 minutes, report ONE "bed_occupied" alert (printer
+    /// + job + finished-at). Called from the poll loop after
+    /// the bed re-check. Once per finished print — a nudge
+    /// that fired is recorded and never repeats. A restart
+    /// resets the clock (only finishes seen this run nudge);
+    /// the dashboard also knows the finish time from the job
+    /// record and may nudge itself. Never throws.</summary>
+    private async Task CheckBedOccupiedNudgeAsync(CancellationToken ct)
+    {
+        try
+        {
+            foreach (var (printerName, finished) in _lastFinishedByPrinter.ToList())
+            {
+                var key = printerName + "|" + finished.FinishedUtc.Ticks;
+                if (_bedNudged.Contains(key)) continue;
+                if (_bedNudgeFailedAt.TryGetValue(key, out var failedAt) &&
+                    DateTime.UtcNow - failedAt < TimeSpan.FromMinutes(10)) continue;
+                if (DateTime.UtcNow - finished.FinishedUtc < TimeSpan.FromMinutes(30)) continue;
+                var status = _printers.All.FirstOrDefault(a =>
+                    string.Equals(a.Name, printerName, StringComparison.OrdinalIgnoreCase));
+                var serial = status?.SerialKey ?? "";
+                var type = status?.Type ?? "";
+                var alert = new PrinterAlert(serial, printerName, type, "bed_occupied",
+                    new DateTimeOffset(finished.FinishedUtc).ToUnixTimeSeconds(),
+                    (int)(DateTime.UtcNow - finished.FinishedUtc).TotalMinutes,
+                    finished.JobId);
+                if (!await _dashboard.ReportPrinterAlertAsync(alert, ct))
+                {
+                    _bedNudgeFailedAt[key] = DateTime.UtcNow;
+                    Program.Log($"[farm] Bed-occupied nudge for '{printerName}' could not be delivered (dashboard endpoint not implemented yet, or unreachable); it will be retried within 10 minutes.");
+                }
+                else
+                {
+                    _bedNudged.Add(key);
+                    Program.Log($"[farm] Bed still occupied: '{finished.JobId}' finished on '{printerName}' {alert.SilenceMinutes} minutes ago.");
+                }
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            Program.Log($"[farm] Bed-occupied nudge check failed ({ex.Message}); skipped this tick.");
         }
     }
 

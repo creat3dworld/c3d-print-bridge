@@ -49,7 +49,11 @@ public static class FirstRunProvisioning
     /// deleted) on first start.</summary>
     public static string SetupPath => Path.Combine(Config.AppDir, "bridge-setup.json");
 
-    private const string DefaultDashboardUrl = "https://creat3dworld.com";
+    // NO hardcoded dashboard URL (2026.1207.1648): the URL
+    // comes from the dashboard download package
+    // (bridge-setup.json) or the --dashboard argument. A
+    // missing/invalid URL is a failed setup, never a silent
+    // fallback to any default.
     private const string PairingExchangePath = "/wp-json/c3d-shipping/v1/bridge/pairing/exchange";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -58,8 +62,11 @@ public static class FirstRunProvisioning
     };
 
     /// <summary>The dashboard-prepackaged setup file. All fields
-    /// optional except bridge_key: a missing dashboard_url means
-    /// the default site, a missing machine_id means this PC's
+    /// optional except bridge_key and dashboard_url: the
+    /// download package carries the dashboard's own URL, so
+    /// the buyer never types one — a missing dashboard_url
+    /// means the package is incomplete and nothing is
+    /// provisioned. A missing machine_id means this PC's
     /// hostname slug, a missing machine_name means the hostname.</summary>
     public sealed record SetupFile
     {
@@ -151,7 +158,17 @@ public static class FirstRunProvisioning
             return;
         }
 
+        // NO hardcoded fallback (2026.1207.1648): the package
+        // must carry its own dashboard URL. A missing/invalid
+        // URL refuses provisioning ENTIRELY — the key is not
+        // stored either, because a key without its dashboard
+        // is useless and would silently point nowhere.
         var dashboardUrl = NormalizeDashboardUrl(setup.DashboardUrl);
+        if (dashboardUrl is null)
+        {
+            Log("ERROR: bridge-setup.json has no usable dashboard_url; nothing provisioned. Get a fresh download package from YOUR dashboard — the package carries your dashboard's address, and the bridge never assumes one.");
+            return;
+        }
         var machineName = string.IsNullOrWhiteSpace(setup.MachineName) ? Environment.MachineName : setup.MachineName!.Trim();
         var (machineId, problem) = MachineInfo.NormalizeMachineId(setup.MachineId);
         if (machineId is null)
@@ -250,7 +267,22 @@ public static class FirstRunProvisioning
             return 1;
         }
 
+        // NO hardcoded fallback (2026.1207.1648): the pairing
+        // flow prompts for the dashboard URL when --dashboard
+        // was not given (or was not usable) and refuses with
+        // a blank one. The URL comes from the owner's own
+        // dashboard; it is never assumed.
         var dashboard = NormalizeDashboardUrl(dashboardUrl);
+        if (dashboard is null)
+        {
+            Console.Write("Enter your dashboard URL (e.g. https://your-shop.com): ");
+            dashboard = NormalizeDashboardUrl(Console.ReadLine());
+        }
+        if (dashboard is null)
+        {
+            Console.WriteLine("No usable dashboard URL given; pairing not attempted. Run setup again with --dashboard <your dashboard URL>.");
+            return 1;
+        }
         var machineName = string.IsNullOrWhiteSpace(machineNameArg) ? Environment.MachineName : machineNameArg!.Trim();
         var machineId = SlugifyMachineName(machineName);
 
@@ -479,16 +511,18 @@ public static class FirstRunProvisioning
         return slug.Length == 0 ? "bridge" : slug;
     }
 
-    private static string NormalizeDashboardUrl(string? raw)
+    /// <summary>Normalize a dashboard URL to its canonical
+    /// form (trailing slash trimmed), or null when it is
+    /// blank or not an http(s) URL. Null means "no usable
+    /// URL" — the caller refuses plainly; there is no
+    /// default to fall back to.</summary>
+    public static string? NormalizeDashboardUrl(string? raw)
     {
         var url = (raw ?? "").Trim();
-        if (url.Length == 0) return DefaultDashboardUrl;
+        if (url.Length == 0) return null;
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
             (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-        {
-            Log($"WARNING: dashboard_url \"{url}\" is not a valid http(s) URL; using {DefaultDashboardUrl}.");
-            return DefaultDashboardUrl;
-        }
+            return null;
         return uri.ToString().TrimEnd('/');
     }
 

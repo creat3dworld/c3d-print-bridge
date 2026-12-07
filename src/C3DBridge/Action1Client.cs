@@ -1,8 +1,8 @@
 // C3D Print Bridge — Action1 client install helper (2277, 2282).
 //
 // The Action1 agent is ACCOUNT-TIED: the installer downloaded from
-// the Action1 console (shop@creat3dworld.com account) carries that
-// account's organisation binding in the file itself. The bridge
+// the Action1 console (the operator's own Action1 account) carries
+// that account's organisation binding in the file itself. The bridge
 // NEVER embeds an Action1 URL, token, organisation name, or
 // account detail in the repo, and NEVER commits an installer
 // path or download link with a real value. Since 2282 the tray

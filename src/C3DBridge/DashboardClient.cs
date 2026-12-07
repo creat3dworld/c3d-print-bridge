@@ -253,6 +253,13 @@ public sealed class DashboardClient : IDisposable
 
     public bool KeyRejected => _keyRejected;
     public bool HasKey => !string.IsNullOrEmpty(_apiKey);
+
+    /// <summary>2026.1207.1648 (§Y): the configured dashboard
+    /// base URL + API key, for the update notifier's
+    /// dashboard-first check. In-process only; the key is
+    /// never logged.</summary>
+    public string DashboardBaseUrl => _baseUrl;
+    public string? ApiKey => _apiKey;
     /// <summary>Normalized machine_id, or null in legacy mode.</summary>
     public string? MachineId => _machineId;
     public bool HasMachineId => _machineId is not null;
@@ -606,6 +613,10 @@ public sealed class DashboardClient : IDisposable
         // handling lives in FarmPoller, before adapter
         // resolution.
         "install_slicers",
+        // 2026.1207.1648-farm-discovery-offline (contract
+        // §F.18): run a network scan on demand (farm control
+        // `scan_now`). Machine-level, no printer.
+        "scan_now",
         // 2026.1206.1809-firmware-push: push a Paxx
         // firmware .bin to an idle U1 (contract §V). The
         // dashboard reads this first for the push button,
@@ -634,6 +645,14 @@ public sealed class DashboardClient : IDisposable
             // not from parsing the version string.
             ["capabilities"] = BridgeCapabilities,
             ["queue_length"] = queueLength,
+            // 2026.1207.1648 (§F.25): true when every configured
+            // printer is offline (or there are no printers) —
+            // the dashboard holds jobs with the plain reason
+            // "all printers offline" instead of leaving them
+            // PRINTING STALE. The per-printer `state` fields
+            // above stay the source of truth per printer.
+            ["all_printers_offline"] = printers.Count == 0 ||
+                printers.All(p => string.Equals(p.State, "offline", StringComparison.OrdinalIgnoreCase)),
             ["printers"] = printers.Select(p => new
             {
                     name = p.Name,
@@ -881,6 +900,29 @@ public sealed class DashboardClient : IDisposable
                     firmware_version = p.FirmwareVersion,
                     firmware_family = p.FirmwareFamily,
                     firmware_modules = p.FirmwareModules,
+                    // 2026.1207.1648-farm-discovery-offline
+                    // (§F.20/§F.21): why an offline printer is
+                    // unreachable (measured, never guessed) +
+                    // the last-known live state (firmware/IP/
+                    // filaments + last-seen time), LABELED as
+                    // last-known — stale is never presented as
+                    // live. last_seen_unix is 0 when never seen.
+                    offline_reason = p.OfflineReason,
+                    offline_reason_unix = p.OfflineReasonUnix == 0 ? (long?)null : p.OfflineReasonUnix,
+                    last_seen_ip = p.LastSeenIp,
+                    last_seen_unix = p.LastSeenUnix == 0 ? (long?)null : p.LastSeenUnix,
+                    last_known = p.LastKnown is null ? null : new
+                    {
+                        firmware = p.LastKnown.Firmware,
+                        ip = p.LastKnown.Ip,
+                        filaments = p.LastKnown.Filaments.Select(f => new
+                        {
+                            slot = f.Slot,
+                            material = f.Material,
+                            color = f.Color,
+                        }),
+                        last_seen_unix = p.LastKnown.LastSeenUnix,
+                    },
                     // 2026.1205-0359-mixed-fleet-versions: U1
                     // live-read firmware, raw pass-through
                     // (CONTRACT.md §D.2). u1_software_version
@@ -1963,6 +2005,78 @@ public sealed class DashboardClient : IDisposable
                 evidence = matchEvidence,
                 serial,
             }, ct);
+        return ok;
+    }
+
+    /// <summary>NETWORK DISCOVERY (2026.1207.1648, contract
+    /// §F.18): report one scan's findings to POST
+    /// farm/printer-discovery. The dashboard upserts
+    /// discovered printers by serial and never creates a
+    /// second record for a known serial. Only printers NOT
+    /// in the local config are in `discovered`; known moves
+    /// travel the §F.2 printer-moved path instead. The
+    /// dashboard handler does not exist yet (this build
+    /// proposes the names); a 404 is a plain false, never
+    /// an exception — the bridge keeps the findings for the
+    /// next scan.</summary>
+    public async Task<bool> ReportPrinterDiscoveryAsync(DiscoveryScanResult result, CancellationToken ct)
+    {
+        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/printer-discovery",
+            new
+            {
+                scan_id = result.ScanId,
+                trigger = result.Trigger,
+                started_unix = result.Started.ToUnixTimeSeconds(),
+                finished_unix = result.Finished.ToUnixTimeSeconds(),
+                discovered = result.Discovered.Select(d => new
+                {
+                    serial = d.Serial,
+                    printer_type = d.PrinterType,
+                    ip = d.Ip,
+                    model = d.Model ?? "",
+                    name = d.Name ?? "",
+                    firmware = d.Firmware ?? "",
+                    evidence = d.Evidence,
+                    verdict = d.Verdict,
+                }),
+                known_seen = result.KnownSeen,
+                subnets = result.Subnets,
+            }, ct);
+        return ok;
+    }
+
+    /// <summary>OFFLINE ALERTS (2026.1207.1648, contract
+    /// §F.19/§F.26): report one alert event to POST
+    /// farm/printer-alert. Event is "offline" (silent 10
+    /// min), "back_online" (reconnected), or "bed_occupied"
+    /// (finished print still on the bed after 30 min).
+    /// Proposed names — the dashboard handler does not
+    /// exist yet; a 404 is a plain false.</summary>
+    public async Task<bool> ReportPrinterAlertAsync(PrinterAlert alert, CancellationToken ct)
+    {
+        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/printer-alert",
+            new
+            {
+                serial = alert.Serial,
+                printer_name = alert.PrinterName,
+                printer_type = alert.PrinterType,
+                @event = alert.Event,
+                last_seen_unix = alert.LastSeenUnix,
+                silence_minutes = alert.SilenceMinutes,
+                job_id = alert.JobId ?? "",
+            }, ct);
+        return ok;
+    }
+
+    /// <summary>DAILY FARM SUMMARY (2026.1207.1648, contract
+    /// §F.24): report yesterday's summary to POST
+    /// farm/daily-summary. Numbers only from what the bridge
+    /// recorded. Proposed names — the dashboard handler does
+    /// not exist yet; a 404 is a plain false.</summary>
+    public async Task<bool> ReportDailySummaryAsync(Dictionary<string, object?> report, CancellationToken ct)
+    {
+        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/daily-summary",
+            report, ct);
         return ok;
     }
 

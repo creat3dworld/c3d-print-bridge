@@ -3,7 +3,7 @@
 // THIN RELAY RULE: these models carry messages only. The bridge never
 // decides which printer runs which job, never orders a queue, never
 // slices, and never prices anything. All decisions live in the
-// dashboard on creat3dworld.com; this code moves messages faithfully
+// dashboard on the buyer's own site; this code moves messages faithfully
 // and reports real status, or reports that something is unknown.
 
 using System.Text.Json;
@@ -173,7 +173,7 @@ public sealed record PrinterConfig
 /// restricted file (see KeyStore) and is never part of this file.</summary>
 public sealed record BridgeConfig
 {
-    [JsonPropertyName("dashboard_base_url")] public string DashboardBaseUrl { get; init; } = "https://creat3dworld.com";
+    [JsonPropertyName("dashboard_base_url")] public string DashboardBaseUrl { get; init; } = "";
     [JsonPropertyName("bridge_name")] public string BridgeName { get; init; } = "shop-pc";
     /// <summary>MULTI-BRIDGE (2026.1108, slice priority queue) —
     /// this bridge's slice-machine identity, e.g. "3d1pc" (the
@@ -226,6 +226,13 @@ public sealed record BridgeConfig
     /// this default) — the initializer only supplies the
     /// value when the field is absent.</summary>
     [JsonPropertyName("auto_update")] public bool AutoUpdate { get; init; } = true;
+    /// <summary>UPDATE CHANNELS (2026.1207.1648, §Y):
+    /// "stable" (default — what buyers get) or "beta" (her
+    /// shop tests first). A config value, never hardcoded
+    /// per install; the dashboard-served update check
+    /// respects it. Unknown values are treated as "stable"
+    /// by the updater.</summary>
+    [JsonPropertyName("update_channel")] public string UpdateChannel { get; init; } = "stable";
     /// <summary>AUTO-START BUILD — Home/Power safety gate (A7).
     /// APPROVED Nov 22, 2026 19:58 EST (Marlena: "Yes on 1"):
     /// the bridge may home a printer and the dashboard may
@@ -278,7 +285,7 @@ public sealed record BridgeConfig
     /// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed,
     /// CONTRACT.md §LIVE-FEED) — public Cloudflare Tunnel
     /// base URL for the bridge camera relay (e.g.
-    /// https://cam.creat3dworld.com), or "" when no tunnel
+    /// https://cam.example.com), or "" when no tunnel
     /// is configured. Sent to the dashboard as
     /// live_feed.tunnel_base; the dashboard builds the live
     /// MJPEG URL as {tunnel_base}{relay_path}?token=...&amp;
@@ -286,7 +293,7 @@ public sealed record BridgeConfig
     [JsonPropertyName("camera_tunnel_base_url")] public string CameraTunnelBaseUrl { get; init; } = "";
     /// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed)
     /// — public tunneled go2rtc base URL for the U1 (e.g.
-    /// https://cam-u1.creat3dworld.com), or "" when not
+    /// https://cam-u1.example.com), or "" when not
     /// configured. Sent as live_feed.webrtc_url; the
     /// dashboard's WebRTC player uses it with
     /// live_feed.webrtc_src.</summary>
@@ -1615,6 +1622,28 @@ public sealed record PrinterStatus
     /// Family values: "official" | "paxx12" (U1 only).</summary>
     [JsonPropertyName("firmware_version")] public string FirmwareVersion { get; init; } = "";
     [JsonPropertyName("firmware_family")] public string FirmwareFamily { get; init; } = "";
+    /// <summary>2026.1207.1648-farm-discovery-offline
+    /// (§F.20): why this printer is unreachable, as measured
+    /// by the offline-reason classifier — "no_ping" |
+    /// "port_closed" | "no_messages" | "unknown". "" when the
+    /// printer is live (no reason applies) or unclassified.
+    /// The observation, never a guess.</summary>
+    [JsonPropertyName("offline_reason")] public string OfflineReason { get; init; } = "";
+    /// <summary>2026.1207.1648 (§F.20): Unix time the offline
+    /// reason was classified. 0 = never classified.</summary>
+    [JsonPropertyName("offline_reason_unix")] public long OfflineReasonUnix { get; init; }
+    /// <summary>2026.1207.1648 (§F.20/§F.21): the last IP the
+    /// printer was reached at. "" when never seen.</summary>
+    [JsonPropertyName("last_seen_ip")] public string LastSeenIp { get; init; } = "";
+    /// <summary>2026.1207.1648 (§F.19/§F.21): Unix time this
+    /// printer was last seen live. 0 = never seen.</summary>
+    [JsonPropertyName("last_seen_unix")] public long LastSeenUnix { get; init; }
+    /// <summary>2026.1207.1648 (§F.21): the last LIVE firmware
+    /// + IP + filament slots for this printer, with their
+    /// last-seen time — from the persisted last-known store,
+    /// shown LABELED as last-known, never as live. Null when
+    /// nothing was ever seen live.</summary>
+    [JsonPropertyName("last_known")] public LastKnownPrinterState? LastKnown { get; init; }
     /// <summary>2026.1205-0359-mixed-fleet-versions: the
     /// RAW `info.module[]` array from the Bambu get_version
     /// reply (name + sw_ver per module), forwarded verbatim

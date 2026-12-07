@@ -53,6 +53,14 @@ public static class BridgeUpdateNotifier
     /// version. The Worker stamps it into bridge-health.json.</summary>
     public static string? PendingVersion { get; private set; }
 
+    /// <summary>2026.1207.1648 (§Y): how the pending update
+    /// was verified — the download URL when the dashboard
+    /// answered, else null (GitHub path); and the source
+    /// ("dashboard" | "github"). The install path downloads
+    /// from PendingDownloadUrl when set.</summary>
+    public static string? PendingDownloadUrl { get; private set; }
+    public static string PendingSource { get; private set; } = "github";
+
     public static DateTime? PendingSinceUtc { get; private set; }
 
     /// <summary>Last version the balloon was shown for (null =
@@ -72,9 +80,13 @@ public static class BridgeUpdateNotifier
     private static readonly SemaphoreSlim _gate = new(1, 1);
     private static readonly TimeSpan VerifyThrottle = TimeSpan.FromMinutes(15);
 
-    /// <summary>Harness seam: the GitHub verification,
-    /// injectable. Defaults to the real updater check.</summary>
-    internal static Func<Task<UpdateCheckResult>> VerifyFunc = () => Updater.CheckForUpdateAsync();
+    /// <summary>Harness seam: the update verification,
+    /// injectable. Defaults to the dashboard-first check
+    /// (§Y: dashboard, GitHub fallback) with the
+    /// configured update channel.</summary>
+    internal static Func<DashboardClient, Task<UpdateCheckResult>> VerifyFunc = (dashboard) =>
+        Updater.CheckForUpdateWithDashboardAsync(dashboard.DashboardBaseUrl, dashboard.ApiKey,
+            Config.Load().Item1?.UpdateChannel ?? "stable");
 
     /// <summary>Harness seam: when set, overrides the config
     /// read for auto-update. Defaults to the real config.</summary>
@@ -103,6 +115,8 @@ public static class BridgeUpdateNotifier
             if (PendingVersion is not null)
             {
                 PendingVersion = null;
+                PendingDownloadUrl = null;
+                PendingSource = "github";
                 PendingSinceUtc = null;
             }
             return;
@@ -136,18 +150,24 @@ public static class BridgeUpdateNotifier
         {
             LastVerifiedVersion = latest;
             LastVerifyUtc = DateTime.UtcNow;
-            var result = await VerifyFunc();
+            var result = await VerifyFunc(dashboard);
             if (result.Kind != UpdateCheckResultKind.Available || string.IsNullOrWhiteSpace(result.LatestVersion))
             {
-                // GitHub is the verification: if it does not
-                // confirm an update, there is none (a stale
-                // dashboard cache, a same-minute re-push, or
-                // an unreadable version). Log and move on.
-                Program.Log($"[update-notify] dashboard advertised {latest} but the GitHub check says {result.Kind}; no update pending.");
+                // The dashboard-first check (GitHub fallback)
+                // is the verification: if it does not confirm
+                // an update, there is none (a stale dashboard
+                // cache, a same-minute re-push, or an
+                // unreadable version). Log and move on.
+                Program.Log($"[update-notify] dashboard advertised {latest} but the update check says {result.Kind}; no update pending.");
                 return;
             }
             var confirmed = result.LatestVersion!.Trim();
             PendingVersion = confirmed;
+            // 2026.1207.1648 (§Y): remember how the update
+            // was verified — the install path downloads from
+            // the dashboard URL when the dashboard answered.
+            PendingDownloadUrl = result.DownloadUrl;
+            PendingSource = result.Source;
             PendingSinceUtc ??= DateTime.UtcNow;
             if (!string.Equals(LastNotifiedVersion, confirmed, StringComparison.Ordinal))
             {
@@ -204,13 +224,17 @@ public static class BridgeUpdateNotifier
     internal static void ResetForTest()
     {
         PendingVersion = null;
+        PendingDownloadUrl = null;
+        PendingSource = "github";
         PendingSinceUtc = null;
         LastNotifiedVersion = null;
         LastVerifyUtc = null;
         LastVerifiedVersion = null;
         OnUpdateAvailable = null;
         OnInstallReady = null;
-        VerifyFunc = () => Updater.CheckForUpdateAsync();
+        VerifyFunc = (dashboard) =>
+            Updater.CheckForUpdateWithDashboardAsync(dashboard.DashboardBaseUrl, dashboard.ApiKey,
+                Config.Load().Item1?.UpdateChannel ?? "stable");
         AutoUpdateEnabledOverride = null;
         _installReadyFiredVersion = null;
         _lastBlockReason = null;

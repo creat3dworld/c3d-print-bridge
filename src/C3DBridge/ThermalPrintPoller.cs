@@ -97,6 +97,10 @@ public sealed class ThermalPrintPoller
     // may still come out): never retried in this run, so a
     // timeout can never double-print.
     private readonly HashSet<string> _attempted = new(StringComparer.OrdinalIgnoreCase);
+    // RETRY LABEL PRINT (2026.1207.1648): first time each
+    // job saw its thermal printer unusable, for the 24-hour
+    // retry bound. In-memory only, like _attempted/_printed.
+    private readonly Dictionary<string, DateTime> _thermalRetryFirstSeen = new(StringComparer.OrdinalIgnoreCase);
     private bool _endpointMissingLogged;
     private bool _noMachineIdLogged;
 
@@ -226,6 +230,31 @@ public sealed class ThermalPrintPoller
         printerName ??= "Y43BT Label";
         if (autoPicked)
             Program.Log($"[thermal] Job {job.PrintJobId}: no printer selected; auto-picked '{printerName}' (the only 4x6 printer on this PC).");
+        // RETRY LABEL PRINT (2026.1207.1648): when the label
+        // printer is off, the job is NOT claimed and NOT
+        // reported failed — it stays 'pending' on the dashboard
+        // (the poll serves pending jobs only) and is re-served
+        // on the next poll, so it prints when the printer comes
+        // back. Bounded: after 24 hours of printer-off, the job
+        // is reported failed plainly (naming the bound) instead
+        // of retrying forever. A state check that cannot tell
+        // ('unknown') never blocks a print — the print is
+        // attempted and its own outcome decides.
+        var thermalState = ThermalPrinterState.GetState(printerName);
+        if (!thermalState.IsUsable && thermalState.Status != "unknown")
+        {
+            var firstSeen = _thermalRetryFirstSeen.GetValueOrDefault(job.PrintJobId, DateTime.UtcNow);
+            _thermalRetryFirstSeen[job.PrintJobId] = firstSeen;
+            if (DateTime.UtcNow - firstSeen >= TimeSpan.FromHours(24))
+            {
+                _thermalRetryFirstSeen.Remove(job.PrintJobId);
+                Program.Log($"[thermal] Job {job.PrintJobId}: thermal printer '{printerName}' has been {thermalState.Status} for 24 hours; reporting failed plainly.");
+                await ReportPrintFailedAsync(job, $"Thermal printer '{printerName}' has been {thermalState.Status} for 24 hours ({thermalState.Detail}); the label was not printed — turn the printer on and retry from Settings.", ct);
+                return;
+            }
+            Program.Log($"[thermal] Job {job.PrintJobId}: thermal printer '{printerName}' is {thermalState.Status} ({thermalState.Detail}); the job stays queued and will retry when the printer returns.");
+            return;
+        }
         // Claim first (first claim wins): a claim that does
         // not reach the dashboard means the job stays pending
         // there, so printing now could print a label the
@@ -301,6 +330,7 @@ public sealed class ThermalPrintPoller
                 return;
             }
             _printed.Add(job.PrintJobId);
+            _thermalRetryFirstSeen.Remove(job.PrintJobId);
             var done = await _dashboard.ReportPrintAsync(job.PrintJobId, "done", $"Printed {document} on {printerName} (4x6).", ct);
             Program.Log(done
                 ? $"[thermal] Job {job.PrintJobId}: printed {document} on {printerName} (4x6) and reported done."
