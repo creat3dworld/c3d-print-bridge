@@ -275,6 +275,28 @@ public sealed record BridgeConfig
     /// "loopback" (127.0.0.1 only). Anything else falls
     /// back to "lan" and is logged.</summary>
     [JsonPropertyName("slice_service_bind")] public string SliceServiceBind { get; init; } = "lan";
+    /// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed,
+    /// CONTRACT.md §LIVE-FEED) — public Cloudflare Tunnel
+    /// base URL for the bridge camera relay (e.g.
+    /// https://cam.creat3dworld.com), or "" when no tunnel
+    /// is configured. Sent to the dashboard as
+    /// live_feed.tunnel_base; the dashboard builds the live
+    /// MJPEG URL as {tunnel_base}{relay_path}?token=...&amp;
+    /// exp=.... Never a LAN URL.</summary>
+    [JsonPropertyName("camera_tunnel_base_url")] public string CameraTunnelBaseUrl { get; init; } = "";
+    /// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed)
+    /// — public tunneled go2rtc base URL for the U1 (e.g.
+    /// https://cam-u1.creat3dworld.com), or "" when not
+    /// configured. Sent as live_feed.webrtc_url; the
+    /// dashboard's WebRTC player uses it with
+    /// live_feed.webrtc_src.</summary>
+    [JsonPropertyName("camera_go2rtc_tunnel_base_url")] public string CameraGo2rtcTunnelBaseUrl { get; init; } = "";
+    /// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed)
+    /// — frames per second the MJPEG relay sends. Default
+    /// 5, clamped 1-10 where it is read. The ffmpeg source
+    /// slices at this rate (-vf fps=N); the MJPEG proxy
+    /// path drops frames above it.</summary>
+    [JsonPropertyName("camera_relay_fps")] public int CameraRelayFps { get; init; } = 5;
     /// <summary>BLENDER MESH TOOL (2026.1109.0163) — Blender
     /// used to run the mesh-check / mesh-fix jobs from the
     /// dashboard library. Default D:\C3D-Tools\Blender\
@@ -1316,6 +1338,26 @@ public sealed record FirmwareModule
 /// bridge-known chamber/cavity light state ("on" / "off" /
 /// "unknown") — set only from a light control this bridge
 /// actually executed, never guessed from a snapshot.</summary>
+/// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed,
+/// CONTRACT.md §LIVE-FEED) — one printer's live-feed
+/// advertisement, sent per printer on the status push.
+/// relay_path is "" when this bridge cannot stream the
+/// printer (no access code / failed MJPEG probe / no
+/// ffmpeg), so the dashboard shows the honest still
+/// fallback, never a fake live view. tunnel_base and
+/// webrtc_url are "" when no tunnel is configured.
+/// feed_type is the printer's native feed type:
+/// "webrtc" | "rtsp" | "mjpeg" | "none". Never a LAN
+/// URL, never a credential.</summary>
+public sealed record LiveFeedInfo
+{
+    [JsonPropertyName("relay_path")] public string RelayPath { get; init; } = "";
+    [JsonPropertyName("tunnel_base")] public string TunnelBase { get; init; } = "";
+    [JsonPropertyName("webrtc_url")] public string WebrtcUrl { get; init; } = "";
+    [JsonPropertyName("webrtc_src")] public string WebrtcSrc { get; init; } = "";
+    [JsonPropertyName("feed_type")] public string FeedType { get; init; } = "none";
+}
+
 public sealed record PrinterStatus
 {
     [JsonPropertyName("name")] public string Name { get; init; } = "";
@@ -1447,6 +1489,14 @@ public sealed record PrinterStatus
     [JsonPropertyName("aux_feed_color")] public string AuxFeedColor { get; init; } = "";
     [JsonPropertyName("ams")] public AmsState Ams { get; init; } = new();
     [JsonPropertyName("camera_available")] public bool CameraAvailable { get; init; }
+    /// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed,
+    /// CONTRACT.md §LIVE-FEED) — this printer's live-feed
+    /// advertisement (relay path, tunnel bases, go2rtc
+    /// stream name, native feed type). Filled by the
+    /// Worker on the status tick; default is "no live
+    /// feed advertised". Older dashboards ignore the
+    /// unknown field.</summary>
+    [JsonPropertyName("live_feed")] public LiveFeedInfo LiveFeed { get; init; } = new();
     [JsonPropertyName("light_state")] public string LightState { get; init; } = "unknown";
     /// <summary>GATE-LIGHT BUILD (2026.1105): the chamber/cavity
     /// light mode the PRINTER itself last reported

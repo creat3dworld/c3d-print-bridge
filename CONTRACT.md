@@ -260,6 +260,7 @@ Bridge sends; dashboard reads. Both routes run the same handler. Response: `{ ok
 | job_history | Array of `{ filename, status, duration, started }`, or null = not fetched. `status` is Moonraker's own word (`completed` / `cancelled` / `error`), verbatim. |
 | feed_type | `none` / `mjpeg` / `webrtc` / `hls` / `http` / `rtsp` / `other`. **Dashboard-read, bridge-does-not-send on status** (the bridge sends feed fields only with a bed snapshot, §G). |
 | feed_url | HTTP(S) URL, credentials stripped, or `''`. **Dashboard-read, bridge-does-not-send on status.** |
+| live_feed | Object: `{ relay_path, tunnel_base, webrtc_url, webrtc_src, feed_type }` — the live camera advertisement, §LIVE-FEED. `relay_path` is `"/cam/{printer-key}/live.mjpeg"` when this bridge can stream the printer, `""` when it cannot (no access code / failed MJPEG probe / no ffmpeg); `tunnel_base` / `webrtc_url` are `""` when no tunnel is configured; `webrtc_src` is the go2rtc stream name (U1) or `""`; `feed_type` is the printer's native feed type (`"webrtc"` / `"rtsp"` / `"mjpeg"` / `"none"`). Sent on every status push (bridge 2026.1206.2219-live-feed). |
 | nozzle_temp_c / nozzle_temp / nozzle_temperature / extruder_temp | Number or null. Sent on every status push (the bridge sends them; the older "bridge-does-not-send" note was stale). First present alias wins. |
 | bed_temp_c / bed_temp / bed_temperature | Same — sent on every status push. |
 | chamber_temp_c / chamber_temp / chamber_temperature | Same — sent on every status push. |
@@ -1331,3 +1332,16 @@ Control report sends (same endpoint, same `printer_ip` / `command` / `ok` / `det
 | firmware_push_detail | Plain-words detail for the current push state (the failure reason on `failed`, the transport + target version while running). |
 
 `firmware_version` (already reported for the U1, §D.2 — the live-read `u1_software_version` + `u1_firmware_config` `build_version`) is the version the dashboard compares against the target; the bridge re-reads it forcefully (bypassing the 60-minute firmware cache) after a push, so a stale pre-push value can never fail the verification. The bridge lists `firmware_push` in its status `capabilities` (§D.1); the dashboard reads that first for the push button, with the stored bridge version (>= 2026.1206.1809) as the fallback for bridges that never sent a list.
+
+## LIVE-FEED (live camera)
+
+§LIVE-FEED (live camera)
+- Bridge → dashboard, per printer, on the status push: `live_feed` = { relay_path, tunnel_base, webrtc_url, webrtc_src, feed_type }.
+  - relay_path: "/cam/{printer-key}/live.mjpeg" — the bridge's per-printer MJPEG relay path (same listener as the slice service, port 8092).
+  - tunnel_base: the public Cloudflare Tunnel base URL for the bridge camera relay (e.g. https://cam.creat3dworld.com), or "" when no tunnel is configured.
+  - webrtc_url: the public tunneled go2rtc base URL for the U1 (e.g. https://cam-u1.creat3dworld.com), or "" when not configured.
+  - webrtc_src: the go2rtc stream name for the U1, or "".
+  - feed_type: "webrtc" | "rtsp" | "mjpeg" | "none" — the printer's native feed type.
+- Dashboard builds the live MJPEG URL as {tunnel_base}{relay_path}?token={token}&exp={exp}; token = lowercase hex HMAC-SHA256(bridge API key, "live:{printer-key}:{exp}"), exp = unix seconds, valid 900s.
+- The bridge validates the token (HMAC recompute, constant-time compare, exp in the future and within 900s) before streaming any frame. No token, no stream.
+- The dashboard NEVER embeds a LAN feed URL. When tunnel_base is empty, the dashboard shows the honest still fallback, never a fake live view.

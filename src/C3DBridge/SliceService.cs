@@ -57,12 +57,16 @@ public sealed class SliceService
     {
         "slice", "thumbs", "gram_plan", "auto_map", "inspect_3mf",
         "multi_plate", "gcode_passthrough", "preview_psv3", "two_phase_map",
+        // LIVE CAMERA FEED (2026.1206.2219-live-feed, CONTRACT.md
+        // §LIVE-FEED): GET /cam/{key}/live.mjpeg, token-authenticated.
+        "cam_live",
     };
 
     private readonly BridgeConfig _config;
     private readonly Func<string?> _getApiKey;
     private readonly Func<string, AmsState?> _getLiveAms;
     private readonly BridgeScriptsSync? _scripts;
+    private readonly CameraRelay? _cameraRelay;
     private TcpListener? _listener;
     private bool _listening;
     private bool _running;
@@ -103,12 +107,13 @@ public sealed class SliceService
         }
     }
 
-    public SliceService(BridgeConfig config, Func<string?> getApiKey, Func<string, AmsState?> getLiveAms, BridgeScriptsSync? scripts = null)
+    public SliceService(BridgeConfig config, Func<string?> getApiKey, Func<string, AmsState?> getLiveAms, BridgeScriptsSync? scripts = null, CameraRelay? cameraRelay = null)
     {
         _config = config;
         _getApiKey = getApiKey;
         _getLiveAms = getLiveAms;
         _scripts = scripts;
+        _cameraRelay = cameraRelay;
     }
 
     // ---- Lifecycle ----
@@ -168,6 +173,11 @@ public sealed class SliceService
             _listener = null;
         }
         catch { /* best effort */ }
+        // The camera relay is NOT stopped here: it belongs to the
+        // Worker, not the listener, so a config reload that rebuilds
+        // the listener keeps in-flight live views running (the relay
+        // reads the new config through its delegate). The process
+        // exit ends the relay; there is no other shutdown path.
         Status = "disabled";
     }
 
@@ -1012,6 +1022,18 @@ public sealed class SliceService
                 });
                 return;
             }
+            // LIVE CAMERA FEED (2026.1206.2219-live-feed, CONTRACT.md
+            // §LIVE-FEED): GET /cam/{key}/live.mjpeg is
+            // TOKEN-authenticated (HMAC, ?token=&exp=), NOT
+            // header-authenticated — a browser <img> cannot send the
+            // X-C3D-Api-Key header. It is routed before the header
+            // auth check below, and anything without a valid token
+            // gets 401 with no detail. No token, no stream.
+            if (method == "GET" && path.StartsWith("/cam/", StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleCamLiveAsync(ctx);
+                return;
+            }
             if (!IsAuthorized(req))
             {
                 await WriteJsonAsync(ctx, 401, new JsonObject { ["error"] = "unauthorized" });
@@ -1057,6 +1079,85 @@ public sealed class SliceService
         if (a.Length != b.Length)
             return false;
         return CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    /// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed, CONTRACT.md
+    /// §LIVE-FEED): GET /cam/{key}/live.mjpeg?token={token}&amp;exp={exp}.
+    /// Token-authenticated only: the token is lowercase hex
+    /// HMAC-SHA256(bridge API key, "live:{key}:{exp}"), exp = unix
+    /// seconds, valid 900 s. A missing/invalid/expired token gets 401
+    /// with no detail; an unknown printer key gets 404; a printer
+    /// whose source yields no frame gets 503 — never an empty stream.
+    /// A valid request streams multipart/x-mixed-replace until the
+    /// viewer disconnects (a disconnect mid-stream is normal, not an
+    /// error, and is not logged as one) or the relay stops. No URL,
+    /// credential, or access code is ever logged here.</summary>
+    private async Task HandleCamLiveAsync(SliceHttpContext ctx)
+    {
+        var segments = (ctx.Request.Url?.AbsolutePath ?? "/").Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (_cameraRelay is null || segments.Length != 3
+            || !string.Equals(segments[0], "cam", StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(segments[2], "live.mjpeg", StringComparison.OrdinalIgnoreCase))
+        {
+            await WriteJsonAsync(ctx, 404, new JsonObject { ["error"] = "unknown route" });
+            return;
+        }
+        var key = CameraRelay.NormalizePrinterKey(segments[1]);
+        if (key.Length == 0)
+        {
+            await WriteJsonAsync(ctx, 404, new JsonObject { ["error"] = "unknown route" });
+            return;
+        }
+        var query = ParseQuery(ctx.Request.Url?.Query);
+        var token = QueryFirst(query, "token");
+        var exp = QueryFirst(query, "exp");
+        var apiKey = _getApiKey();
+        if (string.IsNullOrWhiteSpace(apiKey) || !CameraRelay.ValidateLiveToken(apiKey, key, token, exp))
+        {
+            await WriteJsonAsync(ctx, 401, new JsonObject { ["error"] = "unauthorized" });
+            return;
+        }
+        if (!_cameraRelay.HasSource(key))
+        {
+            await WriteJsonAsync(ctx, 404, new JsonObject { ["error"] = "unknown route" });
+            return;
+        }
+        CameraRelayHandle? handle;
+        try { handle = await _cameraRelay.AcquireAsync(key, CancellationToken.None); }
+        catch (OperationCanceledException)
+        {
+            await WriteJsonAsync(ctx, 503, new JsonObject { ["error"] = "camera source unavailable" });
+            return;
+        }
+        if (handle is null)
+        {
+            await WriteJsonAsync(ctx, 503, new JsonObject { ["error"] = "camera source unavailable" });
+            return;
+        }
+        await using (handle)
+        {
+            ctx.Response.StatusCode = 200;
+            ctx.Response.ContentType = "multipart/x-mixed-replace; boundary=c3dframe";
+            ctx.Response.AddHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+            Program.Log($"[camera-relay] Live view started for '{key}'.");
+            try
+            {
+                await foreach (var frame in handle.ReadFramesAsync(CancellationToken.None))
+                {
+                    var head = Encoding.ASCII.GetBytes(
+                        $"--c3dframe\r\nContent-Type: image/jpeg\r\nContent-Length: {frame.Length}\r\n\r\n");
+                    await ctx.Response.OutputStream.WriteAsync(head, 0, head.Length);
+                    await ctx.Response.OutputStream.WriteAsync(frame, 0, frame.Length);
+                    await ctx.Response.OutputStream.WriteAsync(new byte[] { (byte)'\r', (byte)'\n' }, 0, 2);
+                    await ctx.Response.OutputStream.FlushAsync();
+                }
+            }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException)
+            {
+                // Viewer went away mid-stream: normal, not an error.
+            }
+            Program.Log($"[camera-relay] Live view ended for '{key}'.");
+        }
     }
 
     private static Dictionary<string, List<string>> ParseQuery(string? query)

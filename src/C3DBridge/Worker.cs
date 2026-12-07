@@ -208,6 +208,14 @@ public sealed class Worker
     private SlicePoller _slicePoller;
     private SliceService? _sliceService;
     private bool _sliceServiceStarted;
+    // LIVE CAMERA FEED (2026.1206.2219-live-feed, CONTRACT.md
+    // §LIVE-FEED): the per-printer MJPEG relay served by the
+    // slice-service listener (port 8092). Sources resolve from
+    // the live adapter set by normalized serial key; the relay
+    // never sees a URL or credential in a log line. Owned by
+    // the Worker, not the listener, so a config reload that
+    // rebuilds the listener keeps in-flight live views running.
+    private readonly CameraRelay _cameraRelay;
     private ThermalPrintPoller _thermalPrintPoller;
     private readonly BlenderPoller _blenderPoller;
     private readonly LithophanePoller _lithophanePoller;
@@ -383,13 +391,19 @@ public sealed class Worker
         // scripts version this bridge has applied.
         dashboard.ScriptsVersionProvider = () => _bridgeScriptsSync.LastAppliedScriptsVersion;
         _slicePoller = new SlicePoller(dashboard, cfg, _errorReporter, _bridgeScriptsSync);
+        // LIVE CAMERA FEED (2026.1206.2219-live-feed): the per-printer
+        // MJPEG relay served by the slice-service listener (port 8092).
+        // Constructed here with the bridge's API key and a source
+        // resolver over the live adapter set; the relay starts lazily
+        // on the first viewer and stops when the last one leaves.
+        _cameraRelay = new CameraRelay(() => _cfg, () => Config.ReadKey(), ResolveCameraSource);
         // BRIDGE SLICE SERVICE (2026.1128.1774): the LAN
         // slice-service listener. Constructed here with the
         // bridge's API key and a live-AMS lookup from the
         // last status poll; started on the worker loop's
         // first tick (below), never in the ctor — the
         // listener binds only once the worker is running.
-        _sliceService = new SliceService(cfg, () => Config.ReadKey(), GetLiveAms, _bridgeScriptsSync);
+        _sliceService = new SliceService(cfg, () => Config.ReadKey(), GetLiveAms, _bridgeScriptsSync, _cameraRelay);
         _thermalPrintPoller = new ThermalPrintPoller(dashboard, cfg, _errorReporter);
         // AI FAILURE DETECTION (2026.1206.1807-failure-
         // detection): the watch's collaborators. The decode
@@ -630,7 +644,7 @@ public sealed class Worker
         if (_sliceService is not null && !_sliceService.IsSlicing)
         {
             _sliceService.Stop();
-            _sliceService = new SliceService(cfg, () => Config.ReadKey(), GetLiveAms, _bridgeScriptsSync);
+            _sliceService = new SliceService(cfg, () => Config.ReadKey(), GetLiveAms, _bridgeScriptsSync, _cameraRelay);
             if (_sliceServiceStarted)
                 _sliceService.Start();
         }
@@ -995,6 +1009,120 @@ public sealed class Worker
                 Program.Log($"[access-code] WARNING: verify test for serial {req.Serial} changed the adapter code — this must never happen.");
             Program.Log($"[access-code] Verify {req.VerifyId} for serial {req.Serial}: {outcome}.");
         }
+    }
+
+    /// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed, CONTRACT.md
+    /// §LIVE-FEED) — resolve a printer's relay source by its normalized
+    /// serial key (the {key} in /cam/{key}/live.mjpeg). Bambu: ffmpeg
+    /// against the RTSPS URL at each camera host in turn (the same
+    /// ladder the snapshot grab uses), built from the live-verified /
+    /// recorded / configured hosts and the proven LAN access code — the
+    /// URL embeds the code and is built in memory only, never logged.
+    /// U1 / MJPEG: the go2rtc (or plain MJPEG) HTTP stream URL,
+    /// derived from the adapter's feed URL. Null when the printer is
+    /// unknown, has no usable feed, or (Bambu) has no access code —
+    /// the relay then 503s honestly instead of streaming nothing.</summary>
+    private CameraRelaySource? ResolveCameraSource(string key)
+    {
+        var adapter = _printers.FindBySerial(key);
+        if (adapter is null) return null;
+        if (adapter is C3DBridge.Printers.BambuAdapter bambu)
+        {
+            var code = bambu.CurrentAccessCode;
+            if (string.IsNullOrWhiteSpace(code)) return null;
+            var hosts = bambu.CameraHosts();
+            if (hosts.Count == 0) return null;
+            return new CameraRelaySource
+            {
+                Kind = "ffmpeg-rtsp",
+                RtspUrls = hosts.Select(h => C3DBridge.Printers.BambuAdapter.BuildRtspStreamUrl(h, code)).ToList(),
+            };
+        }
+        if (adapter is C3DBridge.Printers.SnapmakerAdapter snap)
+        {
+            var feedUrl = snap.FeedUrl;
+            if (string.IsNullOrWhiteSpace(feedUrl)) return null;
+            var feedType = snap.FeedType;
+            if (string.Equals(feedType, "webrtc", StringComparison.OrdinalIgnoreCase))
+            {
+                var (mjpegUrl, _, _) = CameraRelay.DeriveGo2rtcMjpeg(feedUrl);
+                if (string.IsNullOrWhiteSpace(mjpegUrl)) return null;
+                return new CameraRelaySource { Kind = "mjpeg-http", MjpegUrl = mjpegUrl };
+            }
+            if (string.Equals(feedType, "mjpeg", StringComparison.OrdinalIgnoreCase))
+                return new CameraRelaySource { Kind = "mjpeg-http", MjpegUrl = feedUrl };
+            return null;
+        }
+        return null;
+    }
+
+    /// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed, CONTRACT.md
+    /// §LIVE-FEED) — build one printer's live_feed advertisement for
+    /// the status push. relay_path is set only when this bridge can
+    /// actually stream the printer: Bambu needs a LAN access code AND
+    /// an ffmpeg binary; the U1 needs its go2rtc MJPEG URL to PROBE
+    /// as a real multipart MJPEG stream first (cached 10 minutes on
+    /// success, 2 on failure) — a failed probe advertises no relay,
+    /// and the dashboard shows the honest still fallback. webrtc_src
+    /// is the go2rtc stream name parsed from the discovered stream
+    /// URL; it rides even when the MJPEG probe fails, because the
+    /// WebRTC player path is independent of the MJPEG relay. Nothing
+    /// here logs a URL.</summary>
+    private async Task<LiveFeedInfo> BuildLiveFeedAsync(IPrinterAdapter adapter, CancellationToken ct)
+    {
+        var key = NormSerial(adapter.SerialKey);
+        var tunnelBase = (_cfg.CameraTunnelBaseUrl ?? "").Trim().TrimEnd('/');
+        var webrtcBase = (_cfg.CameraGo2rtcTunnelBaseUrl ?? "").Trim().TrimEnd('/');
+        if (key.Length == 0)
+            return new LiveFeedInfo { TunnelBase = tunnelBase, WebrtcUrl = webrtcBase };
+        if (adapter is C3DBridge.Printers.BambuAdapter bambu)
+        {
+            if (string.IsNullOrWhiteSpace(bambu.CurrentAccessCode))
+                return new LiveFeedInfo { TunnelBase = tunnelBase, WebrtcUrl = webrtcBase, FeedType = "none" };
+            if (!C3DBridge.Printers.BambuAdapter.FfmpegAvailable())
+            {
+                Program.Log($"[camera-relay] No ffmpeg on this PC, so no live relay is advertised for '{adapter.Name}' (snapshots still work from the HTTP JPEG path where one exists).");
+                return new LiveFeedInfo { TunnelBase = tunnelBase, WebrtcUrl = webrtcBase, FeedType = "rtsp" };
+            }
+            return new LiveFeedInfo { RelayPath = $"/cam/{key}/live.mjpeg", TunnelBase = tunnelBase, WebrtcUrl = webrtcBase, FeedType = "rtsp" };
+        }
+        if (adapter is C3DBridge.Printers.SnapmakerAdapter snap)
+        {
+            var mapped = snap.FeedType switch
+            {
+                "webrtc" => "webrtc",
+                "mjpeg" => "mjpeg",
+                "rtsp" => "rtsp",
+                _ => "none",
+            };
+            if (mapped == "none")
+                return new LiveFeedInfo { TunnelBase = tunnelBase, WebrtcUrl = webrtcBase, FeedType = "none" };
+            var feedUrl = snap.FeedUrl;
+            if (string.IsNullOrWhiteSpace(feedUrl))
+                return new LiveFeedInfo { TunnelBase = tunnelBase, WebrtcUrl = webrtcBase, FeedType = mapped };
+            string? mjpegUrl;
+            var webrtcSrc = "";
+            if (mapped == "webrtc")
+            {
+                var derived = CameraRelay.DeriveGo2rtcMjpeg(feedUrl);
+                mjpegUrl = derived.MjpegUrl;
+                webrtcSrc = derived.StreamName ?? "";
+            }
+            else
+            {
+                mjpegUrl = feedUrl;
+            }
+            if (string.IsNullOrWhiteSpace(mjpegUrl))
+                return new LiveFeedInfo { TunnelBase = tunnelBase, WebrtcUrl = webrtcBase, FeedType = mapped, WebrtcSrc = webrtcSrc };
+            var probeOk = await _cameraRelay.ProbeMjpegAsync(mjpegUrl, ct);
+            if (!probeOk)
+            {
+                Program.Log($"[camera-relay] MJPEG probe failed for '{adapter.Name}' (feed {mapped}); no live relay is advertised for this printer — the dashboard shows the still fallback.");
+                return new LiveFeedInfo { TunnelBase = tunnelBase, WebrtcUrl = webrtcBase, FeedType = mapped, WebrtcSrc = webrtcSrc };
+            }
+            return new LiveFeedInfo { RelayPath = $"/cam/{key}/live.mjpeg", TunnelBase = tunnelBase, WebrtcUrl = webrtcBase, FeedType = mapped, WebrtcSrc = webrtcSrc };
+        }
+        return new LiveFeedInfo { TunnelBase = tunnelBase, WebrtcUrl = webrtcBase, FeedType = "none" };
     }
 
     /// <summary>2026.1129.1777 STALL RESILIENCE (Nov 29 17:39
@@ -1770,6 +1898,29 @@ public sealed class Worker
                             catch (Exception ex)
                             {
                                 Program.Log($"[status] Firmware-push overlay for '{adapter.Name}' failed ({ex.Message}); the tick continues with the last-known values.");
+                            }
+                        }
+                    }
+                    // LIVE CAMERA FEED (2026.1206.2219-live-feed,
+                    // CONTRACT.md §LIVE-FEED): one live_feed block per
+                    // printer on the status push. Same pattern and
+                    // per-adapter guard as the firmware overlays
+                    // above: a probe or build failure never fails the
+                    // tick — the printer rides without a relay_path
+                    // and the dashboard shows the still fallback.
+                    foreach (var adapter in _printers.All)
+                    {
+                        if (statuses.TryGetValue(adapter.Name, out var lfs))
+                        {
+                            try
+                            {
+                                var lf = await BuildLiveFeedAsync(adapter, ct);
+                                statuses[adapter.Name] = lfs with { LiveFeed = lf };
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception ex)
+                            {
+                                Program.Log($"[status] Live-feed overlay for '{adapter.Name}' failed ({ex.Message}); the tick continues without it.");
                             }
                         }
                     }

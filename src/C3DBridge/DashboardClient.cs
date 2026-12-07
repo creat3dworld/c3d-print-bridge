@@ -801,6 +801,23 @@ public sealed class DashboardClient : IDisposable
                     light_verified = p.LightVerified,
                     light_verified_unix = p.LightVerifiedUnix,
                     camera_available = p.CameraAvailable,
+                    // LIVE CAMERA FEED (2026.1206.2219-live-feed,
+                    // CONTRACT.md §LIVE-FEED): the per-printer
+                    // live-feed advertisement — the MJPEG relay path
+                    // on this bridge, the public tunnel bases, the
+                    // go2rtc stream name, and the native feed type.
+                    // relay_path is "" when this bridge cannot stream
+                    // that printer (no access code / failed probe /
+                    // no ffmpeg), so the dashboard shows the honest
+                    // still fallback, never a fake live view.
+                    live_feed = new
+                    {
+                        relay_path = p.LiveFeed.RelayPath,
+                        tunnel_base = p.LiveFeed.TunnelBase,
+                        webrtc_url = p.LiveFeed.WebrtcUrl,
+                        webrtc_src = p.LiveFeed.WebrtcSrc,
+                        feed_type = p.LiveFeed.FeedType,
+                    },
                     // 2026.1122.1759-printer-controls: live
                     // temps / fan / motion factors for the
                     // card's Live console line + speed/flow

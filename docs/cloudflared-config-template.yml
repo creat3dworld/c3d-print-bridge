@@ -1,0 +1,30 @@
+# cloudflared config template — C3D bridge camera tunnel
+# Bridge build 2026.1206.2219-live-feed (CONTRACT.md §LIVE-FEED).
+#
+# Copy to the cloudflared config location on 3d1PC and fill in the
+# Tunnel ID + credentials-file path from `cloudflared tunnel create`
+# (or from the Zero Trust dashboard). See docs/camera-tunnel.md for
+# the full setup steps. Do NOT commit a filled-in copy: the Tunnel ID
+# and credentials path identify this shop's tunnel.
+#
+# Install as a Windows service so it survives reboots:
+#   cloudflared service install
+# then start it and check `cloudflared tunnel info`.
+
+tunnel: <TUNNEL_ID>
+credentials-file: C:\ProgramData\cloudflared\credentials.json
+
+ingress:
+  # Live MJPEG relay (the guaranteed live path): the bridge
+  # slice-service listener on 127.0.0.1:8092 serves
+  # /cam/{printer-key}/live.mjpeg (token-authenticated).
+  - hostname: cam.creat3dworld.com
+    service: http://127.0.0.1:8092
+  # U1 go2rtc WebRTC signaling ONLY (optional): the U1's go2rtc HTTP
+  # API on the printer at 10.0.0.231:1984. WebRTC media/ICE through
+  # the tunnel is UNTESTED — the MJPEG relay above is the guaranteed
+  # live path, and the dashboard falls back to it for the U1 too.
+  - hostname: cam-u1.creat3dworld.com
+    service: http://10.0.0.231:1984
+  # Anything else: 404, never a catch-all to the LAN.
+  - service: http_status:404
