@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- Replica/unit harness for the U1 plate-slice bridge
+         build (2026.1207): the Snapmaker Orca slice path
+         converts ONLY the requested plate of a multi-plate
+         3MF (plate flag N, plate 1 by default) instead of
+         merging every build item at its placed position into
+         one STL — the merge exceeds the U1's 270 mm bed and
+         Orca fails it with exit -50 ("Nothing to be
+         sliced"). Direct DLL reference to the Release bridge
+         build. Tests the REAL converter (tools/3mf-to-stl.py,
+         run through python3) against a synthetic multi-plate
+         3MF fixture mirroring the real Bambu structure
+         (config plates + model_instance object_ids + plate
+         JSONs with local bboxes + build items at plate-cell
+         offsets, including an oversize-plate case), the REAL
+         SliceEngine helpers (TryBedMm, ConverterError, via
+         reflection — internal) and PlateCache.Fingerprint,
+         plus code-verified wiring anchors for the SlicePoller
+         / SliceService conversion branches. Exit code 0 = all
+         pass. No printer, no live dashboard, no 3d1PC, no
+         Orca binary — the live end-to-end Orca run on the
+         shop PC is still owed. Runs on Linux. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="C3DBridge">
+      <HintPath>../../src/C3DBridge/bin/Release/net8.0-windows/C3DBridge.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

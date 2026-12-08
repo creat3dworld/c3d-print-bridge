@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1207.1933-telemetry-setup-tray";
+    public const string Version = "2026.1207.2056-u1-plate-slice";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

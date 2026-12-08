@@ -767,8 +767,18 @@ public sealed class SliceService
         }
         var stlPath = Path.Combine(job.WorkDir, "model.stl");
         try { Directory.CreateDirectory(job.WorkDir); } catch (Exception ex) { return (false, null, ex.Message); }
+        // U1 PLATE SLICE (2026.1207): same as the poller —
+        // a Snapmaker quantity-1 slice converts only the
+        // requested plate (--plate N, plate 1 when the job
+        // names no plate), with the bed guard from the
+        // printer preset; the quantity path (extractItemId
+        // set) keeps its single-instance extraction.
+        var plateArg = string.Equals(job.Slicer, "snapmaker-orca", StringComparison.OrdinalIgnoreCase) && extractItemId is null
+            ? (job.Plate <= 0 ? 1 : job.Plate) : 0;
+        var bedArg = plateArg > 0
+            ? SliceEngine.TryBedMm(Path.Combine(_config.SlicerPresetsDir ?? "", job.PresetPrinter)) : null;
         var (ok, reason) = await SliceEngine.Convert3mfToStlAsync(
-            job.InputPath, stlPath, _config.LithophanePythonPath, _scripts, ct, extractItemId);
+            job.InputPath, stlPath, _config.LithophanePythonPath, _scripts, ct, extractItemId, plateArg, bedArg);
         return ok ? (true, stlPath, null) : (false, null, $"3MF-to-STL conversion failed ({reason}).");
     }
 

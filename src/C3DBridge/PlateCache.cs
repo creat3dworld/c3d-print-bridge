@@ -105,12 +105,18 @@ public sealed class PlateCache
     /// order. Two jobs with the same key slice
     /// identically — that is the whole reuse claim, and
     /// it is recomputed from the live job at lookup time,
-    /// never trusted from a stored key.</summary>
+    /// never trusted from a stored key. `conversion` names
+    /// how the 3MF was turned into the slice input ("plate"
+    /// when the U1 path converted one plate only, "" for
+    /// every other path) — a cached plate from the old
+    /// merged conversion must never serve a plate-selected
+    /// slice (U1 PLATE SLICE 2026.1207).</summary>
     public static string Fingerprint(
         string inputSha256, string targetModel, int plate,
         string presetPrinter, string presetProcess, string presetFilament,
         int quantity, int targetTool, double? arrangeMinXMm,
-        string supportMaterial, string supportColor, bool supportExplicit)
+        string supportMaterial, string supportColor, bool supportExplicit,
+        string conversion = "")
     {
         var canonical = string.Join("\n", new[]
         {
@@ -127,6 +133,14 @@ public sealed class PlateCache
             (supportColor ?? "").Trim().ToLowerInvariant(),
             supportExplicit ? "1" : "0",
         });
+        // The conversion marker is appended only when set:
+        // an empty marker keeps the historical key exactly
+        // (Bambu / quantity / STL / as-is plates still hit
+        // their cache), while "plate" keys a plate-selected
+        // slice apart from the stale merged-STL plate stored
+        // under the old key.
+        var conv = (conversion ?? "").Trim().ToLowerInvariant();
+        if (conv.Length > 0) canonical += "\n" + conv;
         return Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
     }
 

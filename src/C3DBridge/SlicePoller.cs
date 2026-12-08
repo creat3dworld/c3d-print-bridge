@@ -398,15 +398,20 @@ public sealed class SlicePoller
     /// stale plate), the quantity, the effective tool,
     /// the arrange offset and the support fields. Two jobs
     /// with the same fingerprint produce the same output,
-    /// so the second reuses the first's plate.</summary>
+    /// so the second reuses the first's plate. `conversion`
+    /// names how the 3MF was turned into the slice input
+    /// ("plate" when the U1 path converted one plate only,
+    /// "" otherwise) — a cached plate from the old merged
+    /// conversion must never serve a plate-selected slice.</summary>
     private static string SliceCacheKey(SliceJob job, int quantity, int effectiveTargetTool,
-        string printerPresetPath, string processPresetPath, IReadOnlyList<string> filamentPresetPaths)
+        string printerPresetPath, string processPresetPath, IReadOnlyList<string> filamentPresetPaths,
+        string conversion)
     {
         var filamentKey = string.Join(",", filamentPresetPaths.Select(PresetFileKey));
         return PlateCache.Fingerprint(job.InputSha256 ?? "", job.TargetModel ?? "", job.Plate,
             PresetFileKey(printerPresetPath), PresetFileKey(processPresetPath), filamentKey,
             quantity, effectiveTargetTool, job.ArrangeMinXMm,
-            job.SupportMaterial ?? "", job.SupportColor ?? "", job.SupportExplicit);
+            job.SupportMaterial ?? "", job.SupportColor ?? "", job.SupportExplicit, conversion);
     }
 
     /// <summary>One preset file's key: its bare name plus
@@ -693,7 +698,20 @@ public sealed class SlicePoller
         if ((isSnapmakerOrca || quantity > 1) && !isStl && !sliceAsIs)
         {
             var stlPath = Path.Combine(workDir, "input.stl");
-            var (convOk, convReason) = await SliceEngine.Convert3mfToStlAsync(inputPath, stlPath, _config.LithophanePythonPath, _scripts, ct, extractItemId);
+            // U1 PLATE SLICE (2026.1207): a Snapmaker slice
+            // of a multi-plate 3MF converts ONLY the
+            // requested plate (--plate N, plate 1 when the job
+            // names no plate) — never the whole scene merged
+            // at placed positions, which exceeds the 270 mm
+            // bed and fails in Orca with exit -50 ("Nothing
+            // to be sliced"). The bed guard (--bed WxD, from
+            // the printer preset's printable_area) fails an
+            // oversize plate here with the size named. The
+            // quantity path (extractItemId set) keeps its
+            // single-instance extraction untouched.
+            var plateArg = isSnapmakerOrca && extractItemId is null ? (job.Plate <= 0 ? 1 : job.Plate) : 0;
+            var bedArg = plateArg > 0 ? SliceEngine.TryBedMm(printerJson) : null;
+            var (convOk, convReason) = await SliceEngine.Convert3mfToStlAsync(inputPath, stlPath, _config.LithophanePythonPath, _scripts, ct, extractItemId, plateArg, bedArg);
             if (!convOk)
             {
                 Program.Log($"[slice] Job {job.SliceJobId}: 3MF-to-STL conversion failed ({convReason}).");
@@ -872,7 +890,14 @@ public sealed class SlicePoller
         string? cacheKey = null;
         if (PlateCache is not null && !string.IsNullOrWhiteSpace(job.InputSha256))
         {
-            cacheKey = SliceCacheKey(job, quantity, effectiveTargetTool, printerJson, processJson, filamentPresetPaths);
+            // U1 PLATE SLICE (2026.1207): the conversion
+            // marker is "plate" only when this slice actually
+            // converts one plate (--plate); anything else
+            // (Bambu 3MF, quantity extraction, STL, as-is)
+            // keeps "" — so a stale merged-STL cached plate
+            // never serves a plate-selected slice.
+            var conversion = isSnapmakerOrca && !isStl && !sliceAsIs && quantity == 1 ? "plate" : "";
+            cacheKey = SliceCacheKey(job, quantity, effectiveTargetTool, printerJson, processJson, filamentPresetPaths, conversion);
             var cachedPath = PlateCache.Lookup(cacheKey, DateTime.UtcNow);
             if (cachedPath is not null)
             {

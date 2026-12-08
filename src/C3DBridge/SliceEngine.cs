@@ -975,13 +975,23 @@ public static class SliceEngine
     /// (MULTI-COPY SLICE 2026.1204.1796: the assemble list
     /// arranges N copies of ONE instance, never N copies of
     /// a whole multi-instance plate); null converts the
-    /// whole scene. Returns (ok, reason); a failure means
-    /// the slice must not start. Moved here from SlicePoller
-    /// so the service uses the same conversion, never its
-    /// own copy.</summary>
+    /// whole scene. `plate` (U1 PLATE SLICE 2026.1207):
+    /// when above 0, convert ONLY that plate's items
+    /// (--plate N) — a multi-plate 3MF merged whole
+    /// exceeds the U1's 270 mm bed and Orca fails it with
+    /// exit -50 ("Nothing to be sliced"); plate 1 is the
+    /// Bambu default. `bedMm` ("WxD") guards the export:
+    /// a plate wider/deeper than the bed fails here with
+    /// the size named, instead of the bare -50. The two
+    /// are mutually exclusive in the script (plate wins
+    /// when both are given — the callers never set both).
+    /// Returns (ok, reason); a failure means the slice
+    /// must not start. Moved here from SlicePoller so the
+    /// service uses the same conversion, never its own
+    /// copy.</summary>
     public static async Task<(bool Ok, string Reason)> Convert3mfToStlAsync(
         string input3mf, string outputStl, string? pythonPath, BridgeScriptsSync? scripts, CancellationToken ct,
-        string? itemObjectId = null)
+        string? itemObjectId = null, int plate = 0, string? bedMm = null)
     {
         // Python: the bridge's shared install, the same one
         // the lithophane mesh step uses (lithophane_python_
@@ -1009,16 +1019,75 @@ public static class SliceEngine
         var itemArg = string.IsNullOrWhiteSpace(itemObjectId)
             ? ""
             : $" --item-object-id \"{itemObjectId!.Trim()}\"";
+        var plateArg = plate > 0 ? $" --plate {plate}" : "";
+        var bedArg = string.IsNullOrWhiteSpace(bedMm)
+            ? ""
+            : $" --bed \"{bedMm!.Trim()}\"";
         var (ok, text, reason) = await RunToolWithOutputAsync(
-            pythonExe, $"\"{script}\" --in \"{input3mf}\" --out \"{outputStl}\"{itemArg}", TimeSpan.FromMinutes(5), ct);
-        if (!ok && itemArg.Length > 0 && (reason ?? "").Contains("unrecognized arguments", StringComparison.OrdinalIgnoreCase))
-            return (false, "the 3MF-to-STL script on this bridge predates single-instance extraction (--item-object-id); update the bridge scripts from the dashboard or redeploy the bridge.");
+            pythonExe, $"\"{script}\" --in \"{input3mf}\" --out \"{outputStl}\"{itemArg}{plateArg}{bedArg}", TimeSpan.FromMinutes(5), ct);
+        if (!ok && (reason ?? "").Contains("unrecognized arguments", StringComparison.OrdinalIgnoreCase))
+        {
+            // The script on this bridge predates the flag the
+            // slice asked for — the dashboard hosts the
+            // canonical scripts (contract §T) and a restart
+            // reverts a local copy, so the fix is a scripts
+            // update, named plainly instead of the raw
+            // argparse error.
+            if (plateArg.Length > 0)
+                return (false, "the 3MF-to-STL script on this bridge predates plate selection (--plate); update the bridge scripts from the dashboard or redeploy the bridge.");
+            if (itemArg.Length > 0)
+                return (false, "the 3MF-to-STL script on this bridge predates single-instance extraction (--item-object-id); update the bridge scripts from the dashboard or redeploy the bridge.");
+        }
         if (!ok)
-            return (false, string.IsNullOrWhiteSpace(reason) ? "the converter failed." : reason);
+            return (false, string.IsNullOrWhiteSpace(reason) ? "the converter failed." : ConverterError(reason));
         if (!File.Exists(outputStl) || new FileInfo(outputStl).Length == 0)
             return (false, "the converter reported success but wrote no STL file.");
         Program.Log($"[slice] 3MF converted to STL for Snapmaker Orca ({new FileInfo(outputStl).Length} bytes; {TrimReason(text)}).");
         return (true, "");
+    }
+
+    /// <summary>U1 PLATE SLICE (2026.1207): the converter
+    /// reports a failure as one JSON line on stderr:
+    /// {"ok": false, "error": "&lt;plain words&gt;"}. Surface
+    /// the plain words — the oversize error names the plate
+    /// size against the bed — not the JSON wrapper. Any
+    /// non-JSON text passes through unchanged. Never
+    /// throws.</summary>
+    internal static string ConverterError(string reason)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(reason.Trim());
+            if (doc.RootElement.TryGetProperty("error", out var err)
+                && err.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                var msg = err.GetString() ?? "";
+                if (!string.IsNullOrWhiteSpace(msg)) return msg;
+            }
+        }
+        catch { /* not JSON: fall through to the raw text */ }
+        return reason;
+    }
+
+    /// <summary>U1 PLATE SLICE (2026.1207): the bed size
+    /// for the converter's --bed guard, "WxD" in mm, from a
+    /// printer preset's printable_area (either form — string
+    /// or [x, y] arrays — via AuxReach.TryReadPrintableArea).
+    /// Null when the preset cannot be read — fail-open; the
+    /// slicer remains the arbiter of fit. Never throws.</summary>
+    internal static string? TryBedMm(string? printerPresetPath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(printerPresetPath) || !File.Exists(printerPresetPath!)) return null;
+            var area = AuxReach.TryReadPrintableArea(File.ReadAllText(printerPresetPath!));
+            if (area is null) return null;
+            var w = area.Value.MaxX - area.Value.MinX;
+            var d = area.Value.MaxY - area.Value.MinY;
+            if (w <= 0 || d <= 0) return null;
+            return $"{AuxReach.FormatCoord(w)}x{AuxReach.FormatCoord(d)}";
+        }
+        catch { return null; }
     }
 
     private static string? FindOnPath(string exe)
