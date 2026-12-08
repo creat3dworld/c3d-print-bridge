@@ -16,6 +16,7 @@
 // retries a rejected key aggressively, and never falls back to
 // unauthenticated requests.
 
+using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Http.Headers;
@@ -452,6 +453,108 @@ public sealed class DashboardClient : IDisposable
         catch { return; }
     }
 
+    /// <summary>CALIBRATION SETTINGS (2026.1207-
+    /// calibration-controls, CONTRACT.md §F.1 / §F.47):
+    /// the dashboard serves three per-printer
+    /// calibration settings — `auto_calibration_enabled`
+    /// (bool), `auto_calibration_interval_days` (14),
+    /// `maintenance_mode` (bool) — in the
+    /// machine-config `printers[]` array (contract
+    /// §Q.1). The dashboard owns the 14-day trigger
+    /// and the maintenance note: it queues a
+    /// `calibrate` control when a printer is due and
+    /// idle, and sets/clears the note from the
+    /// bridge's calibrating / last_calibration_unix
+    /// reports. The bridge NEVER invents its own
+    /// 14-day timer and never owns maintenance mode.
+    /// Per the canonical contract the bridge does NOT
+    /// read these settings yet (same precedent as
+    /// `debug_capture_minutes` / `home_power_allowed`):
+    /// nothing in this build acts on them, and no
+    /// call site feeds this parser — it is staged
+    /// here, harness-pinned, for the future build
+    /// that wires machine-config `printers[]`. The
+    /// parse is tolerant: the settings ride a
+    /// `printers` element — an object keyed by
+    /// printer name/serial, or an array of objects
+    /// carrying printer_name / printer_serial / name —
+    /// and a body without them simply yields no
+    /// settings. Defaults: disabled, 14 days, not in
+    /// maintenance mode — never assumed on.</summary>
+    public sealed record CalibrationSettings(bool AutoCalibrationEnabled, int AutoCalibrationIntervalDays, bool MaintenanceMode);
+
+    private readonly ConcurrentDictionary<string, CalibrationSettings> _calibrationSettings = new(StringComparer.OrdinalIgnoreCase);
+
+    public static readonly CalibrationSettings DefaultCalibrationSettings = new(false, 14, false);
+
+    public CalibrationSettings CalibrationSettingsFor(string printerName) =>
+        string.IsNullOrWhiteSpace(printerName) ? DefaultCalibrationSettings
+        : _calibrationSettings.TryGetValue(printerName.Trim(), out var s) ? s : DefaultCalibrationSettings;
+
+    /// <summary>2026.1207-calibration-controls: parse the
+    /// dashboard-served per-printer calibration settings
+    /// out of a heartbeat/status response body. Pure, so
+    /// the harness pins it. A missing `printers`
+    /// element, a printer entry without the fields, or
+    /// a non-number interval all read as "no settings
+    /// for that printer" — never throws, never invents
+    /// a setting. The interval defaults to 14 when the
+    /// dashboard serves no usable number.</summary>
+    internal static Dictionary<string, CalibrationSettings> ParseCalibrationSettings(JsonElement root)
+    {
+        var out_ = new Dictionary<string, CalibrationSettings>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (!root.TryGetProperty("printers", out var printers)) return out_;
+            IEnumerable<JsonElement> entries;
+            if (printers.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in printers.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.Object)
+                        ParseCalibrationSettingsEntry(prop.Name, prop.Value, out_);
+                }
+                return out_;
+            }
+            if (printers.ValueKind != JsonValueKind.Array) return out_;
+            entries = printers.EnumerateArray();
+            foreach (var el in entries)
+            {
+                if (el.ValueKind != JsonValueKind.Object) continue;
+                var key = "";
+                foreach (var nameField in new[] { "printer_name", "printer_serial", "name" })
+                {
+                    if (el.TryGetProperty(nameField, out var nv) && nv.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(nv.GetString()))
+                    {
+                        key = nv.GetString()!;
+                        break;
+                    }
+                }
+                if (key.Length == 0) continue;
+                ParseCalibrationSettingsEntry(key, el, out_);
+            }
+        }
+        catch
+        {
+            return out_;
+        }
+        return out_;
+    }
+
+    private static void ParseCalibrationSettingsEntry(string key, JsonElement el, Dictionary<string, CalibrationSettings> out_)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return;
+        var enabled = el.TryGetProperty("auto_calibration_enabled", out var e)
+            && (e.ValueKind == JsonValueKind.True || e.ValueKind == JsonValueKind.False) && e.GetBoolean();
+        var interval = 14;
+        if (el.TryGetProperty("auto_calibration_interval_days", out var iv) && iv.ValueKind == JsonValueKind.Number
+            && iv.TryGetInt32(out var days) && days > 0)
+            interval = days;
+        var maintenance = el.TryGetProperty("maintenance_mode", out var m)
+            && (m.ValueKind == JsonValueKind.True || m.ValueKind == JsonValueKind.False) && m.GetBoolean();
+        out_[key.Trim()] = new CalibrationSettings(enabled, interval, maintenance);
+    }
+
     /// <summary>KEY AUTO-RESYNC (2026.1105, owner rule: a key that
     /// expires must be grabbed automatically before it expires,
     /// never stall on a stale key, never need a manual re-copy).
@@ -685,6 +788,16 @@ public sealed class DashboardClient : IDisposable
         "set_temp", "set_fan", "set_speed", "set_flow",
         "skip_object", "exclude_object", "clear_error",
         "calibrate", "emergency_stop", "restart",
+        // 2026.1207.2349-calibration-controls (contract
+        // §F.47 / §D.1): `calibrate_u1` is the token the
+        // bridge lists when its build executes `calibrate`
+        // on the U1. Bare `calibrate` has been in this
+        // list since 1760 while the bridge executed it
+        // Bambu-only, so it proves nothing about the U1
+        // and the dashboard's U1 Calibrate gate reads
+        // ONLY `calibrate_u1`. Per-brand gates live in
+        // FarmPoller as always.
+        "calibrate_u1",
         "firmware_restart", "set_z_offset", "motors_off",
         "set_filament_record", "raw_gcode",
         // 2026.1202.1785-fleet-hub-parity: Bambu AMS /
@@ -1110,6 +1223,20 @@ public sealed class DashboardClient : IDisposable
                     // confirmed. The dashboard names it as
                     // the provenance of its bed-clear pass.
                     bed_clean_confirmed_by = p.BedCleanConfirmedBy,
+                    // 2026.1207-calibration-controls: the
+                    // printer's calibration lifecycle
+                    // (CONTRACT.md §D.2 / §F.1) — calibrating
+                    // while a run this bridge started is in
+                    // flight, last_calibration_unix (UTC
+                    // epoch of the last successful run, null
+                    // when never), calibration_error (plain
+                    // reason of the last failed run, "" when
+                    // none). Sent on every status push; the
+                    // dashboard owns the maintenance note
+                    // and the 14-day trigger from these.
+                    calibrating = p.Calibrating,
+                    last_calibration_unix = p.LastCalibrationUnix,
+                    calibration_error = p.CalibrationError,
                     // FLUIDD SLICE 1 FIX: the Worker overlays
                     // nozzle diameters, last-parse fields, and
                     // now thermals / printer files / job history

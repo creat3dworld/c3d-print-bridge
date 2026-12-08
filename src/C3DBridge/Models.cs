@@ -1912,6 +1912,32 @@ public sealed record PrinterStatus
     /// confirmation with no named signal never becomes a
     /// pass.</summary>
     [JsonPropertyName("bed_clean_confirmed_by")] public string BedCleanConfirmedBy { get; init; } = "";
+    /// <summary>2026.1207-calibration-controls: the
+    /// printer's calibration lifecycle, reported on
+    /// every status push (CONTRACT.md §D.2 / §F.1).
+    /// `calibrating` = a calibration run this bridge
+    /// started is still in flight (set from command
+    /// accept until the run completes or fails — the
+    /// printer itself reports "idle" during a run on
+    /// both brands, so this flag, not the state word,
+    /// is what keeps jobs and other controls off the
+    /// printer while it calibrates).
+    /// `last_calibration_unix` = UTC epoch seconds of
+    /// the last SUCCESSFUL run's completion, null when
+    /// never (survives a bridge restart via
+    /// CalibrationStateStore). `calibration_error` =
+    /// the plain reason the last run failed, "" when
+    /// none / when the last run succeeded. The
+    /// dashboard owns the maintenance note: it sets
+    /// the note when calibration is queued/started and
+    /// clears it on a success report (or on observing
+    /// calibrating false + a fresh
+    /// last_calibration_unix); it keeps the note on
+    /// failure. The bridge only reports; it never owns
+    /// maintenance mode.</summary>
+    [JsonPropertyName("calibrating")] public bool Calibrating { get; init; }
+    [JsonPropertyName("last_calibration_unix")] public long? LastCalibrationUnix { get; init; }
+    [JsonPropertyName("calibration_error")] public string CalibrationError { get; init; } = "";
 }
 
 /// <summary>One heater or temperature sensor reading, as

@@ -1750,6 +1750,27 @@ public sealed class Worker
                     {
                         statuses[name] = statuses[name] with { CurrentJobKey = _farmPoller.CurrentJobKeyFor(name) };
                     }
+                    // 2026.1207-calibration-controls: overlay
+                    // the calibration lifecycle onto the status
+                    // push (same pattern as the light/parse
+                    // overlays above), so the dashboard sees
+                    // calibrating / last_calibration_unix /
+                    // calibration_error on every push — and so
+                    // FarmPoller.PollAsync below, which receives
+                    // this same dict, can read live.Calibrating
+                    // in its job-start gates. A printer with no
+                    // calibration history reports calibrating
+                    // false, null, "" (unknown, never invented).
+                    foreach (var name in statuses.Keys.ToList())
+                    {
+                        var cal = _farmPoller.CalibrationFor(name);
+                        statuses[name] = statuses[name] with
+                        {
+                            Calibrating = cal.Calibrating,
+                            LastCalibrationUnix = cal.LastCalibrationUnix,
+                            CalibrationError = cal.CalibrationError,
+                        };
+                    }
                     // U1 STALE-RFID CORRECTION (2026.1206.1808-
                     // u1-rfid-hardening, CONTRACT.md §F.3):
                     // keep the RAW (pre-correction) statuses:

@@ -3294,6 +3294,377 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
         return await PostGcodeScriptAsync(BuildAutoFeedingScript(trayIndex.Value, isLoad: false), ct);
     }
 
+    // 2026.1207-calibration-controls — U1 CALIBRATION.
+    // The U1's onboard routines are touchscreen-driven
+    // (Settings > Device Calibration), but two of them
+    // have verified Moonraker / G-code entry points, and
+    // those two are what `calibrate` runs:
+    //
+    //   * BED_MESH_CALIBRATE — heated bed leveling.
+    //     Snapmaker's own wiki shows Snapmaker Orca's
+    //     start G-code emitting exactly
+    //     `BED_MESH_CALIBRATE PROBE_COUNT=11,11` for auto
+    //     bed leveling before a print, so that form is
+    //     the vendor's own mesh entry point. Completion
+    //     is Klipper's own line "Bed Mesh state has been
+    //     saved to profile [...]" (Klipper master,
+    //     klippy/extras/bed_mesh.py).
+    //   * SHAPER_CALIBRATE — vibration compensation /
+    //     input shaping from the accelerometer. Proven
+    //     on the U1 by the triage log (#913): the run
+    //     reports "Set action code SHAPER_CALIBRATING",
+    //     "Changed main state to SHAPER_CALIBRATE", and
+    //     ends with "Shaper calibration data written to
+    //     ... file" (Klipper master,
+    //     klippy/extras/resonance_tester.py).
+    //
+    // NOT run here, and never invented: the vendor's
+    // Multi-toolhead Offset Calibration and Dynamic
+    // Flow Calibration have NO public G-code entry
+    // point — both are touchscreen-only (Settings >
+    // Device Calibration / print preferences). No
+    // macro name for either was found in Snapmaker's
+    // wiki, the U1 FAQ, or public sources, so no
+    // command is guessed for them; they stay an
+    // operator step on the printer's screen. The
+    // gcode/help probe below LOGS any other
+    // *CALIBRAT* command the live printer lists, so
+    // the first live run can name the vendor macros
+    // for a follow-up — logged, never executed
+    // unreviewed.
+    //
+    // The mesh runs cold (no bed preheat): Klipper
+    // accepts a cold mesh, and the vendor's heated
+    // variant heats first on the touchscreen. Live
+    // verification should compare a cold-mesh result
+    // against the touchscreen's heated run before
+    // anyone adds a preheat step.
+    //
+    // Each step's result is PERSISTED with SAVE_CONFIG
+    // (a Klippy restart follows — WaitForReadyAsync
+    // waits it out), because a calibration that lives
+    // only for the session is lost at the next
+    // restart. Completion is observed from Moonraker's
+    // /server/gcode_store, not from print_stats: a
+    // calibration macro does not change
+    // print_stats.state, so the printer reads "idle"
+    // throughout — which is exactly why FarmPoller
+    // reports calibrating:true while the run is in
+    // flight. Only FarmPoller may call CalibrateAsync
+    // (idle gate, same as HomeAsync).
+    internal const string BedMeshCalibrateScript = "BED_MESH_CALIBRATE PROBE_COUNT=11,11";
+    internal const string ShaperCalibrateScript = "SHAPER_CALIBRATE";
+    internal const string BedMeshCalibrateDoneMarker = "Bed Mesh state has been saved to profile";
+    internal const string ShaperCalibrateDoneMarker = "Shaper calibration data written to";
+    internal static readonly TimeSpan CalibrationStepTimeout = TimeSpan.FromMinutes(15);
+    internal static readonly TimeSpan CalibrationHomeTimeout = TimeSpan.FromMinutes(2);
+    internal static readonly TimeSpan CalibrationReadyTimeout = TimeSpan.FromSeconds(90);
+
+    /// <summary>One Moonraker gcode_store entry: the
+    /// console line Klipper printed, its Unix time, and
+    /// its type ("command" for lines sent, "response"
+    /// for lines Klipper printed).</summary>
+    public sealed record GcodeStoreEntry(double Time, string Message, string Type);
+
+    /// <summary>2026.1207-calibration-controls: probe the
+    /// live U1 for the two calibration commands. (true,
+    /// true) = both present, the run can proceed.
+    /// (false, ...) names the missing one — a
+    /// definitive absence refuses the run, never a
+    /// guessed substitute. Null = the probe itself
+    /// failed (fail-open: the printer's own answer to
+    /// the script decides). Any OTHER *CALIBRAT*
+    /// command the firmware lists is logged as a
+    /// discovery aid for the vendor macros — logged,
+    /// never executed.</summary>
+    public async Task<(bool? BedMesh, bool? Shaper)> ProbeCalibrationSupportAsync(CancellationToken ct)
+    {
+        var help = await QueryGcodeHelpAsync(ct);
+        if (help is null)
+            return (null, null);
+        var bedMesh = help.Contains("BED_MESH_CALIBRATE");
+        var shaper = help.Contains("SHAPER_CALIBRATE");
+        foreach (var cmd in help)
+        {
+            if (!cmd.Contains("CALIBRAT", StringComparison.Ordinal)) continue;
+            if (cmd is "BED_MESH_CALIBRATE" or "SHAPER_CALIBRATE") continue;
+            Program.Log($"[u1-calibrate] Discovery: this U1 lists an additional calibration command '{cmd}' — not run (unreviewed vendor macro); note it for a follow-up.");
+        }
+        return (bedMesh, shaper);
+    }
+
+    /// <summary>2026.1207-calibration-controls: read
+    /// Moonraker's recent console lines (GET
+    /// /server/gcode_store). Empty on any failure —
+    /// never throws, never invents lines; the caller
+    /// treats an unreadable store as unobservable,
+    /// not as a completed step.</summary>
+    public async Task<List<GcodeStoreEntry>> QueryGcodeStoreAsync(CancellationToken ct)
+    {
+        try
+        {
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/server/gcode_store"), ct);
+            if (res is null)
+                return new List<GcodeStoreEntry>();
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return new List<GcodeStoreEntry>();
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            return ParseGcodeStore(doc.RootElement);
+        }
+        catch
+        {
+            return new List<GcodeStoreEntry>();
+        }
+    }
+
+    /// <summary>2026.1207-calibration-controls: parse a
+    /// /server/gcode_store reply into entries. Pure, so
+    /// the harness pins it against a fixture.</summary>
+    internal static List<GcodeStoreEntry> ParseGcodeStore(JsonElement root)
+    {
+        var out_ = new List<GcodeStoreEntry>();
+        try
+        {
+            if (!root.TryGetProperty("result", out var result)) return out_;
+            if (!result.TryGetProperty("gcode_store", out var store) || store.ValueKind != JsonValueKind.Array) return out_;
+            foreach (var entry in store.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.Object) continue;
+                var message = entry.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() ?? "" : "";
+                var type = entry.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() ?? "" : "";
+                var time = entry.TryGetProperty("time", out var tm) && tm.ValueKind == JsonValueKind.Number && tm.TryGetDouble(out var td) ? td : 0;
+                out_.Add(new GcodeStoreEntry(time, message, type));
+            }
+        }
+        catch
+        {
+            return out_;
+        }
+        return out_;
+    }
+
+    /// <summary>2026.1207-calibration-controls: scan
+    /// gcode_store entries newer than `sinceTime` (Unix
+    /// seconds) for a step's completion marker. Returns
+    /// (found, error): found = a response line carrying
+    /// the marker; error = a Klipper error line ("!!")
+    /// printed after the step started, verbatim. Pure,
+    /// so the harness pins it. Entries are scanned in
+    /// time order; a stale marker from an earlier run
+    /// (time at or before sinceTime) never counts.</summary>
+    internal static (bool Found, string? Error) FindStoreMarker(IReadOnlyList<GcodeStoreEntry> entries, double sinceTime, string marker)
+    {
+        string? error = null;
+        var ordered = entries.Where(e => e.Time > sinceTime).OrderBy(e => e.Time).ToList();
+        foreach (var e in ordered)
+        {
+            if (e.Message.Contains(marker, StringComparison.Ordinal))
+                return (true, null);
+            if (e.Message.Contains("!!", StringComparison.Ordinal))
+                error ??= e.Message.Trim();
+        }
+        return (false, error);
+    }
+
+    /// <summary>2026.1207-calibration-controls: the
+    /// homed-axes word out of a toolhead objects/query
+    /// reply ("xyz" when fully homed). Pure, so the
+    /// harness pins it.</summary>
+    internal static string ParseHomedAxes(JsonElement root)
+    {
+        try
+        {
+            if (!root.TryGetProperty("result", out var result)) return "";
+            if (!result.TryGetProperty("status", out var status)) return "";
+            if (!status.TryGetProperty("toolhead", out var toolhead)) return "";
+            if (!toolhead.TryGetProperty("homed_axes", out var axes) || axes.ValueKind != JsonValueKind.String) return "";
+            return axes.GetString() ?? "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    /// <summary>2026.1207-calibration-controls: the
+    /// Klippy state word out of a /printer/info reply
+    /// ("ready" when Klippy is up). Pure, so the
+    /// harness pins it.</summary>
+    internal static string ParsePrinterInfoState(JsonElement root)
+    {
+        try
+        {
+            if (!root.TryGetProperty("result", out var result)) return "";
+            if (!result.TryGetProperty("state", out var state) || state.ValueKind != JsonValueKind.String) return "";
+            return state.GetString() ?? "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    /// <summary>2026.1207-calibration-controls: wait
+    /// until the toolhead reports homed_axes "xyz".
+    /// A query failure is "not homed yet", never an
+    /// error — only the timeout fails.</summary>
+    public async Task<(bool Ok, string Reason)> WaitForHomedAsync(TimeSpan timeout, CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                var (res, _) = await SendMoonrakerAsync(
+                    b => new HttpRequestMessage(HttpMethod.Get, b + "/printer/objects/query?toolhead"), ct);
+                if (res is not null)
+                {
+                    using var response = res;
+                    if (response.IsSuccessStatusCode)
+                    {
+                        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+                        if (string.Equals(ParseHomedAxes(doc.RootElement), "xyz", StringComparison.OrdinalIgnoreCase))
+                            return (true, "");
+                    }
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch
+            {
+                // Not homed yet / transient — keep waiting.
+            }
+            await Task.Delay(TimeSpan.FromSeconds(3), ct);
+        }
+        return (false, "Homing did not complete: the toolhead never reported homed_axes 'xyz'.");
+    }
+
+    /// <summary>2026.1207-calibration-controls: wait
+    /// until /printer/info reports Klippy "ready"
+    /// (the SAVE_CONFIG restart window). A query
+    /// failure is "not ready yet", never an error —
+    /// only the timeout fails.</summary>
+    public async Task<(bool Ok, string Reason)> WaitForReadyAsync(TimeSpan timeout, CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            try
+            {
+                var (res, _) = await SendMoonrakerAsync(
+                    b => new HttpRequestMessage(HttpMethod.Get, b + "/printer/info"), ct);
+                if (res is not null)
+                {
+                    using var response = res;
+                    if (response.IsSuccessStatusCode)
+                    {
+                        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+                        if (string.Equals(ParsePrinterInfoState(doc.RootElement), "ready", StringComparison.OrdinalIgnoreCase))
+                            return (true, "");
+                    }
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch
+            {
+                // Not ready yet / transient — keep waiting.
+            }
+            await Task.Delay(TimeSpan.FromSeconds(3), ct);
+        }
+        return (false, "Klippy did not come back to 'ready' after SAVE_CONFIG.");
+    }
+
+    /// <summary>2026.1207-calibration-controls: persist
+    /// the in-memory calibration results into
+    /// printer.cfg (SAVE_CONFIG) and wait out the
+    /// Klippy restart that follows.</summary>
+    public async Task<(bool Ok, string Reason)> SaveConfigAsync(CancellationToken ct)
+    {
+        var (ok, reason) = await PostGcodeScriptAsync("SAVE_CONFIG", ct);
+        if (!ok)
+            return (false, $"SAVE_CONFIG failed: {reason}");
+        return await WaitForReadyAsync(CalibrationReadyTimeout, ct);
+    }
+
+    /// <summary>2026.1207-calibration-controls: run ONE
+    /// calibration step — send the script, then watch
+    /// the gcode store for its completion marker (or a
+    /// Klipper "!!" error line) until the timeout.
+    /// Moonraker's 2xx only proves the script was
+    /// accepted; the marker is what proves it ran.
+    /// When the store is unreadable for the whole
+    /// wait, the step fails as unobservable — never
+    /// claimed complete.</summary>
+    public async Task<(bool Ok, string Reason)> RunCalibrationStepAsync(string script, string marker, TimeSpan timeout, CancellationToken ct)
+    {
+        var sinceTime = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var (sent, sendReason) = await PostGcodeScriptAsync(script, ct);
+        if (!sent)
+            return (false, $"Calibration step '{script}' was not accepted: {sendReason}");
+        var deadline = DateTime.UtcNow + timeout;
+        var sawStore = false;
+        while (DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            var entries = await QueryGcodeStoreAsync(ct);
+            if (entries.Count > 0) sawStore = true;
+            var (found, error) = FindStoreMarker(entries, sinceTime, marker);
+            if (found)
+                return (true, "");
+            if (error is not null)
+                return (false, $"Calibration step '{script}' failed on the printer: {error}");
+        }
+        if (!sawStore)
+            return (false, $"Calibration step '{script}' is unobservable: Moonraker's gcode store never answered while waiting for '{marker}' — the step may or may not have run.");
+        return (false, $"Calibration step '{script}' timed out after {timeout.TotalMinutes:0} minutes without '{marker}'.");
+    }
+
+    /// <summary>2026.1207-calibration-controls: the full
+    /// U1 onboard calibration run, idle only: home
+    /// (G28, verified homed), bed mesh
+    /// (BED_MESH_CALIBRATE PROBE_COUNT=11,11, the
+    /// vendor's own form) + SAVE_CONFIG, then input
+    /// shaping (SHAPER_CALIBRATE) + SAVE_CONFIG. Each
+    /// step's completion is observed from the gcode
+    /// store; a step failure stops the run with the
+    /// plain reason and the later steps never run.
+    /// Only FarmPoller may call this (idle gate).
+    /// Runs up to ~35 minutes worst case — call it
+    /// from FarmPoller's background calibration task,
+    /// never awaited on a poll tick.</summary>
+    public async Task<(bool Ok, string Reason)> CalibrateAsync(CancellationToken ct)
+    {
+        var (bedMesh, shaper) = await ProbeCalibrationSupportAsync(ct);
+        if (bedMesh == false)
+            return (false, "Calibration refused: this U1's Moonraker command list has no BED_MESH_CALIBRATE — the bed-mesh path is absent on this firmware.");
+        if (shaper == false)
+            return (false, "Calibration refused: this U1's Moonraker command list has no SHAPER_CALIBRATE — the input-shaping path is absent on this firmware.");
+        Program.Log($"[u1-calibrate] Calibration starting on '{Name}' (bed mesh + input shaping).");
+        var (homeOk, homeReason) = await PostGcodeScriptAsync("G28", ct);
+        if (!homeOk)
+            return (false, $"Calibration homing failed: {homeReason}");
+        var (homedOk, homedReason) = await WaitForHomedAsync(CalibrationHomeTimeout, ct);
+        if (!homedOk)
+            return (false, $"Calibration homing failed: {homedReason}");
+        var (meshOk, meshReason) = await RunCalibrationStepAsync(BedMeshCalibrateScript, BedMeshCalibrateDoneMarker, CalibrationStepTimeout, ct);
+        if (!meshOk)
+            return (false, $"Bed mesh calibration failed: {meshReason}");
+        Program.Log($"[u1-calibrate] Bed mesh done on '{Name}'; saving config.");
+        var (saveMeshOk, saveMeshReason) = await SaveConfigAsync(ct);
+        if (!saveMeshOk)
+            return (false, $"Bed mesh completed but SAVE_CONFIG failed: {saveMeshReason} — the mesh is not persisted.");
+        var (shaperOk, shaperReason) = await RunCalibrationStepAsync(ShaperCalibrateScript, ShaperCalibrateDoneMarker, CalibrationStepTimeout, ct);
+        if (!shaperOk)
+            return (false, $"Input shaping calibration failed: {shaperReason} (the bed mesh was saved).");
+        Program.Log($"[u1-calibrate] Input shaping done on '{Name}'; saving config.");
+        var (saveShaperOk, saveShaperReason) = await SaveConfigAsync(ct);
+        if (!saveShaperOk)
+            return (false, $"Input shaping completed but SAVE_CONFIG failed: {saveShaperReason} — the shaper values are not persisted.");
+        Program.Log($"[u1-calibrate] Calibration complete on '{Name}' (bed mesh + input shaping, both saved).");
+        return (true, "");
+    }
+
     /// <summary>2026.1122.1759-printer-controls: the exact
     /// G-code / endpoint strings the U1 receives, as
     /// internal statics so the harness pins them without a

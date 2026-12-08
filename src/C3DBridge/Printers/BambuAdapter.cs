@@ -4703,15 +4703,30 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         },
     };
 
-    /// <summary>2026.1122.1759-printer-controls: the exact
+    /// <summary>2026.1122.1759-printer-controls, CORRECTED
+    /// 2026.1207-calibration-controls: the exact
     /// `calibration` payload (CONTRACT.md §F.1):
-    /// `{"print":{"command":"calibration","option":bitmask}}`,
-    /// 2 bed-leveling · 4 vibration · 8 flow, OR'd
-    /// (OpenBambuFarmAPI farm-mqtt.md). Internal static so
-    /// the harness pins the exact JSON. VERIFY first use.
-    /// Only FarmPoller may call CalibrateAsync (idle gate —
-    /// a calibration run moves the toolhead and heats the
-    /// bed; it must never run under a print).</summary>
+    /// `{"print":{"command":"calibration","option":bitmask}}`.
+    /// The bitmask is 2 bed-leveling · 4 vibration ·
+    /// 8 MOTOR NOISE CANCELLATION, OR'd — the 1759
+    /// comment said "8 flow" and that was WRONG. Three
+    /// independent sources agree bit 3 (value 8) is motor
+    /// noise, not flow: bambulabs_api's calibration()
+    /// (bed_levelling 1&lt;&lt;1, vibration 1&lt;&lt;2,
+    /// motor_noise_cancellation 1&lt;&lt;3), bambu-rs
+    /// Command::Calibration (bit 1 bed, bit 2 vibration,
+    /// bit 3 motor-noise; "Lidar — bit 0 — is X1-only"),
+    /// and Bambu's own Printer Calibration Guide (the
+    /// calibration items are vibration compensation, motor
+    /// noise cancellation, and auto bed leveling). Flow
+    /// dynamics calibration is a SEPARATE routine
+    /// (print-time `flow_cali` / `extrusion_cali_start`),
+    /// never a bit of this command. Full run = 14.
+    /// Internal static so the harness pins the exact JSON.
+    /// VERIFY first use. Only FarmPoller may call
+    /// CalibrateAsync (idle gate — a calibration run moves
+    /// the toolhead and heats the bed; it must never run
+    /// under a print).</summary>
     internal static object BuildCalibrateCommand(int option) => new
     {
         print = new
@@ -4721,10 +4736,53 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         },
     };
 
+    /// <summary>2026.1207-calibration-controls: the full
+    /// onboard calibration run — bed leveling (2) +
+    /// vibration compensation (4) + motor noise
+    /// cancellation (8). A `calibrate` with no option
+    /// (null) runs this. Homing has no bit: every
+    /// routine homes the axes as part of its run, and
+    /// the standalone `home` command (G28 equivalent)
+    /// already exists for a homing-only request.</summary>
+    internal const int FullCalibrationOption = 14;
+
+    /// <summary>2026.1207-calibration-controls: resolve
+    /// the dashboard's calibration_option into the
+    /// bitmask to send. Null = no specific option, so
+    /// the full run (14). A supplied value must use
+    /// only bits 2 / 4 / 8; any other bit (e.g. 1
+    /// lidar, 16) is refused, never masked away
+    /// silently. Pure, so the harness pins it.</summary>
+    internal static (bool Ok, int Value, string Reason) ResolveCalibrationOption(int? option)
+    {
+        if (option is null)
+            return (true, FullCalibrationOption, "");
+        if (!IsValidCalibrationOption(option.Value))
+            return (false, 0, $"Calibration option '{option.Value}' is not a combination of 2 (bed-leveling), 4 (vibration), 8 (motor noise cancellation) — refused.");
+        return (true, option.Value, "");
+    }
+
+    /// <summary>2026.1207-calibration-controls: the
+    /// plain-words routines in a calibration bitmask
+    /// ("bed leveling + vibration compensation"), for
+    /// the control report. Pure, so the harness pins
+    /// it.</summary>
+    internal static string DescribeCalibrationOption(int option)
+    {
+        var parts = new List<string>();
+        if ((option & 2) != 0) parts.Add("bed leveling");
+        if ((option & 4) != 0) parts.Add("vibration compensation");
+        if ((option & 8) != 0) parts.Add("motor noise cancellation");
+        return string.Join(" + ", parts);
+    }
+
     /// <summary>2026.1122.1759-printer-controls: is this a
     /// calibration bitmask the printer accepts — non-zero,
-    /// using only bits 2 / 4 / 8? Any other bit (e.g. 1, 16)
-    /// is refused, never masked away silently.</summary>
+    /// using only bits 2 / 4 / 8? Any other bit (e.g. 1
+    /// lidar, 16) is refused, never masked away
+    /// silently. Bit 8 is MOTOR NOISE CANCELLATION, not
+    /// flow (corrected 2026.1207 — see
+    /// BuildCalibrateCommand).</summary>
     internal static bool IsValidCalibrationOption(int option)
         => option != 0 && (option & ~14) == 0;
 
@@ -4897,16 +4955,23 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     public Task<(bool Ok, string Reason)> ClearPrintErrorAsync(CancellationToken ct)
         => PublishCommandAsync(BuildClearPrintErrorCommand(), ct);
 
-    /// <summary>2026.1122.1759-printer-controls: run a
-    /// calibration via `calibration` with the option
-    /// bitmask (2/4/8 OR'd). Any other bit is refused.
-    /// Only FarmPoller may call this (idle gate). VERIFY
-    /// first use.</summary>
+    /// <summary>2026.1122.1759-printer-controls, extended
+    /// 2026.1207-calibration-controls: run a calibration
+    /// via `calibration` with the option bitmask (2 bed /
+    /// 4 vibration / 8 motor noise, OR'd). A null option
+    /// runs the FULL run (14 — all three routines).
+    /// Any other bit is refused. Only FarmPoller may
+    /// call this (idle gate). VERIFY first use. The
+    /// publish only proves the printer accepted the
+    /// command — completion is observed by FarmPoller's
+    /// calibration watcher from the live state, never
+    /// claimed here.</summary>
     public Task<(bool Ok, string Reason)> CalibrateAsync(int? option, CancellationToken ct)
     {
-        if (option is null || !IsValidCalibrationOption(option.Value))
-            return Task.FromResult((false, $"Calibration option '{option?.ToString() ?? ""}' is not a combination of 2 (bed-leveling), 4 (vibration), 8 (flow) — refused."));
-        return PublishCommandAsync(BuildCalibrateCommand(option.Value), ct);
+        var (ok, value, reason) = ResolveCalibrationOption(option);
+        if (!ok)
+            return Task.FromResult((false, reason));
+        return PublishCommandAsync(BuildCalibrateCommand(value), ct);
     }
 
     public async Task<byte[]?> TryGetSnapshotAsync(CancellationToken ct)

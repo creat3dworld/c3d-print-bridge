@@ -475,10 +475,123 @@ public sealed class FarmPoller
     public string LightStateFor(string printerName) =>
         _lightStates.TryGetValue(printerName, out var s) ? s : "unknown";
 
+    /// <summary>2026.1207-calibration-controls: the
+    /// per-printer calibration lifecycle, owned here
+    /// because FarmPoller is what starts a run (the
+    /// `calibrate` control) and what watches it finish.
+    /// `calibrating` is true from the moment a run is
+    /// accepted until its watcher records success or
+    /// failure. `last_calibration_unix` is the UTC
+    /// epoch of the last SUCCESSFUL run's completion
+    /// (null when never — survives a bridge restart
+    /// via CalibrationStateStore). `calibration_error`
+    /// is the plain reason the last run failed ("" when
+    /// none / when the last run succeeded). The Worker
+    /// overlays this onto the status push (same
+    /// pattern as LightStateFor); the job-start gates
+    /// and the control guard read it directly, because
+    /// the printer reports "idle" during a run on
+    /// BOTH brands — without this, a job or a
+    /// load/home/temp control would collide with the
+    /// moving toolhead and hot bed. An in-flight run
+    /// is NOT persisted: after a restart the bridge
+    /// cannot know whether the printer's run survived,
+    /// so calibrating restores as false and the run is
+    /// unobserved from then on (the dashboard keeps
+    /// its maintenance note because
+    /// last_calibration_unix is not fresh).</summary>
+    public sealed record CalibrationReport(bool Calibrating, long? LastCalibrationUnix, string CalibrationError);
+
+    private readonly Dictionary<string, CalibrationReport> _calibration = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Task> _calibrationRuns = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _calibrationGate = new();
+    private Dictionary<string, CalibrationStateRecord> _lastPersistedCalibration = new(StringComparer.OrdinalIgnoreCase);
+    private bool _calibrationRestored;
+
+    public CalibrationReport CalibrationFor(string printerName) =>
+        string.IsNullOrWhiteSpace(printerName) ? new CalibrationReport(false, null, "")
+        : _calibration.TryGetValue(printerName.Trim(), out var r) ? r : new CalibrationReport(false, null, "");
+
+    public bool IsCalibrating(string printerName) => CalibrationFor(printerName).Calibrating;
+
+    private void RestoreCalibrationStates()
+    {
+        if (_calibrationRestored) return;
+        _calibrationRestored = true;
+        foreach (var (name, rec) in CalibrationStateStore.Load())
+            _calibration[name] = new CalibrationReport(false, rec.LastCalibrationUnix, rec.CalibrationError);
+    }
+
+    private void PersistCalibrationStates()
+    {
+        var current = new Dictionary<string, CalibrationStateRecord>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, report) in _calibration)
+        {
+            if (report.LastCalibrationUnix is null && string.IsNullOrWhiteSpace(report.CalibrationError)) continue;
+            current[name] = new CalibrationStateRecord(report.LastCalibrationUnix, report.CalibrationError);
+        }
+        if (current.Count == _lastPersistedCalibration.Count &&
+            current.All(kv => _lastPersistedCalibration.TryGetValue(kv.Key, out var prev) && prev == kv.Value))
+            return;
+        CalibrationStateStore.Save(current);
+        _lastPersistedCalibration = current;
+    }
+
+    private void MarkCalibrationStarted(string printerName)
+    {
+        var prev = CalibrationFor(printerName);
+        _calibration[printerName] = new CalibrationReport(true, prev.LastCalibrationUnix, "");
+        Program.Log($"[farm] Calibration started on '{printerName}' — reporting calibrating:true until the run completes.");
+    }
+
+    private void MarkCalibrationSucceeded(string printerName)
+    {
+        var unix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        _calibration[printerName] = new CalibrationReport(false, unix, "");
+        Program.Log($"[farm] Calibration complete on '{printerName}' (last_calibration_unix {unix}).");
+        PersistCalibrationStates();
+    }
+
+    private void MarkCalibrationFailed(string printerName, string reason)
+    {
+        var prev = CalibrationFor(printerName);
+        _calibration[printerName] = new CalibrationReport(false, prev.LastCalibrationUnix, reason);
+        Program.Log($"[farm] Calibration failed on '{printerName}': {reason}");
+        PersistCalibrationStates();
+    }
+
+    /// <summary>2026.1207-calibration-controls: start a
+    /// calibration watcher as a background task — never
+    /// awaited on a poll tick (a run takes ~12 minutes
+    /// on Bambu, up to ~35 on the U1). One run per
+    /// printer: a second start while one is in flight
+    /// returns false and the caller reports the refusal.
+    /// A watcher that throws unexpectedly fails the run
+    /// with the plain reason instead of dying silent —
+    /// a run that never reports an outcome is worse
+    /// than a failed one.</summary>
+    private bool TryStartCalibrationRun(string printerName, Func<Task> run)
+    {
+        lock (_calibrationGate)
+        {
+            if (_calibrationRuns.TryGetValue(printerName, out var existing) && !existing.IsCompleted)
+                return false;
+            var task = Task.Run(async () =>
+            {
+                try { await run(); }
+                catch (OperationCanceledException) { MarkCalibrationFailed(printerName, "Calibration was cancelled."); }
+                catch (Exception ex) { MarkCalibrationFailed(printerName, $"Calibration watcher failed: {ex.Message}"); }
+            });
+            _calibrationRuns[printerName] = task;
+            return true;
+        }
+    }
+
     public async Task PollAsync(IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
         if (!_dashboard.HasKey)
             return;
+        RestoreCalibrationStates();
         await PollControlsAsync(ct);
         var (jobs, problem) = await _dashboard.PollFarmJobsAsync(ct);
         if (jobs is null)
@@ -668,6 +781,12 @@ public sealed class FarmPoller
         // tick is on disk before the tick ends. Best
         // effort: a failed write is logged, never fatal.
         PersistBedCleanStates();
+        // 2026.1207-calibration-controls: persist
+        // calibration outcomes the same way, so a
+        // restart keeps last_calibration_unix and the
+        // last failure reason instead of reporting
+        // "never calibrated".
+        PersistCalibrationStates();
         // SHIP-BY WARNING (Bridge V2a, §F.31): a queued
         // job that cannot finish by its ship-by date gets
         // one warning per day — a warning only, never a
@@ -706,6 +825,14 @@ public sealed class FarmPoller
             if (excluded.Contains(adapter.Name)) continue;
             if (!statuses.TryGetValue(adapter.Name, out var live)) continue;
             if (!string.Equals(live.State, "idle", StringComparison.OrdinalIgnoreCase)) continue;
+            // 2026.1207-calibration-controls: a calibrating
+            // printer reports "idle" on both brands, so the
+            // state check above is not enough — a printer
+            // mid-calibration is never eligible for a batch
+            // copy (live flag from the status overlay, or
+            // the tracker's own flag when the overlay has
+            // not run yet this tick).
+            if (live.Calibrating || IsCalibrating(adapter.Name)) continue;
             var modelMatches = !string.IsNullOrWhiteSpace(job.SlicedFor)
                 ? string.Equals(live.Model, job.SlicedFor, StringComparison.OrdinalIgnoreCase)
                 : namedAdapter is null || string.Equals(adapter.Type, namedAdapter.Type, StringComparison.OrdinalIgnoreCase);
@@ -2209,6 +2336,25 @@ public sealed class FarmPoller
                 live = wake.FreshStatus!;
             }
         }
+        // 2026.1207-calibration-controls: a calibrating
+        // printer reports "idle" on both brands, so the
+        // idle check above is not enough — a job must
+        // never start under a calibration run (the run
+        // moves the toolhead and heats the bed). The
+        // tracker's own flag is checked as well as the
+        // status overlay, because the `printer_live`
+        // bypass above can synthesize an idle status
+        // that carries no calibrating flag. The job
+        // holds with the plain reason and starts on the
+        // next tick after the run completes; the hold
+        // clears the tick the run is no longer active.
+        if (live.Calibrating || IsCalibrating(adapter.Name))
+        {
+            await ReportHoldAsync(job.JobId, "calibrating",
+                $"[farm] Job {job.JobId}: printer '{adapter.Name}' is calibrating — the job waits for the run to finish.", ct);
+            return;
+        }
+        ClearHold(job.JobId, "calibrating");
         // BATCH MODE (Bridge V2a, §F.33): plan the extra
         // copies across the other free eligible printers.
         // The parent job itself is copy 1 on this printer
@@ -4563,6 +4709,25 @@ public sealed class FarmPoller
     private async Task ExecuteControlAsync(FarmControl control, IPrinterAdapter adapter, bool byIdentity, CancellationToken ct)
     {
         var command = control.Command.Trim().ToLowerInvariant();
+        // CALIBRATION GUARD (2026.1207-calibration-
+        // controls): while a calibration run this bridge
+        // started is in flight on this printer, NO other
+        // control runs on it — the printer reports
+        // "idle" during a run on both brands, so the
+        // live-state gates alone would let a load / home
+        // / temp control collide with the moving toolhead
+        // and hot bed. Emergency stop is the one
+        // exception: it has no state gate by design (a
+        // hung controller is exactly when it is needed).
+        if (IsCalibrating(adapter.Name) && command != "emergency_stop")
+        {
+            var calReason = command == "calibrate"
+                ? $"Calibration refused: printer '{adapter.Name}' is already calibrating."
+                : $"Control '{command}' refused: printer '{adapter.Name}' is calibrating — wait for the run to finish.";
+            Program.Log($"[farm] Control '{control.Command}' for {adapter.Name} not executed: {calReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, calReason, ct);
+            return;
+        }
         if (command == "lights")
         {
             // LEGACY LIGHTS FARM-LIST CHECK
@@ -4899,19 +5064,26 @@ public sealed class FarmPoller
         if (command == "calibrate")
         {
             // CALIBRATION (2026.1122.1759-printer-controls,
-            // Bambu only): calibration_option bitmask 2/4/8.
-            // Idle only — a calibration run moves the
-            // toolhead and heats the bed.
-            if (adapter is not BambuAdapter bambuCal)
+            // extended 2026.1207-calibration-controls):
+            // Bambu (calibration_option bitmask 2 bed /
+            // 4 vibration / 8 motor noise, null = full
+            // run 14) AND U1 (bed mesh + input shaping,
+            // both saved). Idle only — a calibration run
+            // moves the toolhead and heats the bed. The
+            // control report says ok when the printer
+            // ACCEPTED / STARTED the run; completion is
+            // observed by the background watcher and
+            // reported on the status push (calibrating /
+            // last_calibration_unix / calibration_error),
+            // never claimed at send time.
+            var (calOk, calReason, calDetail) = adapter switch
             {
-                const string notBambu = "Calibration is only supported on Bambu printers.";
-                Program.Log($"[farm] Control 'calibrate' for {adapter.Name} not executed: {notBambu}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
-                return;
-            }
-            var (calOk, calReason, calDetail) = await ExecBambuCalibrateAsync(bambuCal, control, ct);
+                BambuAdapter bambuCal => await ExecBambuCalibrateAsync(bambuCal, control, ct),
+                SnapmakerAdapter snapCal => await ExecSnapmakerCalibrateAsync(snapCal, ct),
+                _ => (false, $"Calibration is not supported for printer type '{adapter.Type}'.", ""),
+            };
             Program.Log(calOk
-                ? $"[farm] Calibration sent to {adapter.Name}."
+                ? $"[farm] Calibration started on {adapter.Name}."
                 : $"[farm] Calibration to {adapter.Name} failed: {calReason}");
             await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, calOk,
                 calOk ? calDetail : calReason, ct);
@@ -6064,16 +6236,143 @@ public sealed class FarmPoller
         return (true, "", $"Clear error sent to {bambu.Name}. The printer's error latch is cleared; the job's failed state in the dashboard is unchanged and the print does not restart.");
     }
 
-    /// <summary>2026.1122.1759-printer-controls: Bambu
-    /// calibration — idle only.</summary>
-    private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuCalibrateAsync(BambuAdapter bambu, FarmControl control, CancellationToken ct)
+    /// <summary>2026.1122.1759-printer-controls, extended
+    /// 2026.1207-calibration-controls: Bambu calibration
+    /// — idle only. A null option runs the FULL run
+    /// (14: bed leveling + vibration + motor noise).
+    /// Ok here means the printer ACCEPTED the command:
+    /// the run itself is watched by
+    /// WatchBambuCalibrationAsync on a background task
+    /// (never awaited on the poll tick), which records
+    /// success / failure on the tracker for the status
+    /// push. This method is an instance method (not
+    /// static) because the watcher writes the tracker.</summary>
+    private async Task<(bool Ok, string Reason, string Detail)> ExecBambuCalibrateAsync(BambuAdapter bambu, FarmControl control, CancellationToken ct)
     {
         var (allowed, _, refusal) = await RequireStateAsync(bambu, "Calibration", new[] { "idle" }, ct);
         if (!allowed) return (false, refusal, "");
+        var (resolved, value, resolveReason) = BambuAdapter.ResolveCalibrationOption(control.CalibrationOption);
+        if (!resolved) return (false, resolveReason, "");
         var (ok, reason) = await bambu.CalibrateAsync(control.CalibrationOption, ct);
-        return ok
-            ? (true, "", $"Calibration sent to {bambu.Name} (option {control.CalibrationOption}). The printer runs it; allow time before treating the printer as idle.")
-            : (false, $"Calibration to {bambu.Name} failed: {reason}", "");
+        if (!ok) return (false, $"Calibration to {bambu.Name} failed: {reason}", "");
+        var routines = value == BambuAdapter.FullCalibrationOption
+            ? "full calibration (bed leveling + vibration compensation + motor noise cancellation, option 14)"
+            : $"calibration (option {value}: {BambuAdapter.DescribeCalibrationOption(value)})";
+        MarkCalibrationStarted(bambu.Name);
+        if (!TryStartCalibrationRun(bambu.Name, () => WatchBambuCalibrationAsync(bambu)))
+            Program.Log($"[farm] Calibration on '{bambu.Name}' was already being watched; the new run is observed by the existing watcher.");
+        return (true, "", $"Calibration started on {bambu.Name} ({routines}). The printer runs it now; the bridge reports calibrating:true on the status push until the printer returns to idle, then records the completion.");
+    }
+
+    /// <summary>2026.1207-calibration-controls: U1
+    /// calibration — idle only. The support probe runs
+    /// synchronously first: a definitive absence of
+    /// BED_MESH_CALIBRATE / SHAPER_CALIBRATE refuses
+    /// the control NOW (failed report) instead of
+    /// reporting "started" for a run that can never
+    /// run. Ok means the run STARTED; completion is
+    /// watched by WatchSnapmakerCalibrationAsync on a
+    /// background task (never awaited on the poll
+    /// tick). Instance method — the watcher writes the
+    /// tracker.</summary>
+    private async Task<(bool Ok, string Reason, string Detail)> ExecSnapmakerCalibrateAsync(SnapmakerAdapter snap, CancellationToken ct)
+    {
+        var (allowed, _, refusal) = await RequireStateAsync(snap, "Calibration", new[] { "idle" }, ct);
+        if (!allowed) return (false, refusal, "");
+        var (bedMesh, shaper) = await snap.ProbeCalibrationSupportAsync(ct);
+        if (bedMesh == false)
+            return (false, "Calibration refused: this U1's Moonraker command list has no BED_MESH_CALIBRATE — the bed-mesh path is absent on this firmware.", "");
+        if (shaper == false)
+            return (false, "Calibration refused: this U1's Moonraker command list has no SHAPER_CALIBRATE — the input-shaping path is absent on this firmware.", "");
+        MarkCalibrationStarted(snap.Name);
+        if (!TryStartCalibrationRun(snap.Name, () => WatchSnapmakerCalibrationAsync(snap)))
+            Program.Log($"[farm] Calibration on '{snap.Name}' was already being watched; the new run is observed by the existing watcher.");
+        return (true, "", $"Calibration started on {snap.Name} (bed mesh + input shaping, each saved with SAVE_CONFIG). The printer runs it now; the bridge reports calibrating:true on the status push until the run completes, then records the completion.");
+    }
+
+    /// <summary>2026.1207-calibration-controls: watch a
+    /// Bambu calibration run to completion from the live
+    /// state. The printer gives NO explicit "calibration
+    /// finished" signal on MQTT, so the watch is the
+    /// honest approximation the contract names: the run
+    /// has started once the printer leaves idle, and has
+    /// finished once it returns to idle. A run that
+    /// never leaves idle within 10 minutes failed to
+    /// start; a run that never returns within 45 minutes
+    /// timed out; an error state fails at once with the
+    /// printer's own fault summary. Polls every 15
+    /// seconds; an offline read is skipped, never
+    /// treated as idle or busy.</summary>
+    private async Task WatchBambuCalibrationAsync(BambuAdapter bambu)
+    {
+        var name = bambu.Name;
+        var startedUtc = DateTime.UtcNow;
+        var sawBusy = false;
+        try
+        {
+            while (DateTime.UtcNow - startedUtc < TimeSpan.FromMinutes(45))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15), CancellationToken.None);
+                PrinterStatus live;
+                try { live = await bambu.GetStatusAsync(CancellationToken.None); }
+                catch (Exception ex)
+                {
+                    Program.Log($"[farm] Calibration watch for '{name}': status read failed ({ex.Message}); continuing to watch.");
+                    continue;
+                }
+                var state = (live.State ?? "").Trim().ToLowerInvariant();
+                if (state == "error")
+                {
+                    var reason = !string.IsNullOrWhiteSpace(live.FaultSummary) ? live.FaultSummary
+                        : !string.IsNullOrWhiteSpace(live.Detail) ? live.Detail
+                        : "the printer reports an error.";
+                    MarkCalibrationFailed(name, $"Calibration failed: {reason}");
+                    return;
+                }
+                if (state == "idle")
+                {
+                    if (sawBusy)
+                    {
+                        MarkCalibrationSucceeded(name);
+                        return;
+                    }
+                    if (DateTime.UtcNow - startedUtc > TimeSpan.FromMinutes(10))
+                    {
+                        MarkCalibrationFailed(name, "Calibration did not start: the printer stayed idle for 10 minutes after the command was accepted.");
+                        return;
+                    }
+                }
+                else if (state != "offline")
+                {
+                    sawBusy = true;
+                }
+            }
+            MarkCalibrationFailed(name, "Calibration timed out after 45 minutes without the printer returning to idle.");
+        }
+        catch (Exception ex)
+        {
+            MarkCalibrationFailed(name, $"Calibration watch failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>2026.1207-calibration-controls: watch a
+    /// U1 calibration run to completion — the adapter's
+    /// CalibrateAsync runs the steps and observes each
+    /// one's completion from the gcode store, so this
+    /// watcher just awaits it and records the outcome.</summary>
+    private async Task WatchSnapmakerCalibrationAsync(SnapmakerAdapter snap)
+    {
+        var name = snap.Name;
+        try
+        {
+            var (ok, reason) = await snap.CalibrateAsync(CancellationToken.None);
+            if (ok) MarkCalibrationSucceeded(name);
+            else MarkCalibrationFailed(name, reason);
+        }
+        catch (Exception ex)
+        {
+            MarkCalibrationFailed(name, $"Calibration run failed: {ex.Message}");
+        }
     }
 
     /// <summary>2026.1122.1759-printer-controls: U1 Klippy /
