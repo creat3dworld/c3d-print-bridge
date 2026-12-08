@@ -124,6 +124,44 @@ public sealed class FarmPoller
     /// day's counters are not kept on this bridge.</summary>
     public DailyFarmSummary? DailySummary { get; set; }
 
+    /// <summary>BRIDGE V2a (2026.1207): the Worker-owned
+    /// collaborators, set after construction (same pattern
+    /// as NetworkDiscovery / DailySummary). Null means the
+    /// feature is off on this bridge — every use site
+    /// null-checks, so a missing collaborator degrades to
+    /// today's behaviour, never a crash.</summary>
+    public OfflineQueue? OfflineQueue { get; set; }
+    public SpoolTracker? SpoolTracker { get; set; }
+    public PrintHoursStore? PrintHours { get; set; }
+    public BatchPlanStore? BatchPlans { get; set; }
+    public PlateCache? PlateCache { get; set; }
+
+    /// <summary>OFFLINE-FIRST QUEUE (V2a, §F.27): when the
+    /// farm poll last failed (MinValue = never / currently
+    /// reachable). The 60-second grace runs from here.</summary>
+    private DateTime _dashboardUnreachableSinceUtc = DateTime.MinValue;
+    /// <summary>SHIP-BY WARNING (V2a, §F.31): job ids
+    /// warned about, keyed "jobId:yyyy-MM-dd" — one
+    /// warning per job per day.</summary>
+    private readonly HashSet<string> _shipByWarned = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>RUNOUT SWITCH (V2a, §F.29): job ids whose
+    /// current pause episode already got a runout
+    /// decision (one decision per pause — the monitor
+    /// re-evaluates every tick). Cleared when the print
+    /// runs again or the job leaves the active set.</summary>
+    private readonly HashSet<string> _runoutDecided = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>RUNOUT SWITCH (V2a): resume attempts per
+    /// job id for the current pause episode (a resume
+    /// that fails is retried at most 3 times, then the
+    /// bridge stops deciding until the state changes).</summary>
+    private readonly Dictionary<string, int> _runoutResumeAttempts = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>BATCH MODE (V2a, §F.33): parent job ids
+    /// whose batch plan was already attempted this run
+    /// (a 404 / failed plan request is not retried every
+    /// poll — the parent proceeds as a single
+    /// multi-copy plate).</summary>
+    private readonly HashSet<string> _batchPlanAttempted = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>BED-STILL-OCCUPIED NUDGE (2026.1207.1648,
     /// §F.26): last finished print per printer (job id +
     /// finish time), for the single 30-minute reminder.
@@ -262,7 +300,19 @@ public sealed class FarmPoller
         // flag was already reported for this job (once only).
         double? LastProgressPercent = null,
         DateTime? LastProgressChangeUtc = null,
-        bool StuckReported = false);
+        bool StuckReported = false,
+        // BRIDGE V2a (2026.1207, §F.28/§F.29): the global
+        // tray numbers that feed this job (tool index + 1,
+        // one per used filament position) and the slicer's
+        // file-total grams for it — carried so the monitor
+        // can deduct spool use at the terminal report and
+        // name the source tray on a runout, without
+        // re-reading files that were cleaned up at send
+        // time. Empty / null when the send never recorded
+        // them (a job tracked before this build) — the
+        // spool deduct then skips, never guesses.
+        IReadOnlyList<string>? FeedingSlots = null,
+        double? FileTotalGrams = null);
 
     /// <summary>2026.1202.1785-fleet-hub-parity (G11):
     /// the bed-confirm hold is bounded to 30 minutes:
@@ -390,10 +440,98 @@ public sealed class FarmPoller
         var (jobs, problem) = await _dashboard.PollFarmJobsAsync(ct);
         if (jobs is null)
         {
+            // OFFLINE-FIRST QUEUE (Bridge V2a, §F.27): the
+            // poll failed — the dashboard/site is
+            // unreachable. Note the outage start (the
+            // 60-second grace runs from here) and, once the
+            // grace has elapsed, dispatch from the stored
+            // jobs instead of returning early. The printers,
+            // the slicer and the files are all local; only
+            // the dashboard is down. Results go to the
+            // outbox (DashboardClient.MaybeOutbox) and flush
+            // when the site returns.
+            if (_dashboardUnreachableSinceUtc == DateTime.MinValue)
+                _dashboardUnreachableSinceUtc = DateTime.UtcNow;
             if (!string.IsNullOrWhiteSpace(problem))
                 Program.Log($"[farm] Poll failed: {problem}");
+            await HandleOfflineJobsAsync(statuses, ct);
             return;
         }
+        _dashboardUnreachableSinceUtc = DateTime.MinValue;
+        // OFFLINE-FIRST QUEUE (V2a): the poll succeeded —
+        // persist the fresh jobs (verbatim, re-serialized
+        // from the modeled record + extension data) so a
+        // later outage dispatches from these, and flush
+        // any results the outbox held through the outage.
+        if (OfflineQueue is not null)
+        {
+            try
+            {
+                OfflineQueue.ReplaceJobs(
+                    jobs.Select(j => (j.JobId, System.Text.Json.JsonSerializer.Serialize(j), j.Dispatch ?? "")).ToList(),
+                    DateTime.UtcNow);
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"[offline-queue] Could not persist the fetched jobs ({ex.Message}); offline dispatch stays on the last good store.");
+            }
+            var flushed = await _dashboard.FlushOutboxAsync(ct);
+            if (flushed > 0)
+                Program.Log($"[offline-queue] Dashboard reachable again — flushed {flushed} queued result(s).");
+        }
+        await HandleJobsAsync(jobs, statuses, ct);
+    }
+
+    /// <summary>OFFLINE-FIRST QUEUE (V2a, §F.27): dispatch
+    /// from the stored jobs while the dashboard is down.
+    /// Only after the 60-second grace, only stored jobs
+    /// with dispatch=start, only fresh (< 24 h), never a
+    /// job this bridge already started or tracks. A job
+    /// the dashboard meanwhile cancelled is the known
+    /// residual risk (bounded by the grace + freshness);
+    /// the start is logged as a local-queue dispatch so
+    /// it is diagnosable.</summary>
+    private async Task HandleOfflineJobsAsync(IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
+        if (OfflineQueue is null) return;
+        var started = new HashSet<string>(_startedFarm.Keys, StringComparer.OrdinalIgnoreCase);
+        foreach (var id in _activeFarm.Values.Select(a => a.Job.JobId)) started.Add(id);
+        var dispatchable = OfflineQueue.DispatchableJobs(DateTime.UtcNow, _dashboardUnreachableSinceUtc, started);
+        if (dispatchable.Count == 0) return;
+        Program.Log($"[offline-queue] Dashboard unreachable for {(DateTime.UtcNow - _dashboardUnreachableSinceUtc).TotalSeconds:0} s — dispatching {dispatchable.Count} stored job(s) from the local queue.");
+        var jobs = new List<FarmJob>();
+        foreach (var stored in dispatchable)
+        {
+            FarmJob? job = null;
+            try { job = System.Text.Json.JsonSerializer.Deserialize<FarmJob>(stored.PayloadJson); }
+            catch (Exception ex)
+            {
+                Program.Log($"[offline-queue] Stored job {stored.JobId} could not be read ({ex.Message}); skipping it.");
+                continue;
+            }
+            if (job is null || string.IsNullOrWhiteSpace(job.JobId)) continue;
+            jobs.Add(job);
+        }
+        if (jobs.Count == 0) return;
+        await HandleJobsAsync(jobs, statuses, ct);
+        // A locally-dispatched job leaves the store (it is
+        // tracked now — a second offline dispatch of the
+        // same job would double-print it).
+        foreach (var job in jobs)
+            if (_startedFarm.ContainsKey(job.JobId) || _activeFarm.Values.Any(a => string.Equals(a.Job.JobId, job.JobId, StringComparison.OrdinalIgnoreCase)))
+                OfflineQueue.RemoveJob(job.JobId);
+    }
+
+    /// <summary>The per-tick farm handling for one fetched
+    /// job list (live poll or offline-queue fallback):
+    /// safety reports, dispatch handling, unstarted
+    /// reconciliation, the active monitor, bed re-checks,
+    /// the bed-occupied nudge, and the ship-by warnings.
+    /// Extracted from PollAsync for the V2a offline path
+    /// — the flow is identical whether the jobs came from
+    /// the dashboard or the local store.</summary>
+    private async Task HandleJobsAsync(List<FarmJob> jobs, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
         // FIRMWARE PUSH (2026.1206.1809-firmware-push,
         // CONTRACT.md §V): keep the last polled farm-job list
         // so the push's assigned-job gate can refuse when a job
@@ -474,6 +612,386 @@ public sealed class FarmPoller
         // tick is on disk before the tick ends. Best
         // effort: a failed write is logged, never fatal.
         PersistBedCleanStates();
+        // SHIP-BY WARNING (Bridge V2a, §F.31): a queued
+        // job that cannot finish by its ship-by date gets
+        // one warning per day — a warning only, never a
+        // hold or a reorder.
+        await CheckShipByWarningsAsync(jobs, statuses, ct);
+    }
+
+
+    /// <summary>BRIDGE V2a (2026.1207, §F.30/§F.33/§F.34):
+    /// the printers that could take this job right now:
+    /// idle, the same printer model the file was sliced
+    /// for (or the same printer type when the job names
+    /// no model), and an AMS tray matching the job's
+    /// material + colour by the send-time remap rule
+    /// (Safety.MaterialsMatch + AutoRemap
+    /// .ColorsMatchForRemap, any tray — the bridge
+    /// remaps at send time, so the tray number does not
+    /// have to match the job's own slot). A job with no
+    /// material and no colour cannot be contradicted by
+    /// the AMS, so any idle same-type printer qualifies.
+    /// Hours come from PrintHoursStore (wear leveling);
+    /// 0 when the store is missing. Excluded names are
+    /// never returned (the dead printer, the parent
+    /// printer for a batch's extra copies).</summary>
+    private List<BatchEligiblePrinter> EligiblePrintersFor(
+        FarmJob job, IReadOnlyDictionary<string, PrinterStatus> statuses,
+        params string[] excludeNames)
+    {
+        var excluded = new HashSet<string>(excludeNames, StringComparer.OrdinalIgnoreCase);
+        var result = new List<BatchEligiblePrinter>();
+        var namedAdapter = _printers.All.FirstOrDefault(a =>
+            string.Equals(a.Name, job.Printer ?? "", StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrWhiteSpace(job.PrinterIp) && string.Equals(a.Ip, job.PrinterIp, StringComparison.OrdinalIgnoreCase)));
+        foreach (var adapter in _printers.All)
+        {
+            if (excluded.Contains(adapter.Name)) continue;
+            if (!statuses.TryGetValue(adapter.Name, out var live)) continue;
+            if (!string.Equals(live.State, "idle", StringComparison.OrdinalIgnoreCase)) continue;
+            var modelMatches = !string.IsNullOrWhiteSpace(job.SlicedFor)
+                ? string.Equals(live.Model, job.SlicedFor, StringComparison.OrdinalIgnoreCase)
+                : namedAdapter is null || string.Equals(adapter.Type, namedAdapter.Type, StringComparison.OrdinalIgnoreCase);
+            if (!modelMatches) continue;
+            var hasMaterial = !string.IsNullOrWhiteSpace(job.Material);
+            var hasColor = !string.IsNullOrWhiteSpace(job.Color);
+            if (hasMaterial || hasColor)
+            {
+                var matched = live.Ams.Slots.Any(slot =>
+                    (!hasMaterial || Safety.MaterialsMatch(job.Material, slot.Material ?? ""))
+                    && (!hasColor || AutoRemap.ColorsMatchForRemap(job.Color, slot.Color ?? "")));
+                if (!matched) continue;
+            }
+            var key = PrintKey(live);
+            result.Add(new BatchEligiblePrinter
+            {
+                Name = adapter.Name,
+                Ip = adapter.Ip,
+                Hours = PrintHours?.Hours(key) ?? 0,
+            });
+        }
+        return result;
+    }
+
+    /// <summary>The spool/print-hours key for a printer:
+    /// its serial when the printer reports one, else its
+    /// name. The same rule is used everywhere (spool
+    /// store, hours store, Worker enrichment) so the
+    /// keys always agree.</summary>
+    internal static string PrintKey(PrinterStatus live) =>
+        string.IsNullOrWhiteSpace(live.Serial) ? live.Name : live.Serial;
+
+    /// <summary>BATCH MODE (V2a, §F.33): plan the extra
+    /// copies of a batch parent across the other free
+    /// eligible printers. Called once per parent (the
+    /// plan survives in BatchPlanStore, so a re-served
+    /// start dispatch never re-plans). The parent job
+    /// itself is copy 1 on its named printer and proceeds
+    /// down the normal path below; the child copies are
+    /// created by the dashboard from the plan and arrive
+    /// later as their own farm jobs (copy_of set). On a
+    /// 404 / transport failure the dashboard has no
+    /// handler yet — the parent falls back to a single
+    /// multi-copy plate and the attempt is not retried
+    /// this run.</summary>
+    private async Task MaybePlanBatchAsync(FarmJob job, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
+        if (BatchPlans is null) return;
+        if (!job.BatchMode || job.Qty <= 1) return;
+        if (!string.IsNullOrWhiteSpace(job.CopyOf)) return; // a child copy never plans its own batch
+        if (BatchPlans.Get(job.JobId) is not null) return; // already planned this run or an earlier one
+        if (!_batchPlanAttempted.Add(job.JobId)) return;
+        var eligible = EligiblePrintersFor(job, statuses, job.Printer ?? "");
+        var (placed, unplaced) = BatchMode.Plan(job.JobId, job.Qty, alreadyPlaced: 1, eligible, DateTime.UtcNow);
+        if (placed.Count == 0)
+        {
+            Program.Log($"[farm] Batch job {job.JobId} ({job.Qty} copies): no other eligible printer is free right now, so it prints as a single multi-copy plate on '{job.Printer}'.");
+            return;
+        }
+        var (ok, _, children) = await _dashboard.ReportBatchPlanAsync(job.JobId, placed, ct);
+        if (!ok || children.Count == 0)
+        {
+            Program.Log($"[farm] Batch job {job.JobId}: the dashboard did not create the {placed.Count} child job(s) (endpoint missing or failed) — the parent prints as a single multi-copy plate instead.");
+            return;
+        }
+        var copies = placed.Select(c => c with
+        {
+            JobId = children.TryGetValue(c.CopyIndex, out var id) ? id : "",
+            State = "planned",
+        }).ToList();
+        copies.Insert(0, new BatchCopyAssignment
+        {
+            CopyIndex = 1, Printer = job.Printer ?? "", PrinterIp = job.PrinterIp ?? "",
+            JobId = job.JobId, State = "planned",
+        });
+        BatchPlans.SavePlan(new BatchPlan
+        {
+            ParentJobId = job.JobId, Copies = copies,
+            PlannedUnix = new DateTimeOffset(DateTime.UtcNow).ToUnixTimeSeconds(),
+            TotalCopies = job.Qty,
+        });
+        var unplacedNote = unplaced > 0 ? $" {unplaced} copy(ies) unplaced — they wait for a printer to free up." : "";
+        Program.Log($"[farm] Batch job {job.JobId}: {copies.Count} of {job.Qty} copies placed ({string.Join(", ", copies.Select(c => $"copy {c.CopyIndex} on '{c.Printer}'"))}).{unplacedNote}");
+    }
+
+    /// <summary>SHIP-BY WARNING (V2a, §F.31): after the
+    /// dispatch loop, warn once per job per day when a
+    /// queued job cannot finish by its ship-by date.
+    /// The queue ahead of it is the jobs listed before
+    /// it on the same printer; every estimate comes from
+    /// the plate cache (a cached plate for the same
+    /// library file + model + plate) or the printer's
+    /// own remaining seconds. A missing estimate is
+    /// cannot_compute — logged, never reported as a
+    /// finish time.</summary>
+    private async Task CheckShipByWarningsAsync(List<FarmJob> jobs, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
+        if (PlateCache is null) return;
+        var today = DateTime.UtcNow.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        for (var i = 0; i < jobs.Count; i++)
+        {
+            var job = jobs[i];
+            if (string.IsNullOrWhiteSpace(job.ShipBy)) continue;
+            var status = (job.Status ?? "").Trim();
+            if (!string.Equals(status, "queued", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(status, "pending_bridge_confirmation", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!_shipByWarned.Add(job.JobId + ":" + today)) continue;
+            double? printingRemainder = null;
+            if (statuses.TryGetValue(job.Printer ?? "", out var live)
+                && string.Equals(live.State, "printing", StringComparison.OrdinalIgnoreCase)
+                && live.RemainingSeconds is not null)
+                printingRemainder = live.RemainingSeconds.Value;
+            var ahead = new List<ShipByQueueEntry>();
+            for (var j = 0; j < i; j++)
+            {
+                var prior = jobs[j];
+                var priorStatus = (prior.Status ?? "").Trim();
+                if (!string.Equals(priorStatus, "queued", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(priorStatus, "pending_bridge_confirmation", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.Equals(prior.Printer ?? "", job.Printer ?? "", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(prior.PrinterIp ?? "", job.PrinterIp ?? "", StringComparison.OrdinalIgnoreCase)) continue;
+                var plate = int.TryParse(prior.Plate ?? "", out var p) ? p : 1;
+                var est = PlateCache.FindEstimate(prior.LibraryFileId ?? "", prior.SlicedFor ?? "", plate);
+                ahead.Add(new ShipByQueueEntry { JobId = prior.JobId, EstimatedMinutes = est?.EstimatedMinutes });
+            }
+            var ownPlate = int.TryParse(job.Plate ?? "", out var op) ? op : 1;
+            var ownEst = PlateCache.FindEstimate(job.LibraryFileId ?? "", job.SlicedFor ?? "", ownPlate);
+            var verdict = ShipByWarning.Evaluate(job.JobId, job.ShipBy, printingRemainder, ahead, ownEst?.EstimatedMinutes, DateTime.UtcNow);
+            if (string.Equals(verdict.Outcome, "at_risk", StringComparison.OrdinalIgnoreCase))
+            {
+                await _dashboard.ReportShipByWarningAsync(verdict, job.Printer ?? "", ct);
+                Program.Log($"[farm] SHIP-BY WARNING job {job.JobId} ('{job.Title}'): {verdict.Reason}");
+            }
+            else if (string.Equals(verdict.Outcome, "cannot_compute", StringComparison.OrdinalIgnoreCase))
+            {
+                Program.Log($"[farm] Ship-by for job {job.JobId} ('{job.Title}'): {verdict.Reason}");
+            }
+        }
+    }
+
+    /// <summary>SPOOL TRACKING (V2a, §F.28): the
+    /// pre-start check. feedingSlots are the global
+    /// tray numbers that will feed this job (tool index
+    /// + 1, one per used filament position). A known
+    /// spool that cannot finish the job holds it with
+    /// the spool + shortfall named; an unknown spool
+    /// (no starting grams recorded) is logged and never
+    /// blocks the start.</summary>
+    private async Task<bool> CheckSpoolBeforeStartAsync(FarmJob job, double? needGrams,
+        IReadOnlyList<string> feedingSlots, PrinterStatus live, CancellationToken ct)
+    {
+        if (SpoolTracker is null) return true;
+        var serial = PrintKey(live);
+        var feeds = new List<(string PrinterSerial, string Slot, string Label)>();
+        foreach (var tray in feedingSlots)
+        {
+            var slot = live.Ams.Slots.FirstOrDefault(s =>
+                string.Equals((s.Slot ?? "").Trim(), tray.Trim(), StringComparison.Ordinal));
+            var material = (slot?.Material ?? "").Trim();
+            var color = (slot?.Color ?? "").Trim();
+            var label = $"tray {tray}";
+            if (material.Length > 0 || color.Length > 0)
+                label += $" ({(material + " " + color).Trim()})";
+            else if (!string.IsNullOrWhiteSpace(job.Material) || !string.IsNullOrWhiteSpace(job.Color))
+                label += $" ({(job.Material + " " + job.Color).Trim()})";
+            feeds.Add((serial, tray, label));
+        }
+        if (feeds.Count == 0) return true;
+        var check = SpoolTracker.CheckStart(feeds, needGrams);
+        foreach (var unknown in check.UnknownSpools)
+            Program.Log($"[farm] Spool tracking: {unknown} has no recorded starting grams, so its remaining filament is unknown — the job starts anyway (unknown never blocks). Record the spool's starting grams to enable the pre-start check.");
+        if (check.CanStart) return true;
+        await ReportHoldAsync(job.JobId, "spool_short", check.Reason, ct);
+        Program.Log($"[farm] Job {job.JobId} held: {check.Reason}");
+        return false;
+    }
+
+    /// <summary>SPOOL TRACKING + MAINTENANCE HOURS (V2a,
+    /// §F.28/§F.30): at a terminal report (finished or a
+    /// confirmed failed print), deduct the filament the
+    /// job used from its spool and count the job in the
+    /// printer's hours store. Only when the print was
+    /// confirmed started (an unconfirmed start used no
+    /// filament) and only when exactly one tray fed the
+    /// job — a multi-filament job's per-tray split is not
+    /// tracked, so its deduct is skipped and logged
+    /// rather than guessed across trays. basis is
+    /// "measured" (the printer's own counter, U1) or
+    /// "file_estimate" (the slicer's file total, Bambu).</summary>
+    private void NoteTerminalUse(FarmActive active, PrinterStatus live, double? grams, string basis)
+    {
+        if (!active.PrintConfirmed) return;
+        var key = PrintKey(live);
+        PrintHours?.RecordFinishedJob(key, DateTime.UtcNow);
+        if (SpoolTracker is null) return;
+        var slots = active.FeedingSlots ?? new List<string>();
+        if (slots.Count != 1)
+        {
+            if (slots.Count > 1)
+                Program.Log($"[farm] Spool tracking: job {active.Job.JobId} was fed by {slots.Count} trays, so the per-tray filament split is unknown — no spool was deducted (never guessed across trays).");
+            return;
+        }
+        if (grams is null or <= 0) return;
+        SpoolTracker.Deduct(key, slots[0], grams.Value, basis, DateTime.UtcNow);
+        Program.Log($"[farm] Spool tracking: deducted {grams.Value:0.#} g ({basis}) from {key}:{slots[0]} for job {active.Job.JobId}.");
+    }
+
+    /// <summary>RUNOUT SWITCH (V2a, §F.29): one decision
+    /// per pause episode for a confirmed print that is
+    /// paused. The source tray is the first feeding tray
+    /// whose live slot no longer reports filament; the
+    /// decision (RunoutSwitch.Decide) resumes on a
+    /// genuine same material + colour tray (preferably
+    /// another AMS unit) or holds with the plain reason.
+    /// A failed resume is retried at most 3 times per
+    /// episode, then the bridge stops deciding until the
+    /// state changes.</summary>
+    private async Task HandlePausedRunoutAsync(FarmActive active, PrinterStatus live, CancellationToken ct)
+    {
+        // The decision needs no tracker — it reads the
+        // printer's live trays.
+        if (!_runoutDecided.Add(active.Job.JobId)) return;
+        var slots = active.FeedingSlots ?? new List<string>();
+        if (slots.Count == 0 && !string.IsNullOrWhiteSpace(active.Job.AmsSlot))
+        {
+            var idx = GcodeFileParser.SlotToToolIndex(active.Job.AmsSlot);
+            if (idx is not null) slots = new List<string> { (idx.Value + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) };
+        }
+        var liveTrays = RunoutSwitch.FromLiveSlots(live.Ams.Slots);
+        var sourceSlot = slots.FirstOrDefault(t =>
+            liveTrays.FirstOrDefault(s => string.Equals(s.Slot, t, StringComparison.OrdinalIgnoreCase)) is { HasFilament: false });
+        if (sourceSlot is null)
+        {
+            // The pause is not a runout (operator pause,
+            // or the source tray still reports filament) —
+            // leave the decision marked so the monitor does
+            // not re-decide every tick; a new pause episode
+            // (print -> pause again) clears it.
+            Program.Log($"[farm] Job {active.Job.JobId} is paused on '{active.Adapter.Name}' but no feeding tray reports empty — not a runout; leaving it paused.");
+            return;
+        }
+        var decision = RunoutSwitch.Decide(active.PrintConfirmed, sourceSlot,
+            active.Job.Material ?? "", active.Job.Color ?? "", liveTrays);
+        if (string.Equals(decision.Action, "no_action", StringComparison.OrdinalIgnoreCase))
+        {
+            Program.Log($"[farm] Runout check for job {active.Job.JobId}: {decision.Reason}");
+            return;
+        }
+        if (string.Equals(decision.Action, "resume", StringComparison.OrdinalIgnoreCase))
+        {
+            var attempts = _runoutResumeAttempts.TryGetValue(active.Job.JobId, out var n) ? n : 0;
+            var (ok, reason) = await ResumeAdapterAsync(active.Adapter, ct);
+            if (ok)
+            {
+                await _dashboard.ReportRunoutSwitchAsync(active.Job.JobId, active.Adapter.Name, "resume",
+                    sourceSlot, decision.ToSlot, decision.Reason, ct);
+                Program.Log($"[farm] RUNOUT job {active.Job.JobId}: {decision.Reason}");
+                _runoutDecided.Remove(active.Job.JobId); // the print runs again — a later pause is a new episode
+                _runoutResumeAttempts.Remove(active.Job.JobId);
+                return;
+            }
+            attempts++;
+            _runoutResumeAttempts[active.Job.JobId] = attempts;
+            if (attempts >= 3)
+            {
+                Program.Log($"[farm] RUNOUT job {active.Job.JobId}: the resume to {decision.ToLabel} failed {attempts} times ({reason}) — stopping runout decisions for this pause; resume by hand.");
+                return;
+            }
+            _runoutDecided.Remove(active.Job.JobId); // retry on the next tick
+            Program.Log($"[farm] RUNOUT job {active.Job.JobId}: resume to {decision.ToLabel} failed ({reason}) — retrying (attempt {attempts}/3).");
+            return;
+        }
+        // "hold": no matching tray — report the hold and
+        // the runout decision, and leave the print paused.
+        await ReportHoldAsync(active.Job.JobId, "runout", decision.Reason, ct);
+        await _dashboard.ReportRunoutSwitchAsync(active.Job.JobId, active.Adapter.Name, "hold",
+            sourceSlot, null, decision.Reason, ct);
+        Program.Log($"[farm] RUNOUT job {active.Job.JobId}: {decision.Reason}");
+    }
+
+    /// <summary>Resume on the concrete adapter (the
+    /// pause/resume verbs live on the concrete types,
+    /// not the interface — same pattern as
+    /// TryPauseFarmJobAsync / TryResumeFarmJobAsync).</summary>
+    private static Task<(bool Ok, string Reason)> ResumeAdapterAsync(IPrinterAdapter adapter, CancellationToken ct) => adapter switch
+    {
+        SnapmakerAdapter snap => snap.ResumePrintAsync(ct),
+        BambuAdapter bambu => bambu.ResumePrintAsync(ct),
+        _ => Task.FromResult((false, "resume is not supported for this printer type")),
+    };
+
+    /// <summary>FAILOVER FOR COPIES (V2a, §F.34): when a
+    /// batch copy (or parent) is interrupted because its
+    /// printer died, move the unfinished copies on that
+    /// printer to other eligible printers. Returns the
+    /// reason fragment for the interrupted report ("" when
+    /// nothing moved). A finished copy is never moved or
+    /// duplicated; a copy with no eligible replacement
+    /// stays interrupted and the dashboard re-queues it
+    /// when a printer frees up. The plan store is updated
+    /// so the moved copy is recorded on its new printer.</summary>
+    private async Task<string> PlanBatchFailoverAsync(FarmActive active, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
+        if (BatchPlans is null) return "";
+        var parentJobId = !string.IsNullOrWhiteSpace(active.Job.CopyOf)
+            ? active.Job.CopyOf
+            : (active.Job.BatchMode && active.Job.Qty > 1 ? active.Job.JobId : null);
+        if (string.IsNullOrWhiteSpace(parentJobId)) return "";
+        var plan = BatchPlans.Get(parentJobId);
+        if (plan is null) return "";
+        var dead = active.Adapter.Name;
+        var onDead = plan.Copies.Where(c =>
+            string.Equals(c.Printer, dead, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(c.State, "finished", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (onDead.Count == 0) return "";
+        var eligible = EligiblePrintersFor(active.Job, statuses, dead);
+        var decisions = CopyFailover.Decide(parentJobId, onDead, eligible);
+        if (decisions.Count == 0) return "";
+        var copies = plan.Copies.ToList();
+        var fragments = new List<string>();
+        foreach (var d in decisions)
+        {
+            await _dashboard.ReportBatchFailoverAsync(d, parentJobId, ct);
+            var idx = copies.FindIndex(c => c.CopyIndex == d.CopyIndex);
+            if (idx >= 0)
+                copies[idx] = copies[idx] with { Printer = d.ToPrinter, State = "planned" };
+            fragments.Add($"copy {d.CopyIndex} moved to '{d.ToPrinter}'");
+            Program.Log($"[farm] BATCH FAILOVER: {d.Reason}");
+        }
+        BatchPlans.SavePlan(plan with { Copies = copies });
+        return " " + string.Join("; ", fragments) + " (the finished copies are untouched).";
+    }
+
+    /// <summary>BRIDGE V2a (§F.35): the farm job ids
+    /// with files on disk right now — started sends +
+    /// active prints — so the disk watch never
+    /// auto-cleans them.</summary>
+    public IReadOnlyList<string> LiveFarmJobIds()
+    {
+        var ids = new HashSet<string>(_startedFarm.Keys, StringComparer.OrdinalIgnoreCase);
+        foreach (var a in _activeFarm.Values) ids.Add(a.Job.JobId);
+        return ids.ToList();
     }
 
     /// <summary>2026.1203.1793-bedstate-ip: restore bed-clean
@@ -1552,6 +2070,14 @@ public sealed class FarmPoller
                 live = wake.FreshStatus!;
             }
         }
+        // BATCH MODE (Bridge V2a, §F.33): plan the extra
+        // copies across the other free eligible printers.
+        // The parent job itself is copy 1 on this printer
+        // and continues down the normal path; a failed or
+        // impossible plan falls back to a single
+        // multi-copy plate, never a hold.
+        await MaybePlanBatchAsync(job, statuses, ct);
+
         // BED CHECK REMOVED (2026.1125.1766-remove-bed-check,
         // Marlena Nov 25 2026): the automatic empty-bed gate
         // is gone on ALL printers — the dashboard half is
@@ -2423,9 +2949,11 @@ public sealed class FarmPoller
         // be sent). The report goes out when totals OR
         // geometry exist; a plate with neither reports
         // nothing, exactly as before.
+        double? plateGrams = null;
         if (adapter is BambuAdapter)
         {
-            var (plateGrams, plateMinutes) = BambuPlatePackager.TryReadPlateTotals(startPath);
+            var (pg, plateMinutes) = BambuPlatePackager.TryReadPlateTotals(startPath);
+            plateGrams = pg;
             var geo = PreSendVerifier.ReadPlateGeometry(startPath, 1);
             var hasGeo = geo.MinX.HasValue || geo.NozzleMapCsv is not null || geo.UsedIdsCsv is not null;
             if (plateGrams is not null || plateMinutes is not null || hasGeo)
@@ -2509,11 +3037,30 @@ public sealed class FarmPoller
         // mid-send is honoured. _sendingFarm (checked at
         // the top of this method) stops a second send for
         // the same job.
+        // SPOOL TRACKING (Bridge V2a, §F.28): the
+        // pre-start check — the job's file total (the
+        // slicer's grams for a plain G-code file, the
+        // plate totals for a Bambu plate) against the
+        // feeding spools' recorded remaining grams. The
+        // feeding trays are the final tool indexes + 1
+        // (global tray numbers, after any remap). A known
+        // shortfall holds the job with the spool and the
+        // shortfall named; an unknown spool never blocks
+        // the start.
+        var feedingSlots = new List<string>();
+        if (trayMap is not null)
+            feedingSlots.AddRange(trayMap.Where(t => t is not null)
+                .Select(t => (t!.Value + 1).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        else if (trayIdx is not null)
+            feedingSlots.Add((trayIdx.Value + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        double? needGrams = isBambuPlate ? plateGrams : (decl.ParseOk ? decl.TotalGrams : null);
+        if (!await CheckSpoolBeforeStartAsync(job, needGrams, feedingSlots, live, ct))
+            return;
         _sendingFarm.TryAdd(job.JobId, 0);
         Program.Log($"[farm] Job {job.JobId} ('{job.Title}') send launched in the background to '{adapter.Name}' (poll loop continues).");
         _ = SendFarmJobInBackgroundAsync(job, adapter, startPath, fileName,
             trayIdx, trayMap, bedDelegated, remapSatisfiedGate, remapNote,
-            autoRemapNote, CleanupStartFiles, ct);
+            autoRemapNote, CleanupStartFiles, ct, fileTotalGrams: needGrams, feedingSlots: feedingSlots);
     }
 
     // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the
@@ -2530,7 +3077,8 @@ public sealed class FarmPoller
         FarmJob job, IPrinterAdapter adapter, string startPath, string fileName,
         int? trayIdx, int?[]? trayMap, bool bedDelegated,
         bool remapSatisfiedGate, string remapNote, string autoRemapNote,
-        Action cleanupStartFiles, CancellationToken ct)
+        Action cleanupStartFiles, CancellationToken ct,
+        double? fileTotalGrams = null, IReadOnlyList<string>? feedingSlots = null)
     {
         // UPDATE-WHILE-PRINTING (2026.1206.1806): this
         // cache-check -> upload -> start region IS the send
@@ -2646,7 +3194,8 @@ public sealed class FarmPoller
         // report used a fixed reason with no remap note).
         var startedNote = (remapSatisfiedGate ? remapNote + " " : "")
             + (autoRemapNote.Length > 0 ? autoRemapNote : "");
-        _activeFarm[adapter.Name] = new FarmActive(job, adapter, DateTime.UtcNow, false, DateTime.UtcNow, bedDelegated, printedFromCache, startedNote);
+        _activeFarm[adapter.Name] = new FarmActive(job, adapter, DateTime.UtcNow, false, DateTime.UtcNow, bedDelegated, printedFromCache, startedNote,
+            FeedingSlots: feedingSlots, FileTotalGrams: fileTotalGrams);
         if (bedDelegated)
         {
             // BED WATCH: the "started" report waits until the
@@ -2923,16 +3472,21 @@ public sealed class FarmPoller
     /// Before the 10-minute grace the job stays tracked:
     /// a printer that comes back resumes normally. Never
     /// throws.</summary>
-    private async Task<bool> ReportInterruptedIfSilentAsync(FarmActive active, string printerName, CancellationToken ct)
+    private async Task<bool> ReportInterruptedIfSilentAsync(FarmActive active, string printerName, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
         if (DateTime.UtcNow - active.LastSeenOnline < TimeSpan.FromMinutes(10)) return false;
         _activeFarm.TryRemove(printerName, out _);
         _startedFarm.TryRemove(active.Job.JobId, out _);
+        // FAILOVER FOR COPIES (V2a, §F.34): before the
+        // interrupted report goes out, move the unfinished
+        // copies on the dead printer to other eligible
+        // printers — the report names the move.
+        var failoverNote = await PlanBatchFailoverAsync(active, statuses, ct);
         var percent = active.LastProgressPercent is double pct
             ? $"{pct:0.#}% complete"
             : "at an unknown point (no progress was ever reported)";
         var lastSeen = active.LastSeenOnline.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
-        var reason = $"Printer '{printerName}' stopped responding during the print — last seen {lastSeen} at {percent}. The print was interrupted, not finished; re-queue it from that point or restart it.";
+        var reason = $"Printer '{printerName}' stopped responding during the print — last seen {lastSeen} at {percent}. The print was interrupted, not finished; re-queue it from that point or restart it.{failoverNote}";
         Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': interrupted — {reason}");
         await _dashboard.ReportFarmJobAsync(active.Job.JobId, "interrupted", reason, null, ct);
         DailySummary?.RecordInterrupted();
@@ -2954,7 +3508,7 @@ public sealed class FarmPoller
             // LastSeenOnline either way.
             if (!statuses.TryGetValue(printerName, out var live))
             {
-                await ReportInterruptedIfSilentAsync(active, printerName, ct);
+                await ReportInterruptedIfSilentAsync(active, printerName, statuses, ct);
                 continue;
             }
             // BED WATCH BUILD (2026.1109): a delegated Bambu
@@ -3020,6 +3574,11 @@ public sealed class FarmPoller
                     await _dashboard.ReportFarmJobAsync(active.Job.JobId, "stuck", stuckReason, null, ct);
                 }
                 _activeFarm[printerName] = updated;
+                // RUNOUT SWITCH (V2a, §F.29): the print runs
+                // again — a later pause is a new episode,
+                // with a fresh resume-attempt budget.
+                _runoutDecided.Remove(active.Job.JobId);
+                _runoutResumeAttempts.Remove(active.Job.JobId);
                 // 2026.1202.1785-fleet-hub-parity (G11): the
                 // print confirmed started — the printer's own
                 // start-time foreign-object check passed, so
@@ -3057,6 +3616,22 @@ public sealed class FarmPoller
                 }
                 continue;
             }
+            if (live.State == "paused")
+            {
+                // RUNOUT SWITCH (V2a, §F.29): a confirmed
+                // print that pauses gets one runout decision
+                // per pause episode — resume on a genuine
+                // same material + colour tray, or hold with
+                // the plain reason. Any other pause (an
+                // operator pause, a tray that still reports
+                // filament) is left alone. LastSeenOnline is
+                // refreshed so a paused print is never
+                // reported interrupted while it still talks
+                // to the bridge.
+                _activeFarm[printerName] = active with { LastSeenOnline = DateTime.UtcNow };
+                await HandlePausedRunoutAsync(active, live, ct);
+                continue;
+            }
             if (live.State == "idle" && active.PrintConfirmed)
             {
                 _activeFarm.TryRemove(printerName, out _);
@@ -3064,6 +3639,18 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': finished — printer idle after printing.");
                 var (finGrams, finBasis) = MeasuredGrams(live, active.Job, active.PrintConfirmed);
                 await _dashboard.ReportFarmJobAsync(active.Job.JobId, "finished", "Print finished (printer idle after printing).", finGrams, ct, filamentUsedGBasis: finBasis);
+                // BRIDGE V2a (§F.28/§F.30): deduct the used
+                // filament from the feeding spool (single
+                // tray only) and count the job in the
+                // printer's hours store. A batch copy marks
+                // itself finished in the plan, so failover
+                // never moves or duplicates it.
+                NoteTerminalUse(active, live, finGrams ?? active.FileTotalGrams,
+                    finGrams is not null ? (finBasis ?? "measured") : "file_estimate");
+                var batchParent = !string.IsNullOrWhiteSpace(active.Job.CopyOf) ? active.Job.CopyOf
+                    : (active.Job.BatchMode && active.Job.Qty > 1 ? active.Job.JobId : null);
+                if (BatchPlans is not null && batchParent is not null)
+                    BatchPlans.SetCopyState(batchParent, active.Job.CopyIndex ?? 1, "finished");
                 // 2026.1207.1648: the finish feeds the daily
                 // summary (measured grams only), the print-done
                 // toast, and the bed-occupied nudge clock.
@@ -3099,6 +3686,11 @@ public sealed class FarmPoller
                 // the previous print's figure.
                 var (errGrams, errBasis) = MeasuredGrams(live, active.Job, active.PrintConfirmed);
                 await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", reason, errGrams, ct, faultCodes, faultError, filamentUsedGBasis: errBasis);
+                // BRIDGE V2a (§F.28/§F.30): a confirmed
+                // failed print still used filament — deduct
+                // it and count the job, exactly as a finish.
+                NoteTerminalUse(active, live, errGrams ?? active.FileTotalGrams,
+                    errGrams is not null ? (errBasis ?? "measured") : "file_estimate");
                 DailySummary?.RecordFailed();
                 BridgePrintNotifier.PrintFailed(printerName, active.Job.Title, reason);
                 // 2026.1202.1785-fleet-hub-parity (G11): a
@@ -3130,7 +3722,7 @@ public sealed class FarmPoller
                 // re-queue it from that point (or restart it).
                 // The same rule applies when the printer is
                 // missing from the status set entirely.
-                await ReportInterruptedIfSilentAsync(active, printerName, ct);
+                await ReportInterruptedIfSilentAsync(active, printerName, statuses, ct);
                 continue;
             }
             if (live.State == "idle" && !active.PrintConfirmed &&

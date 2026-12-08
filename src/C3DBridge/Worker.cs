@@ -225,6 +225,25 @@ public sealed class Worker
     // (once, fire-and-forget, on the first tick).
     private DateTime _lastListenerTickUtc = DateTime.MinValue;
     private DateTime _lastReasonTickUtc = DateTime.MinValue;
+    // BRIDGE V2a (2026.1207): the offline-first queue, the
+    // spool tracker, the print-hours store, the batch plan
+    // store, the plate cache, and the targeted-recovery
+    // state. Built in the ctor and wired into the pollers
+    // below. _lastDiskSnapshot rides every status push;
+    // _everLivePrinters is the recovery gate (a printer
+    // that was never live this run has no connection to
+    // restart).
+    private readonly OfflineQueue _offlineQueue;
+    private readonly SpoolTracker _spoolTracker;
+    private readonly PrintHoursStore _printHours;
+    private readonly BatchPlanStore _batchPlans;
+    private readonly PlateCache _plateCache;
+    private readonly TargetedRecovery _targetedRecovery;
+    private readonly HashSet<string> _everLivePrinters = new(StringComparer.OrdinalIgnoreCase);
+    private DiskSnapshot? _lastDiskSnapshot;
+    private DateTime _lastDiskWatchUtc = DateTime.MinValue;
+    private DateTime _lastDiskCleanUtc = DateTime.MinValue;
+    private DateTime _lastDiskReportUtc = DateTime.MinValue;
     private bool _startupScanDone;
     // NETWORK DISCOVERY (2026.1207.1648, §F.18): the latest
     // status set, for the discovery's StatusesProvider (the
@@ -437,6 +456,37 @@ public sealed class Worker
         // scripts version this bridge has applied.
         dashboard.ScriptsVersionProvider = () => _bridgeScriptsSync.LastAppliedScriptsVersion;
         _slicePoller = new SlicePoller(dashboard, cfg, _errorReporter, _bridgeScriptsSync);
+        // BRIDGE V2a (2026.1207): the offline-first queue
+        // (also the dashboard client's outbox), the spool
+        // tracker, the print-hours store, the batch plan
+        // store, the plate cache, and the targeted-recovery
+        // state. All four stores live beside
+        // bridge-config.json; the plate cache lives under
+        // the temp dir. The operator-entered starting grams
+        // (bridge-config.json spool_start_grams, key
+        // "serial:slot") seed the spool tracker — a spool
+        // with no recorded starting amount stays unknown,
+        // never invented.
+        _offlineQueue = OfflineQueue.ForAppDir(Config.AppDir);
+        _spoolTracker = SpoolTracker.ForAppDir(Config.AppDir);
+        _printHours = PrintHoursStore.ForAppDir(Config.AppDir);
+        _batchPlans = BatchPlanStore.ForAppDir(Config.AppDir);
+        _plateCache = new PlateCache(Config.TempDir);
+        _targetedRecovery = new TargetedRecovery();
+        _farmPoller.OfflineQueue = _offlineQueue;
+        _farmPoller.SpoolTracker = _spoolTracker;
+        _farmPoller.PrintHours = _printHours;
+        _farmPoller.BatchPlans = _batchPlans;
+        _farmPoller.PlateCache = _plateCache;
+        _slicePoller.PlateCache = _plateCache;
+        dashboard.Outbox = _offlineQueue;
+        foreach (var (key, grams) in cfg.SpoolStartGrams)
+        {
+            var k = key ?? "";
+            var split = k.IndexOf(':');
+            if (split <= 0 || grams < 0) continue;
+            _spoolTracker.SetStartingGrams(k[..split], k[(split + 1)..], "", "", "", grams, "operator_config", DateTime.UtcNow);
+        }
         // LIVE CAMERA FEED (2026.1206.2219-live-feed): the per-printer
         // MJPEG relay served by the slice-service listener (port 8092).
         // Constructed here with the bridge's API key and a source
@@ -496,6 +546,54 @@ public sealed class Worker
                     _rejectedDashboardCodes[NormSerial(kv.Key)] = kv.Value;
         _lastSeenReloadGeneration = _printers.ReloadGeneration;
     }
+
+    /// <summary>DISK WATCH (Bridge V2a, §F.35): delete
+    /// the auto-clean victims under the bridge temp dir —
+    /// oldest first, never the plate cache (it manages
+    /// itself by LRU), never a file for a live or queued
+    /// job (a file whose path names a live farm or slice
+    /// job id), never anything written in the last 10
+    /// minutes. Returns the deleted paths for the report.
+    /// Never throws: a failed enumeration or a file that
+    /// cannot be deleted is logged, and the clean simply
+    /// deletes less.</summary>
+    private List<string> CleanDiskTempFiles(DiskSnapshot snap)
+    {
+        var deleted = new List<string>();
+        try
+        {
+            var liveIds = new HashSet<string>(_farmPoller.LiveFarmJobIds(), StringComparer.OrdinalIgnoreCase);
+            foreach (var id in _slicePoller.RunningSliceJobIds()) liveIds.Add(id);
+            var cacheDir = PlateCache.DirForTempDir(Config.TempDir);
+            var manifest = PlateCache.ManifestPathForTempDir(Config.TempDir);
+            var candidates = new List<(string Path, long Bytes, DateTime ModifiedUtc)>();
+            var protectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in Directory.EnumerateFiles(Config.TempDir, "*", SearchOption.AllDirectories))
+            {
+                var full = Path.GetFullPath(file);
+                if (full.StartsWith(cacheDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(full, manifest, StringComparison.OrdinalIgnoreCase))
+                    continue; // the plate cache manages itself
+                var info = new FileInfo(full);
+                var modified = info.LastWriteTimeUtc;
+                candidates.Add((full, info.Length, modified));
+                if (modified >= DateTime.UtcNow - TimeSpan.FromMinutes(10)
+                    || liveIds.Any(id => full.Contains(id, StringComparison.OrdinalIgnoreCase)))
+                    protectedPaths.Add(full);
+            }
+            foreach (var (path, _) in DiskWatch.PickCleanVictims(candidates, protectedPaths, snap.FreeBytes))
+            {
+                try { File.Delete(path); deleted.Add(path); }
+                catch { /* a file that cannot be deleted stays; the next clean retries */ }
+            }
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[disk] Auto-clean failed ({ex.Message}); nothing was deleted by this pass.");
+        }
+        return deleted;
+    }
+
 
     /// <summary>2026.1129.1777-access-code-persist — the
     /// dashboard's serial key form (CONTRACT.md §R / diagnosis
@@ -2035,6 +2133,7 @@ public sealed class Worker
                     {
                         Program.Log($"[status] Last-known feed failed ({ex.Message}); the tick continues.");
                     }
+                    var printingKeys = new List<string>();
                     foreach (var adapter in _printers.All)
                     {
                         if (!statuses.TryGetValue(adapter.Name, out var st)) continue;
@@ -2052,6 +2151,121 @@ public sealed class Worker
                                 ? DateTimeOffset.UtcNow.ToUnixTimeSeconds()
                                 : (known?.LastSeenUnix ?? 0),
                         };
+                        // BRIDGE V2a (§F.28/§F.30): spool + hours.
+                        // NoteTray first (a swapped spool resets
+                        // to unknown), then enrich the status
+                        // with the remaining grams per tray and
+                        // the printer's accumulated hours. A
+                        // failure here never breaks the tick.
+                        if (isLive) _everLivePrinters.Add(adapter.Name);
+                        if (string.Equals(st.State, "printing", StringComparison.OrdinalIgnoreCase))
+                            printingKeys.Add(key);
+                        try
+                        {
+                            foreach (var slot in st.Ams.Slots)
+                                _spoolTracker.NoteTray(key, slot.Slot ?? "", slot.TagUid ?? "", slot.Material ?? "", slot.Color ?? "", DateTime.UtcNow);
+                            var hours = _printHours.Get(key);
+                            var enrichedSlots = st.Ams.Slots.Select(slot =>
+                            {
+                                var spool = _spoolTracker.Get(key, slot.Slot ?? "");
+                                return slot with { RemainingG = spool?.RemainingG, RemainingKnown = spool?.RemainingG is not null };
+                            }).ToList();
+                            var enriched = statuses[adapter.Name];
+                            statuses[adapter.Name] = enriched with
+                            {
+                                Ams = enriched.Ams with { Slots = enrichedSlots },
+                                PrintHours = hours.Hours,
+                                PrintHoursBasis = hours.Basis,
+                            };
+                        }
+                        catch (Exception ex)
+                        {
+                            Program.Log($"[status] Spool/hours enrichment failed for '{adapter.Name}' ({ex.Message}); the tick continues.");
+                        }
+                    }
+                    try { _printHours.Tick(printingKeys, DateTime.UtcNow); }
+                    catch (Exception ex)
+                    {
+                        Program.Log($"[status] Print-hours tick failed ({ex.Message}); the tick continues.");
+                    }
+                    // TARGETED RECOVERY (Bridge V2a, §F.36): a
+                    // printer whose connection died gets only
+                    // ITS connection restarted — never the whole
+                    // bridge. Only for a printer that was live
+                    // this run, only for a transport reason
+                    // (no_ping / port_closed / no_messages),
+                    // and only when the backoff says an attempt
+                    // is due (60 s, then 5 min, then 15 min,
+                    // max 3 per episode). A live report resets
+                    // the episode.
+                    foreach (var adapter in _printers.All)
+                    {
+                        if (!statuses.TryGetValue(adapter.Name, out var st)) continue;
+                        var isLive = !string.Equals(st.State, "offline", StringComparison.OrdinalIgnoreCase);
+                        if (isLive)
+                        {
+                            _targetedRecovery.Reset(adapter.Name);
+                            continue;
+                        }
+                        if (!_everLivePrinters.Contains(adapter.Name)) continue;
+                        var printKey = string.IsNullOrWhiteSpace(st.Serial) ? st.Name : st.Serial;
+                        var offlineReason = _offlineReasonClassifier.Cached(printKey)?.Reason
+                            ?? _offlineReasonClassifier.Cached(st.Ip)?.Reason ?? "";
+                        var decision = _targetedRecovery.Decide(adapter.Name, true, offlineReason, DateTime.UtcNow);
+                        if (!string.Equals(decision.Action, "recover", StringComparison.OrdinalIgnoreCase)) continue;
+                        Program.Log($"[recovery] {decision.Reason}");
+                        var (ok, recReason) = await adapter.RecoverConnectionAsync(ct);
+                        _targetedRecovery.NoteAttempt(adapter.Name, DateTime.UtcNow);
+                        Program.Log(ok
+                            ? $"[recovery] '{adapter.Name}' connection restarted ({recReason})."
+                            : $"[recovery] '{adapter.Name}' connection restart failed ({recReason}); the next attempt waits for the backoff.");
+                    }
+                    // DISK WATCH (Bridge V2a, §F.35): every 5
+                    // minutes, read the drive the bridge works
+                    // on. The snapshot rides every status push
+                    // (disk_free_bytes / disk_total_bytes /
+                    // disk_state). A critical drive auto-cleans
+                    // old sliced plates/temp files (oldest
+                    // first, never a live or queued job's
+                    // files, never the plate cache) at most
+                    // once per 10 minutes, and the clean is
+                    // reported to the dashboard. A warn is
+                    // reported at most every 30 minutes; a
+                    // critical state or a clean is reported at
+                    // once.
+                    if (DateTime.UtcNow - _lastDiskWatchUtc >= TimeSpan.FromMinutes(5))
+                    {
+                        _lastDiskWatchUtc = DateTime.UtcNow;
+                        try
+                        {
+                            var snap = DiskWatch.ReadForDirectory(Config.TempDir);
+                            if (snap is not null)
+                            {
+                                _lastDiskSnapshot = snap;
+                                var cleaned = new List<string>();
+                                if (string.Equals(snap.State, "critical", StringComparison.OrdinalIgnoreCase)
+                                    && DateTime.UtcNow - _lastDiskCleanUtc >= TimeSpan.FromMinutes(10))
+                                {
+                                    _lastDiskCleanUtc = DateTime.UtcNow;
+                                    cleaned = CleanDiskTempFiles(snap);
+                                    if (cleaned.Count > 0)
+                                        Program.Log($"[disk] Auto-clean deleted {cleaned.Count} file(s) to reclaim space on {snap.Drive}.");
+                                }
+                                var isCritical = string.Equals(snap.State, "critical", StringComparison.OrdinalIgnoreCase);
+                                var shouldReport = isCritical || cleaned.Count > 0
+                                    || (!string.Equals(snap.State, "ok", StringComparison.OrdinalIgnoreCase)
+                                        && DateTime.UtcNow - _lastDiskReportUtc >= TimeSpan.FromMinutes(30));
+                                if (shouldReport)
+                                {
+                                    _lastDiskReportUtc = DateTime.UtcNow;
+                                    await _dashboard.ReportDiskWatchAsync(snap, cleaned, ct);
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Program.Log($"[status] Disk watch failed ({ex.Message}); the tick continues.");
+                        }
                     }
                     if (!_startupScanDone)
                     {
@@ -2084,7 +2298,7 @@ public sealed class Worker
                         (printing.ProgressPercent is double p ? $"{p:0}%" : "?");
                     if (_dashboard.HasKey)
                     {
-                        await _dashboard.PushStatusAsync(statuses.Values.ToList(), queueLength, ct, SliceStatus());
+                        await _dashboard.PushStatusAsync(statuses.Values.ToList(), queueLength, ct, SliceStatus(), disk: _lastDiskSnapshot);
                         // NETWORK DISCOVERY (2026.1207.1648,
                         // §F.19): report this tick's offline
                         // alerts; a successful delivery is

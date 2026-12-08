@@ -65,6 +65,91 @@ public sealed class DashboardClient : IDisposable
     /// applied (CONTRACT.md §Q.1).</summary>
     public int MachineConfigVersionSeen { get; private set; }
 
+    /// <summary>OFFLINE-FIRST QUEUE (Bridge V2a, 2026.1207,
+    /// CONTRACT.md §F.27): the persisted queue + outbox,
+    /// set by the Worker after construction (same pattern
+    /// as FarmPoller.NetworkDiscovery). Null means no
+    /// outbox on this bridge — a failed report is then
+    /// simply lost, exactly as before this build.</summary>
+    public OfflineQueue? Outbox { get; set; }
+
+    /// <summary>OFFLINE-FIRST QUEUE (V2a): queue one
+    /// undelivered result when the dashboard never saw it
+    /// (transport failure, status 0) or may have failed
+    /// to store it (5xx). A 4xx is a refusal — re-sending
+    /// cannot help — so it is never queued. Only
+    /// job/control/alert reports enter the outbox:
+    /// heartbeats and status pushes are live-only and
+    /// re-sending a stale one would lie.</summary>
+    private void MaybeOutbox(string endpoint, object payload, HttpStatusCode status)
+    {
+        if (Outbox is null) return;
+        var code = (int)status;
+        if (code != 0 && code < 500) return;
+        try
+        {
+            var json = JsonSerializer.Serialize(payload, JsonOptions);
+            Outbox.EnqueueOutbox(endpoint, json, DateTime.UtcNow);
+        }
+        catch { /* an unserializable payload is dropped, never a crash */ }
+    }
+
+    /// <summary>OFFLINE-FIRST QUEUE (V2a): POST one
+    /// outbox entry verbatim (the stored JSON body, not
+    /// re-serialized from an object — the dashboard
+    /// dedupes by job id + status exactly as it does a
+    /// live report).</summary>
+    public async Task<(bool Ok, HttpStatusCode Status)> PostRawAsync(string endpoint, string payloadJson, CancellationToken ct)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            var (ok, status, _) = await SendAsync(HttpMethod.Post, endpoint, doc.RootElement, ct);
+            return (ok, status);
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[offline-queue] Outbox entry for {endpoint} could not be re-sent ({ex.Message}); dropping it.");
+            return (false, HttpStatusCode.BadRequest);
+        }
+    }
+
+    /// <summary>OFFLINE-FIRST QUEUE (V2a): flush the
+    /// outbox oldest-first. A 2xx drops the entry; a 4xx
+    /// refusal drops it too (retrying cannot help); a
+    /// transport failure stops the flush (the rest stays
+    /// queued for the next flush); an entry that fails 10
+    /// times is dropped as exhausted. Returns how many
+    /// entries were delivered.</summary>
+    public async Task<int> FlushOutboxAsync(CancellationToken ct)
+    {
+        if (Outbox is null) return 0;
+        var flushed = 0;
+        while (Outbox.PeekOutbox() is { } entry)
+        {
+            var (ok, status) = await PostRawAsync(entry.Endpoint, entry.PayloadJson, ct);
+            if (ok)
+            {
+                Outbox.DropHeadDelivered(DateTime.UtcNow);
+                flushed++;
+                continue;
+            }
+            var code = (int)status;
+            if (code != 0 && code < 500)
+            {
+                Outbox.DropHeadRefused(DateTime.UtcNow);
+                Program.Log($"[offline-queue] Outbox entry for {entry.Endpoint} was refused by the dashboard ({code}); dropping it.");
+                continue;
+            }
+            if (Outbox.NoteHeadTransportFailure(DateTime.UtcNow))
+                Program.Log($"[offline-queue] Outbox entry for {entry.Endpoint} failed {OfflineQueue.MaxOutboxAttempts} times; dropping it as exhausted.");
+            break; // transport failure: stop, keep the rest queued
+        }
+        if (flushed > 0)
+            Program.Log($"[offline-queue] Flushed {flushed} queued result(s) to the dashboard.");
+        return flushed;
+    }
+
     /// <summary>SCRIPT VERSIONS (2026.1116.0211, contract
     /// §T.3): highest scripts_version seen in a
     /// heartbeat/status/machine-config/scripts response
@@ -623,9 +708,21 @@ public sealed class DashboardClient : IDisposable
         // with the stored bridge version (>= 2026.1206.1809)
         // as the fallback for bridges that never sent a list.
         "firmware_push",
+        // BRIDGE V2a (2026.1207, contract §F.27/§F.28/
+        // §F.30/§F.32/§F.33): the offline-first queue (dispatch
+        // from stored jobs + outbox when the site is down),
+        // spool tracking (remaining grams per tray, warn
+        // before a start the spool cannot finish), wear
+        // leveling (print-hours per printer, fewest first),
+        // batch mode (copies spread across printers), and
+        // bounded parallel slicing (2 at a time). The
+        // dashboard reads these first for the matching
+        // displays; version >= this build is the fallback.
+        "offline_queue", "spool_tracking", "batch_mode",
+        "parallel_slice",
     };
 
-    public async Task<bool> PushStatusAsync(IReadOnlyList<PrinterStatus> printers, int queueLength, CancellationToken ct, string? sliceStatus = null)
+    public async Task<bool> PushStatusAsync(IReadOnlyList<PrinterStatus> printers, int queueLength, CancellationToken ct, string? sliceStatus = null, DiskSnapshot? disk = null)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -653,6 +750,13 @@ public sealed class DashboardClient : IDisposable
             // above stay the source of truth per printer.
             ["all_printers_offline"] = printers.Count == 0 ||
                 printers.All(p => string.Equals(p.State, "offline", StringComparison.OrdinalIgnoreCase)),
+            // DISK WATCH (Bridge V2a, §F.35): the drive the
+            // bridge works on, as the dashboard sees it.
+            // Null when the drive could not be read — the
+            // keys are then absent, never guessed numbers.
+            ["disk_free_bytes"] = disk?.FreeBytes,
+            ["disk_total_bytes"] = disk?.TotalBytes,
+            ["disk_state"] = disk?.State ?? "unknown",
             ["printers"] = printers.Select(p => new
             {
                     name = p.Name,
@@ -682,6 +786,15 @@ public sealed class DashboardClient : IDisposable
                     native_state = p.NativeState,
                     progress_percent = p.ProgressPercent,
                     remaining_seconds = p.RemainingSeconds,
+                    // PRINT HOURS (Bridge V2a, §F.30): accumulated
+                    // printing hours for wear leveling + maintenance.
+                    // The basis says what the number is
+                    // ("accumulated" = counted by this bridge since
+                    // tracking started, NOT the printer's lifetime
+                    // odometer; "printer_total" = the printer's own
+                    // lifetime figure, U1 only, V2b).
+                    print_hours = p.PrintHours,
+                    print_hours_basis = p.PrintHoursBasis,
                     current_job_key = p.CurrentJobKey,
                     detail = p.Detail,
                     // FLEET-HUB PARITY GAP G4 (2026.1202.1785):
@@ -747,6 +860,15 @@ public sealed class DashboardClient : IDisposable
                             // "" = no tag. Sent; the dashboard
                             // does not read it yet.
                             tag_uid = s.TagUid,
+                            // SPOOL TRACKING (Bridge V2a, §F.28):
+                            // remaining filament on this tray's
+                            // spool in grams (null = unknown —
+                            // no starting amount was ever
+                            // recorded; unknown is never 0).
+                            // Sent; the dashboard does not read
+                            // it yet.
+                            remaining_g = s.RemainingG,
+                            remaining_known = s.RemainingKnown,
                         }),
                         // AMS DRYING (2026.1120.1758): the live
                         // drying state the printer itself
@@ -1451,8 +1573,7 @@ public sealed class DashboardClient : IDisposable
         // already in the printer's cache. Sent only with
         // "started" (null otherwise); the dashboard does
         // not read it yet.
-        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report",
-            new { job_id = jobId, status, reason, filament_used_g = filamentUsedG, filament_used_g_basis = filamentUsedGBasis, finished_unix = terminalUnix, hms_full_codes = hmsFullCodes, print_error = FormatPrintError(printError),
+        var payload = new { job_id = jobId, status, reason, filament_used_g = filamentUsedG, filament_used_g_basis = filamentUsedGBasis, finished_unix = terminalUnix, hms_full_codes = hmsFullCodes, print_error = FormatPrintError(printError),
                 // FLEET-HUB PARITY GAP G4 (2026.1202.1785):
                 // plain-language descriptions for the fault
                 // fields above, from the Bambu Lab Wiki
@@ -1461,7 +1582,12 @@ public sealed class DashboardClient : IDisposable
                 // Both are null on non-failed reports, like
                 // the code fields themselves.
                 hms_descriptions = hmsFullCodes is { Count: > 0 } ? ErrorDescriptions.DescribeHmsFullCodes(hmsFullCodes) : null,
-                print_error_description = ErrorDescriptions.DescribePrintErrorOrNull(printError), printed_from_cache = printedFromCache }, ct);
+                print_error_description = ErrorDescriptions.DescribePrintErrorOrNull(printError), printed_from_cache = printedFromCache };
+        var (ok, sendStatus, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report", payload, ct);
+        // OFFLINE-FIRST QUEUE (V2a, §F.27): a report the
+        // dashboard never received is queued, not lost —
+        // the outbox flushes it when the site returns.
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/job-report", payload, sendStatus);
         return ok;
     }
 
@@ -2054,17 +2180,20 @@ public sealed class DashboardClient : IDisposable
     /// exist yet; a 404 is a plain false.</summary>
     public async Task<bool> ReportPrinterAlertAsync(PrinterAlert alert, CancellationToken ct)
     {
-        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/printer-alert",
-            new
-            {
-                serial = alert.Serial,
-                printer_name = alert.PrinterName,
-                printer_type = alert.PrinterType,
-                @event = alert.Event,
-                last_seen_unix = alert.LastSeenUnix,
-                silence_minutes = alert.SilenceMinutes,
-                job_id = alert.JobId ?? "",
-            }, ct);
+        var payload = new
+        {
+            serial = alert.Serial,
+            printer_name = alert.PrinterName,
+            printer_type = alert.PrinterType,
+            @event = alert.Event,
+            last_seen_unix = alert.LastSeenUnix,
+            silence_minutes = alert.SilenceMinutes,
+            job_id = alert.JobId ?? "",
+        };
+        var (ok, sendStatus, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/printer-alert", payload, ct);
+        // OFFLINE-FIRST QUEUE (V2a, §F.27): an alert the
+        // dashboard never received is queued, not lost.
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/printer-alert", payload, sendStatus);
         return ok;
     }
 
@@ -2077,6 +2206,149 @@ public sealed class DashboardClient : IDisposable
     {
         var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/daily-summary",
             report, ct);
+        return ok;
+    }
+
+    /// <summary>SHIP-BY WARNING (Bridge V2a, contract
+    /// §F.31): report that a queued job cannot finish by
+    /// its ship-by date, with the earliest it could
+    /// finish. Proposed names — the dashboard handler
+    /// does not exist yet; a 404 is a plain false. A
+    /// warning only: it never holds, pauses, or reorders
+    /// a job.</summary>
+    public async Task<bool> ReportShipByWarningAsync(ShipByVerdict verdict, string printer, CancellationToken ct)
+    {
+        var payload = new
+        {
+            job_id = verdict.JobId,
+            printer,
+            ship_by = verdict.ShipByRaw ?? "",
+            ship_by_unix = verdict.ShipByUtc is null ? (long?)null : new DateTimeOffset(verdict.ShipByUtc.Value).ToUnixTimeSeconds(),
+            earliest_finish_unix = verdict.EarliestFinishUtc is null ? (long?)null : new DateTimeOffset(verdict.EarliestFinishUtc.Value).ToUnixTimeSeconds(),
+            queue_ahead_minutes = verdict.QueueAheadMinutes,
+            reason = verdict.Reason,
+        };
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/ship-by-warning", payload, ct);
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/ship-by-warning", payload, status);
+        return ok;
+    }
+
+    /// <summary>RUNOUT SWITCH (Bridge V2a, contract §F.29):
+    /// report a mid-print filament runout and what the
+    /// bridge did about it: "resume" (a genuine same
+    /// material + colour match on another tray — the
+    /// print resumed) or "hold" (no match — the print
+    /// stays paused). Proposed names — the dashboard
+    /// handler does not exist yet; a 404 is a plain false.</summary>
+    public async Task<bool> ReportRunoutSwitchAsync(string jobId, string printer, string action,
+        string? fromSlot, string? toSlot, string reason, CancellationToken ct)
+    {
+        var payload = new
+        {
+            job_id = jobId,
+            printer,
+            action,
+            from_slot = fromSlot ?? "",
+            to_slot = toSlot ?? "",
+            reason,
+        };
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/runout-switch", payload, ct);
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/runout-switch", payload, status);
+        return ok;
+    }
+
+    /// <summary>BATCH MODE (Bridge V2a, contract §F.33):
+    /// ask the dashboard to create the child jobs for a
+    /// batch plan (one copy per eligible printer). The
+    /// dashboard answers { ok, children: [{ copy_index,
+    /// job_id }] } when the endpoint exists; a 404 (or
+    /// any failure) returns an empty map and the bridge
+    /// falls back to a single multi-copy plate. Proposed
+    /// names — the dashboard handler does not exist yet.</summary>
+    public async Task<(bool Ok, HttpStatusCode Status, Dictionary<int, string> ChildJobIds)> ReportBatchPlanAsync(
+        string parentJobId, IReadOnlyList<BatchCopyAssignment> copies, CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/batch-plan",
+            new
+            {
+                parent_job_id = parentJobId,
+                copies = copies.Select(c => new
+                {
+                    copy_index = c.CopyIndex,
+                    printer = c.Printer,
+                    printer_ip = c.PrinterIp,
+                }),
+            }, ct);
+        var children = new Dictionary<int, string>();
+        if (ok)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("children", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in arr.EnumerateArray())
+                    {
+                        if (el.TryGetProperty("copy_index", out var idx) && idx.ValueKind == JsonValueKind.Number
+                            && el.TryGetProperty("job_id", out var jid) && jid.ValueKind == JsonValueKind.String)
+                        {
+                            var id = jid.GetString();
+                            if (!string.IsNullOrWhiteSpace(id)) children[idx.GetInt32()] = id;
+                        }
+                    }
+                }
+            }
+            catch { /* a body without children is an empty map, never a crash */ }
+        }
+        return (ok, status, children);
+    }
+
+    /// <summary>FAILOVER FOR COPIES (Bridge V2a, contract
+    /// §F.34): report that an unfinished batch copy moved
+    /// from a dead printer to a replacement. Proposed
+    /// names — the dashboard handler does not exist yet;
+    /// a 404 is a plain false. The copy's own
+    /// "interrupted" job-report carries the same move, so
+    /// the record exists even before the dashboard builds
+    /// this endpoint.</summary>
+    public async Task<bool> ReportBatchFailoverAsync(CopyFailoverDecision decision, string parentJobId, CancellationToken ct)
+    {
+        var payload = new
+        {
+            parent_job_id = parentJobId,
+            copy_index = decision.CopyIndex,
+            job_id = decision.JobId,
+            from_printer = decision.FromPrinter,
+            to_printer = decision.ToPrinter,
+            reason = decision.Reason,
+        };
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/batch-failover", payload, ct);
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/batch-failover", payload, status);
+        return ok;
+    }
+
+    /// <summary>DISK WATCH (Bridge V2a, contract §F.35):
+    /// report the shop PC drive state and what the
+    /// auto-clean deleted (oldest-first, never a live or
+    /// queued job's files). Proposed names — the
+    /// dashboard handler does not exist yet; a 404 is a
+    /// plain false. The same state also rides every
+    /// status push (disk_free_bytes / disk_total_bytes /
+    /// disk_state), so the dashboard sees it even before
+    /// this endpoint exists.</summary>
+    public async Task<bool> ReportDiskWatchAsync(DiskSnapshot snapshot, IReadOnlyList<string> cleanedFiles, CancellationToken ct)
+    {
+        var payload = new
+        {
+            drive = snapshot.Drive,
+            total_bytes = snapshot.TotalBytes,
+            free_bytes = snapshot.FreeBytes,
+            state = snapshot.State,
+            reason = snapshot.Reason,
+            cleaned_files = cleanedFiles,
+        };
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/disk-watch", payload, ct);
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/disk-watch", payload, status);
         return ok;
     }
 
@@ -2128,8 +2400,13 @@ public sealed class DashboardClient : IDisposable
     /// control worked — the detail says why it did not.</summary>
     public async Task<bool> ReportControlAsync(string printerIp, string command, bool ok, string detail, CancellationToken ct)
     {
-        var (sent, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/control-report",
-            new { printer_ip = printerIp, command, ok, detail }, ct);
+        var payload = new { printer_ip = printerIp, command, ok, detail };
+        var (sent, sendStatus, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/control-report", payload, ct);
+        // OFFLINE-FIRST QUEUE (V2a, §F.27): a control
+        // outcome the dashboard never received is queued,
+        // not lost — otherwise the pending intent would
+        // sit uncleared forever.
+        if (!sent) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/control-report", payload, sendStatus);
         return sent;
     }
 

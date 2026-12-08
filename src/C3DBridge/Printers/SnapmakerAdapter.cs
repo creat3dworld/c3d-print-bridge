@@ -2914,6 +2914,24 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     /// sent — the fresh status the wake wants is fetched
     /// anyway by the call that follows. No motion. Only the
     /// wake orchestrator (PrinterWake) calls this.</summary>
+    /// <summary>TARGETED RECOVERY (Bridge V2a, 2026.1207,
+    /// CONTRACT.md §F.36): restart ONLY this printer's
+    /// Moonraker connection — Moonraker is stateless HTTP,
+    /// so there is no socket to restart: a fresh
+    /// /printer/info query proves the printer answers
+    /// again (and refreshes the learned hostname). The
+    /// next status poll then sees it live. Touches
+    /// nothing else. Never throws.</summary>
+    public async Task<(bool Ok, string Reason)> RecoverConnectionAsync(CancellationToken ct)
+    {
+        var (sw, host) = await QueryPrinterInfoAsync(ct);
+        if (!string.IsNullOrWhiteSpace(host))
+            return (true, $"Moonraker answered /printer/info again (host '{host}').");
+        if (!string.IsNullOrWhiteSpace(sw))
+            return (true, "Moonraker answered /printer/info again.");
+        return (false, "Moonraker did not answer /printer/info; the connection stays down.");
+    }
+
     public async Task<(bool Ok, string Reason)> WakeLightAsync(CancellationToken ct)
     {
         if (_wakeLightOn == true)

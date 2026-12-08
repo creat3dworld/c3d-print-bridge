@@ -36,11 +36,31 @@ namespace C3DBridge;
 
 public static class SliceEngine
 {
-    /// <summary>One slice at a time across BOTH front-ends.
-    /// The poller and the service each WaitAsync(0) — a busy
-    /// gate means "wait for the next poll / stay queued",
-    /// never a block.</summary>
-    public static readonly SemaphoreSlim Gate = new(1, 1);
+    /// <summary>PARALLEL SLICING (Bridge V2a, §F.32):
+    /// at most TWO slices at a time across BOTH front-ends
+    /// (the recorded bound). The poller and the service
+    /// each WaitAsync(0) — a busy gate means "wait for the
+    /// next poll / stay queued", never a block. Two is the
+    /// bound because a slice is CPU-heavy: more would
+    /// starve a running print and the poll loop. Each
+    /// slicer process also runs at BelowNormal priority
+    /// (see LowerSlicerPriority) for the same reason.</summary>
+    public static readonly SemaphoreSlim Gate = new(2, 2);
+
+    /// <summary>PARALLEL SLICING (V2a, §F.32): a slicer
+    /// runs at BelowNormal priority on Windows, so two
+    /// concurrent slices never starve a running print or
+    /// the poll loop. Best effort — a failure to lower
+    /// the priority is logged, never fatal.</summary>
+    private static void LowerSlicerPriority(Process proc, string jobLabel)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try { proc.PriorityClass = ProcessPriorityClass.BelowNormal; }
+        catch (Exception ex)
+        {
+            Program.Log($"[slice] Job {jobLabel}: could not lower the slicer priority ({ex.Message}); slicing at normal priority.");
+        }
+    }
 
     /// <summary>Everything the engine needs. TargetTool is
     /// the EFFECTIVE tool (already resolved: 0 unless the
@@ -511,6 +531,7 @@ public static class SliceEngine
         {
             proc = Process.Start(start)!;
             if (proc is null) throw new InvalidOperationException("Process.Start returned nothing.");
+            LowerSlicerPriority(proc, req.JobLabel);
         }
         catch (Exception ex)
         {
@@ -689,6 +710,7 @@ public static class SliceEngine
         {
             var proc = Process.Start(start)!;
             if (proc is null) throw new InvalidOperationException("Process.Start returned nothing.");
+            LowerSlicerPriority(proc, req.JobLabel);
             return (new RunningSlice
             {
                 Request = req,

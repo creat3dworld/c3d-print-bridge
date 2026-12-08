@@ -115,6 +115,18 @@ public interface IPrinterAdapter
     /// "not supported") — they have no latch to clear.</summary>
     Task<(bool Ok, string Reason)> ClearLatchedErrorAsync(CancellationToken ct);
 
+    /// <summary>TARGETED RECOVERY (Bridge V2a, 2026.1207,
+    /// CONTRACT.md §F.36): restart ONLY this printer's
+    /// connection — Bambu re-runs its MQTT push recovery,
+    /// Snapmaker re-establishes its Moonraker session with
+    /// a fresh /printer/info query, Generic reports "not
+    /// supported". Called ONLY by the targeted-recovery
+    /// path (TargetedRecovery decides when, with backoff);
+    /// it touches nothing but this adapter — no other
+    /// printer, no poll loop, no bridge restart. Returns
+    /// (ok, reason). Never throws.</summary>
+    Task<(bool Ok, string Reason)> RecoverConnectionAsync(CancellationToken ct);
+
     /// <summary>Capture a still image when one is available, as JPEG
     /// bytes. Returns null when no still can be captured — never a
     /// placeholder, never a stock image.</summary>

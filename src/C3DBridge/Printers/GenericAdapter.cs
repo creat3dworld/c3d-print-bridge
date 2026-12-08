@@ -43,6 +43,13 @@ public sealed class GenericAdapter : IPrinterAdapter
     /// no live adapter yet, so no live report clock, no light
     /// to turn on, no bed to jog, and no latch to clear.</summary>
     public DateTime LastLiveReportUtc => DateTime.MinValue;
+    /// <summary>TARGETED RECOVERY (Bridge V2a, 2026.1207,
+    /// CONTRACT.md §F.36): generic brands have no live
+    /// connection to restart — reports "not supported",
+    /// never pretends.</summary>
+    public Task<(bool Ok, string Reason)> RecoverConnectionAsync(CancellationToken ct)
+        => Task.FromResult((false, $"Generic brand '{_cfg.Type}' — no live connection to restart."));
+
     public Task<(bool Ok, string Reason)> WakeLightAsync(CancellationToken ct)
         => Task.FromResult((false, $"Generic brand '{_cfg.Type}' — wake light not supported yet."));
     public Task<(bool Ok, string Reason)> JogBedAsync(CancellationToken ct)

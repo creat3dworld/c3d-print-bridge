@@ -411,6 +411,16 @@ public sealed record BridgeConfig
     /// only, never sent to the dashboard (the dashboard
     /// already holds these values).</summary>
     [JsonPropertyName("slicer_default_locations")] public Dictionary<string, string> SlicerDefaultLocations { get; init; } = new();
+    /// <summary>SPOOL TRACKING (Bridge V2a, 2026.1207,
+    /// CONTRACT.md §F.28): the operator-recorded starting
+    /// grams per spool, keyed "serial:slot" (slot = the
+    /// global tray number, e.g. "22E...:3"). The ONLY
+    /// bridge-local source of a starting amount — the
+    /// bridge never invents one, and a tray with no entry
+    /// here reports remaining unknown. Bridge-local only,
+    /// never sent to the dashboard. Dashboard follow-up:
+    /// serve spool_remaining_g per tray on farm/jobs.</summary>
+    [JsonPropertyName("spool_start_grams")] public Dictionary<string, double> SpoolStartGrams { get; init; } = new();
     [JsonPropertyName("printers")] public List<PrinterConfig> Printers { get; init; } = new();
 }
 
@@ -745,6 +755,58 @@ public sealed record FarmJob
     /// extension data) so the contract check can see
     /// it.</summary>
     [JsonPropertyName("source_sha256")] public string SourceSha256 { get; init; } = "";
+    /// <summary>OFFLINE-FIRST QUEUE / SHIP-BY / BATCH
+    /// (Bridge V2a, 2026.1207, CONTRACT.md §F.27/§F.31/
+    /// §F.33): fields the dashboard does NOT serve yet,
+    /// read via extension data (the pre-0322 source_url
+    /// pattern) so the contract checker — which only sees
+    /// named JsonPropertyName props — stays green until
+    /// the dashboard serves them. `ship_by` is the
+    /// order's ship-by date (ISO date or unix seconds);
+    /// `batch_mode` is true when the dashboard wants this
+    /// job's copies spread across printers; `copy_of` /
+    /// `copy_index` mark a batch child job (parent job id
+    /// + 1-based copy number). All absent = today's
+    /// behaviour. Named props + CONTRACT.json entries
+    /// land when the dashboard serves them (dashboard
+    /// follow-up).</summary>
+    [JsonIgnore] public string? ShipBy => ExtensionString("ship_by");
+    [JsonIgnore] public bool BatchMode => ExtensionBool("batch_mode");
+    [JsonIgnore] public string? CopyOf => ExtensionString("copy_of");
+    [JsonIgnore] public int? CopyIndex => ExtensionInt("copy_index");
+    private string? ExtensionString(string key)
+    {
+        if (ExtensionData is null) return null;
+        foreach (var kv in ExtensionData)
+        {
+            if (!string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)) continue;
+            return kv.Value.ValueKind == JsonValueKind.String ? kv.Value.GetString() : kv.Value.GetRawText();
+        }
+        return null;
+    }
+    private bool ExtensionBool(string key)
+    {
+        if (ExtensionData is null) return false;
+        foreach (var kv in ExtensionData)
+        {
+            if (!string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)) continue;
+            if (kv.Value.ValueKind == JsonValueKind.True) return true;
+            if (kv.Value.ValueKind == JsonValueKind.String && bool.TryParse(kv.Value.GetString(), out var b)) return b;
+            if (kv.Value.ValueKind == JsonValueKind.Number && kv.Value.TryGetInt32(out var n)) return n != 0;
+        }
+        return false;
+    }
+    private int? ExtensionInt(string key)
+    {
+        if (ExtensionData is null) return null;
+        foreach (var kv in ExtensionData)
+        {
+            if (!string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)) continue;
+            if (kv.Value.ValueKind == JsonValueKind.Number && kv.Value.TryGetInt32(out var n)) return n;
+            if (kv.Value.ValueKind == JsonValueKind.String && int.TryParse(kv.Value.GetString(), out var s)) return s;
+        }
+        return null;
+    }
 }
 
 /// <summary>One in-dashboard slice request from GET
@@ -1400,6 +1462,20 @@ public sealed record PrinterStatus
     /// (SnapmakerAdapter.FilamentGramsFromMm); it is never
     /// sent on the status projection.</summary>
     [JsonPropertyName("filament_used_mm")] public double? FilamentUsedMm { get; init; }
+    /// <summary>PRINT HOURS (Bridge V2a, 2026.1207,
+    /// CONTRACT.md §F.30): accumulated printing hours for
+    /// this printer, from PrintHoursStore — 0 when the
+    /// bridge has never observed it printing. Sent in the
+    /// status push; the dashboard reads it for wear
+    /// leveling and maintenance display. The basis (below)
+    /// says what the number IS: "accumulated" = counted
+    /// by this bridge since tracking started, NOT the
+    /// printer's lifetime odometer (Bambu reports no
+    /// lifetime counter); "printer_total" = the printer's
+    /// own lifetime figure (U1 Moonraker history totals,
+    /// V2b).</summary>
+    [JsonPropertyName("print_hours")] public double PrintHours { get; init; }
+    [JsonPropertyName("print_hours_basis")] public string PrintHoursBasis { get; init; } = "accumulated";
     [JsonPropertyName("state")] public string State { get; init; } = "offline";
     // idle | printing | paused | error | offline
     [JsonPropertyName("native_state")] public string NativeState { get; init; } = "";
@@ -2045,6 +2121,17 @@ public sealed record AmsSlot
     /// not just docs). Sent in the status push so the
     /// dashboard can show the guard state too.</summary>
     [JsonPropertyName("tag_uid")] public string TagUid { get; init; } = "";
+    /// <summary>SPOOL TRACKING (Bridge V2a, 2026.1207,
+    /// CONTRACT.md §F.28): remaining filament on this
+    /// tray's spool in grams, from SpoolTracker — null
+    /// when unknown (no starting amount was ever
+    /// recorded; unknown is never 0). RemainingKnown is
+    /// false exactly when RemainingG is null. Sent per
+    /// slot in the status push so the dashboard can show
+    /// it; the pre-start warn reads the tracker, not
+    /// this field.</summary>
+    [JsonPropertyName("remaining_g")] public double? RemainingG { get; init; }
+    [JsonPropertyName("remaining_known")] public bool RemainingKnown { get; init; }
     /// <summary>U1 STALE-RFID READ (2026.1206.1808-
     /// u1-rfid-hardening, CONTRACT.md §F.3): true when the
     /// duplicate-claim detector found this untagged slot

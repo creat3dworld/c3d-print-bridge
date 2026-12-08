@@ -1016,18 +1016,23 @@
     "observed_unix"
    ],
    "ams_slot_fields": [
-    "slot",
-    "material",
-    "color",
     "ams_id",
-    "tag_uid",
+    "color",
+    "corrected",
+    "material",
+    "remaining_g",
+    "remaining_known",
+    "slot",
     "stale",
-    "corrected"
+    "tag_uid"
    ],
    "bridge_sends": [
     "all_printers_offline",
     "bridge_name",
     "capabilities",
+    "disk_free_bytes",
+    "disk_state",
+    "disk_total_bytes",
     "ip_address",
     "printers",
     "queue_length",
@@ -1077,7 +1082,7 @@
     "width",
     "height"
    ],
-   "notes": "light_verified, light_verified_unix, timestamp, queue_length are sent but not read. ams.dry_status and ams.observed_unix are READ since 2026.1122.0258 (stored per printer as ams_dry_status / ams_dry_observed_unix; the Farm card renders the live report). The decoded dry_* fields (dry_state, dry_sub_status, dry_temp, dry_humidity, dry_remaining_minutes, dry_refusals) and the top-level capabilities list are READ since 2026.1122.0258 against bridge 1760 (stored per printer / per bridge; the card renders from the decoded fields when present, capabilities first for feature detection, version fallback otherwise). Bambu speed_preset / speed_percent are READ since 2026.1122.0258 (stored per printer; shown beside the speed factor as the set_speed readback). The decoded dry fields (dry_state, dry_sub_status, dry_temp, dry_humidity, dry_remaining_minutes, dry_refusals), the Bambu speed readback (speed_preset, speed_percent) and the top-level capabilities list are READ since 2026.1122.0258 / bridge 2026.1122.1760-heater-real-state (stored per printer / per bridge; the heater card renders Idle/Drying + temp + humidity + time remaining from them, and capability detection reads capabilities instead of parsing the version string). feed_type, feed_url and the temperature aliases are read but the bridge does not send them on status. slicer_config (0164/2139) rides inside the slice_machine block: one entry per known slicer with its configured path, whether the exe exists, its file version, and status ok / not_configured / missing. The dashboard stores it per machine and flags missing/not_configured prominently. The heartbeat/status response carries machine_config_version (0164): the bridge re-fetches machine-config when it is higher than the version it last applied. local_printers (0195) rides inside the slice_machine block: one entry per installed printer with its queue name, whether it is the Windows default, whether it offers a 4x6 size, and its paper sizes; the dashboard stores it per machine and shows it in the thermal card. The effective label-printer name rides there too as thermal_printer_name. The response also carries scripts_version (0211, contract §T.3): the bridge syncs its helper scripts when it passes the version last applied. 2026.1202.1785-fleet-hub-parity: nozzle_target_temp / bed_target_temp / chamber_target_temp / upgrade_new_version_state / upgrade_new_version / upgrade_force / cache_files (+ file_name / md5 / size_bytes) / bed_clean_state / bed_clean_confirmed_unix / ams.slots[].tag_uid are READ since 2026.1202.0322-fleet-hub-parity (stored per printer; target temps shown beside current temps, upgrade shown raw, cache shown as the printer cache table, bed-clean state shown with its Confirm button, tag_uid stored per slot and feeding the set-filament RFID refusal). 2026.1203.1787-bed-clear-recheck: bed_clean_confirmed_by is READ since 2026.1203.0324-bed-clear-recheck (stored per printer; exactly 'bed_clean_control' / 'print_started' / 'auto_release_30min' — the signal that confirmed the bed — and names the provenance of the bed-clear pass the dashboard writes from a confirmed push). fault_summary / hms_codes / hms_full_codes / print_error / hms_descriptions / print_error_description are sent but not read on this endpoint (the G4 fault display reads the job-report fields and the dashboard's own table, not the status push's copies). authorization_status / authorization_message and system_serial / ip_address ride the status push exactly as on the heartbeat (2026.1203.1790, dashboard 0326 serves the authorization fields; the identity fields are sent-but-ignored until the next dashboard build). 2026.1204.1797-per-unit-dryer: ams.dry_units (one decoded drying block per AMS unit that reports a drying datum) and ams.slots[].ams_id are READ since 2026.1204.0352-per-unit-dryer (stored per printer; the per-unit assignment gate reads dry_units — a dry on one unit blocks only jobs that need that unit — and slots carry their unit id); the flat dry_* fields stay as first-unit-with-data compat. 2026.1205.0358-farm-firmware: firmware_version / firmware_family are READ since 2026.1205.0358-farm-firmware (stored per printer; the weekly firmware check compares the installed version against the latest per model/track, and the family gates which track's releases are offered — '' = unknown, no update ever offered). Bambu sends the live-read ota.sw_ver (family always 'official'); the U1 sends '' until a live source verifies (its installed version is owner-confirmed, dashboard-stored, never sent by the bridge). The fields ride the status push, not the heartbeat. 2026.1205.0359-mixed-fleet-versions: firmware_modules (the raw info.module[] array from the Bambu get_version reply), u1_software_version (the U1's raw Moonraker software_version string), u1_hostname, and u1_firmware_config (the raw firmware-config Status fields, Paxx only) are READ since 2026.1205.0359-mixed-fleet-versions (stored per printer, verbatim; the dashboard prefers the raw module array over the parsed string, parses the U1 base version from software_version, and infers the U1 track from the firmware-config block). The bridge no longer assigns a family (family is dashboard-derived since 0359 — Bambu is always 'official' there); firmware_family is still sent (as '') and the dashboard ignores an empty value. 2026.1206.0375-update-notify: the response also carries bridge_version_latest (newest published bridge version string, learned from the public GitHub Program.cs at most once per 10 minutes and otherwise served from the stored option; '' when unknown) and bridge_update_available (true when that version is strictly newer than the reporting bridge version; false when the reporting version is ''/unknown, but bridge_version_latest is still served so the bridge can compare itself). The bridge verifies against GitHub before acting and never installs while printing. 2026.1206.0379-firmware-push (dashboard) + bridge 2026.1206.1807-firmware-push: firmware_ssh_reachable / firmware_ssh_error / firmware_push_state / firmware_push_detail are READ since 2026.1206.0379-firmware-push (stored per printer; SSH reachability gates whether a push is offered, push state drives the Farm firmware section's updating/failed states). 2026.1206.2219-live-feed (bridge): live_feed { relay_path, tunnel_base, webrtc_url, webrtc_src, feed_type } is sent per printer on every status push (CONTRACT.md §LIVE-FEED); relay_path is '' when the bridge cannot stream the printer (no access code / failed MJPEG probe / no ffmpeg) and the dashboard then shows the honest still fallback; the dashboard builds the live MJPEG URL as {tunnel_base}{relay_path}?token={token}&exp={exp} with token = lowercase hex HMAC-SHA256(bridge API key, \"live:{printer-key}:{exp}\"), valid 900s, and never embeds a LAN feed URL. 2026.1207.1648-farm-discovery-offline (bridge): top-level all_printers_offline (true when every configured printer is offline, or there are no printers — the dashboard holds jobs with the plain reason 'all printers offline' instead of leaving them PRINTING STALE; sent but not read until the dashboard build that consumes it). Per-printer: offline_reason ('no_ping' | 'port_closed' | 'no_messages' | 'unknown', measured by the bridge's classifier, never guessed) + offline_reason_unix, last_seen_ip + last_seen_unix (last live contact), and last_known {firmware, ip, filaments [{slot, material, color}], last_seen_unix} — the last LIVE state from the bridge's persisted printer-last-known.json, labelled as last-known, never presented as live; sent but not read until the dashboard build that renders it. 2026.1207.1648-farm-discovery-offline (bridge): local_printers entries carry status (online | offline | out_of_paper | paused | error | unknown, from the Windows spooler at enumeration, cached 5 min with the list) — sent but not read until the dashboard build that renders the thermal card state.",
+   "notes": "light_verified, light_verified_unix, timestamp, queue_length are sent but not read. ams.dry_status and ams.observed_unix are READ since 2026.1122.0258 (stored per printer as ams_dry_status / ams_dry_observed_unix; the Farm card renders the live report). The decoded dry_* fields (dry_state, dry_sub_status, dry_temp, dry_humidity, dry_remaining_minutes, dry_refusals) and the top-level capabilities list are READ since 2026.1122.0258 against bridge 1760 (stored per printer / per bridge; the card renders from the decoded fields when present, capabilities first for feature detection, version fallback otherwise). Bambu speed_preset / speed_percent are READ since 2026.1122.0258 (stored per printer; shown beside the speed factor as the set_speed readback). The decoded dry fields (dry_state, dry_sub_status, dry_temp, dry_humidity, dry_remaining_minutes, dry_refusals), the Bambu speed readback (speed_preset, speed_percent) and the top-level capabilities list are READ since 2026.1122.0258 / bridge 2026.1122.1760-heater-real-state (stored per printer / per bridge; the heater card renders Idle/Drying + temp + humidity + time remaining from them, and capability detection reads capabilities instead of parsing the version string). feed_type, feed_url and the temperature aliases are read but the bridge does not send them on status. slicer_config (0164/2139) rides inside the slice_machine block: one entry per known slicer with its configured path, whether the exe exists, its file version, and status ok / not_configured / missing. The dashboard stores it per machine and flags missing/not_configured prominently. The heartbeat/status response carries machine_config_version (0164): the bridge re-fetches machine-config when it is higher than the version it last applied. local_printers (0195) rides inside the slice_machine block: one entry per installed printer with its queue name, whether it is the Windows default, whether it offers a 4x6 size, and its paper sizes; the dashboard stores it per machine and shows it in the thermal card. The effective label-printer name rides there too as thermal_printer_name. The response also carries scripts_version (0211, contract §T.3): the bridge syncs its helper scripts when it passes the version last applied. 2026.1202.1785-fleet-hub-parity: nozzle_target_temp / bed_target_temp / chamber_target_temp / upgrade_new_version_state / upgrade_new_version / upgrade_force / cache_files (+ file_name / md5 / size_bytes) / bed_clean_state / bed_clean_confirmed_unix / ams.slots[].tag_uid are READ since 2026.1202.0322-fleet-hub-parity (stored per printer; target temps shown beside current temps, upgrade shown raw, cache shown as the printer cache table, bed-clean state shown with its Confirm button, tag_uid stored per slot and feeding the set-filament RFID refusal). 2026.1203.1787-bed-clear-recheck: bed_clean_confirmed_by is READ since 2026.1203.0324-bed-clear-recheck (stored per printer; exactly 'bed_clean_control' / 'print_started' / 'auto_release_30min' — the signal that confirmed the bed — and names the provenance of the bed-clear pass the dashboard writes from a confirmed push). fault_summary / hms_codes / hms_full_codes / print_error / hms_descriptions / print_error_description are sent but not read on this endpoint (the G4 fault display reads the job-report fields and the dashboard's own table, not the status push's copies). authorization_status / authorization_message and system_serial / ip_address ride the status push exactly as on the heartbeat (2026.1203.1790, dashboard 0326 serves the authorization fields; the identity fields are sent-but-ignored until the next dashboard build). 2026.1204.1797-per-unit-dryer: ams.dry_units (one decoded drying block per AMS unit that reports a drying datum) and ams.slots[].ams_id are READ since 2026.1204.0352-per-unit-dryer (stored per printer; the per-unit assignment gate reads dry_units — a dry on one unit blocks only jobs that need that unit — and slots carry their unit id); the flat dry_* fields stay as first-unit-with-data compat. 2026.1205.0358-farm-firmware: firmware_version / firmware_family are READ since 2026.1205.0358-farm-firmware (stored per printer; the weekly firmware check compares the installed version against the latest per model/track, and the family gates which track's releases are offered — '' = unknown, no update ever offered). Bambu sends the live-read ota.sw_ver (family always 'official'); the U1 sends '' until a live source verifies (its installed version is owner-confirmed, dashboard-stored, never sent by the bridge). The fields ride the status push, not the heartbeat. 2026.1205.0359-mixed-fleet-versions: firmware_modules (the raw info.module[] array from the Bambu get_version reply), u1_software_version (the U1's raw Moonraker software_version string), u1_hostname, and u1_firmware_config (the raw firmware-config Status fields, Paxx only) are READ since 2026.1205.0359-mixed-fleet-versions (stored per printer, verbatim; the dashboard prefers the raw module array over the parsed string, parses the U1 base version from software_version, and infers the U1 track from the firmware-config block). The bridge no longer assigns a family (family is dashboard-derived since 0359 — Bambu is always 'official' there); firmware_family is still sent (as '') and the dashboard ignores an empty value. 2026.1206.0375-update-notify: the response also carries bridge_version_latest (newest published bridge version string, learned from the public GitHub Program.cs at most once per 10 minutes and otherwise served from the stored option; '' when unknown) and bridge_update_available (true when that version is strictly newer than the reporting bridge version; false when the reporting version is ''/unknown, but bridge_version_latest is still served so the bridge can compare itself). The bridge verifies against GitHub before acting and never installs while printing. 2026.1206.0379-firmware-push (dashboard) + bridge 2026.1206.1807-firmware-push: firmware_ssh_reachable / firmware_ssh_error / firmware_push_state / firmware_push_detail are READ since 2026.1206.0379-firmware-push (stored per printer; SSH reachability gates whether a push is offered, push state drives the Farm firmware section's updating/failed states). 2026.1206.2219-live-feed (bridge): live_feed { relay_path, tunnel_base, webrtc_url, webrtc_src, feed_type } is sent per printer on every status push (CONTRACT.md §LIVE-FEED); relay_path is '' when the bridge cannot stream the printer (no access code / failed MJPEG probe / no ffmpeg) and the dashboard then shows the honest still fallback; the dashboard builds the live MJPEG URL as {tunnel_base}{relay_path}?token={token}&exp={exp} with token = lowercase hex HMAC-SHA256(bridge API key, \"live:{printer-key}:{exp}\"), valid 900s, and never embeds a LAN feed URL. 2026.1207.1648-farm-discovery-offline (bridge): top-level all_printers_offline (true when every configured printer is offline, or there are no printers — the dashboard holds jobs with the plain reason 'all printers offline' instead of leaving them PRINTING STALE; sent but not read until the dashboard build that consumes it). Per-printer: offline_reason ('no_ping' | 'port_closed' | 'no_messages' | 'unknown', measured by the bridge's classifier, never guessed) + offline_reason_unix, last_seen_ip + last_seen_unix (last live contact), and last_known {firmware, ip, filaments [{slot, material, color}], last_seen_unix} — the last LIVE state from the bridge's persisted printer-last-known.json, labelled as last-known, never presented as live; sent but not read until the dashboard build that renders it. 2026.1207.1648-farm-discovery-offline (bridge): local_printers entries carry status (online | offline | out_of_paper | paused | error | unknown, from the Windows spooler at enumeration, cached 5 min with the list) — sent but not read until the dashboard build that renders the thermal card state. 2026.1207.1905-offline-queue-spool-batch (bridge, §F.27–§F.36): top-level disk_free_bytes / disk_total_bytes / disk_state (the drive the bridge works on, read every 5 min; 'ok' | 'warn' | 'critical' | 'unknown'; sent but not read until the dashboard build that renders it). Per-printer: print_hours (accumulated printing hours from the bridge's print-hours.json — tick accumulation, a gap over 10 min credits nothing, never invented; U1 lifetime figures replace the accumulation when the dashboard serves them, V2b) + print_hours_basis ('accumulated' | 'printer_total'). Per AMS slot: remaining_g (remaining filament in grams, null = unknown — no starting amount was ever recorded; unknown is never 0) + remaining_known (false exactly when remaining_g is null). New status capabilities: offline_queue, spool_tracking, batch_mode, parallel_slice (see §D.1). 2026.1207.1905-offline-queue-spool-batch (bridge, §F.27–§F.36): top-level disk_free_bytes / disk_total_bytes / disk_state (the drive the bridge works on, read every 5 min; 'ok' | 'warn' | 'critical' | 'unknown'; sent but not read until the dashboard build that renders it). Per-printer: print_hours (accumulated printing hours from the bridge's print-hours.json — tick accumulation, a gap over 10 min credits nothing, never invented; U1 lifetime figures replace the accumulation when the dashboard serves them, V2b) + print_hours_basis ('accumulated' | 'printer_total'). Per AMS slot: remaining_g (remaining filament in grams, null = unknown — no starting amount was ever recorded; unknown is never 0) + remaining_known (false exactly when remaining_g is null). New status capabilities: offline_queue, spool_tracking, batch_mode, parallel_slice (see §D.1).",
    "printer_fields_read": [
     "access_code_status",
     "ams",
@@ -1193,6 +1198,8 @@
     "offline_reason_unix",
     "print_error",
     "print_error_description",
+    "print_hours",
+    "print_hours_basis",
     "printer_files",
     "progress_percent",
     "remaining_seconds",
@@ -1237,6 +1244,9 @@
    ],
    "sent_but_ignored": [
     "all_printers_offline",
+    "disk_free_bytes",
+    "disk_state",
+    "disk_total_bytes",
     "fault_summary",
     "filaments",
     "firmware",
@@ -1253,7 +1263,11 @@
     "offline_reason_unix",
     "print_error",
     "print_error_description",
+    "print_hours",
+    "print_hours_basis",
     "queue_length",
+    "remaining_g",
+    "remaining_known",
     "system_serial"
    ],
    "slice_machine_fields": [
@@ -1891,6 +1905,82 @@
     "notes"
    ],
    "notes": "PROPOSED for the dashboard (bridge 2026.1207.1648-farm-discovery-offline, contract §Y). The bridge asks its configured dashboard (Bearer bridge key) for the latest bridge version + download, sending its channel (stable | beta, a config value, default stable) and its current version; the dashboard answers {latest_version, download_url, notes?}. download_url is a self-authenticating URL (short-lived token, valid >= 10 min); the zip shape must match the GitHub archive (single top-level folder with src/C3DBridge/C3DBridge.csproj + installer). Version comparison is on numeric cores (YYYY.MMDD.HHMM), slug ignored. A 404/not-implemented/network error falls back to the GitHub check — the bridge never reports 'up to date' when neither check succeeded. No SERVE_CHECKS entry yet: the dashboard endpoint does not exist."
+  },
+  "POST /wp-json/c3d-shipping/v1/farm/ship-by-warning": {
+   "bridge_sends": [
+    "job_id",
+    "printer",
+    "ship_by",
+    "ship_by_unix",
+    "earliest_finish_unix",
+    "queue_ahead_minutes",
+    "reason"
+   ],
+   "dashboard_reads": [],
+   "notes": "PROPOSED for the dashboard (bridge 2026.1207.1905-offline-queue-spool-batch, contract §F.31). A queued job that cannot finish by its ship-by date, reported once per job per day — a warning only, never a hold or a reorder. ship_by is the served value verbatim; ship_by_unix is its UTC epoch (a bare date means end of that day); earliest_finish_unix is the earliest the job could finish given the live remaining seconds of the printing job plus the cached-plate estimates of the queued jobs ahead of it on the same printer; queue_ahead_minutes is that queued work in minutes. The bridge reports only at_risk verdicts (a job whose estimate cannot be computed honestly is logged as cannot_compute and never reported with a guessed finish). No SEND_CHECKS entry yet: the dashboard handler does not exist."
+  },
+  "POST /wp-json/c3d-shipping/v1/farm/runout-switch": {
+   "bridge_sends": [
+    "job_id",
+    "printer",
+    "action",
+    "from_slot",
+    "to_slot",
+    "reason"
+   ],
+   "values": {
+    "action": [
+     "resume",
+     "hold"
+    ]
+   },
+   "dashboard_reads": [],
+   "notes": "PROPOSED for the dashboard (bridge 2026.1207.1905-offline-queue-spool-batch, contract §F.29). A mid-print filament runout and what the bridge did: 'resume' (a genuine same material + colour match on another tray, preferably another AMS unit — the print resumed on to_slot) or 'hold' (no match — the print stays paused, from_slot names the empty tray). One decision per pause episode; a failed resume is retried at most 3 times. No SEND_CHECKS entry yet: the dashboard handler does not exist."
+  },
+  "POST /wp-json/c3d-shipping/v1/farm/batch-plan": {
+   "bridge_sends": [
+    "parent_job_id",
+    "copies"
+   ],
+   "copies_fields": [
+    "copy_index",
+    "printer",
+    "printer_ip"
+   ],
+   "dashboard_reads": [],
+   "notes": "PROPOSED for the dashboard (bridge 2026.1207.1905-offline-queue-spool-batch, contract §F.33). The bridge asks the dashboard to create the child jobs for a batch plan (one copy per eligible printer, least-used first; the parent job itself is copy 1 on its named printer). The dashboard answers { ok, children: [{ copy_index, job_id }] }; a 404 or any failure means the dashboard has no handler yet and the bridge falls back to a single multi-copy plate. No SEND_CHECKS entry yet: the dashboard handler does not exist."
+  },
+  "POST /wp-json/c3d-shipping/v1/farm/batch-failover": {
+   "bridge_sends": [
+    "parent_job_id",
+    "copy_index",
+    "job_id",
+    "from_printer",
+    "to_printer",
+    "reason"
+   ],
+   "dashboard_reads": [],
+   "notes": "PROPOSED for the dashboard (bridge 2026.1207.1905-offline-queue-spool-batch, contract §F.34). An unfinished batch copy moved from a dead printer to a replacement (one eligible printer per copy, least-used first). A finished copy is never moved or duplicated; a copy with no eligible replacement stays interrupted and the dashboard re-queues it when a printer frees up. The copy's own 'interrupted' job-report carries the same move, so the record exists even before this endpoint exists. No SEND_CHECKS entry yet: the dashboard handler does not exist."
+  },
+  "POST /wp-json/c3d-shipping/v1/farm/disk-watch": {
+   "bridge_sends": [
+    "drive",
+    "total_bytes",
+    "free_bytes",
+    "state",
+    "reason",
+    "cleaned_files"
+   ],
+   "values": {
+    "state": [
+     "ok",
+     "warn",
+     "critical",
+     "unknown"
+    ]
+   },
+   "dashboard_reads": [],
+   "notes": "PROPOSED for the dashboard (bridge 2026.1207.1905-offline-queue-spool-batch, contract §F.35). The shop PC drive state and what the auto-clean deleted. Warn below 5 GiB free or below 10% of total; critical (auto-clean) below 2 GiB free, targeting 5 GiB free again; at most one auto-clean per 10 min; the clean deletes old sliced plates/temp files oldest-first, never the plate cache (it manages itself), never a file for a live or queued job, never anything written in the last 10 minutes. A warn is reported at most every 30 min; a critical state or a clean is reported at once. The same state also rides every status push (disk_free_bytes / disk_total_bytes / disk_state), so the dashboard sees it even before this endpoint exists. No SEND_CHECKS entry yet: the dashboard handler does not exist."
   }
  },
  "etsy_sync_off": {

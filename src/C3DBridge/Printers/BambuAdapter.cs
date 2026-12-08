@@ -3938,6 +3938,21 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// fetched anyway by the GetStatusAsync call that follows
     /// (pushall request), so the toggle bought nothing. Only
     /// the wake orchestrator (PrinterWake) calls this.</summary>
+    /// <summary>TARGETED RECOVERY (Bridge V2a, 2026.1207,
+    /// CONTRACT.md §F.36): restart ONLY this printer's MQTT
+    /// connection — the same push recovery the MQTT watchdog
+    /// runs (AttemptPushRecoveryAsync: connect / subscribe /
+    /// pushall with a 20-second wait for a LIVE report).
+    /// Touches nothing else: no other printer, no poll
+    /// loop, no bridge restart. Never throws.</summary>
+    public async Task<(bool Ok, string Reason)> RecoverConnectionAsync(CancellationToken ct)
+    {
+        var ok = await AttemptPushRecoveryAsync(ct);
+        return ok
+            ? (true, "MQTT push feed recovered — a live report arrived.")
+            : (false, "Push recovery got no live report from the printer; the connection stays down.");
+    }
+
     public Task<(bool Ok, string Reason)> WakeLightAsync(CancellationToken ct)
     {
         if (string.Equals(VerifiedLightMode, "on", StringComparison.OrdinalIgnoreCase))

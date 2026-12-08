@@ -134,15 +134,22 @@ public sealed class SlicePoller
     private readonly BridgeConfig _config;
     private readonly ErrorReporter _errors;
     private readonly BridgeScriptsSync _scripts;
-    // BRIDGE SLICE SERVICE (2026.1128.1774): the slice in
-    // flight is the engine's run — one slice at a time
-    // across both front-ends, enforced by SliceEngine.Gate.
-    private SliceEngine.RunningSlice? _running;
-    // The dashboard slice job for the run above — the
-    // engine's run carries only the job label (the slice
-    // job id), so the record rides alongside it for the
-    // dashboard reporting in CheckRunningAsync.
-    private SliceJob? _runningJob;
+    /// <summary>PARALLEL SLICING + PLATE CACHE (Bridge
+    /// V2a, §F.32): the slices in flight — at most
+    /// MaxConcurrentSlices (2) at once; the slice service
+    /// shares the same bound through SliceEngine.Gate.
+    /// Each entry carries its slice job and the plate-cache
+    /// key for it (null when the job has no input SHA, so
+    /// it is never cached).</summary>
+    public const int MaxConcurrentSlices = 2;
+    private sealed record ActiveSlice(SliceEngine.RunningSlice Run, SliceJob Job, string? CacheKey);
+    private readonly List<ActiveSlice> _running = new();
+
+    /// <summary>PLATE CACHE (V2a, §F.32): set by the
+    /// Worker after construction. Null means no caching
+    /// on this bridge — every slice re-slices, exactly as
+    /// before.</summary>
+    public PlateCache? PlateCache { get; set; }
 
     public SlicePoller(DashboardClient dashboard, BridgeConfig config, ErrorReporter errors, BridgeScriptsSync scripts)
     {
@@ -323,17 +330,27 @@ public sealed class SlicePoller
     /// the slice_machine block's slice_status ("busy" /
     /// "idle"), so the dashboard knows this machine is free
     /// to take the next slice job.</summary>
-    public bool IsSlicing => _running is not null;
+    public bool IsSlicing => _running.Count > 0;
+
+    /// <summary>BRIDGE V2a (§F.35): the slice job ids
+    /// currently slicing, so the disk watch never
+    /// auto-cleans their work folders.</summary>
+    public IReadOnlyList<string> RunningSliceJobIds() =>
+        _running.Select(a => a.Job.SliceJobId).ToList();
+
 
     public async Task PollAsync(CancellationToken ct)
     {
         if (!_dashboard.HasKey)
             return;
-        if (_running is not null)
-        {
-            await CheckRunningAsync(ct);
+        // PARALLEL SLICING (V2a, §F.32): check every slice
+        // in flight first, then start more while under the
+        // bound — slicing never blocks the poll loop (the
+        // slicers run as background processes).
+        foreach (var active in _running.ToList())
+            await CheckRunningAsync(active, ct);
+        if (_running.Count >= MaxConcurrentSlices)
             return;
-        }
         var (jobs, problem) = await _dashboard.PollSliceJobsAsync(ct);
         if (jobs is null)
         {
@@ -344,9 +361,70 @@ public sealed class SlicePoller
         foreach (var job in jobs)
         {
             await StartSliceAsync(job, ct);
-            // One slice at a time; the rest wait for later polls.
-            if (_running is not null) break;
+            // At most MaxConcurrentSlices at once; the rest
+            // wait for later polls.
+            if (_running.Count >= MaxConcurrentSlices) break;
         }
+    }
+
+    /// <summary>MULTI-BRIDGE claim, extracted for the
+    /// cache-hit path (which claims without starting a
+    /// slicer) and the normal path: claim FIRST, before
+    /// the slicer starts — a 4xx refusal means the
+    /// dashboard already gave the job to another bridge:
+    /// abort (no slice, no report). A transport failure
+    /// (no HTTP status) means the dashboard could not be
+    /// reached at all: proceed, because the job is
+    /// assigned to this machine and still reports
+    /// done/failed when it finishes. Returns false when
+    /// the job must not proceed.</summary>
+    private async Task<bool> ClaimSliceAsync(SliceJob job, CancellationToken ct)
+    {
+        var (claimed, claimProblem, claimStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "started", "", null, null, null, ct);
+        if (!claimed && claimStatus >= 400 && claimStatus < 500)
+        {
+            Program.Log($"[slice] Job {job.SliceJobId}: the 'started' claim was refused by the dashboard (HTTP {claimStatus}: {claimProblem}) — another bridge owns this slice; not slicing.");
+            return false;
+        }
+        if (!claimed)
+            Program.Log($"[slice] Job {job.SliceJobId}: the 'started' claim did not reach the dashboard ({claimProblem}); proceeding anyway — the job is assigned to this machine and will report done/failed when it finishes.");
+        return true;
+    }
+
+    /// <summary>PLATE CACHE (V2a, §F.32): the fingerprint
+    /// for one slice job — the input file (SHA), the
+    /// target model + plate, the preset FILES (file name +
+    /// content hash, so an edited preset never serves a
+    /// stale plate), the quantity, the effective tool,
+    /// the arrange offset and the support fields. Two jobs
+    /// with the same fingerprint produce the same output,
+    /// so the second reuses the first's plate.</summary>
+    private static string SliceCacheKey(SliceJob job, int quantity, int effectiveTargetTool,
+        string printerPresetPath, string processPresetPath, IReadOnlyList<string> filamentPresetPaths)
+    {
+        var filamentKey = string.Join(",", filamentPresetPaths.Select(PresetFileKey));
+        return PlateCache.Fingerprint(job.InputSha256 ?? "", job.TargetModel ?? "", job.Plate,
+            PresetFileKey(printerPresetPath), PresetFileKey(processPresetPath), filamentKey,
+            quantity, effectiveTargetTool, job.ArrangeMinXMm,
+            job.SupportMaterial ?? "", job.SupportColor ?? "", job.SupportExplicit);
+    }
+
+    /// <summary>One preset file's key: its bare name plus
+    /// the first 8 hex of its SHA-256 (or length +
+    /// last-write when the hash cannot be read) — a
+    /// preset edit changes the key, so a cached plate is
+    /// never served for a changed preset.</summary>
+    private static string PresetFileKey(string path)
+    {
+        var name = Path.GetFileName(path);
+        try
+        {
+            var sha = PlateCache.ComputeSha256(path);
+            if (!string.IsNullOrWhiteSpace(sha) && sha.Length >= 8) return name + "@" + sha[..8];
+            var info = new FileInfo(path);
+            return name + "@" + info.Length + "-" + info.LastWriteTimeUtc.Ticks;
+        }
+        catch { return name; }
     }
 
     private async Task StartSliceAsync(SliceJob job, CancellationToken ct)
@@ -780,24 +858,36 @@ public sealed class SlicePoller
             JobLabel: job.SliceJobId,
             ArrangeCopies: arrangeCopies,
             ArrangeMinXMm: job.ArrangeMinXMm);
-        // MULTI-BRIDGE (2026.1207.1648-farm-discovery-offline):
-        // claim FIRST, before the slicer starts — the old code
-        // launched the slicer and claimed after, so two bridges
-        // could both slice the same job. A 4xx refusal means the
-        // dashboard already gave the job to another bridge: abort
-        // (no slice, no report — the owning bridge reports it).
-        // A transport failure (no HTTP status) means the dashboard
-        // could not be reached at all: proceed, because the job is
-        // assigned to this machine and the running slice still
-        // reports done/failed when it finishes.
-        var (claimed, claimProblem, claimStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "started", "", null, null, null, ct);
-        if (!claimed && claimStatus >= 400 && claimStatus < 500)
+        // PLATE CACHE (Bridge V2a, §F.32): the lookup runs
+        // here — after the input was downloaded and the
+        // presets resolved, so the fingerprint covers the
+        // preset files actually used. A hit skips the
+        // slicer entirely: claim first (same rule as a
+        // fresh slice — a 4xx refusal means another bridge
+        // owns it), then report the cached plate as done
+        // with the reuse noted in the reason. The download
+        // and 3MF inspection above still ran on a hit
+        // (seconds); the slice itself (minutes) is what is
+        // skipped.
+        string? cacheKey = null;
+        if (PlateCache is not null && !string.IsNullOrWhiteSpace(job.InputSha256))
         {
-            Program.Log($"[slice] Job {job.SliceJobId}: the 'started' claim was refused by the dashboard (HTTP {claimStatus}: {claimProblem}) — another bridge owns this slice; not slicing.");
-            return;
+            cacheKey = SliceCacheKey(job, quantity, effectiveTargetTool, printerJson, processJson, filamentPresetPaths);
+            var cachedPath = PlateCache.Lookup(cacheKey, DateTime.UtcNow);
+            if (cachedPath is not null)
+            {
+                var entry = PlateCache.GetEntry(cacheKey);
+                var plate = job.Plate <= 0 ? 1 : job.Plate;
+                if (!await ClaimSliceAsync(job, ct)) return;
+                Program.Log($"[slice] Job {job.SliceJobId}: reusing the cached plate for this file/model/plate (no re-slice).");
+                if (string.Equals(entry?.PlateType, "plate", StringComparison.OrdinalIgnoreCase))
+                    await ReportBambuPlateAsync(job, cachedPath, plate, workDir, cacheKey, fromCache: true, ct);
+                else
+                    await ReportGcodeAsync(job, cachedPath, plate, workDir, cacheKey, fromCache: true, ct);
+                return;
+            }
         }
-        if (!claimed)
-            Program.Log($"[slice] Job {job.SliceJobId}: the 'started' claim did not reach the dashboard ({claimProblem}); slicing anyway — the job is assigned to this machine and will report done/failed when it finishes.");
+        if (!await ClaimSliceAsync(job, ct)) return;
         var (run, startError) = SliceEngine.Start(request);
         if (run is null)
         {
@@ -806,15 +896,14 @@ public sealed class SlicePoller
             RetainFailedSliceDir(workDir, job.SliceJobId);
             return;
         }
-        _running = run;
-        _runningJob = job;
+        _running.Add(new ActiveSlice(run, job, cacheKey));
         Program.Log($"[slice] Job {job.SliceJobId}: slicing started with '{slicer}' for model '{job.TargetModel}', plate {job.Plate}{(quantity > 1 ? $" (quantity {quantity} copies{(sliceAsIs ? ", plate sliced as-is" : "")})" : "")}{(effectiveTargetTool != 0 ? $" (target tool T{effectiveTargetTool})" : "")}{(AuxReach.EffectiveArrangeMinX(job.ArrangeMinXMm) is { } arrangeMinX ? $" (aux-reach: arrange min X {AuxReach.FormatCoord(arrangeMinX)} mm)" : "")}{(filamentPresetPaths.Count > 1 ? $" ({filamentPresetPaths.Count} filament presets: {string.Join(", ", filamentPresetPaths.Select(Path.GetFileName))})" : "")} (runs in the background; status polls continue).");
     }
 
-    private async Task CheckRunningAsync(CancellationToken ct)
+    private async Task CheckRunningAsync(ActiveSlice active, CancellationToken ct)
     {
-        var run = _running!;
-        var job = _runningJob!;
+        var run = active.Run;
+        var job = active.Job;
         // BRIDGE SLICE SERVICE (2026.1128.1774): completion
         // is the engine's — timeout kill, non-zero exit with
         // the one out-of-range clamp retry, output
@@ -824,8 +913,7 @@ public sealed class SlicePoller
         var (done, outcome) = await SliceEngine.TryCompleteAsync(run, ct);
         if (!done || outcome is null)
             return;
-        _running = null;
-        _runningJob = null;
+        _running.Remove(active);
         if (!outcome.Ok)
         {
             var kept = RetainFailedSliceDir(run.WorkDir, job.SliceJobId);
@@ -852,7 +940,7 @@ public sealed class SlicePoller
         var plate = job.Plate <= 0 ? 1 : job.Plate;
         if (outcome.PlatePath is not null)
         {
-            await ReportBambuPlateAsync(job, outcome.PlatePath, plate, run, ct);
+            await ReportBambuPlateAsync(job, outcome.PlatePath, plate, run.WorkDir, active.CacheKey, fromCache: false, ct);
             return;
         }
         if (outcome.GcodePath is null)
@@ -862,7 +950,7 @@ public sealed class SlicePoller
             await ReportSliceFailedAsync(job, $"Slice finished but produced no output.{EvidenceSuffix(missingKept)}", ct);
             return;
         }
-        await ReportGcodeAsync(job, outcome.GcodePath, plate, run, ct);
+        await ReportGcodeAsync(job, outcome.GcodePath, plate, run.WorkDir, active.CacheKey, fromCache: false, ct);
     }
     /// <summary>BRIDGE SLICE SERVICE (2026.1128.1774):
     /// report a verified plain-G-code slice as 'done' —
@@ -874,16 +962,24 @@ public sealed class SlicePoller
     /// Slice-output name rule (Nov 7, 2026): the reported
     /// file name carries no "_" (plateN.gcode); the
     /// slicer's on-disk name is unchanged.</summary>
-    private async Task ReportGcodeAsync(SliceJob job, string gcodePath, int plate, SliceEngine.RunningSlice run, CancellationToken ct)
+    private async Task ReportGcodeAsync(SliceJob job, string gcodePath, int plate, string workDir, string? cacheKey, bool fromCache, CancellationToken ct)
     {
         var qty = SliceQuantity.NormalizeQuantity(job.Quantity);
         var sliceTool = EffectiveTargetTool(job.Slicer, job.TargetTool);
-        var (thumbnailBase64, gramPlan, reportPath, decl) = await BuildSliceImageAsync(job, gcodePath, run, injectThumbnail: true, ct);
+        var (thumbnailBase64, gramPlan, reportPath, decl) = await BuildSliceImageAsync(job, gcodePath, workDir, injectThumbnail: true, ct);
+        // PLATE CACHE (V2a, §F.32): keep this fresh plate
+        // for the next identical slice job (bounded cache;
+        // the fingerprint verifies it before reuse). A
+        // cache hit never re-stores (the lookup already
+        // touched its last-used time).
+        if (PlateCache is not null && cacheKey is not null && !fromCache)
+            PlateCache.Store(cacheKey, job.SliceJobId, job.LibraryFileId ?? "", gcodePath, DateTime.UtcNow,
+                job.TargetModel ?? "", plate, "gcode", decl?.TotalMinutes, decl?.TotalGrams);
         var pathToReport = reportPath ?? gcodePath;
         var bytes = await File.ReadAllBytesAsync(pathToReport, ct);
         if (bytes.Length > MaxReportBytes)
         {
-            var tooBigKept = RetainFailedSliceDir(run.WorkDir, job.SliceJobId);
+            var tooBigKept = RetainFailedSliceDir(workDir, job.SliceJobId);
             Program.Log($"[slice] Job {job.SliceJobId}: sliced G-code is {bytes.Length} bytes raw ({Base64Length(bytes.Length)} bytes base64), over the {MaxReportBytes} report cap. Failed; nothing attached.{EvidenceSuffix(tooBigKept)}");
             await ReportSliceFailedAsync(job, $"Sliced G-code is too large to report to the dashboard ({bytes.Length} bytes raw, {Base64Length(bytes.Length)} bytes base64; the dashboard accepts {MaxReportBytes} bytes decoded).{EvidenceSuffix(tooBigKept)}", ct);
             return;
@@ -891,7 +987,7 @@ public sealed class SlicePoller
         var fileName = $"plate{plate}.gcode";
         var (sliceToolDecl, sliceMaterial, sliceColor) = SliceDeclarationForReport(decl, gramPlan);
         var (sent, sendProblem, sendStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",
-            SliceDoneReason(job, plate, qty, sliceTool) + OrcaCaveat(job), Convert.ToBase64String(bytes), fileName, job.TargetModel, ct,
+            SliceDoneReason(job, plate, qty, sliceTool) + OrcaCaveat(job) + (fromCache ? " (reused cached plate; no re-slice)" : ""), Convert.ToBase64String(bytes), fileName, job.TargetModel, ct,
             thumbnailPngBase64: thumbnailBase64, gramPlan: gramPlan,
             declaredTool: sliceToolDecl, declaredFilamentMaterial: sliceMaterial,
             declaredFilamentColor: sliceColor, plateType: "gcode");
@@ -904,7 +1000,7 @@ public sealed class SlicePoller
         // server failure still stays pending and is retried.
         if (!sent && IsDashboardRefusal(sendStatus))
         {
-            var refusedKept = RetainFailedSliceDir(run.WorkDir, job.SliceJobId);
+            var refusedKept = RetainFailedSliceDir(workDir, job.SliceJobId);
             Program.Log($"[slice] Job {job.SliceJobId}: the dashboard refused the slice report (HTTP {sendStatus}: {sendProblem}); retrying cannot help, so the job fails honestly instead of staying pending.{EvidenceSuffix(refusedKept)}");
             await ReportSliceFailedAsync(job, $"The dashboard refused the slice report (HTTP {sendStatus}: {sendProblem}); the slice will not be retried.{EvidenceSuffix(refusedKept)}", ct);
             return;
@@ -912,7 +1008,7 @@ public sealed class SlicePoller
         Program.Log(sent
             ? $"[slice] Job {job.SliceJobId}: G-code verified and reported ({bytes.Length} bytes, {fileName}{(thumbnailBase64 is not null ? ", thumbnail included" : "")})."
             : $"[slice] Job {job.SliceJobId}: G-code verified but the report did not reach the dashboard ({sendProblem}); the slice job stays pending and will be retried (the slicer will run again).");
-        CleanupDir(run.WorkDir);
+        CleanupDir(workDir);
     }
 
     /// <summary>BRIDGE SLICE SERVICE (2026.1128.1774):
@@ -932,7 +1028,7 @@ public sealed class SlicePoller
     /// the slice (tool / filament / plate type) on the
     /// slice report (2026.1129.1778-remap-before-verify).</summary>
     private async Task<(string? ThumbnailBase64, List<Dictionary<string, object?>>? GramPlan, string? InjectedPath, GcodeDeclaration? Decl)>
-        BuildSliceImageAsync(SliceJob job, string gcodePath, SliceEngine.RunningSlice run, bool injectThumbnail, CancellationToken ct)
+        BuildSliceImageAsync(SliceJob job, string gcodePath, string workDir, bool injectThumbnail, CancellationToken ct)
     {
         List<Dictionary<string, object?>>? gramPlan = null;
         GcodeDeclaration? decl = null;
@@ -959,7 +1055,7 @@ public sealed class SlicePoller
         try
         {
             var preview = await ThumbnailRenderer.ParsePreviewAsync(gcodePath, ct);
-            var processCopy = Path.Combine(run.WorkDir, "process.json");
+            var processCopy = Path.Combine(workDir, "process.json");
             var specs = File.Exists(processCopy)
                 ? ThumbnailRenderer.ThumbnailSpecsFromPreset(processCopy).ToList()
                 : new List<ThumbnailRenderer.ThumbnailSpec> { new(ThumbnailRenderer.DefaultSize, "png") };
@@ -984,8 +1080,8 @@ public sealed class SlicePoller
                     var injected = ThumbnailRenderer.InjectMissingThumbnails(text, pngs);
                     if (injected != text)
                     {
-                        var tmpPath = Path.Combine(run.WorkDir, "gcode-with-thumb.gcode.tmp");
-                        injectedPath = Path.Combine(run.WorkDir, "gcode-with-thumb.gcode");
+                        var tmpPath = Path.Combine(workDir, "gcode-with-thumb.gcode.tmp");
+                        injectedPath = Path.Combine(workDir, "gcode-with-thumb.gcode");
                         await File.WriteAllTextAsync(tmpPath, injected, ct);
                         File.Move(tmpPath, injectedPath, overwrite: true);
                         if (new FileInfo(injectedPath).Length < new FileInfo(gcodePath).Length)
@@ -1036,7 +1132,7 @@ public sealed class SlicePoller
     internal static string BambuExport3mfArg(int plate)
         => SliceEngine.BambuExport3mfArg(plate);
 
-    private async Task ReportBambuPlateAsync(SliceJob job, string exportPath, int plate, SliceEngine.RunningSlice run, CancellationToken ct)
+    private async Task ReportBambuPlateAsync(SliceJob job, string exportPath, int plate, string workDir, string? cacheKey, bool fromCache, CancellationToken ct)
     {
         // BRIDGE SLICE SERVICE (2026.1128.1774): the engine
         // already validated the plate as a ZIP plate and the
@@ -1055,7 +1151,7 @@ public sealed class SlicePoller
         string? innerGcode = null;
         try
         {
-            innerGcode = Path.Combine(run.WorkDir, "plate-inner.gcode");
+            innerGcode = Path.Combine(workDir, "plate-inner.gcode");
             using var zip = ZipFile.OpenRead(exportPath);
             var entry = zip.GetEntry($"Metadata/plate_{plate}.gcode");
             if (entry is not null)
@@ -1069,11 +1165,22 @@ public sealed class SlicePoller
             innerGcode = null;
         }
         if (innerGcode is not null && File.Exists(innerGcode))
-            (thumbnailBase64, gramPlan, _, decl) = await BuildSliceImageAsync(job, innerGcode, run, injectThumbnail: false, ct);
+            (thumbnailBase64, gramPlan, _, decl) = await BuildSliceImageAsync(job, innerGcode, workDir, injectThumbnail: false, ct);
+        // PLATE CACHE (V2a, §F.32): keep this fresh plate
+        // for the next identical slice job — the totals
+        // come from the plate itself, so the ship-by
+        // warning can estimate from the cache. A cache hit
+        // never re-stores.
+        if (PlateCache is not null && cacheKey is not null && !fromCache)
+        {
+            var (pg, pm) = BambuPlatePackager.TryReadPlateTotals(exportPath);
+            PlateCache.Store(cacheKey, job.SliceJobId, job.LibraryFileId ?? "", exportPath, DateTime.UtcNow,
+                job.TargetModel ?? "", plate, "plate", pm, pg);
+        }
         var bytes = await File.ReadAllBytesAsync(exportPath, ct);
         if (bytes.Length > MaxReportBytes)
         {
-            var tooBigKept = RetainFailedSliceDir(run.WorkDir, job.SliceJobId);
+            var tooBigKept = RetainFailedSliceDir(workDir, job.SliceJobId);
             Program.Log($"[slice] Job {job.SliceJobId}: sliced plate is {bytes.Length} bytes raw ({Base64Length(bytes.Length)} bytes base64), over the {MaxReportBytes} report cap. Failed; nothing attached.{EvidenceSuffix(tooBigKept)}");
             await ReportSliceFailedAsync(job, $"Sliced plate is too large to report to the dashboard ({bytes.Length} bytes raw, {Base64Length(bytes.Length)} bytes base64; the dashboard accepts {MaxReportBytes} bytes decoded).{EvidenceSuffix(tooBigKept)}", ct);
             return;
@@ -1083,7 +1190,7 @@ public sealed class SlicePoller
         var (sliceToolDecl, sliceMaterial, sliceColor) = SliceDeclarationForReport(decl, gramPlan,
             usedPositions.Length > 0 ? usedPositions[0] : null);
         var (sent, sendProblem, sendStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",
-            $"Sliced for {job.TargetModel}, plate {plate} (real .gcode.3mf plate{(qty > 1 ? $", {qty} copies" : "")}).", null, fileName, job.TargetModel, ct,
+            $"Sliced for {job.TargetModel}, plate {plate} (real .gcode.3mf plate{(qty > 1 ? $", {qty} copies" : "")})." + (fromCache ? " (reused cached plate; no re-slice)" : ""), null, fileName, job.TargetModel, ct,
             plateBase64: Convert.ToBase64String(bytes), thumbnailPngBase64: thumbnailBase64, gramPlan: gramPlan,
             declaredTool: sliceToolDecl, declaredFilamentMaterial: sliceMaterial,
             declaredFilamentColor: sliceColor, plateType: "plate");
@@ -1093,7 +1200,7 @@ public sealed class SlicePoller
         // see the G-code path above.
         if (!sent && IsDashboardRefusal(sendStatus))
         {
-            var refusedKept = RetainFailedSliceDir(run.WorkDir, job.SliceJobId);
+            var refusedKept = RetainFailedSliceDir(workDir, job.SliceJobId);
             Program.Log($"[slice] Job {job.SliceJobId}: the dashboard refused the slice report (HTTP {sendStatus}: {sendProblem}); retrying cannot help, so the job fails honestly instead of staying pending.{EvidenceSuffix(refusedKept)}");
             await ReportSliceFailedAsync(job, $"The dashboard refused the slice report (HTTP {sendStatus}: {sendProblem}); the slice will not be retried.{EvidenceSuffix(refusedKept)}", ct);
             return;
@@ -1101,7 +1208,7 @@ public sealed class SlicePoller
         Program.Log(sent
             ? $"[slice] Job {job.SliceJobId}: plate validated and reported ({bytes.Length} bytes, {fileName}{(thumbnailBase64 is not null ? ", thumbnail included" : "")})."
             : $"[slice] Job {job.SliceJobId}: plate validated but the report did not reach the dashboard ({sendProblem}); the slice job stays pending and will be retried (the slicer will run again).");
-        CleanupDir(run.WorkDir);
+        CleanupDir(workDir);
     }
 
     /// <summary>FARM REWRITE (2026.1117.2136, B4): OrcaSlicer
