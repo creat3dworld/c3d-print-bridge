@@ -63,7 +63,7 @@ using MQTTnet.Client;
 
 namespace C3DBridge.Printers;
 
-public sealed class BambuAdapter : IPrinterAdapter
+public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
 {
     private PrinterConfig _cfg;
     private readonly int _mqttPort;
@@ -217,12 +217,12 @@ public sealed class BambuAdapter : IPrinterAdapter
     // 2026.1203.1787-bed-clear-recheck: WHICH real signal
     // confirmed the bed clear — exactly one of
     // "bed_clean_control" / "print_started" /
-    // "auto_release_30min" (see MarkBedCleanConfirmed);
-    // "" when never confirmed. Sent on the status push
-    // so the dashboard can name the signal as the
-    // provenance of the bed-clear pass it writes; a
-    // confirmation with no named signal never becomes a
-    // pass there.
+    // "auto_release_30min" / "printer_complete" (see
+    // MarkBedCleanConfirmed); "" when never confirmed.
+    // Sent on the status push so the dashboard can name
+    // the signal as the provenance of the bed-clear pass
+    // it writes; a confirmation with no named signal
+    // never becomes a pass there.
     private string _bedCleanConfirmedBy = "";
     /// <summary>G11: current bed-confirm state —
     /// "unknown" / "awaiting_confirm" / "confirmed".</summary>
@@ -230,7 +230,8 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// <summary>2026.1203.1787-bed-clear-recheck: the
     /// signal that confirmed the bed clear —
     /// "bed_clean_control" / "print_started" /
-    /// "auto_release_30min", "" when never confirmed.</summary>
+    /// "auto_release_30min" / "printer_complete", "" when
+    /// never confirmed.</summary>
     public string BedCleanConfirmedBy => _bedCleanConfirmedBy;
     /// <summary>G11: when the print that left the bed
     /// awaiting confirmation finished; MinValue when the
@@ -255,21 +256,26 @@ public sealed class BambuAdapter : IPrinterAdapter
     }
     /// <summary>G11: the bed is confirmed clear — by the
     /// bed_clean control, by the 30-minute auto-release,
-    /// or by a print confirming started (the printer's
-    /// own start-time foreign-object check passed, which
-    /// is the automatic detection of a clear bed).
+    /// by a print confirming started (the printer's own
+    /// start-time foreign-object check passed, which is
+    /// the automatic detection of a clear bed), or by the
+    /// operator tapping Complete on the printer's own
+    /// screen (2026.1207.2248-bed-clear-printer-complete:
+    /// the native word went FINISH -> IDLE, source
+    /// "printer_complete").
     /// 2026.1203.1787-bed-clear-recheck: `source` names
     /// the real signal — exactly "bed_clean_control",
-    /// "print_started", or "auto_release_30min". Any
-    /// other word stores "" (never an invented signal):
-    /// the dashboard writes its bed-clear pass only from
-    /// one of the three words.</summary>
+    /// "print_started", "auto_release_30min", or
+    /// "printer_complete". Any other word stores ""
+    /// (never an invented signal): the dashboard writes
+    /// its bed-clear pass only from one of the four
+    /// words.</summary>
     public void MarkBedCleanConfirmed(string source = "")
     {
         _bedCleanState = "confirmed";
         _bedCleanConfirmedUtc = DateTime.UtcNow;
         _bedCleanAwaitingSinceUtc = DateTime.MinValue;
-        _bedCleanConfirmedBy = source is "bed_clean_control" or "print_started" or "auto_release_30min" ? source : "";
+        _bedCleanConfirmedBy = source is "bed_clean_control" or "print_started" or "auto_release_30min" or "printer_complete" ? source : "";
     }
     /// <summary>G11: a print on this printer confirmed
     /// started — the native start-time check passed, so

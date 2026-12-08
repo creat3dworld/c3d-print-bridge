@@ -1871,37 +1871,46 @@ public sealed record PrinterStatus
     /// <summary>2026.1202.1785-fleet-hub-parity (G11):
     /// bed-confirm state (CONTRACT.md §D.2 / §F.1).
     /// "unknown" = the bridge has not seen a finished
-    /// print on this printer since it started (U1 always:
-    /// no bed_clean concept). "awaiting_confirm" = a print
-    /// finished or failed on this printer and the bed has
-    /// not been confirmed clear since (the next Bambu job
-    /// holds on `bed-clean` until confirmed or the
-    /// 30-minute auto-release). "confirmed" = the bed was
+    /// print on this printer since it started.
+    /// "awaiting_confirm" = a print finished or failed on
+    /// this printer and the bed has not been confirmed
+    /// clear since (the next Bambu job holds on
+    /// `bed-clean` until confirmed or the 30-minute
+    /// auto-release; the U1 holds nothing — its bed flag
+    /// is the dashboard's count, cleared by the same
+    /// confirmed push). "confirmed" = the bed was
     /// confirmed clear (dashboard bed_clean control, the
-    /// auto-release, or a new print's native start-time
-    /// foreign-object check passing). Never snapshot
-    /// comparison — the confirm is an operator step, and
-    /// the automatic detection is the printer's own
-    /// start-time check.</summary>
+    /// auto-release, a new print's native start-time
+    /// foreign-object check passing, or the operator
+    /// tapping Complete on the printer's own screen —
+    /// 2026.1207.2248-bed-clear-printer-complete). Never
+    /// snapshot comparison — the confirm is an operator
+    /// step or the printer's own completion
+    /// acknowledgement, and the automatic detection is
+    /// the printer's own start-time check.</summary>
     [JsonPropertyName("bed_clean_state")] public string BedCleanState { get; init; } = "unknown";
     /// <summary>2026.1202.1785-fleet-hub-parity (G11):
     /// Unix seconds when the bed was last confirmed
     /// clear, or null when never confirmed (unknown /
     /// awaiting). Set by the bed_clean control, by the
-    /// 30-minute auto-release, or by a print confirming
-    /// started (native check passed).</summary>
+    /// 30-minute auto-release, by a print confirming
+    /// started (native check passed), or by the operator
+    /// tapping Complete on the printer's screen.</summary>
     [JsonPropertyName("bed_clean_confirmed_unix")] public long? BedCleanConfirmedUnix { get; init; }
     /// <summary>2026.1203.1787-bed-clear-recheck: WHICH
     /// real signal confirmed the bed clear (CONTRACT.md
     /// §F.1). Exactly one of "bed_clean_control" (the
     /// operator tapped Confirm bed clear), "print_started"
     /// (a print started — the printer's own start-time
-    /// foreign-object check passed), or
+    /// foreign-object check passed),
     /// "auto_release_30min" (the 30-minute bound
-    /// elapsed). "" when never confirmed. The dashboard
-    /// writes its bed-clear pass only from one of these
-    /// words — a confirmation with no named signal never
-    /// becomes a pass.</summary>
+    /// elapsed), or "printer_complete" (the operator
+    /// tapped Complete on the printer's own screen —
+    /// 2026.1207.2248-bed-clear-printer-complete). "" when
+    /// never confirmed. The dashboard writes its
+    /// bed-clear pass only from one of these words — a
+    /// confirmation with no named signal never becomes a
+    /// pass.</summary>
     [JsonPropertyName("bed_clean_confirmed_by")] public string BedCleanConfirmedBy { get; init; } = "";
 }
 

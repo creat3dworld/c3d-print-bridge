@@ -362,6 +362,21 @@ public sealed class FarmPoller
     /// is no stale clock to resume from).</summary>
     private readonly Dictionary<string, (DateTime LastRecheckUtc, DateTime FinishedUtc, DateTime PostFinishDoneForUtc)> _bedRecheck = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>2026.1207.2248-bed-clear-printer-complete:
+    /// the last native completion word observed per printer
+    /// ("FINISH" / "complete" / ...), keyed by printer
+    /// name — the FarmPoller's memory for the
+    /// Complete-acknowledgement detector
+    /// (DetectPrinterCompleteAcks). In-memory only, reset
+    /// on an offline gap: a printer that rebooted while
+    /// the bridge was away must never look acknowledged,
+    /// and a bridge restart loses at most the in-flight
+    /// word — the printer stays in complete / FINISH until
+    /// the tap, so the next live poll re-observes it and
+    /// the tap after that still fires. "" = never observed
+    /// (never a signal).</summary>
+    private readonly Dictionary<string, string> _lastNativeState = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>2026.1203.1793-bedstate-ip: what the
     /// bed-clean state store last held, keyed by printer
     /// name — (state, finish time). PersistBedCleanStates
@@ -620,6 +635,15 @@ public sealed class FarmPoller
         // the cadence so a restored hold is re-checked on
         // this same tick.
         RestoreBedCleanStates(statuses, jobs);
+        // 2026.1207.2248-bed-clear-printer-complete: the
+        // Complete-acknowledgement detector — the operator
+        // tapped Complete on a printer's own screen. Runs
+        // after the monitor (this tick's finish / start
+        // observations are already in) and before the
+        // re-check, so a tap this tick confirms the bed on
+        // this same tick's push. Bambu + U1; the re-check
+        // below stays Bambu-only.
+        DetectPrinterCompleteAcks(statuses);
         // 2026.1203.1787-bed-clear-recheck: the bed-clear
         // re-check cadence — re-evaluate every Bambu
         // printer in awaiting_confirm on Marlena's
@@ -1212,6 +1236,89 @@ public sealed class FarmPoller
             return;
         _bedRecheck.TryGetValue(bambu.Name, out var prev);
         _bedRecheck[bambu.Name] = (prev.LastRecheckUtc, DateTime.UtcNow, DateTime.MinValue);
+    }
+
+    /// <summary>2026.1207.2248-bed-clear-printer-complete:
+    /// the U1 twin of NoteBedFinished — a print finished,
+    /// failed, or was stopped on this U1 printer, so the
+    /// bed now awaits confirmation (MarkPrintFinished).
+    /// No re-check clock: the U1 never enters the re-check
+    /// cadence (its bed state is transition-driven —
+    /// DetectPrinterCompleteAcks — not re-checked), and no
+    /// persist/restore: a restart loses at most the
+    /// in-flight awaiting flag, and the printer stays in
+    /// "complete" until the tap, so the next live poll
+    /// re-observes it.</summary>
+    private void NoteU1BedFinished(SnapmakerAdapter snap)
+    {
+        snap.MarkPrintFinished();
+    }
+
+    /// <summary>2026.1207.2248-bed-clear-printer-complete:
+    /// the operator tapped Complete on a printer's own
+    /// screen (Marlena, Dec 7, 2026 — that tap must mark
+    /// the job done AND clear the bed; most jobs are never
+    /// marked Collected, and no dashboard step can be
+    /// required). Watches each printer's native completion
+    /// word across live polls (PrinterCompleteAck): a
+    /// complete / FINISH -> standby / IDLE transition is
+    /// the printer's own acknowledgement — the bed is
+    /// confirmed clear with source "printer_complete". A
+    /// complete / FINISH -> printing / RUNNING transition
+    /// is a new print starting ("print_started"). Runs
+    /// every tick, after the monitor (so this tick's
+    /// finish / start observations are already in) and
+    /// before the re-check: a dict lookup + string compare
+    /// per printer, so the bed clears within one poll of
+    /// the tap. Only an OBSERVED transition fires — a bare
+    /// idle / standby word with no observed finish before
+    /// it proves nothing, and an offline gap resets the
+    /// previous word (a rebooted printer must never look
+    /// acknowledged). The re-check cadence below stays
+    /// Bambu-only and unchanged; this detector is the
+    /// only bed-clear path that runs for the U1.</summary>
+    private void DetectPrinterCompleteAcks(IReadOnlyDictionary<string, PrinterStatus> statuses)
+    {
+        foreach (var adapter in _printers.All)
+        {
+            var kind = adapter switch
+            {
+                BambuAdapter => "bambu",
+                SnapmakerAdapter => "snapmaker",
+                _ => "",
+            };
+            if (kind == "") continue;
+            if (!statuses.TryGetValue(adapter.Name, out var live))
+            {
+                _lastNativeState.Remove(adapter.Name);
+                continue;
+            }
+            var state = (live.State ?? "").Trim().ToLowerInvariant();
+            if (state == "offline")
+            {
+                // An offline gap breaks the chain: a printer
+                // that rebooted resets its completion word,
+                // so a post-reboot standby must never read as
+                // an acknowledgement of a pre-reboot finish.
+                _lastNativeState.Remove(adapter.Name);
+                continue;
+            }
+            if (adapter is not IBedCleanState bed) continue;
+            var prev = _lastNativeState.TryGetValue(adapter.Name, out var p) ? p : "";
+            var cur = (live.NativeState ?? "").Trim();
+            var (source, reason) = PrinterCompleteAck.Detect(prev, cur, kind);
+            if (source == "printer_complete")
+            {
+                bed.MarkBedCleanConfirmed(source);
+                Program.Log($"[farm] Bed on '{adapter.Name}' confirmed clear: {reason} (source: printer_complete).");
+            }
+            else if (source == "print_started")
+            {
+                bed.MarkPrintStarted();
+                Program.Log($"[farm] Bed on '{adapter.Name}' confirmed clear: {reason} (source: print_started).");
+            }
+            _lastNativeState[adapter.Name] = cur;
+        }
     }
 
     /// <summary>CONTRACT-GAPS BUILD (2026.1201.1783): reconcile
@@ -2140,7 +2247,14 @@ public sealed class FarmPoller
         // printer's own start-time foreign-object check
         // (HMS 0300-8017): a print that confirms started
         // passed it, so MarkPrintStarted clears the state.
-        // The U1 has no bed_clean concept and is unaffected.
+        // The U1 has no bed-clean dispatch hold — it never
+        // enters this hold (Bambu only), and its bed state
+        // is transition-driven instead
+        // (DetectPrinterCompleteAcks): the operator tapping
+        // Complete on its screen (complete -> standby) or a
+        // new print starting (complete -> printing) clears
+        // it, so the dashboard's "Awaiting bed clear" count
+        // drops from the U1's confirmed push.
         if (adapter is BambuAdapter bambuHold)
         {
             if (string.Equals(bambuHold.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase))
@@ -3454,6 +3568,8 @@ public sealed class FarmPoller
             // the next Bambu job.
             if (adapter is BambuAdapter bambuStop)
                 NoteBedFinished(bambuStop);
+            else if (adapter is SnapmakerAdapter snapStop)
+                NoteU1BedFinished(snapStop);
             // 2026.1202.0319-watchtower-phase2: the stop
             // landed on a printing/paused job, so the live
             // extruded figure is this job's — attach it.
@@ -3889,6 +4005,8 @@ public sealed class FarmPoller
             TempWatch?.Forget(active.Job.JobId);
             if (active.Adapter is BambuAdapter bambuStop)
                 NoteBedFinished(bambuStop);
+            else if (active.Adapter is SnapmakerAdapter snapStop)
+                NoteU1BedFinished(snapStop);
             var (grams, basis) = MeasuredGrams(live, active.Job, true);
             var cancelText = string.IsNullOrWhiteSpace(reason) ? "Cancelled from the tray by the operator." : reason.Trim();
             Program.Log($"[farm] Job {active.Job.JobId} cancelled on '{printerName}' from the tray: {cancelText}");
@@ -4096,6 +4214,8 @@ public sealed class FarmPoller
                 // it clears any awaiting-confirm state.
                 if (active.Adapter is BambuAdapter bambuStart)
                     bambuStart.MarkPrintStarted();
+                else if (active.Adapter is SnapmakerAdapter snapStart)
+                    snapStart.MarkPrintStarted();
                 if (wasBedWatch)
                 {
                     // The print confirmed started with no
@@ -4178,6 +4298,8 @@ public sealed class FarmPoller
                 // confirmation before the next Bambu job.
                 if (active.Adapter is BambuAdapter bambuFin)
                     NoteBedFinished(bambuFin);
+                else if (active.Adapter is SnapmakerAdapter snapFin)
+                    NoteU1BedFinished(snapFin);
                 continue;
             }
             if (live.State == "error")
@@ -4225,6 +4347,8 @@ public sealed class FarmPoller
                 // away).
                 if (active.Adapter is BambuAdapter bambuErr)
                     NoteBedFinished(bambuErr);
+                else if (active.Adapter is SnapmakerAdapter snapErr)
+                    NoteU1BedFinished(snapErr);
                 // BRIDGE-CONFIG HEALTH (2026.1109.2139):
                 // a printer-reported error on a farm job is
                 // a printer_fault error report (with job_id),

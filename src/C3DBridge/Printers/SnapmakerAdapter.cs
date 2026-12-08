@@ -104,7 +104,7 @@ using System.Text.Json;
 
 namespace C3DBridge.Printers;
 
-public sealed class SnapmakerAdapter : IPrinterAdapter
+public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
 {
     private readonly PrinterConfig _cfg;
     private readonly int _port;
@@ -149,6 +149,77 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
     private CancellationTokenSource? _keepaliveCts;
     private Task? _keepaliveTask;
     private DateTime _lastKeepaliveLogUtc = DateTime.MinValue;
+    // 2026.1207.2248-bed-clear-printer-complete — bed-confirm
+    // state, owned by this adapter and surfaced on the status
+    // push (CONTRACT.md §D.2 / §F.1), exactly like the Bambu
+    // side. "unknown" = no finished print seen since bridge
+    // start; "awaiting_confirm" = a print finished or failed
+    // and the bed has not been confirmed clear since;
+    // "confirmed" = confirmed clear — by the operator tapping
+    // Complete on the printer's touchscreen (print_stats
+    // complete -> standby, source "printer_complete"), or by
+    // a new print starting ("print_started"). There is NO
+    // 30-minute auto-release and NO bed_clean control on the
+    // U1: no start-time foreign-object check to serve as the
+    // safety net, and no bed_clean printer command — the
+    // automatic signals are the printer's own completion
+    // acknowledgement and a new print start. The state is
+    // memory-only (no persist/restore): a restart loses at
+    // most the in-flight awaiting flag, and the printer stays
+    // in "complete" until the tap, so the next live poll
+    // re-observes it and the tap after that still fires.
+    private string _bedCleanState = "unknown";
+    private DateTime _bedCleanAwaitingSinceUtc = DateTime.MinValue;
+    private DateTime _bedCleanConfirmedUtc = DateTime.MinValue;
+    private string _bedCleanConfirmedBy = "";
+    /// <summary>Bed-confirm state — "unknown" /
+    /// "awaiting_confirm" / "confirmed".</summary>
+    public string BedCleanState => _bedCleanState;
+    /// <summary>The signal that confirmed the bed clear —
+    /// "printer_complete" / "print_started", "" when never
+    /// confirmed.</summary>
+    public string BedCleanConfirmedBy => _bedCleanConfirmedBy;
+    /// <summary>Unix seconds the bed was last confirmed
+    /// clear; null when never confirmed.</summary>
+    public long? BedCleanConfirmedUnix => _bedCleanConfirmedUtc == DateTime.MinValue
+        ? null : new DateTimeOffset(_bedCleanConfirmedUtc).ToUnixTimeSeconds();
+    /// <summary>When the print that left the bed awaiting
+    /// confirmation finished; MinValue when the state is
+    /// not awaiting_confirm.</summary>
+    public DateTime BedCleanAwaitingSinceUtc => _bedCleanAwaitingSinceUtc;
+    /// <summary>A print finished or failed on this printer
+    /// — the bed now awaits confirmation. Called by the
+    /// FarmPoller at the terminal transitions it already
+    /// observes. Idempotent: re-marking while already
+    /// awaiting keeps the ORIGINAL finish time.</summary>
+    public void MarkPrintFinished()
+    {
+        if (_bedCleanState == "awaiting_confirm") return;
+        _bedCleanState = "awaiting_confirm";
+        _bedCleanAwaitingSinceUtc = DateTime.UtcNow;
+    }
+    /// <summary>The bed is confirmed clear — by the operator
+    /// tapping Complete on the printer's own screen (the
+    /// native word went complete -> standby, source
+    /// "printer_complete"), or by a print confirming
+    /// started (source "print_started"). Any other word
+    /// stores "" (never an invented signal): the dashboard
+    /// writes its bed-clear pass only from a named signal.
+    /// There is no "bed_clean_control" and no
+    /// "auto_release_30min" on the U1 — no such control
+    /// and no such bound exist for it.</summary>
+    public void MarkBedCleanConfirmed(string source = "")
+    {
+        _bedCleanState = "confirmed";
+        _bedCleanConfirmedUtc = DateTime.UtcNow;
+        _bedCleanAwaitingSinceUtc = DateTime.MinValue;
+        _bedCleanConfirmedBy = source is "printer_complete" or "print_started" ? source : "";
+    }
+    /// <summary>A print on this printer confirmed started
+    /// — the bed was clear at start. Same effect as a
+    /// confirm; called by the FarmPoller when the monitor
+    /// first sees printing.</summary>
+    public void MarkPrintStarted() => MarkBedCleanConfirmed("print_started");
     /// <summary>Reason the last snapshot attempt returned null
     /// (SnapshotRules code); null when the last attempt
     /// succeeded or none has been attempted.</summary>
@@ -665,6 +736,14 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
                 ProgressPercent = percent,
                 FilamentUsedMm = filamentUsedMm,
                 Detail = detail,
+                // 2026.1207.2248-bed-clear-printer-complete:
+                // bed-confirm state, surfaced on the status
+                // push exactly like the Bambu side
+                // (CONTRACT.md §D.2 / §F.1) — the U1 now
+                // reports it instead of staying "unknown".
+                BedCleanState = _bedCleanState,
+                BedCleanConfirmedUnix = BedCleanConfirmedUnix,
+                BedCleanConfirmedBy = _bedCleanConfirmedBy,
                 // 2026.1122.1759-printer-controls: U1 filament
                 // from print_task_config (+ filament_detect
                 // cross-check), cached 60 s inside

@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- Replica/unit harness for the
+         2026.1207.2256-bed-clear-printer-complete bridge build.
+         Direct DLL reference to the Release bridge build, like
+         printer-controls-harness. Build the bridge Release
+         FIRST, then this. Tests the REAL Complete-acknowledgement
+         detector (PrinterCompleteAck, pure), the REAL bed-clean
+         state machines (SnapmakerAdapter + BambuAdapter via
+         IBedCleanState), the REAL PrinterStatus wire shape, and
+         the FarmPoller wiring (source pins). No printer, no
+         dashboard, no network. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="C3DBridge">
+      <HintPath>../../src/C3DBridge/bin/Release/net8.0-windows/C3DBridge.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

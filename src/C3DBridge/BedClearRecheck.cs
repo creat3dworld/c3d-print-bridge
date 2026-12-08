@@ -34,21 +34,33 @@
 //       idle word — dismisses nothing. NEVER treat "no
 //       signal" as "clear".
 //
-// There is deliberately NO third signal: the printer's
-// gcode_state word does NOT transition FINISH -> IDLE
-// when the operator takes the print off the bed — the
-// word is the last job's outcome and only resets when a
-// new print starts (see MapBambuState), which is also
-// why the bed_clean control stays gated on a fresh
-// FINISH/FAILED read. No standalone printer query
+// There is deliberately NO third signal in THIS cadence:
+// the printer's gcode_state word does NOT transition
+// FINISH -> IDLE when the operator takes the print off
+// the bed — the word is the last job's outcome and only
+// resets when a new print starts (see MapBambuState),
+// which is also why the bed_clean control stays gated on
+// a fresh FINISH/FAILED read. No standalone printer query
 // returns "bed clear/occupied", and no snapshot
 // comparison exists anywhere in this build — the
 // re-check re-reads the live state and applies the two
 // signals above, nothing else.
 //
-// The U1 has no bed_clean concept and never enters this
-// engine: the FarmPoller only re-checks BambuAdapter
-// instances.
+// The FOURTH signal — the operator tapping Complete on
+// the printer's own screen — lives OUTSIDE this cadence:
+// 2026.1207.2248-bed-clear-printer-complete watches the
+// native completion word across live polls in the
+// FarmPoller (PrinterCompleteAck: FINISH -> IDLE on
+// Bambu, complete -> standby on the U1) and confirms the
+// bed the moment the transition is observed, within one
+// poll of the tap. The U1's bed state is transition-driven
+// there, not re-checked here: the FarmPoller only
+// re-checks BambuAdapter instances, as before.
+//
+// The U1 never enters this engine: the FarmPoller only
+// re-checks BambuAdapter instances — the U1's bed state
+// is transition-driven in the FarmPoller instead (see the
+// fourth-signal note above).
 
 namespace C3DBridge;
 
