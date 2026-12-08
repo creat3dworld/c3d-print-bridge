@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- Replica/unit harness for the 2026.1207.2213-per-printer-command-queue
+         bridge build. Direct DLL reference to the Release bridge build,
+         like printer-controls-harness. Build the bridge Release FIRST,
+         then this. Drives the REAL FarmPoller.PollControlsAsync (via
+         reflection) against a stub dashboard (raw TcpListener, IPv6Any
+         dual-mode — the VM loopback pattern) and two stub Moonraker
+         printers (Snapmaker adapters pointed at localhost with
+         per-printer ports): different-printer commands run in parallel,
+         same-printer commands serialize in order, mixed-identity
+         intents to one printer land in one group, failing commands are
+         logged AND reported with a reason, and machine-level commands
+         never block printer groups. Exit code 0 = all pass. No printer,
+         no dashboard, no network beyond loopback. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="C3DBridge">
+      <HintPath>../../src/C3DBridge/bin/Release/net8.0-windows/C3DBridge.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

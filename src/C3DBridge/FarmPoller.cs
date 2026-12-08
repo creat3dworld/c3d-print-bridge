@@ -216,7 +216,7 @@ public sealed class FarmPoller
     // and _sendingFarm guards against a second send for
     // the same job while one is in flight.
     private readonly ConcurrentDictionary<string, byte> _sendingFarm = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> _lightStates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _lightStates = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>BRIDGE-READS BUILD: last streaming G-code parse
     /// per printer name, for the Worker status overlay (same
     /// pattern as LightStateFor). Last-parse semantics: it
@@ -4301,6 +4301,30 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Control poll failed: {problem}");
             return;
         }
+        // PER-PRINTER COMMAND QUEUE (2026.1207.2213-per-printer-command-queue, Marlena's rule
+        // Dec 7, 2026 22:02 EST): the system must queue
+        // requests that have to wait for each other, never
+        // silently drop one. Within one poll tick the bridge
+        // used to run every control SEQUENTIALLY in a single
+        // foreach, so a slow command to one printer delayed
+        // a command to a different printer in the same tick
+        // (and, at the poll cadence, a slow first command
+        // could push a second printer's command to the next
+        // tick entirely). Now the tick groups the controls
+        // by their RESOLVED printer — serial first, then
+        // name, then IP, the same identity order
+        // ResolveControlAdapter uses — and runs ONE task per
+        // printer group, awaiting all groups. Same-printer
+        // commands still serialize IN ORDER inside their
+        // group; different-printer commands proceed in
+        // parallel and are never blocked by each other.
+        // Machine-level commands (install_slicers, scan_now)
+        // keep their existing handling below: background
+        // tasks, before adapter resolution, unchanged.
+        // Controls naming no printer this bridge serves are
+        // still logged AND reported as failed right here
+        // (no printer I/O, so nothing waits on them).
+        var groups = new Dictionary<IPrinterAdapter, List<(FarmControl Control, bool ByIdentity)>>();
         foreach (var control in controls)
         {
             var command = control.Command.Trim().ToLowerInvariant();
@@ -4331,6 +4355,7 @@ public sealed class FarmPoller
                 HandleScanNowControl(control);
                 continue;
             }
+
             // 2026.1122.1760-heater-real-state, extended
             // 2026.1206.1811-serial-matching: resolve by
             // SERIAL first (the dashboard's serial-key for
@@ -4348,663 +4373,728 @@ public sealed class FarmPoller
                 await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, "No matching printer configured on this bridge.", ct);
                 continue;
             }
-            if (command == "lights")
+            if (!groups.TryGetValue(adapter, out var group))
             {
-                // LEGACY LIGHTS FARM-LIST CHECK
-                // (2026.1122.1760-heater-real-state, extended
-                // 2026.1206.1811-serial-matching): `lights`
-                // is the oldest control and the only one that
-                // ever resolved by IP alone — an intent naming
-                // a printer that is NOT in this bridge's farm
-                // list would still fire when its IP happened
-                // to match a configured printer. Every newer
-                // command refuses an unknown printer, and
-                // `lights` now does the same: the printer
-                // must resolve BY NAME or BY SERIAL. A stale
-                // dashboard name (or an empty one) with no
-                // matching serial is refused with a reason,
-                // never executed on the IP match.
-                if (!byIdentity)
-                {
-                    var unknownName = $"Lights refused: printer '{control.PrinterName}' is not in this bridge's farm list — the IP alone does not identify a farm printer.";
-                    Program.Log($"[farm] Control 'lights' for '{control.PrinterName}' / {control.PrinterIp} not executed: {unknownName}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, unknownName, ct);
-                    continue;
-                }
-                var (ledOk, ledReason, ledDetail) = adapter switch
-                {
-                    SnapmakerAdapter snap => await ExecLightsAsync(snap, ct),
-                    BambuAdapter bambu => await ExecBambuLightsAsync(bambu, ct),
-                    _ => (false, $"Light control is not supported for printer type '{adapter.Type}'.", ""),
-                };
-                if (ledOk)
-                    _lightStates[adapter.Name] = "on";
-                Program.Log(ledOk
-                    ? $"[farm] Lights ON sent to {adapter.Name}."
-                    : $"[farm] Lights ON to {adapter.Name} failed: {ledReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, ledOk,
-                    ledOk ? ledDetail : ledReason, ct);
-                continue;
+                group = new List<(FarmControl Control, bool ByIdentity)>();
+                groups[adapter] = group;
             }
-            if (command == "reboot")
-            {
-                // REBOOT (2026.1105): remote printer restart, so
-                // an errored printer can be cleared without
-                // walking to it. Bambu via MQTT system reboot;
-                // Snapmaker via Moonraker POST /machine/reboot;
-                // generic adapters report not supported. The
-                // live-state gate in ExecBambuRebootAsync /
-                // ExecSnapmakerRebootAsync is the safety: only
-                // idle/error proceed, so a stale dashboard page
-                // cannot reboot a printer that has since started.
-                var (rebootOk, rebootReason, rebootDetail) = adapter switch
-                {
-                    BambuAdapter bambu => await ExecBambuRebootAsync(bambu, ct),
-                    SnapmakerAdapter snapmaker => await ExecSnapmakerRebootAsync(snapmaker, ct),
-                    _ => (false, $"Reboot is not supported for printer type '{adapter.Type}'.", ""),
-                };
-                Program.Log(rebootOk
-                    ? $"[farm] Reboot sent to {adapter.Name}."
-                    : $"[farm] Reboot to {adapter.Name} failed: {rebootReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, rebootOk,
-                    rebootOk ? rebootDetail : rebootReason, ct);
-                continue;
-            }
-            if (command == "firmware_push")
-            {
-                // FIRMWARE PUSH (2026.1206.1809-firmware-push,
-                // CONTRACT.md §V): U1-on-Paxx only — a Bambu or
-                // generic printer is refused at once (Bambu is
-                // OTA-managed; there is no remote push for it).
-                // Runs on a background task: a push takes
-                // minutes (download + install + reboot + version
-                // verify) and must never stall the poll loop.
-                // The service owns the gates (idle, assigned
-                // job, eligibility, bridge mid-update, already
-                // running) and reports every transition itself.
-                if (adapter is not SnapmakerAdapter snap)
-                {
-                    const string notU1 = "Firmware push is only for a Snapmaker U1 running Paxx firmware — this printer is not a U1 (Bambu printers update through Bambu OTA).";
-                    Program.Log($"[farm] Control 'firmware_push' for '{adapter.Name}' not executed: {notU1}");
-                    await _dashboard.ReportFirmwareControlAsync(control.PrinterIp, "firmware_failed", false, notU1, control.RolloutId, ct);
-                    continue;
-                }
-                HandleFirmwarePushControl(control, snap);
-                continue;
-            }
-            if (command == "load_filament" || command == "unload_filament")
-            {
-                // LOAD / UNLOAD (2026.1119.0710-resume-filament,
-                // corrected 2026.1122.1759-printer-controls,
-                // CONTRACT.md §F.1): physical filament change
-                // on an idle printer. Bambu via MQTT
-                // ams_change_filament; Snapmaker via the native
-                // AUTO_FEEDING EXTRUDER=<n> LOAD=1 / UNLOAD=1
-                // (tray_index names the toolhead). The
-                // live-state gate in the Exec helpers is the
-                // safety: idle ONLY (not error — an errored
-                // printer may have a jammed nozzle), so a stale
-                // dashboard page cannot load a printer that
-                // has since started. A load also needs a
-                // material + color (the dashboard requires
-                // them); an unload does not.
-                var isLoad = command == "load_filament";
-                if (isLoad && (string.IsNullOrWhiteSpace(control.Material) || string.IsNullOrWhiteSpace(control.Color)))
-                {
-                    const string noMaterial = "Load refused: no material and color were supplied with the load request.";
-                    Program.Log($"[farm] Control 'load_filament' for {adapter.Name} not executed: {noMaterial}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noMaterial, ct);
-                    continue;
-                }
-                var (loadOk, loadReason, loadDetail) = adapter switch
-                {
-                    BambuAdapter bambu => await ExecBambuLoadUnloadAsync(bambu, isLoad, control, ct),
-                    SnapmakerAdapter snapmaker => await ExecSnapmakerLoadUnloadAsync(snapmaker, isLoad, control, ct),
-                    _ => (false, $"{(isLoad ? "Load" : "Unload")} is not supported for printer type '{adapter.Type}'.", ""),
-                };
-                var verb = isLoad ? "Load" : "Unload";
-                Program.Log(loadOk
-                    ? $"[farm] {verb} filament sent to {adapter.Name} (tray {(control.TrayIndex?.ToString() ?? "default")}, {control.Material} {control.Color})."
-                    : $"[farm] {verb} filament to {adapter.Name} failed: {loadReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, loadOk,
-                    loadOk ? loadDetail : loadReason, ct);
-                continue;
-            }
-            if (command == "ams_dry_start" || command == "ams_dry_stop")
-            {
-                // AMS DRYING (2026.1120.1758-ams-drying,
-                // CONTRACT.md §F.1): heated-AMS drying on a
-                // Bambu printer (AMS 2 Pro / AMS HT). Bambu
-                // only — a Snapmaker or generic adapter
-                // reports not supported, never executed. The
-                // live-state gate in ExecBambuAmsDryAsync is
-                // the safety: a start runs only on an idle
-                // printer (heating the whole AMS chamber under
-                // a running print risks softening the feeding
-                // filament); a stop runs in any live state
-                // (turning the heater OFF can never hurt a
-                // print). A start also needs a material and a
-                // loaded tray carrying it; a stop needs a
-                // populated tray to name. Every outcome is
-                // reported back so the dashboard can clear the
-                // intent and show the result — nothing is
-                // silently dropped.
-                if (adapter is not BambuAdapter bambu)
-                {
-                    const string notBambu = "AMS drying is only supported on Bambu printers with a heated AMS.";
-                    Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {notBambu}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
-                    continue;
-                }
-                var isStart = command == "ams_dry_start";
-                var (dryOk, dryReason, dryDetail) = await ExecBambuAmsDryAsync(bambu, isStart, control, ct);
-                var dryVerb = isStart ? "Start AMS drying" : "Stop AMS drying";
-                Program.Log(dryOk
-                    ? $"[farm] {dryVerb} sent to {adapter.Name}."
-                    : $"[farm] {dryVerb} to {adapter.Name} failed: {dryReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, dryOk,
-                    dryOk ? dryDetail : dryReason, ct);
-                continue;
-            }
-            if (command == "lights_off")
-            {
-                // LIGHTS OFF (2026.1122.1759-printer-controls,
-                // CONTRACT.md §F.1): the missing half of
-                // lights. Bambu: ledctrl off + lights_report
-                // verification (mirror of the ON path — a
-                // publish the printer never confirms is
-                // reported as failed). U1: SET_LED off; no
-                // printer-reported LED state exists, so OFF
-                // is "sent" and the next snapshot shows
-                // whether the chamber is dark. Any state.
-                var (offOk, offReason, offDetail) = adapter switch
-                {
-                    SnapmakerAdapter snap => await ExecSnapmakerLightsOffAsync(snap, ct),
-                    BambuAdapter bambu => await ExecBambuLightsOffAsync(bambu, ct),
-                    _ => (false, $"Light control is not supported for printer type '{adapter.Type}'.", ""),
-                };
-                if (offOk)
-                    _lightStates[adapter.Name] = "off";
-                Program.Log(offOk
-                    ? $"[farm] Lights OFF sent to {adapter.Name}."
-                    : $"[farm] Lights OFF to {adapter.Name} failed: {offReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, offOk,
-                    offOk ? offDetail : offReason, ct);
-                continue;
-            }
-            if (command == "set_temp")
-            {
-                // TEMP SET (2026.1122.1759-printer-controls,
-                // CONTRACT.md §F.1): heater + target_temp.
-                // Bambu: gcode_line M104/M140/M141, clamped
-                // 300/120/65 (chamber X2D only — the bridge
-                // carries no model field, so that gate is
-                // dashboard-side). U1: SET_HEATER_TEMPERATURE,
-                // clamped to the heater's own max_temp from
-                // configfile. Idle or printing. No-wait only.
-                var (tempOk, tempReason, tempDetail) = adapter switch
-                {
-                    BambuAdapter bambu => await ExecBambuTempAsync(bambu, control, ct),
-                    SnapmakerAdapter snap => await ExecSnapmakerTempAsync(snap, control, ct),
-                    _ => (false, $"Temperature set is not supported for printer type '{adapter.Type}'.", ""),
-                };
-                Program.Log(tempOk
-                    ? $"[farm] Temp set sent to {adapter.Name} ({control.Heater} {control.TargetTemp}°C)."
-                    : $"[farm] Temp set to {adapter.Name} failed: {tempReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, tempOk,
-                    tempOk ? tempDetail : tempReason, ct);
-                continue;
-            }
-            if (command == "set_fan")
-            {
-                // FAN SET (2026.1122.1759-printer-controls):
-                // fan_percent 0–100, converted to 0–255 in
-                // the bridge (M106 S / M107). Primary fan
-                // only. Printing, or idle (test).
-                var (fanOk, fanReason, fanDetail) = adapter switch
-                {
-                    BambuAdapter bambu => await ExecBambuFanAsync(bambu, control, ct),
-                    SnapmakerAdapter snap => await ExecSnapmakerFanAsync(snap, control, ct),
-                    _ => (false, $"Fan set is not supported for printer type '{adapter.Type}'.", ""),
-                };
-                Program.Log(fanOk
-                    ? $"[farm] Fan set sent to {adapter.Name} ({control.FanPercent}%)."
-                    : $"[farm] Fan set to {adapter.Name} failed: {fanReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, fanOk,
-                    fanOk ? fanDetail : fanReason, ct);
-                continue;
-            }
-            if (command == "set_speed")
-            {
-                // SPEED (2026.1122.1759-printer-controls):
-                // Bambu preset 1–4 (print_speed), U1 percent
-                // 50–150 (M220 S, owner-approved clamp).
-                // Printing only. Bambu has no verified speed
-                // readback, so its report is "sent,
-                // unconfirmed"; the U1 verifies against
-                // gcode_move.speed_factor on the next tick.
-                var (speedOk, speedReason, speedDetail) = adapter switch
-                {
-                    BambuAdapter bambu => await ExecBambuSpeedAsync(bambu, control, ct),
-                    SnapmakerAdapter snap => await ExecSnapmakerSpeedAsync(snap, control, ct),
-                    _ => (false, $"Speed set is not supported for printer type '{adapter.Type}'.", ""),
-                };
-                Program.Log(speedOk
-                    ? $"[farm] Speed set sent to {adapter.Name}."
-                    : $"[farm] Speed set to {adapter.Name} failed: {speedReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, speedOk,
-                    speedOk ? speedDetail : speedReason, ct);
-                continue;
-            }
-            if (command == "set_flow")
-            {
-                // FLOW (2026.1122.1759-printer-controls, U1
-                // only): flow_percent 50–150 (M221 S).
-                // Printing only. Bambu reports not supported
-                // — there is no verified Bambu flow command.
-                if (adapter is not SnapmakerAdapter snapFlow)
-                {
-                    const string notU1 = "Flow set is only supported on the U1 (M221).";
-                    Program.Log($"[farm] Control 'set_flow' for {adapter.Name} not executed: {notU1}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
-                    continue;
-                }
-                var (flowOk, flowReason, flowDetail) = await ExecSnapmakerFlowAsync(snapFlow, control, ct);
-                Program.Log(flowOk
-                    ? $"[farm] Flow set sent to {adapter.Name} ({control.FlowPercent}%)."
-                    : $"[farm] Flow set to {adapter.Name} failed: {flowReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, flowOk,
-                    flowOk ? flowDetail : flowReason, ct);
-                continue;
-            }
-            if (command == "skip_object")
-            {
-                // SKIP OBJECT (2026.1122.1759-printer-controls,
-                // Bambu only): obj_list from the plate.
-                // Printing only.
-                if (adapter is not BambuAdapter bambuSkip)
-                {
-                    const string notBambu = "Skip object is only supported on Bambu printers (skip_objects).";
-                    Program.Log($"[farm] Control 'skip_object' for {adapter.Name} not executed: {notBambu}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
-                    continue;
-                }
-                var (skipOk, skipReason, skipDetail) = await ExecBambuSkipObjectAsync(bambuSkip, control, ct);
-                Program.Log(skipOk
-                    ? $"[farm] Skip object sent to {adapter.Name}."
-                    : $"[farm] Skip object to {adapter.Name} failed: {skipReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, skipOk,
-                    skipOk ? skipDetail : skipReason, ct);
-                continue;
-            }
-            if (command == "exclude_object")
-            {
-                // EXCLUDE OBJECT (2026.1122.1759-printer-
-                // controls, U1 only): object_name from the
-                // plate. Printing only; runs only when
-                // [exclude_object] is configured (the
-                // gcode-help probe decides).
-                if (adapter is not SnapmakerAdapter snapEx)
-                {
-                    const string notU1 = "Exclude object is only supported on the U1 (EXCLUDE_OBJECT).";
-                    Program.Log($"[farm] Control 'exclude_object' for {adapter.Name} not executed: {notU1}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
-                    continue;
-                }
-                var (exOk, exReason, exDetail) = await ExecSnapmakerExcludeObjectAsync(snapEx, control, ct);
-                Program.Log(exOk
-                    ? $"[farm] Exclude object sent to {adapter.Name}."
-                    : $"[farm] Exclude object to {adapter.Name} failed: {exReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, exOk,
-                    exOk ? exDetail : exReason, ct);
-                continue;
-            }
-            if (command == "clear_error")
-            {
-                // CLEAR ERROR (2026.1122.1759-printer-controls,
-                // Bambu only): clean_print_error. Error state
-                // only. Clears the printer's error latch; it
-                // does not clear the job's failed state and
-                // does not restart a failed print.
-                if (adapter is not BambuAdapter bambuErr)
-                {
-                    const string notBambu = "Clear error is only supported on Bambu printers (clean_print_error).";
-                    Program.Log($"[farm] Control 'clear_error' for {adapter.Name} not executed: {notBambu}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
-                    continue;
-                }
-                var (errOk, errReason, errDetail) = await ExecBambuClearErrorAsync(bambuErr, ct);
-                Program.Log(errOk
-                    ? $"[farm] Clear error sent to {adapter.Name}."
-                    : $"[farm] Clear error to {adapter.Name} failed: {errReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, errOk,
-                    errOk ? errDetail : errReason, ct);
-                continue;
-            }
-            if (command == "calibrate")
-            {
-                // CALIBRATION (2026.1122.1759-printer-controls,
-                // Bambu only): calibration_option bitmask 2/4/8.
-                // Idle only — a calibration run moves the
-                // toolhead and heats the bed.
-                if (adapter is not BambuAdapter bambuCal)
-                {
-                    const string notBambu = "Calibration is only supported on Bambu printers.";
-                    Program.Log($"[farm] Control 'calibrate' for {adapter.Name} not executed: {notBambu}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
-                    continue;
-                }
-                var (calOk, calReason, calDetail) = await ExecBambuCalibrateAsync(bambuCal, control, ct);
-                Program.Log(calOk
-                    ? $"[farm] Calibration sent to {adapter.Name}."
-                    : $"[farm] Calibration to {adapter.Name} failed: {calReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, calOk,
-                    calOk ? calDetail : calReason, ct);
-                continue;
-            }
-            if (command == "emergency_stop")
-            {
-                // EMERGENCY STOP (2026.1122.1759-printer-
-                // controls, U1 only): POST
-                // /printer/emergency_stop — immediate, never
-                // M112. The ONE control with no state gate:
-                // a hung controller is exactly when it is
-                // needed. It kills the print; the dashboard
-                // marks the job failed from this report.
-                // Bambu has no equivalent (stop/Cancel is
-                // the abort) and reports not supported.
-                if (adapter is not SnapmakerAdapter snapEstop)
-                {
-                    const string notU1 = "Emergency stop is only supported on the U1. On a Bambu printer, Cancel (stop) is the abort.";
-                    Program.Log($"[farm] Control 'emergency_stop' for {adapter.Name} not executed: {notU1}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
-                    continue;
-                }
-                var (estopOk, estopReason) = await snapEstop.EmergencyStopAsync(ct);
-                var estopDetail = estopOk
-                    ? $"Emergency stop sent to {adapter.Name} — the print was killed. Treat the running job as failed (emergency stop)."
-                    : "";
-                Program.Log(estopOk
-                    ? $"[farm] Emergency stop sent to {adapter.Name}."
-                    : $"[farm] Emergency stop to {adapter.Name} failed: {estopReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, estopOk,
-                    estopOk ? estopDetail : $"Emergency stop to {adapter.Name} failed: {estopReason}", ct);
-                continue;
-            }
-            if (command == "restart" || command == "firmware_restart")
-            {
-                // RESTART / FIRMWARE RESTART
-                // (2026.1122.1759-printer-controls, U1 only):
-                // POST /printer/restart (Klippy only) or
-                // /printer/firmware_restart (Klippy + MCUs).
-                // Idle or error only.
-                if (adapter is not SnapmakerAdapter snapRestart)
-                {
-                    const string notU1 = "Restart is only supported on the U1. On a Bambu printer, Reboot is the restart.";
-                    Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {notU1}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
-                    continue;
-                }
-                var (restartOk, restartReason, restartDetail) = await ExecSnapmakerRestartAsync(snapRestart, command == "firmware_restart", ct);
-                var restartVerb = command == "firmware_restart" ? "Firmware restart" : "Restart";
-                Program.Log(restartOk
-                    ? $"[farm] {restartVerb} sent to {adapter.Name}."
-                    : $"[farm] {restartVerb} to {adapter.Name} failed: {restartReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, restartOk,
-                    restartOk ? restartDetail : restartReason, ct);
-                continue;
-            }
-            if (command == "set_z_offset")
-            {
-                // Z OFFSET (2026.1122.1759-printer-controls,
-                // U1 only): z_adjust ±0.2 mm per click
-                // (SET_GCODE_OFFSET Z_ADJUST=… MOVE=1).
-                // Printing only.
-                if (adapter is not SnapmakerAdapter snapZ)
-                {
-                    const string notU1 = "Z offset is only supported on the U1.";
-                    Program.Log($"[farm] Control 'set_z_offset' for {adapter.Name} not executed: {notU1}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
-                    continue;
-                }
-                var (zOk, zReason, zDetail) = await ExecSnapmakerZOffsetAsync(snapZ, control, ct);
-                Program.Log(zOk
-                    ? $"[farm] Z offset sent to {adapter.Name} ({control.ZAdjust} mm)."
-                    : $"[farm] Z offset to {adapter.Name} failed: {zReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, zOk,
-                    zOk ? zDetail : zReason, ct);
-                continue;
-            }
-            if (command == "motors_off")
-            {
-                // MOTORS OFF (2026.1122.1759-printer-controls,
-                // U1 only): M84. Idle only — turning the
-                // steppers off under a print drops the
-                // toolhead.
-                if (adapter is not SnapmakerAdapter snapM)
-                {
-                    const string notU1 = "Motors off is only supported on the U1 (M84).";
-                    Program.Log($"[farm] Control 'motors_off' for {adapter.Name} not executed: {notU1}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
-                    continue;
-                }
-                var (mOk, mReason, mDetail) = await ExecSnapmakerMotorsOffAsync(snapM, ct);
-                Program.Log(mOk
-                    ? $"[farm] Motors off sent to {adapter.Name}."
-                    : $"[farm] Motors off to {adapter.Name} failed: {mReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, mOk,
-                    mOk ? mDetail : mReason, ct);
-                continue;
-            }
-            if (command == "set_filament_record")
-            {
-                // FILAMENT RECORD (2026.1122.1759-printer-
-                // controls, U1 only, owner-approved Nov 22):
-                // SET_PRINT_FILAMENT_CONFIG for tray 0–3.
-                // Idle only, after a physical load the
-                // operator confirms. Writes what the operator
-                // says is loaded into the printer's own
-                // record; the card shows "record set by
-                // operator" until the next RFID read or print
-                // overwrites it.
-                if (adapter is not SnapmakerAdapter snapRec)
-                {
-                    const string notU1 = "Set filament record is only supported on the U1.";
-                    Program.Log($"[farm] Control 'set_filament_record' for {adapter.Name} not executed: {notU1}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
-                    continue;
-                }
-                if (string.IsNullOrWhiteSpace(control.Material) || string.IsNullOrWhiteSpace(control.Color))
-                {
-                    const string noMaterial = "Filament record refused: no material and color were supplied with the record request.";
-                    Program.Log($"[farm] Control 'set_filament_record' for {adapter.Name} not executed: {noMaterial}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noMaterial, ct);
-                    continue;
-                }
-                var (recOk, recReason, recDetail) = await ExecSnapmakerFilamentRecordAsync(snapRec, control, ct);
-                Program.Log(recOk
-                    ? $"[farm] Filament record set on {adapter.Name} (tray {control.TrayIndex}, {control.Material} {control.Color})."
-                    : $"[farm] Filament record to {adapter.Name} failed: {recReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, recOk,
-                    recOk ? recDetail : recReason, ct);
-                continue;
-            }
-            if (command == "raw_gcode")
-            {
-                // RAW G-CODE CONSOLE (2026.1123.1761-u1-raw-
-                // gcode-nozzle-detect, CONTRACT.md §F.1): one
-                // owner-typed G-code line. Both brands: Bambu
-                // via MQTT gcode_line (the verified form the
-                // typed temp/fan/home sends already use),
-                // U1 via Moonraker POST /printer/gcode/script
-                // (the verified form the typed SET_LED /
-                // AUTO_FEEDING sends already use). The line
-                // arrives as `gcode_line` on the control
-                // record (dashboard half lands next build;
-                // until then no intent can carry one, so
-                // this branch can only refuse "no line").
-                // Safety is ValidateRawGcode's: idle or
-                // printing only, print-starting / motion-
-                // into-a-print / over-max-temp / M112 / M999
-                // refused with a plain reason, never
-                // executed. Neither printer gives an
-                // execution readback for a raw line, so a
-                // send is reported honestly as "sent,
-                // unconfirmed" — the next status push shows
-                // the effect. It never touches a job's gates.
-                var (rawOk, rawReason, rawDetail) = adapter switch
-                {
-                    BambuAdapter bambu => await ExecBambuRawGcodeAsync(bambu, control, _config.HomePowerAllowed, ct),
-                    SnapmakerAdapter snap => await ExecSnapmakerRawGcodeAsync(snap, control, _config.HomePowerAllowed, ct),
-                    _ => (false, $"Raw G-code is not supported for printer type '{adapter.Type}'.", ""),
-                };
-                Program.Log(rawOk
-                    ? $"[farm] Raw G-code sent to {adapter.Name}."
-                    : $"[farm] Raw G-code to {adapter.Name} failed: {rawReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, rawOk,
-                    rawOk ? rawDetail : rawReason, ct);
-                continue;
-            }
-            if (command == "set_filament")
-            {
-                // 2026.1202.1785-fleet-hub-parity (G2/G3):
-                // set a Bambu AMS tray's filament — or the
-                // external spool's — on the printer itself
-                // (CONTRACT.md §F.1). `tray_index` 0–3 = the
-                // AMS slot, 254 = the external spool. The
-                // live slot is resolved from a FRESH status
-                // read (never a stale or assumed tray): its
-                // `ams_id` goes on the wire and its live
-                // `tag_uid` feeds the RFID guard — an
-                // RFID-tagged tray is refused by
-                // SetFilamentAsync, in code, not just docs.
-                // 2026.1202.1786-manual-filament-sync: a tray
-                // the printer reports NOTHING for is still
-                // settable when the printer is live and
-                // reports the AMS unit that tray belongs to
-                // (ResolveSetFilamentTray) — a generic spool
-                // just swapped in, no RFID, no type/color
-                // yet. Still refused: printer offline, no
-                // live AMS unit for the tray, unknown
-                // material, non-hex color — each with a plain
-                // reason. Bambu only.
-                if (adapter is not BambuAdapter bambuSet)
-                {
-                    const string notBambu = "Set filament is only supported on Bambu printers (AMS / external spool).";
-                    Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {notBambu}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
-                    continue;
-                }
-                if (control.TrayIndex is null || string.IsNullOrWhiteSpace(control.Material) || string.IsNullOrWhiteSpace(control.Color))
-                {
-                    const string noArgs = "Set filament refused: the control needs a tray (tray_index 0–3, or 254 for the external spool), a material, and a hex color.";
-                    Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {noArgs}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noArgs, ct);
-                    continue;
-                }
-                var tray = control.TrayIndex.Value;
-                (bool Ok, string Reason) setResult;
-                if (tray == 254)
-                {
-                    setResult = await bambuSet.SetExternalFilamentAsync(control.Material, control.Color, ct);
-                }
-                else if (tray is >= 0 and <= 3)
-                {
-                    var liveSet = await bambuSet.GetStatusAsync(ct);
-                    var (trayOk, trayAmsId, trayTagUid, trayRefusal) = BambuAdapter.ResolveSetFilamentTray(liveSet, tray);
-                    if (!trayOk)
-                    {
-                        var noTray = trayRefusal == "offline"
-                            ? $"Set filament refused: tray {tray} is not reported live on '{adapter.Name}' right now — the printer may be offline or the tray empty. No tray was changed."
-                            : $"Set filament refused: tray {tray} is not reported live on '{adapter.Name}' right now — the printer is live but reports no AMS unit for that tray. No tray was changed.";
-                        Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {noTray}");
-                        await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noTray, ct);
-                        continue;
-                    }
-                    setResult = await bambuSet.SetFilamentAsync(trayAmsId, tray, tray, control.Material, control.Color, trayTagUid, ct);
-                }
-                else
-                {
-                    var badTray = $"Set filament refused: tray_index {tray} is not a valid tray (0–3 for AMS slots, 254 for the external spool).";
-                    Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {badTray}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, badTray, ct);
-                    continue;
-                }
-                Program.Log(setResult.Ok
-                    ? $"[farm] Filament set on {adapter.Name} (tray {tray}, {control.Material} {control.Color})."
-                    : $"[farm] Filament set on {adapter.Name} failed: {setResult.Reason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, setResult.Ok,
-                    setResult.Ok ? $"Filament set on {adapter.Name} (tray {tray}, {control.Material} {control.Color}) — sent; the next status push shows the new tray." : setResult.Reason, ct);
-                continue;
-            }
-            if (command == "bed_clean")
-            {
-                // 2026.1202.1785-fleet-hub-parity (G11):
-                // confirm the bed is clear after a print
-                // (CONTRACT.md §F.1). Bambu only. The
-                // adapter gates on a FRESH status read
-                // (FINISHED or FAILED only) and reports the
-                // printer's answer honestly; on success the
-                // bed-confirm state becomes "confirmed" and
-                // the next job's `bed-clean` hold clears.
-                if (adapter is not BambuAdapter bambuClean)
-                {
-                    const string notBambu = "Bed clean is only supported on Bambu printers.";
-                    Program.Log($"[farm] Control 'bed_clean' for {adapter.Name} not executed: {notBambu}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
-                    continue;
-                }
-                var (cleanOk, cleanReason) = await bambuClean.BedCleanAsync(ct);
-                Program.Log(cleanOk
-                    ? $"[farm] Bed clean confirmed on {adapter.Name}."
-                    : $"[farm] Bed clean on {adapter.Name} failed: {cleanReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, cleanOk,
-                    cleanOk ? $"Bed confirmed clear on {adapter.Name}." : cleanReason, ct);
-                continue;
-            }
-            if (command == "home" || command == "power")
-            {
-                if (!_config.HomePowerAllowed)
-                {
-                    // A7 was APPROVED Nov 22, 2026 19:58 EST
-                    // and the flag defaults ON from
-                    // 2026.1122.1759 — reaching this branch
-                    // means the stored bridge config on this
-                    // machine still carries
-                    // home_power_allowed:false (a stored false
-                    // wins over the default), so the deploy
-                    // must flip it. This is a gate, not a
-                    // missing feature.
-                    var gated = $"{char.ToUpper(command[0]) + command[1..]} execution is gated: this bridge's stored config has home_power_allowed off (owner A7 was approved Nov 22 — flip the stored flag on this machine). This is a gate, not a missing feature.";
-                    Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {gated}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, gated, ct);
-                    continue;
-                }
-                if (command == "power")
-                {
-                    const string noPower = "Power has no verified execution path on any brand: powering a printer needs a smart-plug decision that has not been made. Not executed.";
-                    Program.Log($"[farm] Control 'power' for {adapter.Name} not executed: {noPower}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noPower, ct);
-                    continue;
-                }
-                // Home, flag on: verified paths only.
-                var (homeOk, homeReason) = adapter switch
-                {
-                    SnapmakerAdapter snap => await snap.HomeAsync(ct),
-                    BambuAdapter bambu => await bambu.HomeAsync(ct),
-                    _ => (false, $"Home is not supported for printer type '{adapter.Type}'."),
-                };
-                Program.Log(homeOk
-                    ? $"[farm] Home sent to {adapter.Name}."
-                    : $"[farm] Home to {adapter.Name} failed: {homeReason}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, homeOk,
-                    homeOk ? $"Home command sent to {adapter.Name}." : homeReason, ct);
-                continue;
-            }
-            var detail = $"Unknown control command '{control.Command}' — never executed.";
-            Program.Log($"[farm] Control '{control.Command}' for {adapter.Name} not executed: {detail}");
-            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, detail, ct);
+            group.Add((control, byIdentity));
         }
+        // One task per printer; each task runs its printer's
+        // commands in poll order (see ExecuteControlGroupAsync).
+        // Task.WhenAll waits for every group even if one faults
+        // — but a group never faults out: a control that throws
+        // unexpectedly is caught per control inside the group
+        // runner, logged, and reported as failed, so one
+        // printer's bad command can never swallow another
+        // printer's commands or abort the tick.
+        await Task.WhenAll(groups.Select(g => ExecuteControlGroupAsync(g.Key, g.Value, ct)));
+    }
+
+    /// <summary>PER-PRINTER COMMAND QUEUE (2026.1207.2213-per-printer-command-queue):
+    /// run ONE printer's controls from a single poll tick,
+    /// IN POLL ORDER, sequentially. A control that throws
+    /// unexpectedly (the Exec helpers return (ok, reason)
+    /// tuples and are not expected to throw) is logged AND
+    /// reported as failed with the reason, and the group's
+    /// remaining controls still run — a failure is never
+    /// silent and never stops the queue behind it.
+    /// Cancellation still propagates: a cancelled tick
+    /// aborts the group at once.</summary>
+    private async Task ExecuteControlGroupAsync(IPrinterAdapter adapter, List<(FarmControl Control, bool ByIdentity)> controls, CancellationToken ct)
+    {
+        foreach (var (control, byIdentity) in controls)
+        {
+            try
+            {
+                await ExecuteControlAsync(control, adapter, byIdentity, ct);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                Program.Log($"[farm] Control '{control.Command}' for '{adapter.Name}' failed unexpectedly: {ex.Message}");
+                try
+                {
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, $"Control failed unexpectedly: {ex.Message}", ct);
+                }
+                catch (Exception reportEx)
+                {
+                    Program.Log($"[farm] Control report for '{control.Command}' to {adapter.Name} also failed: {reportEx.Message}");
+                }
+            }
+        }
+    }
+
+    /// <summary>PER-PRINTER COMMAND QUEUE (2026.1207.2213-per-printer-command-queue):
+    /// execute ONE printer-bound control from a poll tick.
+    /// This is the body PollControlsAsync used to run inline
+    /// in a single sequential foreach, moved verbatim except
+    /// that each branch now `return`s instead of
+    /// `continue`ing the loop, and adapter resolution (plus
+    /// the no-matching-printer refusal) now happens in
+    /// PollControlsAsync before grouping. Every branch keeps
+    /// its logging, its live-state gates, its refusal paths,
+    /// and its per-command ReportControlAsync with ok/detail
+    /// — the wire (CONTRACT.md §F.1) is unchanged.</summary>
+    private async Task ExecuteControlAsync(FarmControl control, IPrinterAdapter adapter, bool byIdentity, CancellationToken ct)
+    {
+        var command = control.Command.Trim().ToLowerInvariant();
+        if (command == "lights")
+        {
+            // LEGACY LIGHTS FARM-LIST CHECK
+            // (2026.1122.1760-heater-real-state, extended
+            // 2026.1206.1811-serial-matching): `lights`
+            // is the oldest control and the only one that
+            // ever resolved by IP alone — an intent naming
+            // a printer that is NOT in this bridge's farm
+            // list would still fire when its IP happened
+            // to match a configured printer. Every newer
+            // command refuses an unknown printer, and
+            // `lights` now does the same: the printer
+            // must resolve BY NAME or BY SERIAL. A stale
+            // dashboard name (or an empty one) with no
+            // matching serial is refused with a reason,
+            // never executed on the IP match.
+            if (!byIdentity)
+            {
+                var unknownName = $"Lights refused: printer '{control.PrinterName}' is not in this bridge's farm list — the IP alone does not identify a farm printer.";
+                Program.Log($"[farm] Control 'lights' for '{control.PrinterName}' / {control.PrinterIp} not executed: {unknownName}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, unknownName, ct);
+                return;
+            }
+            var (ledOk, ledReason, ledDetail) = adapter switch
+            {
+                SnapmakerAdapter snap => await ExecLightsAsync(snap, ct),
+                BambuAdapter bambu => await ExecBambuLightsAsync(bambu, ct),
+                _ => (false, $"Light control is not supported for printer type '{adapter.Type}'.", ""),
+            };
+            if (ledOk)
+                _lightStates[adapter.Name] = "on";
+            Program.Log(ledOk
+                ? $"[farm] Lights ON sent to {adapter.Name}."
+                : $"[farm] Lights ON to {adapter.Name} failed: {ledReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, ledOk,
+                ledOk ? ledDetail : ledReason, ct);
+            return;
+        }
+        if (command == "reboot")
+        {
+            // REBOOT (2026.1105): remote printer restart, so
+            // an errored printer can be cleared without
+            // walking to it. Bambu via MQTT system reboot;
+            // Snapmaker via Moonraker POST /machine/reboot;
+            // generic adapters report not supported. The
+            // live-state gate in ExecBambuRebootAsync /
+            // ExecSnapmakerRebootAsync is the safety: only
+            // idle/error proceed, so a stale dashboard page
+            // cannot reboot a printer that has since started.
+            var (rebootOk, rebootReason, rebootDetail) = adapter switch
+            {
+                BambuAdapter bambu => await ExecBambuRebootAsync(bambu, ct),
+                SnapmakerAdapter snapmaker => await ExecSnapmakerRebootAsync(snapmaker, ct),
+                _ => (false, $"Reboot is not supported for printer type '{adapter.Type}'.", ""),
+            };
+            Program.Log(rebootOk
+                ? $"[farm] Reboot sent to {adapter.Name}."
+                : $"[farm] Reboot to {adapter.Name} failed: {rebootReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, rebootOk,
+                rebootOk ? rebootDetail : rebootReason, ct);
+            return;
+        }
+        if (command == "firmware_push")
+        {
+            // FIRMWARE PUSH (2026.1206.1809-firmware-push,
+            // CONTRACT.md §V): U1-on-Paxx only — a Bambu or
+            // generic printer is refused at once (Bambu is
+            // OTA-managed; there is no remote push for it).
+            // Runs on a background task: a push takes
+            // minutes (download + install + reboot + version
+            // verify) and must never stall the poll loop.
+            // The service owns the gates (idle, assigned
+            // job, eligibility, bridge mid-update, already
+            // running) and reports every transition itself.
+            if (adapter is not SnapmakerAdapter snap)
+            {
+                const string notU1 = "Firmware push is only for a Snapmaker U1 running Paxx firmware — this printer is not a U1 (Bambu printers update through Bambu OTA).";
+                Program.Log($"[farm] Control 'firmware_push' for '{adapter.Name}' not executed: {notU1}");
+                await _dashboard.ReportFirmwareControlAsync(control.PrinterIp, "firmware_failed", false, notU1, control.RolloutId, ct);
+                return;
+            }
+            HandleFirmwarePushControl(control, snap);
+            return;
+        }
+        if (command == "load_filament" || command == "unload_filament")
+        {
+            // LOAD / UNLOAD (2026.1119.0710-resume-filament,
+            // corrected 2026.1122.1759-printer-controls,
+            // CONTRACT.md §F.1): physical filament change
+            // on an idle printer. Bambu via MQTT
+            // ams_change_filament; Snapmaker via the native
+            // AUTO_FEEDING EXTRUDER=<n> LOAD=1 / UNLOAD=1
+            // (tray_index names the toolhead). The
+            // live-state gate in the Exec helpers is the
+            // safety: idle ONLY (not error — an errored
+            // printer may have a jammed nozzle), so a stale
+            // dashboard page cannot load a printer that
+            // has since started. A load also needs a
+            // material + color (the dashboard requires
+            // them); an unload does not.
+            var isLoad = command == "load_filament";
+            if (isLoad && (string.IsNullOrWhiteSpace(control.Material) || string.IsNullOrWhiteSpace(control.Color)))
+            {
+                const string noMaterial = "Load refused: no material and color were supplied with the load request.";
+                Program.Log($"[farm] Control 'load_filament' for {adapter.Name} not executed: {noMaterial}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noMaterial, ct);
+                return;
+            }
+            var (loadOk, loadReason, loadDetail) = adapter switch
+            {
+                BambuAdapter bambu => await ExecBambuLoadUnloadAsync(bambu, isLoad, control, ct),
+                SnapmakerAdapter snapmaker => await ExecSnapmakerLoadUnloadAsync(snapmaker, isLoad, control, ct),
+                _ => (false, $"{(isLoad ? "Load" : "Unload")} is not supported for printer type '{adapter.Type}'.", ""),
+            };
+            var verb = isLoad ? "Load" : "Unload";
+            Program.Log(loadOk
+                ? $"[farm] {verb} filament sent to {adapter.Name} (tray {(control.TrayIndex?.ToString() ?? "default")}, {control.Material} {control.Color})."
+                : $"[farm] {verb} filament to {adapter.Name} failed: {loadReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, loadOk,
+                loadOk ? loadDetail : loadReason, ct);
+            return;
+        }
+        if (command == "ams_dry_start" || command == "ams_dry_stop")
+        {
+            // AMS DRYING (2026.1120.1758-ams-drying,
+            // CONTRACT.md §F.1): heated-AMS drying on a
+            // Bambu printer (AMS 2 Pro / AMS HT). Bambu
+            // only — a Snapmaker or generic adapter
+            // reports not supported, never executed. The
+            // live-state gate in ExecBambuAmsDryAsync is
+            // the safety: a start runs only on an idle
+            // printer (heating the whole AMS chamber under
+            // a running print risks softening the feeding
+            // filament); a stop runs in any live state
+            // (turning the heater OFF can never hurt a
+            // print). A start also needs a material and a
+            // loaded tray carrying it; a stop needs a
+            // populated tray to name. Every outcome is
+            // reported back so the dashboard can clear the
+            // intent and show the result — nothing is
+            // silently dropped.
+            if (adapter is not BambuAdapter bambu)
+            {
+                const string notBambu = "AMS drying is only supported on Bambu printers with a heated AMS.";
+                Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {notBambu}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                return;
+            }
+            var isStart = command == "ams_dry_start";
+            var (dryOk, dryReason, dryDetail) = await ExecBambuAmsDryAsync(bambu, isStart, control, ct);
+            var dryVerb = isStart ? "Start AMS drying" : "Stop AMS drying";
+            Program.Log(dryOk
+                ? $"[farm] {dryVerb} sent to {adapter.Name}."
+                : $"[farm] {dryVerb} to {adapter.Name} failed: {dryReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, dryOk,
+                dryOk ? dryDetail : dryReason, ct);
+            return;
+        }
+        if (command == "lights_off")
+        {
+            // LIGHTS OFF (2026.1122.1759-printer-controls,
+            // CONTRACT.md §F.1): the missing half of
+            // lights. Bambu: ledctrl off + lights_report
+            // verification (mirror of the ON path — a
+            // publish the printer never confirms is
+            // reported as failed). U1: SET_LED off; no
+            // printer-reported LED state exists, so OFF
+            // is "sent" and the next snapshot shows
+            // whether the chamber is dark. Any state.
+            var (offOk, offReason, offDetail) = adapter switch
+            {
+                SnapmakerAdapter snap => await ExecSnapmakerLightsOffAsync(snap, ct),
+                BambuAdapter bambu => await ExecBambuLightsOffAsync(bambu, ct),
+                _ => (false, $"Light control is not supported for printer type '{adapter.Type}'.", ""),
+            };
+            if (offOk)
+                _lightStates[adapter.Name] = "off";
+            Program.Log(offOk
+                ? $"[farm] Lights OFF sent to {adapter.Name}."
+                : $"[farm] Lights OFF to {adapter.Name} failed: {offReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, offOk,
+                offOk ? offDetail : offReason, ct);
+            return;
+        }
+        if (command == "set_temp")
+        {
+            // TEMP SET (2026.1122.1759-printer-controls,
+            // CONTRACT.md §F.1): heater + target_temp.
+            // Bambu: gcode_line M104/M140/M141, clamped
+            // 300/120/65 (chamber X2D only — the bridge
+            // carries no model field, so that gate is
+            // dashboard-side). U1: SET_HEATER_TEMPERATURE,
+            // clamped to the heater's own max_temp from
+            // configfile. Idle or printing. No-wait only.
+            var (tempOk, tempReason, tempDetail) = adapter switch
+            {
+                BambuAdapter bambu => await ExecBambuTempAsync(bambu, control, ct),
+                SnapmakerAdapter snap => await ExecSnapmakerTempAsync(snap, control, ct),
+                _ => (false, $"Temperature set is not supported for printer type '{adapter.Type}'.", ""),
+            };
+            Program.Log(tempOk
+                ? $"[farm] Temp set sent to {adapter.Name} ({control.Heater} {control.TargetTemp}°C)."
+                : $"[farm] Temp set to {adapter.Name} failed: {tempReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, tempOk,
+                tempOk ? tempDetail : tempReason, ct);
+            return;
+        }
+        if (command == "set_fan")
+        {
+            // FAN SET (2026.1122.1759-printer-controls):
+            // fan_percent 0–100, converted to 0–255 in
+            // the bridge (M106 S / M107). Primary fan
+            // only. Printing, or idle (test).
+            var (fanOk, fanReason, fanDetail) = adapter switch
+            {
+                BambuAdapter bambu => await ExecBambuFanAsync(bambu, control, ct),
+                SnapmakerAdapter snap => await ExecSnapmakerFanAsync(snap, control, ct),
+                _ => (false, $"Fan set is not supported for printer type '{adapter.Type}'.", ""),
+            };
+            Program.Log(fanOk
+                ? $"[farm] Fan set sent to {adapter.Name} ({control.FanPercent}%)."
+                : $"[farm] Fan set to {adapter.Name} failed: {fanReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, fanOk,
+                fanOk ? fanDetail : fanReason, ct);
+            return;
+        }
+        if (command == "set_speed")
+        {
+            // SPEED (2026.1122.1759-printer-controls):
+            // Bambu preset 1–4 (print_speed), U1 percent
+            // 50–150 (M220 S, owner-approved clamp).
+            // Printing only. Bambu has no verified speed
+            // readback, so its report is "sent,
+            // unconfirmed"; the U1 verifies against
+            // gcode_move.speed_factor on the next tick.
+            var (speedOk, speedReason, speedDetail) = adapter switch
+            {
+                BambuAdapter bambu => await ExecBambuSpeedAsync(bambu, control, ct),
+                SnapmakerAdapter snap => await ExecSnapmakerSpeedAsync(snap, control, ct),
+                _ => (false, $"Speed set is not supported for printer type '{adapter.Type}'.", ""),
+            };
+            Program.Log(speedOk
+                ? $"[farm] Speed set sent to {adapter.Name}."
+                : $"[farm] Speed set to {adapter.Name} failed: {speedReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, speedOk,
+                speedOk ? speedDetail : speedReason, ct);
+            return;
+        }
+        if (command == "set_flow")
+        {
+            // FLOW (2026.1122.1759-printer-controls, U1
+            // only): flow_percent 50–150 (M221 S).
+            // Printing only. Bambu reports not supported
+            // — there is no verified Bambu flow command.
+            if (adapter is not SnapmakerAdapter snapFlow)
+            {
+                const string notU1 = "Flow set is only supported on the U1 (M221).";
+                Program.Log($"[farm] Control 'set_flow' for {adapter.Name} not executed: {notU1}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                return;
+            }
+            var (flowOk, flowReason, flowDetail) = await ExecSnapmakerFlowAsync(snapFlow, control, ct);
+            Program.Log(flowOk
+                ? $"[farm] Flow set sent to {adapter.Name} ({control.FlowPercent}%)."
+                : $"[farm] Flow set to {adapter.Name} failed: {flowReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, flowOk,
+                flowOk ? flowDetail : flowReason, ct);
+            return;
+        }
+        if (command == "skip_object")
+        {
+            // SKIP OBJECT (2026.1122.1759-printer-controls,
+            // Bambu only): obj_list from the plate.
+            // Printing only.
+            if (adapter is not BambuAdapter bambuSkip)
+            {
+                const string notBambu = "Skip object is only supported on Bambu printers (skip_objects).";
+                Program.Log($"[farm] Control 'skip_object' for {adapter.Name} not executed: {notBambu}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                return;
+            }
+            var (skipOk, skipReason, skipDetail) = await ExecBambuSkipObjectAsync(bambuSkip, control, ct);
+            Program.Log(skipOk
+                ? $"[farm] Skip object sent to {adapter.Name}."
+                : $"[farm] Skip object to {adapter.Name} failed: {skipReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, skipOk,
+                skipOk ? skipDetail : skipReason, ct);
+            return;
+        }
+        if (command == "exclude_object")
+        {
+            // EXCLUDE OBJECT (2026.1122.1759-printer-
+            // controls, U1 only): object_name from the
+            // plate. Printing only; runs only when
+            // [exclude_object] is configured (the
+            // gcode-help probe decides).
+            if (adapter is not SnapmakerAdapter snapEx)
+            {
+                const string notU1 = "Exclude object is only supported on the U1 (EXCLUDE_OBJECT).";
+                Program.Log($"[farm] Control 'exclude_object' for {adapter.Name} not executed: {notU1}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                return;
+            }
+            var (exOk, exReason, exDetail) = await ExecSnapmakerExcludeObjectAsync(snapEx, control, ct);
+            Program.Log(exOk
+                ? $"[farm] Exclude object sent to {adapter.Name}."
+                : $"[farm] Exclude object to {adapter.Name} failed: {exReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, exOk,
+                exOk ? exDetail : exReason, ct);
+            return;
+        }
+        if (command == "clear_error")
+        {
+            // CLEAR ERROR (2026.1122.1759-printer-controls,
+            // Bambu only): clean_print_error. Error state
+            // only. Clears the printer's error latch; it
+            // does not clear the job's failed state and
+            // does not restart a failed print.
+            if (adapter is not BambuAdapter bambuErr)
+            {
+                const string notBambu = "Clear error is only supported on Bambu printers (clean_print_error).";
+                Program.Log($"[farm] Control 'clear_error' for {adapter.Name} not executed: {notBambu}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                return;
+            }
+            var (errOk, errReason, errDetail) = await ExecBambuClearErrorAsync(bambuErr, ct);
+            Program.Log(errOk
+                ? $"[farm] Clear error sent to {adapter.Name}."
+                : $"[farm] Clear error to {adapter.Name} failed: {errReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, errOk,
+                errOk ? errDetail : errReason, ct);
+            return;
+        }
+        if (command == "calibrate")
+        {
+            // CALIBRATION (2026.1122.1759-printer-controls,
+            // Bambu only): calibration_option bitmask 2/4/8.
+            // Idle only — a calibration run moves the
+            // toolhead and heats the bed.
+            if (adapter is not BambuAdapter bambuCal)
+            {
+                const string notBambu = "Calibration is only supported on Bambu printers.";
+                Program.Log($"[farm] Control 'calibrate' for {adapter.Name} not executed: {notBambu}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                return;
+            }
+            var (calOk, calReason, calDetail) = await ExecBambuCalibrateAsync(bambuCal, control, ct);
+            Program.Log(calOk
+                ? $"[farm] Calibration sent to {adapter.Name}."
+                : $"[farm] Calibration to {adapter.Name} failed: {calReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, calOk,
+                calOk ? calDetail : calReason, ct);
+            return;
+        }
+        if (command == "emergency_stop")
+        {
+            // EMERGENCY STOP (2026.1122.1759-printer-
+            // controls, U1 only): POST
+            // /printer/emergency_stop — immediate, never
+            // M112. The ONE control with no state gate:
+            // a hung controller is exactly when it is
+            // needed. It kills the print; the dashboard
+            // marks the job failed from this report.
+            // Bambu has no equivalent (stop/Cancel is
+            // the abort) and reports not supported.
+            if (adapter is not SnapmakerAdapter snapEstop)
+            {
+                const string notU1 = "Emergency stop is only supported on the U1. On a Bambu printer, Cancel (stop) is the abort.";
+                Program.Log($"[farm] Control 'emergency_stop' for {adapter.Name} not executed: {notU1}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                return;
+            }
+            var (estopOk, estopReason) = await snapEstop.EmergencyStopAsync(ct);
+            var estopDetail = estopOk
+                ? $"Emergency stop sent to {adapter.Name} — the print was killed. Treat the running job as failed (emergency stop)."
+                : "";
+            Program.Log(estopOk
+                ? $"[farm] Emergency stop sent to {adapter.Name}."
+                : $"[farm] Emergency stop to {adapter.Name} failed: {estopReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, estopOk,
+                estopOk ? estopDetail : $"Emergency stop to {adapter.Name} failed: {estopReason}", ct);
+            return;
+        }
+        if (command == "restart" || command == "firmware_restart")
+        {
+            // RESTART / FIRMWARE RESTART
+            // (2026.1122.1759-printer-controls, U1 only):
+            // POST /printer/restart (Klippy only) or
+            // /printer/firmware_restart (Klippy + MCUs).
+            // Idle or error only.
+            if (adapter is not SnapmakerAdapter snapRestart)
+            {
+                const string notU1 = "Restart is only supported on the U1. On a Bambu printer, Reboot is the restart.";
+                Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {notU1}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                return;
+            }
+            var (restartOk, restartReason, restartDetail) = await ExecSnapmakerRestartAsync(snapRestart, command == "firmware_restart", ct);
+            var restartVerb = command == "firmware_restart" ? "Firmware restart" : "Restart";
+            Program.Log(restartOk
+                ? $"[farm] {restartVerb} sent to {adapter.Name}."
+                : $"[farm] {restartVerb} to {adapter.Name} failed: {restartReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, restartOk,
+                restartOk ? restartDetail : restartReason, ct);
+            return;
+        }
+        if (command == "set_z_offset")
+        {
+            // Z OFFSET (2026.1122.1759-printer-controls,
+            // U1 only): z_adjust ±0.2 mm per click
+            // (SET_GCODE_OFFSET Z_ADJUST=… MOVE=1).
+            // Printing only.
+            if (adapter is not SnapmakerAdapter snapZ)
+            {
+                const string notU1 = "Z offset is only supported on the U1.";
+                Program.Log($"[farm] Control 'set_z_offset' for {adapter.Name} not executed: {notU1}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                return;
+            }
+            var (zOk, zReason, zDetail) = await ExecSnapmakerZOffsetAsync(snapZ, control, ct);
+            Program.Log(zOk
+                ? $"[farm] Z offset sent to {adapter.Name} ({control.ZAdjust} mm)."
+                : $"[farm] Z offset to {adapter.Name} failed: {zReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, zOk,
+                zOk ? zDetail : zReason, ct);
+            return;
+        }
+        if (command == "motors_off")
+        {
+            // MOTORS OFF (2026.1122.1759-printer-controls,
+            // U1 only): M84. Idle only — turning the
+            // steppers off under a print drops the
+            // toolhead.
+            if (adapter is not SnapmakerAdapter snapM)
+            {
+                const string notU1 = "Motors off is only supported on the U1 (M84).";
+                Program.Log($"[farm] Control 'motors_off' for {adapter.Name} not executed: {notU1}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                return;
+            }
+            var (mOk, mReason, mDetail) = await ExecSnapmakerMotorsOffAsync(snapM, ct);
+            Program.Log(mOk
+                ? $"[farm] Motors off sent to {adapter.Name}."
+                : $"[farm] Motors off to {adapter.Name} failed: {mReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, mOk,
+                mOk ? mDetail : mReason, ct);
+            return;
+        }
+        if (command == "set_filament_record")
+        {
+            // FILAMENT RECORD (2026.1122.1759-printer-
+            // controls, U1 only, owner-approved Nov 22):
+            // SET_PRINT_FILAMENT_CONFIG for tray 0–3.
+            // Idle only, after a physical load the
+            // operator confirms. Writes what the operator
+            // says is loaded into the printer's own
+            // record; the card shows "record set by
+            // operator" until the next RFID read or print
+            // overwrites it.
+            if (adapter is not SnapmakerAdapter snapRec)
+            {
+                const string notU1 = "Set filament record is only supported on the U1.";
+                Program.Log($"[farm] Control 'set_filament_record' for {adapter.Name} not executed: {notU1}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notU1, ct);
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(control.Material) || string.IsNullOrWhiteSpace(control.Color))
+            {
+                const string noMaterial = "Filament record refused: no material and color were supplied with the record request.";
+                Program.Log($"[farm] Control 'set_filament_record' for {adapter.Name} not executed: {noMaterial}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noMaterial, ct);
+                return;
+            }
+            var (recOk, recReason, recDetail) = await ExecSnapmakerFilamentRecordAsync(snapRec, control, ct);
+            Program.Log(recOk
+                ? $"[farm] Filament record set on {adapter.Name} (tray {control.TrayIndex}, {control.Material} {control.Color})."
+                : $"[farm] Filament record to {adapter.Name} failed: {recReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, recOk,
+                recOk ? recDetail : recReason, ct);
+            return;
+        }
+        if (command == "raw_gcode")
+        {
+            // RAW G-CODE CONSOLE (2026.1123.1761-u1-raw-
+            // gcode-nozzle-detect, CONTRACT.md §F.1): one
+            // owner-typed G-code line. Both brands: Bambu
+            // via MQTT gcode_line (the verified form the
+            // typed temp/fan/home sends already use),
+            // U1 via Moonraker POST /printer/gcode/script
+            // (the verified form the typed SET_LED /
+            // AUTO_FEEDING sends already use). The line
+            // arrives as `gcode_line` on the control
+            // record (dashboard half lands next build;
+            // until then no intent can carry one, so
+            // this branch can only refuse "no line").
+            // Safety is ValidateRawGcode's: idle or
+            // printing only, print-starting / motion-
+            // into-a-print / over-max-temp / M112 / M999
+            // refused with a plain reason, never
+            // executed. Neither printer gives an
+            // execution readback for a raw line, so a
+            // send is reported honestly as "sent,
+            // unconfirmed" — the next status push shows
+            // the effect. It never touches a job's gates.
+            var (rawOk, rawReason, rawDetail) = adapter switch
+            {
+                BambuAdapter bambu => await ExecBambuRawGcodeAsync(bambu, control, _config.HomePowerAllowed, ct),
+                SnapmakerAdapter snap => await ExecSnapmakerRawGcodeAsync(snap, control, _config.HomePowerAllowed, ct),
+                _ => (false, $"Raw G-code is not supported for printer type '{adapter.Type}'.", ""),
+            };
+            Program.Log(rawOk
+                ? $"[farm] Raw G-code sent to {adapter.Name}."
+                : $"[farm] Raw G-code to {adapter.Name} failed: {rawReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, rawOk,
+                rawOk ? rawDetail : rawReason, ct);
+            return;
+        }
+        if (command == "set_filament")
+        {
+            // 2026.1202.1785-fleet-hub-parity (G2/G3):
+            // set a Bambu AMS tray's filament — or the
+            // external spool's — on the printer itself
+            // (CONTRACT.md §F.1). `tray_index` 0–3 = the
+            // AMS slot, 254 = the external spool. The
+            // live slot is resolved from a FRESH status
+            // read (never a stale or assumed tray): its
+            // `ams_id` goes on the wire and its live
+            // `tag_uid` feeds the RFID guard — an
+            // RFID-tagged tray is refused by
+            // SetFilamentAsync, in code, not just docs.
+            // 2026.1202.1786-manual-filament-sync: a tray
+            // the printer reports NOTHING for is still
+            // settable when the printer is live and
+            // reports the AMS unit that tray belongs to
+            // (ResolveSetFilamentTray) — a generic spool
+            // just swapped in, no RFID, no type/color
+            // yet. Still refused: printer offline, no
+            // live AMS unit for the tray, unknown
+            // material, non-hex color — each with a plain
+            // reason. Bambu only.
+            if (adapter is not BambuAdapter bambuSet)
+            {
+                const string notBambu = "Set filament is only supported on Bambu printers (AMS / external spool).";
+                Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {notBambu}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                return;
+            }
+            if (control.TrayIndex is null || string.IsNullOrWhiteSpace(control.Material) || string.IsNullOrWhiteSpace(control.Color))
+            {
+                const string noArgs = "Set filament refused: the control needs a tray (tray_index 0–3, or 254 for the external spool), a material, and a hex color.";
+                Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {noArgs}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noArgs, ct);
+                return;
+            }
+            var tray = control.TrayIndex.Value;
+            (bool Ok, string Reason) setResult;
+            if (tray == 254)
+            {
+                setResult = await bambuSet.SetExternalFilamentAsync(control.Material, control.Color, ct);
+            }
+            else if (tray is >= 0 and <= 3)
+            {
+                var liveSet = await bambuSet.GetStatusAsync(ct);
+                var (trayOk, trayAmsId, trayTagUid, trayRefusal) = BambuAdapter.ResolveSetFilamentTray(liveSet, tray);
+                if (!trayOk)
+                {
+                    var noTray = trayRefusal == "offline"
+                        ? $"Set filament refused: tray {tray} is not reported live on '{adapter.Name}' right now — the printer may be offline or the tray empty. No tray was changed."
+                        : $"Set filament refused: tray {tray} is not reported live on '{adapter.Name}' right now — the printer is live but reports no AMS unit for that tray. No tray was changed.";
+                    Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {noTray}");
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noTray, ct);
+                    return;
+                }
+                setResult = await bambuSet.SetFilamentAsync(trayAmsId, tray, tray, control.Material, control.Color, trayTagUid, ct);
+            }
+            else
+            {
+                var badTray = $"Set filament refused: tray_index {tray} is not a valid tray (0–3 for AMS slots, 254 for the external spool).";
+                Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {badTray}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, badTray, ct);
+                return;
+            }
+            Program.Log(setResult.Ok
+                ? $"[farm] Filament set on {adapter.Name} (tray {tray}, {control.Material} {control.Color})."
+                : $"[farm] Filament set on {adapter.Name} failed: {setResult.Reason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, setResult.Ok,
+                setResult.Ok ? $"Filament set on {adapter.Name} (tray {tray}, {control.Material} {control.Color}) — sent; the next status push shows the new tray." : setResult.Reason, ct);
+            return;
+        }
+        if (command == "bed_clean")
+        {
+            // 2026.1202.1785-fleet-hub-parity (G11):
+            // confirm the bed is clear after a print
+            // (CONTRACT.md §F.1). Bambu only. The
+            // adapter gates on a FRESH status read
+            // (FINISHED or FAILED only) and reports the
+            // printer's answer honestly; on success the
+            // bed-confirm state becomes "confirmed" and
+            // the next job's `bed-clean` hold clears.
+            if (adapter is not BambuAdapter bambuClean)
+            {
+                const string notBambu = "Bed clean is only supported on Bambu printers.";
+                Program.Log($"[farm] Control 'bed_clean' for {adapter.Name} not executed: {notBambu}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, notBambu, ct);
+                return;
+            }
+            var (cleanOk, cleanReason) = await bambuClean.BedCleanAsync(ct);
+            Program.Log(cleanOk
+                ? $"[farm] Bed clean confirmed on {adapter.Name}."
+                : $"[farm] Bed clean on {adapter.Name} failed: {cleanReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, cleanOk,
+                cleanOk ? $"Bed confirmed clear on {adapter.Name}." : cleanReason, ct);
+            return;
+        }
+        if (command == "home" || command == "power")
+        {
+            if (!_config.HomePowerAllowed)
+            {
+                // A7 was APPROVED Nov 22, 2026 19:58 EST
+                // and the flag defaults ON from
+                // 2026.1122.1759 — reaching this branch
+                // means the stored bridge config on this
+                // machine still carries
+                // home_power_allowed:false (a stored false
+                // wins over the default), so the deploy
+                // must flip it. This is a gate, not a
+                // missing feature.
+                var gated = $"{char.ToUpper(command[0]) + command[1..]} execution is gated: this bridge's stored config has home_power_allowed off (owner A7 was approved Nov 22 — flip the stored flag on this machine). This is a gate, not a missing feature.";
+                Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {gated}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, gated, ct);
+                return;
+            }
+            if (command == "power")
+            {
+                const string noPower = "Power has no verified execution path on any brand: powering a printer needs a smart-plug decision that has not been made. Not executed.";
+                Program.Log($"[farm] Control 'power' for {adapter.Name} not executed: {noPower}");
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, noPower, ct);
+                return;
+            }
+            // Home, flag on: verified paths only.
+            var (homeOk, homeReason) = adapter switch
+            {
+                SnapmakerAdapter snap => await snap.HomeAsync(ct),
+                BambuAdapter bambu => await bambu.HomeAsync(ct),
+                _ => (false, $"Home is not supported for printer type '{adapter.Type}'."),
+            };
+            Program.Log(homeOk
+                ? $"[farm] Home sent to {adapter.Name}."
+                : $"[farm] Home to {adapter.Name} failed: {homeReason}");
+            await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, homeOk,
+                homeOk ? $"Home command sent to {adapter.Name}." : homeReason, ct);
+            return;
+        }
+        var detail = $"Unknown control command '{control.Command}' — never executed.";
+        Program.Log($"[farm] Control '{control.Command}' for {adapter.Name} not executed: {detail}");
+        await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, detail, ct);
     }
 
     /// <summary>INSTALL SLICERS (2026.1203.1790-install-
