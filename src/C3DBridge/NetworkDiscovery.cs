@@ -118,6 +118,14 @@ public sealed class NetworkDiscovery
     public DiscoveryScanResult? LastScan => _lastScan;
     public DateTime LastScanUtc => _lastScanUtc;
 
+    /// <summary>WI-FI SIGNAL (Bridge V2b, §F.42): the SsdpPrinter
+    /// list heard by the most recent SSDP listen (with each
+    /// printer's DevSignal dBm), kept so the Worker can overlay
+    /// Wi-Fi signal onto the status push — the scan result
+    /// itself carries no signal. Empty until the first listen;
+    /// set on every listen, even when nothing is heard.</summary>
+    public IReadOnlyList<SsdpPrinter> LastHeardSsdp { get; private set; } = Array.Empty<SsdpPrinter>();
+
     /// <summary>Run one full scan (SSDP + TCP probe in
     /// parallel, classify, report). Never throws; a scan in
     /// progress makes a second caller wait for the gate
@@ -241,6 +249,10 @@ public sealed class NetworkDiscovery
         List<string> knownSeen, CancellationToken ct)
     {
         var heard = await ListenSsdp(SsdpListenWindow, ct);
+        // WI-FI SIGNAL (Bridge V2b, §F.42): keep the heard
+        // list (with DevSignal dBm) for the Worker's status
+        // overlay — the scan result itself carries no signal.
+        LastHeardSsdp = heard;
         await ClassifySsdpAsync(heard, discovered, knownSeen, StatusesProvider?.Invoke(), ct);
     }
 

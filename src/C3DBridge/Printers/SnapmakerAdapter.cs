@@ -1329,16 +1329,150 @@ public sealed class SnapmakerAdapter : IPrinterAdapter
         }
     }
 
-    /// <summary>2026.1205-0359-mixed-fleet-versions: the
-    /// Paxx firmware-config Status block, read-only GETs
-    /// on port 80 (NOT Moonraker 7125). Primary: GET
-    /// /firmware-config/api/status — a JSON reply with a
-    /// Status object (or a flat object) has its string /
-    /// numeric fields copied verbatim. Fallback: GET
-    /// /firmware-config/ and scrape the Status block for
-    /// "Base firmware version" / "Build version" — but
-    /// ONLY after the SPA-fallback guard proves the page
-    /// is real (see IsSpaFallbackAsync). A JSON reply can
+    /// <summary>PRINTER STORAGE (Bridge V2b, 2026.1207, §F.40):
+    /// free / total bytes on the U1's storage, from Moonraker
+    /// `GET /server/files/directory?path=gcodes&extended=false`
+    /// — `result.disk_usage.{total, used, free}` (Moonraker
+    /// docs). Cached 5 minutes: disk usage changes slowly and
+    /// the status tick is frequent. (null, null) when the reply
+    /// carries no disk_usage — unknown, never a guessed total.
+    /// Never throws.</summary>
+    private (long? Free, long? Total)? _diskUsage;
+    private DateTime _diskUsageAt = DateTime.MinValue;
+
+    public async Task<(long? Free, long? Total)> QueryDiskUsageAsync(CancellationToken ct)
+    {
+        if (_diskUsage is { } cached && DateTime.UtcNow - _diskUsageAt < TimeSpan.FromMinutes(5))
+            return cached;
+        try
+        {
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/server/files/directory?path=gcodes&extended=false"), ct);
+            if (res is null) return (null, null);
+            using var response = res;
+            if (!response.IsSuccessStatusCode) return (null, null);
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("result", out var result) ||
+                !result.TryGetProperty("disk_usage", out var du) || du.ValueKind != JsonValueKind.Object)
+                return (null, null);
+            long? Long(string field) =>
+                du.TryGetProperty(field, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var d) ? d : null;
+            var total = Long("total");
+            var free = Long("free");
+            _diskUsage = (free, total);
+            _diskUsageAt = DateTime.UtcNow;
+            return (free, total);
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
+
+    /// <summary>MAINTENANCE HOURS (Bridge V2b, 2026.1207, §F.44):
+    /// the U1's lifetime print time + job count, from Moonraker
+    /// `GET /server/history/totals` —
+    /// `result.job_totals.{total_print_time, total_jobs}`
+    /// (Moonraker docs; total_print_time in seconds). Cached 1
+    /// hour: a lifetime figure changes slowly. (null, null)
+    /// when the reply carries no figures. The Worker feeds it
+    /// to PrintHoursStore.SetPrinterTotal (basis
+    /// "printer_total"). Never throws.</summary>
+    private (double Seconds, int Jobs)? _historyTotals;
+    private DateTime _historyTotalAt = DateTime.MinValue;
+
+    public async Task<(double? Seconds, int? Jobs)> QueryHistoryTotalsAsync(CancellationToken ct)
+    {
+        if (_historyTotals is (double secs, int jobs) && DateTime.UtcNow - _historyTotalAt < TimeSpan.FromHours(1))
+            return (secs, jobs);
+        try
+        {
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/server/history/totals"), ct);
+            if (res is null) return (null, null);
+            using var response = res;
+            if (!response.IsSuccessStatusCode) return (null, null);
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("result", out var result) ||
+                !result.TryGetProperty("job_totals", out var jt) || jt.ValueKind != JsonValueKind.Object ||
+                !jt.TryGetProperty("total_print_time", out var t) || t.ValueKind != JsonValueKind.Number ||
+                !t.TryGetDouble(out var seconds))
+                return (null, null);
+            var totalJobs = jt.TryGetProperty("total_jobs", out var j) && j.ValueKind == JsonValueKind.Number && j.TryGetInt32(out var jv) ? jv : 0;
+            _historyTotals = (seconds, totalJobs);
+            _historyTotalAt = DateTime.UtcNow;
+            return (seconds, totalJobs);
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
+
+    /// <summary>PRINTER STORAGE (Bridge V2b, 2026.1207, §F.40):
+    /// list the U1's gcodes root over Moonraker (`GET
+    /// /server/files/list?root=gcodes`), as StorageFiles
+    /// (path, size, modified unix when the reply carries it).
+    /// No cache — a prune-time list must see the current card.
+    /// Null when the reply cannot be read. Never throws.</summary>
+    public async Task<List<StorageFile>?> ListGcodeFilesAsync(CancellationToken ct)
+    {
+        try
+        {
+            var (res, _) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Get, b + "/server/files/list?root=gcodes"), ct);
+            if (res is null) return null;
+            using var response = res;
+            if (!response.IsSuccessStatusCode) return null;
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Array)
+                return null;
+            var files = new List<StorageFile>();
+            foreach (var el in result.EnumerateArray())
+            {
+                if (!el.TryGetProperty("path", out var p) || p.ValueKind != JsonValueKind.String) continue;
+                var path = p.GetString() ?? "";
+                if (path.Length == 0) continue;
+                long? size = el.TryGetProperty("size", out var s) && s.ValueKind == JsonValueKind.Number && s.TryGetInt64(out var sv) ? sv : null;
+                DateTimeOffset? modified = el.TryGetProperty("modified", out var m) && m.ValueKind == JsonValueKind.Number && m.TryGetDouble(out var mv)
+                    ? DateTimeOffset.FromUnixTimeSeconds((long)mv) : null;
+                files.Add(new StorageFile(path, size, modified, false));
+            }
+            return files;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>PRINTER STORAGE (Bridge V2b, 2026.1207, §F.40):
+    /// delete one file from the U1's gcodes root over Moonraker
+    /// (`DELETE /server/files/gcodes/<name>`). The caller picks
+    /// the victims (oldest first, never the currently printing
+    /// file); this method only deletes. Returns (ok, reason).
+    /// Never throws.</summary>
+    public async Task<(bool Ok, string Reason)> DeleteGcodeFileAsync(string relativePath, CancellationToken ct)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(relativePath))
+                return (false, "No file named.");
+            var escaped = string.Join("/", relativePath.Split('/', StringSplitOptions.RemoveEmptyEntries)
+                .Select(Uri.EscapeDataString));
+            var (res, failure) = await SendMoonrakerAsync(
+                b => new HttpRequestMessage(HttpMethod.Delete, b + "/server/files/gcodes/" + escaped), ct);
+            if (res is null) return (false, $"Could not reach Moonraker on '{Name}' ({failure ?? "no response"}).");
+            using var response = res;
+            if (!response.IsSuccessStatusCode)
+                return (false, $"Moonraker on '{Name}' answered {(int)response.StatusCode} for the delete.");
+            return (true, "");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }    /// is real (see IsSpaFallbackAsync). A JSON reply can
     /// never be the SPA fallback (the SPA serves HTML),
     /// so the guard applies to the HTML read only.
     /// Redirects are NOT followed (AllowAutoRedirect =

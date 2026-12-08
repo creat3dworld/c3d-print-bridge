@@ -101,6 +101,13 @@ public sealed record GcodeDeclaration
     public string WidthsNote { get; init; } = "";
     /// <summary>First bed temperature seen (M140/M190 S value), or null.</summary>
     public double? BedTemp { get; init; }
+    /// <summary>CHAMBER CHECK (Bridge V2b, 2026.1207, §F.46):
+    /// first chamber temperature seen (M141 S value — the
+    /// chamber target the slicer wrote from the material
+    /// profile), or null when the file commands none. The
+    /// chamber-check threshold: a file with no M141 has no
+    /// threshold to check against, so there is no warning.</summary>
+    public double? ChamberTemp { get; init; }
     /// <summary>Distinct nozzle temperatures seen (M104/M109 S values),
     /// in file order, capped at 16. Informational only.</summary>
     public List<double> NozzleTemps { get; init; } = new();
@@ -174,6 +181,8 @@ public static class GcodeFileParser
         new(@"^M10[49](?:\s+T\d+)?\s+S(-?\d+(?:\.\d+)?)", RegexOptions.Compiled);
     private static readonly Regex TempBed =
         new(@"^M(?:140|190)\s+S(-?\d+(?:\.\d+)?)", RegexOptions.Compiled);
+    private static readonly Regex TempChamber =
+        new(@"^M141\s+S(-?\d+(?:\.\d+)?)", RegexOptions.Compiled);
     private static readonly Regex ProfileLine =
         new(@"filament_settings_id\s*=\s*""([^""]+)""", RegexOptions.Compiled);
     // G-CODE TOOL REMAP (2026.1126.1772-gcode-tool-remap):
@@ -259,6 +268,7 @@ public static class GcodeFileParser
         string slicer = "", headerObject = "", widthsNote = "", profile = "";
         int? layers = null;
         double? bedTemp = null;
+        double? chamberTemp = null;
         // 2026.1119.0710-resume-filament — file totals
         // (CONTRACT.md §C.1): header grams/minutes, E-sum
         // length, and the header's own density/diameter.
@@ -459,6 +469,16 @@ public static class GcodeFileParser
                 {
                     bedTemp = bt;
                 }
+                // CHAMBER CHECK (Bridge V2b, §F.46): first M141
+                // S value — the chamber target from the material
+                // profile. First line wins, like the bed temp.
+                var cm = TempChamber.Match(t);
+                if (cm.Success && chamberTemp is null && double.TryParse(cm.Groups[1].Value,
+                        System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out var ct2))
+                {
+                    chamberTemp = ct2;
+                }
                 // 2026.1119.0710-resume-filament — E-sum
                 // (CONTRACT.md §C.1): extrusion mode + positive
                 // E deltas. M83 = relative (each G1 E is a
@@ -568,6 +588,7 @@ public static class GcodeFileParser
             HeaderObject = headerObject,
             WidthsNote = widthsNote,
             BedTemp = bedTemp,
+            ChamberTemp = chamberTemp,
             NozzleTemps = nozzleTemps,
             Profile = profile,
             SlicedNozzleMm = slicedNozzle,

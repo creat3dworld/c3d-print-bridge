@@ -720,6 +720,19 @@ public sealed class DashboardClient : IDisposable
         // displays; version >= this build is the fallback.
         "offline_queue", "spool_tracking", "batch_mode",
         "parallel_slice",
+        // BRIDGE V2b (2026.1207, contract §F.37–§F.46):
+        // first-layer inspection report, photo per print,
+        // temperature watch (pause + alert), Wi-Fi signal in
+        // the status push, printer storage warn/prune,
+        // tray quick actions (pause/resume/cancel), maintenance
+        // hours, timelapse per print, chamber check for ABS/ASA,
+        // and the guided first-run setup. The dashboard reads
+        // these first for the matching displays; version >=
+        // this build is the fallback.
+        "first_layer_report", "job_photo", "temperature_watch",
+        "wifi_signal", "printer_storage", "tray_quick_actions",
+        "maintenance_hours", "timelapse", "chamber_check",
+        "guided_setup",
     };
 
     public async Task<bool> PushStatusAsync(IReadOnlyList<PrinterStatus> printers, int queueLength, CancellationToken ct, string? sliceStatus = null, DiskSnapshot? disk = null)
@@ -795,6 +808,18 @@ public sealed class DashboardClient : IDisposable
                     // lifetime figure, U1 only, V2b).
                     print_hours = p.PrintHours,
                     print_hours_basis = p.PrintHoursBasis,
+                    // PRINTER STORAGE + WI-FI + FIRST-LAYER LIDAR
+                    // (Bridge V2b, §F.40/§F.42/§F.37): the
+                    // printer's own free/total storage (null =
+                    // not reported), the SSDP Wi-Fi signal
+                    // (null = never heard), and the model-derived
+                    // lidar capability (null = unknown model).
+                    storage_free_bytes = p.StorageFreeBytes,
+                    storage_total_bytes = p.StorageTotalBytes,
+                    storage_state = p.StorageState,
+                    wifi_signal_dbm = p.WifiSignalDbm,
+                    wifi_signal_observed_unix = p.WifiSignalObservedUnix,
+                    first_layer_lidar = p.FirstLayerLidar,
                     current_job_key = p.CurrentJobKey,
                     detail = p.Detail,
                     // FLEET-HUB PARITY GAP G4 (2026.1202.1785):
@@ -2349,6 +2374,167 @@ public sealed class DashboardClient : IDisposable
         };
         var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/disk-watch", payload, ct);
         if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/disk-watch", payload, status);
+        return ok;
+    }
+
+    /// <summary>BRIDGE V2b (2026.1207, contract §F.37):
+    /// first-layer inspection report for one job. The result is
+    /// ALWAYS "not_reported" — the printer reports no pass/fail
+    /// field; the report carries the capability (lidar or not),
+    /// whether inspection was enabled at send, and whether the
+    /// inspection HMS code was observed (and when). A report the
+    /// dashboard never receives is queued, not lost.</summary>
+    public async Task<bool> ReportFirstLayerAsync(FirstLayerReport report, string printer, CancellationToken ct)
+    {
+        var payload = new
+        {
+            job_id = report.JobId,
+            printer,
+            has_lidar = report.HasLidar,
+            layer_inspect_enabled = report.LayerInspectEnabled,
+            inspection_observed = report.InspectionObserved,
+            inspection_observed_unix = report.InspectionObservedUnix,
+            first_layer_result = report.FirstLayerResult,
+        };
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/first-layer", payload, ct);
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/first-layer", payload, status);
+        return ok;
+    }
+
+    /// <summary>BRIDGE V2b (2026.1207, contract §F.38): photo
+    /// for one finished or failed print. The JPEG rides as
+    /// base64, like the bed snapshot; when there is no photo
+    /// the base64 is null and photo_status says why
+    /// ("no_camera" | "failed"). A report the dashboard never
+    /// receives is queued, not lost.</summary>
+    public async Task<bool> ReportJobPhotoAsync(string jobId, string jobStatus, string printer, string photoStatus, string? photoBase64, long capturedUnix, CancellationToken ct)
+    {
+        var payload = new
+        {
+            job_id = jobId,
+            job_status = jobStatus,
+            printer_name = printer,
+            photo_status = photoStatus,
+            photo_base64 = photoBase64,
+            captured_unix = capturedUnix,
+        };
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-photo", payload, ct);
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/job-photo", payload, status);
+        return ok;
+    }
+
+    /// <summary>BRIDGE V2b (2026.1207, contract §F.41):
+    /// temperature-watch alert for one job — a nozzle/bed
+    /// channel held outside its band (target ±15%, ±10 °C
+    /// floor) for 2 minutes while printing, so the bridge
+    /// paused the print. The band + target travel with the
+    /// alert so the numbers are always visible. A report the
+    /// dashboard never receives is queued, not lost.</summary>
+    public async Task<bool> ReportTemperatureAlertAsync(string jobId, string printer, IReadOnlyList<string> channels, IReadOnlyList<double?> liveTemps, IReadOnlyList<double?> targetTemps, IReadOnlyList<double> bands, int sustainedSeconds, string action, CancellationToken ct)
+    {
+        var payload = new
+        {
+            job_id = jobId,
+            printer,
+            channels,
+            live_temps = liveTemps,
+            target_temps = targetTemps,
+            bands,
+            sustained_seconds = sustainedSeconds,
+            action,
+        };
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/temperature-alert", payload, ct);
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/temperature-alert", payload, status);
+        return ok;
+    }
+
+    /// <summary>BRIDGE V2b (2026.1207, contract §F.46):
+    /// chamber warning for one start — ABS/ASA with a cold
+    /// chamber. Warn only; the print proceeds. A report the
+    /// dashboard never receives is queued, not lost.</summary>
+    public async Task<bool> ReportChamberWarningAsync(string jobId, string printer, string material, double liveChamber, double fileChamber, string reason, CancellationToken ct)
+    {
+        var payload = new
+        {
+            job_id = jobId,
+            printer,
+            material,
+            live_chamber_temp = liveChamber,
+            file_chamber_temp = fileChamber,
+            reason,
+        };
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/chamber-warning", payload, ct);
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/chamber-warning", payload, status);
+        return ok;
+    }
+
+    /// <summary>BRIDGE V2b (2026.1207, contract §F.44):
+    /// maintenance-hours report for one printer — the hours
+    /// and their basis, plus the due list (empty until a
+    /// printer reports an interval; the dashboard decides
+    /// due-ness from these hours). Reported at most once a
+    /// day per printer by the Worker. A report the dashboard
+    /// never receives is queued, not lost.</summary>
+    public async Task<bool> ReportMaintenanceAsync(MaintenanceReport report, CancellationToken ct)
+    {
+        var payload = new
+        {
+            printer = report.Printer,
+            print_hours = report.PrintHours,
+            print_hours_basis = report.PrintHoursBasis,
+            due_items = report.DueItems,
+            intervals_source = report.IntervalsSource,
+            note = report.Note,
+        };
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/maintenance", payload, ct);
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/maintenance", payload, status);
+        return ok;
+    }
+
+    /// <summary>BRIDGE V2b (2026.1207, contract §F.45):
+    /// timelapse for one finished print. The file rides as
+    /// base64 when it fits the 25 MiB upload cap; over the cap
+    /// the report is metadata-only (filename, size, SHA-256)
+    /// with status "too_large" and the file stays in the local
+    /// cache. "not_produced" when the printer made none (a U1
+    /// has no timelapse source). A report the dashboard never
+    /// receives is queued, not lost.</summary>
+    public async Task<bool> ReportJobMediaAsync(string jobId, string printer, string mediaKind, string status, string? fileName, long? sizeBytes, string? sha256, string? mediaBase64, CancellationToken ct)
+    {
+        var payload = new
+        {
+            job_id = jobId,
+            printer,
+            media_kind = mediaKind,
+            status,
+            file_name = fileName,
+            size_bytes = sizeBytes,
+            sha256,
+            media_base64 = mediaBase64,
+        };
+        var (ok, sendStatus, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-media", payload, ct);
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/job-media", payload, sendStatus);
+        return ok;
+    }
+
+    /// <summary>BRIDGE V2b (2026.1207, contract §F.40):
+    /// printer-storage report — a warn/critical state, or the
+    /// result of a prune (which files were deleted, how many
+    /// bytes they freed). A report the dashboard never
+    /// receives is queued, not lost.</summary>
+    public async Task<bool> ReportPrinterStorageAsync(string printer, long? freeBytes, long? totalBytes, string state, IReadOnlyList<string> prunedFiles, long freedBytes, CancellationToken ct)
+    {
+        var payload = new
+        {
+            printer,
+            free_bytes = freeBytes,
+            total_bytes = totalBytes,
+            state,
+            pruned_files = prunedFiles,
+            freed_bytes = freedBytes,
+        };
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/printer-storage", payload, ct);
+        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/printer-storage", payload, status);
         return ok;
     }
 

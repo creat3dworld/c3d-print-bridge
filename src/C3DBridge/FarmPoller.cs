@@ -135,6 +135,12 @@ public sealed class FarmPoller
     public PrintHoursStore? PrintHours { get; set; }
     public BatchPlanStore? BatchPlans { get; set; }
     public PlateCache? PlateCache { get; set; }
+    /// <summary>BRIDGE V2b (2026.1207, §F.37/§F.41/§F.45):
+    /// first-layer observation, temperature watch, and the
+    /// timelapse attach record. Null = feature off.</summary>
+    public FirstLayerStore? FirstLayer { get; set; }
+    public TemperatureWatchStore? TempWatch { get; set; }
+    public TimelapseAttachStore? TimelapseAttaches { get; set; }
 
     /// <summary>OFFLINE-FIRST QUEUE (V2a, §F.27): when the
     /// farm poll last failed (MinValue = never / currently
@@ -161,6 +167,19 @@ public sealed class FarmPoller
     /// poll — the parent proceeds as a single
     /// multi-copy plate).</summary>
     private readonly HashSet<string> _batchPlanAttempted = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>TEMPERATURE WATCH (Bridge V2b, §F.41): job ids
+    /// whose current breach episode already fired a pause +
+    /// alert (one pause per episode). Cleared when every
+    /// channel reads back in band, so a second genuine
+    /// breach later in the same print fires again.</summary>
+    private readonly HashSet<string> _tempAlerted = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>PRINTER STORAGE (Bridge V2b, §F.40): last
+    /// prune attempt + last warn/critical report per printer
+    /// name. A prune runs at most once an hour per printer;
+    /// a warn/critical report at most once an hour (a
+    /// critical prune reports at once regardless).</summary>
+    private readonly Dictionary<string, DateTime> _lastStoragePruneUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> _lastStorageReportUtc = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>BED-STILL-OCCUPIED NUDGE (2026.1207.1648,
     /// §F.26): last finished print per printer (job id +
@@ -312,7 +331,16 @@ public sealed class FarmPoller
         // them (a job tracked before this build) — the
         // spool deduct then skips, never guesses.
         IReadOnlyList<string>? FeedingSlots = null,
-        double? FileTotalGrams = null);
+        double? FileTotalGrams = null,
+        // BRIDGE V2b (2026.1207, §F.37/§F.40/§F.45): the
+        // flags the send used (timelapse on, first-layer
+        // inspection on) — recorded per job so the terminal
+        // reports say what was enabled at send — and the
+        // filename as sent, so the storage prune never
+        // deletes the currently printing file.
+        bool TimelapseEnabled = false,
+        bool LayerInspectEnabled = false,
+        string SentFileName = "");
 
     /// <summary>2026.1202.1785-fleet-hub-parity (G11):
     /// the bed-confirm hold is bounded to 30 minutes:
@@ -581,6 +609,10 @@ public sealed class FarmPoller
         }
         await ReconcileUnstartedAsync(jobs, statuses, ct);
         await MonitorFarmActiveAsync(statuses, ct);
+        // PRINTER STORAGE (Bridge V2b, §F.40): warn/prune on a
+        // critical card. Runs after the monitor so the
+        // currently-printing file is known (never pruned).
+        await CheckPrinterStorageAsync(statuses, ct);
         // 2026.1203.1793-bedstate-ip: restore bed-clean
         // holds that predate this bridge run (persisted
         // store first, then the live signature) so the
@@ -3056,6 +3088,20 @@ public sealed class FarmPoller
         double? needGrams = isBambuPlate ? plateGrams : (decl.ParseOk ? decl.TotalGrams : null);
         if (!await CheckSpoolBeforeStartAsync(job, needGrams, feedingSlots, live, ct))
             return;
+        // CHAMBER CHECK (Bridge V2b, §F.46): ABS/ASA with a
+        // cold chamber warns only — never blocks. The file's
+        // M141 chamber target is the threshold; no M141 or no
+        // live chamber temperature means no warning (never a
+        // guessed number). The warning is reported once per
+        // start attempt, then the print proceeds.
+        var (chamberWarn, chamberReason) = ChamberCheck.Evaluate(decl.FilamentTypes, decl.ChamberTemp, live.ChamberTemp);
+        if (chamberWarn)
+        {
+            var trickyMaterial = decl.FilamentTypes.FirstOrDefault(m => ChamberCheck.IsTrickyMaterial(m)) ?? "";
+            Program.Log($"[farm] Job {job.JobId} chamber check: {chamberReason} Print proceeds (warn only).");
+            await _dashboard.ReportChamberWarningAsync(job.JobId, adapter.Name, trickyMaterial,
+                live.ChamberTemp!.Value, decl.ChamberTemp!.Value, chamberReason, ct);
+        }
         _sendingFarm.TryAdd(job.JobId, 0);
         Program.Log($"[farm] Job {job.JobId} ('{job.Title}') send launched in the background to '{adapter.Name}' (poll loop continues).");
         _ = SendFarmJobInBackgroundAsync(job, adapter, startPath, fileName,
@@ -3194,8 +3240,17 @@ public sealed class FarmPoller
         // report used a fixed reason with no remap note).
         var startedNote = (remapSatisfiedGate ? remapNote + " " : "")
             + (autoRemapNote.Length > 0 ? autoRemapNote : "");
+        // BRIDGE V2b (§F.37/§F.45): record the flags the send
+        // used (timelapse on, first-layer inspection on) and
+        // the filename as sent, so the terminal reports say
+        // what was enabled and the storage prune never deletes
+        // the currently printing file.
+        var bambuSend = adapter as BambuAdapter;
         _activeFarm[adapter.Name] = new FarmActive(job, adapter, DateTime.UtcNow, false, DateTime.UtcNow, bedDelegated, printedFromCache, startedNote,
-            FeedingSlots: feedingSlots, FileTotalGrams: fileTotalGrams);
+            FeedingSlots: feedingSlots, FileTotalGrams: fileTotalGrams,
+            TimelapseEnabled: bambuSend?.LastSendTimelapseEnabled ?? false,
+            LayerInspectEnabled: bambuSend?.LastSendLayerInspectEnabled ?? false,
+            SentFileName: fileName);
         if (bedDelegated)
         {
             // BED WATCH: the "started" report waits until the
@@ -3412,6 +3467,440 @@ public sealed class FarmPoller
         }
     }
 
+    /// <summary>TEMPERATURE WATCH (Bridge V2b, §F.41): one
+    /// monitor tick's evaluation for a printing job. A channel
+    /// outside its band (target ±15%, ±10 °C floor) for 2
+    /// minutes pauses the print and alerts, once per breach
+    /// episode. The episode gate clears when every channel
+    /// reads back in band, so a second genuine breach later in
+    /// the same print fires again. A failed pause still alerts
+    /// (action "pause_failed") — the dashboard must know the
+    /// print is running hot even when the pause did not land.
+    /// Never throws: a failure here never faults the monitor.</summary>
+    private async Task CheckTemperatureWatchAsync(FarmActive active, PrinterStatus live, CancellationToken ct)
+    {
+        if (TempWatch is null) return;
+        try
+        {
+            var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var channels = new[]
+            {
+                new TempChannel("nozzle", live.NozzleTemp, live.NozzleTargetTemp),
+                new TempChannel("bed", live.BedTemp, live.BedTargetTemp),
+                new TempChannel("chamber", live.ChamberTemp, live.ChamberTargetTemp),
+            };
+            var (verdict, breached, _) = TempWatch.Evaluate(active.Job.JobId, channels, nowUnix);
+            if (verdict == "ok")
+            {
+                _tempAlerted.Remove(active.Job.JobId);
+                return;
+            }
+            if (verdict != "breach") return;
+            if (!_tempAlerted.Add(active.Job.JobId)) return;
+            var liveTemps = breached.Select(c => c == "nozzle" ? live.NozzleTemp : c == "bed" ? live.BedTemp : live.ChamberTemp).ToList();
+            var targetTemps = breached.Select(c => c == "nozzle" ? live.NozzleTargetTemp : c == "bed" ? live.BedTargetTemp : live.ChamberTargetTemp).ToList();
+            var bands = breached.Select(c =>
+            {
+                var t = c == "nozzle" ? live.NozzleTargetTemp : c == "bed" ? live.BedTargetTemp : live.ChamberTargetTemp;
+                return t is double tv ? TemperatureWatch.BandFor(tv) : 0;
+            }).ToList();
+            var detail = string.Join("; ", breached.Select((c, i) =>
+                $"{c} {(liveTemps[i] is double lv ? $"{lv} °C" : "unknown")} vs target {(targetTemps[i] is double tv ? $"{tv} °C" : "unknown")} (band ±{bands[i]:0} °C)"));
+            var (ok, pauseReason) = active.Adapter switch
+            {
+                SnapmakerAdapter snap => await snap.PausePrintAsync(ct),
+                BambuAdapter bambu => await bambu.PausePrintAsync(ct),
+                _ => (false, $"Pause is not supported for printer type '{active.Adapter.Type}'."),
+            };
+            var action = ok ? "paused" : "pause_failed";
+            Program.Log(ok
+                ? $"[farm] Job {active.Job.JobId} on '{active.Adapter.Name}': temperature watch paused the print — {detail} (held 2 min)."
+                : $"[farm] Job {active.Job.JobId} on '{active.Adapter.Name}': temperature watch breach — {detail} (held 2 min) — pause FAILED ({pauseReason}); print still running.");
+            await _dashboard.ReportTemperatureAlertAsync(active.Job.JobId, active.Adapter.Name, breached,
+                liveTemps, targetTemps, bands, TemperatureWatch.SustainSeconds, action, ct);
+            if (ok)
+                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "paused",
+                    $"Temperature watch paused the print: {detail} (held 2 min). Check the heater / thermistor before resuming.", null, ct);
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[farm] Temperature watch failed for job {active.Job.JobId} ({ex.Message}); the monitor continues.");
+        }
+    }
+
+    /// <summary>FIRST-LAYER (Bridge V2b, §F.37): the terminal
+    /// first-layer report for a job — capability (lidar or
+    /// not, model-derived), whether inspection was enabled at
+    /// send, whether the inspection HMS code was observed (and
+    /// when), and the result, which is always "not_reported"
+    /// (the printer reports no pass/fail field). Reported once
+    /// per job, at the terminal state. Never throws.</summary>
+    private async Task ReportFirstLayerAsync(FarmActive active, PrinterStatus live, CancellationToken ct)
+    {
+        if (FirstLayer is null) return;
+        try
+        {
+            var report = FirstLayer.Evaluate(active.Job.JobId, live.Model, active.LayerInspectEnabled,
+                live.HmsFullCodes, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            await _dashboard.ReportFirstLayerAsync(report, active.Adapter.Name, ct);
+            Program.Log($"[farm] Job {active.Job.JobId} first-layer report: lidar={(report.HasLidar is bool h ? (h ? "yes" : "no") : "unknown")}, " +
+                $"inspect_enabled={report.LayerInspectEnabled}, observed={report.InspectionObserved}, result={report.FirstLayerResult}.");
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[farm] First-layer report failed for job {active.Job.JobId} ({ex.Message}).");
+        }
+        finally
+        {
+            FirstLayer.Forget(active.Job.JobId);
+        }
+    }
+
+    /// <summary>PHOTO PER PRINT (Bridge V2b, §F.38): one
+    /// snapshot attempt at the terminal state (finished or
+    /// failed), reusing the adapter's snapshot path. The photo
+    /// status is honest — "attached", "no_camera" (no feed
+    /// configured, no attempt), or "failed" (a camera exists
+    /// but the call returned nothing). Never throws.</summary>
+    private async Task AttachJobPhotoAsync(FarmActive active, PrinterStatus live, string jobStatus, CancellationToken ct)
+    {
+        try
+        {
+            var cameraAvailable = live.CameraAvailable;
+            byte[]? bytes = null;
+            if (cameraAvailable)
+            {
+                try { bytes = await active.Adapter.TryGetSnapshotAsync(ct); }
+                catch (Exception ex)
+                {
+                    Program.Log($"[farm] Job {active.Job.JobId} photo snapshot failed ({ex.Message}).");
+                }
+            }
+            var status = JobPhoto.Resolve(bytes, cameraAvailable);
+            var capturedUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var base64 = bytes is { Length: > 0 } ? Convert.ToBase64String(bytes) : null;
+            await _dashboard.ReportJobPhotoAsync(active.Job.JobId, jobStatus, active.Adapter.Name, status, base64, capturedUnix, ct);
+            Program.Log($"[farm] Job {active.Job.JobId} photo: {status}" +
+                (status == JobPhoto.Attached ? $" ({bytes!.Length} bytes)." : "."));
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[farm] Job photo failed for job {active.Job.JobId} ({ex.Message}).");
+        }
+    }
+
+    /// <summary>TIMELAPSE (Bridge V2b, §F.45): fetch the
+    /// printer's own timelapse for a FINISHED print and attach
+    /// it to the job record. Bambu only (a U1 has no timelapse
+    /// source — it reports "not_produced"). The candidate is
+    /// the largest /timelapse/ file not already attached to an
+    /// earlier job; the download is capped at 25 MiB for the
+    /// base64 upload (over the cap the report is metadata-only,
+    /// status "too_large"). A finished print whose printer made
+    /// no timelapse reports "not_produced" (with the printer's
+    /// own ipcam setting as a diagnostic hint in the log).
+    /// Never throws.</summary>
+    private async Task AttachJobTimelapseAsync(FarmActive active, CancellationToken ct)
+    {
+        try
+        {
+            if (TimelapseAttaches is null) return;
+            if (active.Adapter is not BambuAdapter bambu)
+            {
+                await _dashboard.ReportJobMediaAsync(active.Job.JobId, active.Adapter.Name, "timelapse",
+                    TimelapseStore.NotProduced, null, null, null, null, ct);
+                return;
+            }
+            if (!active.TimelapseEnabled)
+            {
+                Program.Log($"[farm] Job {active.Job.JobId} timelapse: not produced — timelapse was not enabled at send.");
+                await _dashboard.ReportJobMediaAsync(active.Job.JobId, active.Adapter.Name, "timelapse",
+                    TimelapseStore.NotProduced, null, null, null, null, ct);
+                return;
+            }
+            var files = await bambu.ListPrinterFilesAsync("timelapse", ct);
+            var attached = TimelapseAttaches.AttachedNames(active.Adapter.Name);
+            var candidate = TimelapseStore.PickCandidate(files, attached);
+            if (candidate is null)
+            {
+                Program.Log($"[farm] Job {active.Job.JobId} timelapse: not produced — no unattached file on the printer's /timelapse/ " +
+                    $"(printer ipcam timelapse: {(bambu.IpcamTimelapseEnabled is bool ipcam ? (ipcam ? "enable" : "disable") : "not reported")}).");
+                await _dashboard.ReportJobMediaAsync(active.Job.JobId, active.Adapter.Name, "timelapse",
+                    TimelapseStore.NotProduced, null, null, null, null, ct);
+                return;
+            }
+            var localDir = Path.Combine(Config.TempDir, "timelapses");
+            Directory.CreateDirectory(localDir);
+            var localPath = Path.Combine(localDir, candidate.Name);
+            var (ok, reason) = await bambu.DownloadPrinterFileAsync("/timelapse/" + candidate.Name, localPath, ct);
+            if (!ok)
+            {
+                Program.Log($"[farm] Job {active.Job.JobId} timelapse: download of '{candidate.Name}' failed ({reason}).");
+                await _dashboard.ReportJobMediaAsync(active.Job.JobId, active.Adapter.Name, "timelapse",
+                    TimelapseStore.Failed, candidate.Name, candidate.SizeBytes, null, null, ct);
+                return;
+            }
+            var bytes = await File.ReadAllBytesAsync(localPath, ct);
+            var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+            TimelapseAttaches.MarkAttached(active.Adapter.Name, candidate.Name, active.Job.JobId, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            EnforceTimelapseRetention(localDir);
+            if (bytes.LongLength > TimelapseStore.MaxUploadBytes)
+            {
+                Program.Log($"[farm] Job {active.Job.JobId} timelapse: '{candidate.Name}' is {bytes.LongLength} bytes — over the 25 MiB upload cap; metadata-only report, file kept in the local cache.");
+                await _dashboard.ReportJobMediaAsync(active.Job.JobId, active.Adapter.Name, "timelapse",
+                    TimelapseStore.TooLarge, candidate.Name, bytes.LongLength, sha, null, ct);
+                return;
+            }
+            await _dashboard.ReportJobMediaAsync(active.Job.JobId, active.Adapter.Name, "timelapse",
+                TimelapseStore.Attached, candidate.Name, bytes.LongLength, sha, Convert.ToBase64String(bytes), ct);
+            Program.Log($"[farm] Job {active.Job.JobId} timelapse: '{candidate.Name}' attached ({bytes.Length} bytes).");
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[farm] Job timelapse failed for job {active.Job.JobId} ({ex.Message}).");
+        }
+    }
+
+    /// <summary>TIMELAPSE (Bridge V2b, §F.45): enforce the local
+    /// timelapse retention — last 5 files / 500 MB total, LRU
+    /// oldest-first. Never throws.</summary>
+    private static void EnforceTimelapseRetention(string localDir)
+    {
+        try
+        {
+            if (!Directory.Exists(localDir)) return;
+            var files = Directory.GetFiles(localDir)
+                .Select(p => new FileInfo(p))
+                .Select(f => (f.Name, f.Length, f.LastWriteTimeUtc))
+                .ToList();
+            foreach (var victim in TimelapseStore.PickEvictions(files, new HashSet<string>(StringComparer.OrdinalIgnoreCase)))
+            {
+                try { File.Delete(Path.Combine(localDir, victim)); } catch { /* best effort */ }
+            }
+        }
+        catch { /* best effort — retention never faults a finish */ }
+    }
+
+    /// <summary>PRINTER STORAGE (Bridge V2b, §F.40): warn /
+    /// prune per printer. A "warn" state is reported at most
+    /// once an hour per printer. A "critical" state prunes old
+    /// plates (oldest first, never the currently printing
+    /// file, newest 5 timelapses always kept) at most once an
+    /// hour per printer, then reports the prune. Never throws:
+    /// a failure here never faults the poll.</summary>
+    private async Task CheckPrinterStorageAsync(IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
+        foreach (var (printerName, live) in statuses)
+        {
+            try
+            {
+                var state = (live.StorageState ?? "unknown").Trim().ToLowerInvariant();
+                if (state is not ("warn" or "critical")) continue;
+                var now = DateTime.UtcNow;
+                var reportDue = !_lastStorageReportUtc.TryGetValue(printerName, out var lastReport) ||
+                    now - lastReport >= TimeSpan.FromHours(1);
+                if (state == "warn")
+                {
+                    if (!reportDue) continue;
+                    _lastStorageReportUtc[printerName] = now;
+                    await _dashboard.ReportPrinterStorageAsync(printerName, live.StorageFreeBytes, live.StorageTotalBytes, state,
+                        Array.Empty<string>(), 0, ct);
+                    Program.Log($"[farm] Printer '{printerName}' storage {state}: {live.StorageFreeBytes?.ToString() ?? "?"} free of {live.StorageTotalBytes?.ToString() ?? "?"} bytes.");
+                    continue;
+                }
+                // Critical: prune at most once an hour, then report.
+                if (_lastStoragePruneUtc.TryGetValue(printerName, out var lastPrune) && now - lastPrune < TimeSpan.FromHours(1))
+                {
+                    if (reportDue)
+                    {
+                        _lastStorageReportUtc[printerName] = now;
+                        await _dashboard.ReportPrinterStorageAsync(printerName, live.StorageFreeBytes, live.StorageTotalBytes, state,
+                            Array.Empty<string>(), 0, ct);
+                    }
+                    continue;
+                }
+                _lastStoragePruneUtc[printerName] = now;
+                _lastStorageReportUtc[printerName] = now;
+                var pruned = new List<string>();
+                long freed = 0;
+                var adapter = _printers.All.FirstOrDefault(a =>
+                    string.Equals(a.Name, printerName, StringComparison.OrdinalIgnoreCase));
+                if (adapter is null)
+                {
+                    Program.Log($"[farm] Printer '{printerName}' storage critical, but no adapter is configured for it — prune skipped.");
+                }
+                else
+                {
+                    var printingFile = _activeFarm.TryGetValue(printerName, out var act) ? act.SentFileName : null;
+                    List<StorageFile>? files = null;
+                    if (adapter is BambuAdapter bambuPrune)
+                    {
+                        var cache = await bambuPrune.ListPrinterFilesAsync("cache", ct) ?? new List<StorageFile>();
+                        var lapses = await bambuPrune.ListPrinterFilesAsync("timelapse", ct) ?? new List<StorageFile>();
+                        files = cache.Concat(lapses).ToList();
+                    }
+                    else if (adapter is SnapmakerAdapter snapPrune)
+                    {
+                        files = await snapPrune.ListGcodeFilesAsync(ct);
+                    }
+                    if (files is null)
+                    {
+                        Program.Log($"[farm] Printer '{printerName}' storage critical, but the file list could not be read — prune skipped.");
+                    }
+                    else
+                    {
+                        var targetFree = live.StorageTotalBytes is long total && total > 0
+                            ? (long)(total * PrinterStorage.WarnFreeFraction)
+                            : PrinterStorage.WarnFreeBytes;
+                        var (victims, _) = PrinterStorage.PickPruneVictims(files, printingFile, targetFree, live.StorageFreeBytes ?? 0);
+                        foreach (var victim in victims)
+                        {
+                            var (ok, reason) = adapter switch
+                            {
+                                BambuAdapter b => await b.DeletePrinterFileAsync(
+                                    (victim.IsTimelapse ? "/timelapse/" : "/cache/") + victim.Name, ct),
+                                SnapmakerAdapter s => await s.DeleteGcodeFileAsync(victim.Name, ct),
+                                _ => (false, $"Prune is not supported for printer type '{adapter.Type}'."),
+                            };
+                            if (ok)
+                            {
+                                pruned.Add(victim.Name);
+                                freed += victim.SizeBytes ?? 0;
+                            }
+                            else
+                            {
+                                Program.Log($"[farm] Printer '{printerName}' storage prune: delete of '{victim.Name}' failed ({reason}); continuing with the rest.");
+                            }
+                        }
+                    }
+                }
+                await _dashboard.ReportPrinterStorageAsync(printerName, live.StorageFreeBytes, live.StorageTotalBytes, state,
+                    pruned, freed, ct);
+                Program.Log($"[farm] Printer '{printerName}' storage {state}: pruned {pruned.Count} file(s), freed {freed} bytes.");
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"[farm] Printer storage check failed for '{printerName}' ({ex.Message}).");
+            }
+        }
+    }
+
+    /// <summary>TRAY QUICK ACTIONS (Bridge V2b, §F.43): pause
+    /// the current print on a printer, from the tray menu. The
+    /// live state is re-read from the adapter first — a print
+    /// that is not printing right now is left alone (the tray
+    /// menu disables the item in that case; this is the guard
+    /// for a stale menu). On success the job report says
+    /// "paused" with the tray reason. Returns (ok, reason) for
+    /// the tray's confirmation box. Never throws.</summary>
+    public async Task<(bool Ok, string Reason)> PauseCurrentPrintAsync(string printerName, CancellationToken ct)
+    {
+        try
+        {
+            if (!_activeFarm.TryGetValue(printerName, out var active) || !active.PrintConfirmed)
+                return (false, $"No confirmed print is running on '{printerName}'.");
+            PrinterStatus live;
+            try { live = await active.Adapter.GetStatusAsync(ct); }
+            catch (Exception ex) { return (false, $"Could not read '{printerName}' ({ex.Message})."); }
+            if (!string.Equals(live.State, "printing", StringComparison.OrdinalIgnoreCase))
+                return (false, $"'{printerName}' is {live.State}, not printing — nothing to pause.");
+            var (ok, reason) = active.Adapter switch
+            {
+                SnapmakerAdapter snap => await snap.PausePrintAsync(ct),
+                BambuAdapter bambu => await bambu.PausePrintAsync(ct),
+                _ => (false, $"Pause is not supported for printer type '{active.Adapter.Type}'."),
+            };
+            if (!ok) return (false, reason);
+            Program.Log($"[farm] Job {active.Job.JobId} paused on '{printerName}' from the tray.");
+            await _dashboard.ReportFarmJobAsync(active.Job.JobId, "paused", "Paused from the tray by the operator.", null, ct);
+            return (true, $"Print '{active.Job.Title}' paused on '{printerName}'.");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    /// <summary>TRAY QUICK ACTIONS (Bridge V2b, §F.43): resume
+    /// the current print on a printer, from the tray menu. The
+    /// live state is re-read first — a print that is not paused
+    /// right now is left alone. On success the job report says
+    /// "started" with the tray reason. Never throws.</summary>
+    public async Task<(bool Ok, string Reason)> ResumeCurrentPrintAsync(string printerName, CancellationToken ct)
+    {
+        try
+        {
+            if (!_activeFarm.TryGetValue(printerName, out var active) || !active.PrintConfirmed)
+                return (false, $"No confirmed print is paused on '{printerName}'.");
+            PrinterStatus live;
+            try { live = await active.Adapter.GetStatusAsync(ct); }
+            catch (Exception ex) { return (false, $"Could not read '{printerName}' ({ex.Message})."); }
+            if (!string.Equals(live.State, "paused", StringComparison.OrdinalIgnoreCase))
+                return (false, $"'{printerName}' is {live.State}, not paused — nothing to resume.");
+            var (ok, reason) = active.Adapter switch
+            {
+                SnapmakerAdapter snap => await snap.ResumePrintAsync(ct),
+                BambuAdapter bambu => await bambu.ResumePrintAsync(ct),
+                _ => (false, $"Resume is not supported for printer type '{active.Adapter.Type}'."),
+            };
+            if (!ok) return (false, reason);
+            Program.Log($"[farm] Job {active.Job.JobId} resumed on '{printerName}' from the tray.");
+            await _dashboard.ReportFarmJobAsync(active.Job.JobId, "started", "Resumed from the tray by the operator.", null, ct);
+            return (true, $"Print '{active.Job.Title}' resumed on '{printerName}'.");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    /// <summary>TRAY QUICK ACTIONS (Bridge V2b, §F.43): cancel
+    /// the current print on a printer, from the tray menu. The
+    /// live state is re-read first — a print that is neither
+    /// printing nor paused is left alone. On success the
+    /// monitor entry is dropped (so the monitor does not
+    /// report a second 'finished' when the printer goes idle),
+    /// the bed is marked for confirmation on a Bambu (a
+    /// cancelled print may leave remains), and the job report
+    /// says "cancelled" with the operator's reason — the
+    /// record is never deleted. Never throws.</summary>
+    public async Task<(bool Ok, string Reason)> CancelCurrentPrintAsync(string printerName, string reason, CancellationToken ct)
+    {
+        try
+        {
+            if (!_activeFarm.TryGetValue(printerName, out var active) || !active.PrintConfirmed)
+                return (false, $"No confirmed print is running on '{printerName}'.");
+            PrinterStatus live;
+            try { live = await active.Adapter.GetStatusAsync(ct); }
+            catch (Exception ex) { return (false, $"Could not read '{printerName}' ({ex.Message})."); }
+            if (!string.Equals(live.State, "printing", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(live.State, "paused", StringComparison.OrdinalIgnoreCase))
+                return (false, $"'{printerName}' is {live.State} — nothing to cancel.");
+            var (ok, cancelReason) = active.Adapter switch
+            {
+                SnapmakerAdapter snap => await snap.CancelPrintAsync(ct),
+                BambuAdapter bambu => await bambu.CancelPrintAsync(ct),
+                _ => (false, $"Cancel is not supported for printer type '{active.Adapter.Type}'."),
+            };
+            if (!ok) return (false, cancelReason);
+            _activeFarm.TryRemove(printerName, out _);
+            _startedFarm.TryRemove(active.Job.JobId, out _);
+            FirstLayer?.Forget(active.Job.JobId);
+            TempWatch?.Forget(active.Job.JobId);
+            if (active.Adapter is BambuAdapter bambuStop)
+                NoteBedFinished(bambuStop);
+            var (grams, basis) = MeasuredGrams(live, active.Job, true);
+            var cancelText = string.IsNullOrWhiteSpace(reason) ? "Cancelled from the tray by the operator." : reason.Trim();
+            Program.Log($"[farm] Job {active.Job.JobId} cancelled on '{printerName}' from the tray: {cancelText}");
+            await _dashboard.ReportFarmJobAsync(active.Job.JobId, "cancelled", cancelText, grams, ct, filamentUsedGBasis: basis);
+            return (true, $"Print '{active.Job.Title}' cancelled on '{printerName}'.");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
     /// <summary>BED WATCH BUILD (2026.1109): true when the live
     /// status carries HMS 0300-8017 (foreign objects on the
     /// build plate), canonical "XXXX-XXXX" form. Codes are
@@ -3532,6 +4021,13 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — {bedReason}");
                 var (bedCodes, bedError) = FaultFields(live);
                 await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", bedReason, null, ct, bedCodes, bedError);
+                // FIRST-LAYER + PHOTO (Bridge V2b, §F.37/§F.38):
+                // the job never printed, but the record still
+                // gets its (empty) first-layer report and a
+                // photo of the occupied bed.
+                await ReportFirstLayerAsync(active, live, ct);
+                await AttachJobPhotoAsync(active, live, "failed", ct);
+                TempWatch?.Forget(active.Job.JobId);
                 DailySummary?.RecordFailed();
                 BridgePrintNotifier.PrintFailed(printerName, active.Job.Title, bedReason);
                 await _errors.ReportAsync("printer_fault", "error", "printer",
@@ -3574,6 +4070,19 @@ public sealed class FarmPoller
                     await _dashboard.ReportFarmJobAsync(active.Job.JobId, "stuck", stuckReason, null, ct);
                 }
                 _activeFarm[printerName] = updated;
+                // FIRST-LAYER (Bridge V2b, §F.37): note this
+                // tick's HMS codes — the first tick the
+                // inspection code appears is recorded; the
+                // report itself goes at the terminal state.
+                FirstLayer?.Note(active.Job.JobId, live.HmsFullCodes, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                // TEMPERATURE WATCH (Bridge V2b, §F.41): live
+                // temps against their live targets. A sustained
+                // breach pauses the print + alerts, once per
+                // episode — the helper owns the episode gate
+                // (cleared when every channel reads back in
+                // band), so a print running again after a pause
+                // is a new episode.
+                await CheckTemperatureWatchAsync(updated, live, ct);
                 // RUNOUT SWITCH (V2a, §F.29): the print runs
                 // again — a later pause is a new episode,
                 // with a fresh resume-attempt budget.
@@ -3651,6 +4160,13 @@ public sealed class FarmPoller
                     : (active.Job.BatchMode && active.Job.Qty > 1 ? active.Job.JobId : null);
                 if (BatchPlans is not null && batchParent is not null)
                     BatchPlans.SetCopyState(batchParent, active.Job.CopyIndex ?? 1, "finished");
+                // FIRST-LAYER + PHOTO + TIMELAPSE (Bridge V2b,
+                // §F.37/§F.38/§F.45): the terminal reports for
+                // a finished print.
+                await ReportFirstLayerAsync(active, live, ct);
+                await AttachJobPhotoAsync(active, live, "finished", ct);
+                await AttachJobTimelapseAsync(active, ct);
+                TempWatch?.Forget(active.Job.JobId);
                 // 2026.1207.1648: the finish feeds the daily
                 // summary (measured grams only), the print-done
                 // toast, and the bed-occupied nudge clock.
@@ -3691,6 +4207,13 @@ public sealed class FarmPoller
                 // it and count the job, exactly as a finish.
                 NoteTerminalUse(active, live, errGrams ?? active.FileTotalGrams,
                     errGrams is not null ? (errBasis ?? "measured") : "file_estimate");
+                // FIRST-LAYER + PHOTO (Bridge V2b, §F.37/§F.38):
+                // the terminal reports for a failed print (no
+                // timelapse — timelapses attach to finished
+                // prints only).
+                await ReportFirstLayerAsync(active, live, ct);
+                await AttachJobPhotoAsync(active, live, "failed", ct);
+                TempWatch?.Forget(active.Job.JobId);
                 DailySummary?.RecordFailed();
                 BridgePrintNotifier.PrintFailed(printerName, active.Job.Title, reason);
                 // 2026.1202.1785-fleet-hub-parity (G11): a
@@ -3733,6 +4256,12 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — printer did not start printing within 2 minutes of the start command.");
                 var (noStartCodes, noStartError) = FaultFields(live);
                 await _dashboard.ReportFarmJobAsync(active.Job.JobId, "failed", $"Printer '{printerName}' did not start printing within 2 minutes of the start command.", null, ct, noStartCodes, noStartError);
+                // FIRST-LAYER + PHOTO (Bridge V2b, §F.37/§F.38):
+                // the job never printed; the record still gets
+                // its (empty) first-layer report and a photo.
+                await ReportFirstLayerAsync(active, live, ct);
+                await AttachJobPhotoAsync(active, live, "failed", ct);
+                TempWatch?.Forget(active.Job.JobId);
                 DailySummary?.RecordFailed();
                 BridgePrintNotifier.PrintFailed(printerName, active.Job.Title, $"Printer '{printerName}' did not start printing within 2 minutes of the start command.");
                 continue;

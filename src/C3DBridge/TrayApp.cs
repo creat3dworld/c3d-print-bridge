@@ -17,6 +17,7 @@
 // app so the exe can be replaced (see Updater.cs). Exit stops
 // the relay loop and removes the icon.
 
+using C3DBridge.Printers;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -35,6 +36,14 @@ public sealed class TrayApplicationContext : ApplicationContext
     private CancellationTokenSource? _workerCts;
     private Task? _workerTask;
     private bool _exitRequested;
+    // TRAY QUICK ACTIONS (Bridge V2b, §F.43): the running
+    // Worker, kept only so the tray can pause / resume /
+    // cancel the current print. Non-owning, same pattern as
+    // _dashboard above: nulled when the worker task ends.
+    private Worker? _worker;
+    private ToolStripMenuItem? _pauseItem;
+    private ToolStripMenuItem? _resumeItem;
+    private ToolStripMenuItem? _cancelItem;
     private ToolStripMenuItem? _autoUpdateItem;
     private ToolStripMenuItem? _action1Item;
     private ToolStripMenuItem? _driveItem;
@@ -91,6 +100,30 @@ public sealed class TrayApplicationContext : ApplicationContext
         _openDashboardItem = new ToolStripMenuItem("Open Dashboard");
         _openDashboardItem.Click += (_, _) => OpenDashboard();
         menu.Items.Add(_openDashboardItem);
+        // TRAY QUICK ACTIONS (Bridge V2b, §F.43): pause /
+        // resume / cancel the current print, each with a
+        // confirm step. The items are enabled per the live
+        // print state (see RefreshStatusMenu) and disabled
+        // when nothing is printing/paused — never hidden, so
+        // the owner can see they exist. Cancel marks the job
+        // cancelled with the reason, never deletes the record.
+        _pauseItem = new ToolStripMenuItem("Pause current print");
+        _pauseItem.Click += async (_, _) => await TrayPauseAsync();
+        menu.Items.Add(_pauseItem);
+        _resumeItem = new ToolStripMenuItem("Resume current print");
+        _resumeItem.Click += async (_, _) => await TrayResumeAsync();
+        menu.Items.Add(_resumeItem);
+        _cancelItem = new ToolStripMenuItem("Cancel current print…");
+        _cancelItem.Click += async (_, _) => await TrayCancelAsync();
+        menu.Items.Add(_cancelItem);
+        // GUIDED FIRST-RUN SETUP (Bridge V2b, §F.39): the
+        // tray-guided flow — pairing, adding printers via the
+        // network scan, one test print — step by step in plain
+        // words. A step that cannot complete says why and
+        // stops instead of guessing.
+        var guidedSetupItem = new ToolStripMenuItem("Guided setup…");
+        guidedSetupItem.Click += (_, _) => ShowGuidedSetup();
+        menu.Items.Add(guidedSetupItem);
         var configureItem = new ToolStripMenuItem("Configure…");
         configureItem.Click += (_, _) => ShowConfigure();
         var selfTestItem = new ToolStripMenuItem("Self-test");
@@ -1840,9 +1873,20 @@ public sealed class TrayApplicationContext : ApplicationContext
             // finally below when the worker task ends.
             _dashboard = dashboard;
             var registry = new PrinterRegistry(cfg.Printers);
-            try { await new Worker(cfg, registry, dashboard).RunAsync(ct); }
+            // TRAY QUICK ACTIONS (Bridge V2b, §F.43): keep the
+            // Worker for the tray's pause / resume / cancel
+            // (non-owning — nulled in the finally below when
+            // the worker task ends, same pattern as
+            // _dashboard above).
+            var worker = new Worker(cfg, registry, dashboard);
+            _worker = worker;
+            try { await worker.RunAsync(ct); }
             catch (OperationCanceledException) { /* restart or exit */ }
-            finally { if (ReferenceEquals(_dashboard, dashboard)) _dashboard = null; }
+            finally
+            {
+                if (ReferenceEquals(_dashboard, dashboard)) _dashboard = null;
+                if (ReferenceEquals(_worker, worker)) _worker = null;
+            }
         }, ct);
     }
 
@@ -1956,6 +2000,185 @@ public sealed class TrayApplicationContext : ApplicationContext
             Program.Log($"Open Dashboard failed ({ex.Message}).");
             MessageBox.Show($"Could not open the dashboard: {ex.Message}",
                 "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>TRAY QUICK ACTIONS (Bridge V2b, §F.43): pick
+    /// the print an action applies to. One eligible print —
+    /// use it directly. Several — a small picker lists them
+    /// (printer + file) and the owner chooses. None in the
+    /// right state — a plain-words box says so instead of
+    /// acting on the wrong print. Never throws.</summary>
+    private (FarmJob Job, IPrinterAdapter Adapter)? PickCurrentPrint(string verb, Func<string, bool> stateMatches)
+    {
+        var worker = _worker;
+        if (worker is null)
+        {
+            MessageBox.Show("The bridge relay is not running yet — wait a moment and try again.",
+                "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return null;
+        }
+        var prints = worker.ActivePrintingJobs().ToList();
+        if (prints.Count == 0)
+        {
+            MessageBox.Show($"Nothing is printing right now — nothing to {verb}.",
+                "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return null;
+        }
+        var states = Worker.LastStatusesSnapshot.ToDictionary(s => s.Name, s => s.State,
+            StringComparer.OrdinalIgnoreCase);
+        var eligible = prints
+            .Where(p => states.TryGetValue(p.Adapter.Name, out var st) && stateMatches(st))
+            .ToList();
+        if (eligible.Count == 0)
+        {
+            MessageBox.Show($"No print is in the right state to {verb} right now.",
+                "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return null;
+        }
+        if (eligible.Count == 1) return eligible[0];
+        using var picker = new PrintPickerForm($"Which print do you want to {verb}?",
+            eligible.Select(p => (p.Job.Title, p.Adapter.Name)).ToList());
+        return picker.ShowDialog() == DialogResult.OK && picker.SelectedIndex >= 0
+            ? eligible[picker.SelectedIndex] : null;
+    }
+
+    /// <summary>TRAY QUICK ACTIONS (Bridge V2b, §F.43): pause
+    /// the current print — confirm step first, then the
+    /// FarmPoller re-reads the live state before acting.
+    /// Async-void click handler: catch everything, report in
+    /// a box, never kill the tray (2026.1125 pattern).</summary>
+    private async Task TrayPauseAsync()
+    {
+        try
+        {
+            var picked = PickCurrentPrint("pause", s => string.Equals(s, "printing", StringComparison.OrdinalIgnoreCase));
+            if (picked is null) return;
+            var (job, adapter) = picked.Value;
+            if (MessageBox.Show($"Pause the print '{job.Title}' on '{adapter.Name}'?",
+                    "Pause print", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            var worker = _worker;
+            if (worker is null) return;
+            var (ok, reason) = await worker.PauseCurrentPrintAsync(adapter.Name, CancellationToken.None);
+            MessageBox.Show(reason, ok ? "Paused" : "Pause failed",
+                MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Pause failed: {ex.Message}", "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>TRAY QUICK ACTIONS (Bridge V2b, §F.43): resume
+    /// the current print — confirm step first, then the
+    /// FarmPoller re-reads the live state before acting.
+    /// Async-void click handler: catch everything, report in
+    /// a box, never kill the tray (2026.1125 pattern).</summary>
+    private async Task TrayResumeAsync()
+    {
+        try
+        {
+            var picked = PickCurrentPrint("resume", s => string.Equals(s, "paused", StringComparison.OrdinalIgnoreCase));
+            if (picked is null) return;
+            var (job, adapter) = picked.Value;
+            if (MessageBox.Show($"Resume the print '{job.Title}' on '{adapter.Name}'?",
+                    "Resume print", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            var worker = _worker;
+            if (worker is null) return;
+            var (ok, reason) = await worker.ResumeCurrentPrintAsync(adapter.Name, CancellationToken.None);
+            MessageBox.Show(reason, ok ? "Resumed" : "Resume failed",
+                MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Resume failed: {ex.Message}", "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>TRAY QUICK ACTIONS (Bridge V2b, §F.43): cancel
+    /// the current print — confirm step first (the box says
+    /// the record is kept, marked cancelled), then the
+    /// FarmPoller re-reads the live state before acting.
+    /// Async-void click handler: catch everything, report in
+    /// a box, never kill the tray (2026.1125 pattern).</summary>
+    private async Task TrayCancelAsync()
+    {
+        try
+        {
+            var picked = PickCurrentPrint("cancel", s =>
+                string.Equals(s, "printing", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s, "paused", StringComparison.OrdinalIgnoreCase));
+            if (picked is null) return;
+            var (job, adapter) = picked.Value;
+            if (MessageBox.Show($"Cancel the print '{job.Title}' on '{adapter.Name}'?\n\nThe job will be marked cancelled — the record is kept, nothing is deleted.",
+                    "Cancel print", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            var worker = _worker;
+            if (worker is null) return;
+            var (ok, reason) = await worker.CancelCurrentPrintAsync(adapter.Name,
+                "Cancelled from the tray by the operator.", CancellationToken.None);
+            MessageBox.Show(reason, ok ? "Cancelled" : "Cancel failed",
+                MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Cancel failed: {ex.Message}", "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>GUIDED FIRST-RUN SETUP (Bridge V2b, §F.39):
+    /// open the tray-guided setup wizard (pairing, printers,
+    /// one test print). Any failure to open is a box, never a
+    /// tray crash.</summary>
+    private void ShowGuidedSetup()
+    {
+        try
+        {
+            using var form = new GuidedSetupForm();
+            form.ShowDialog();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Guided setup could not open: {ex.Message}",
+                "C3D Print Bridge", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>TRAY QUICK ACTIONS (Bridge V2b, §F.43): the
+    /// small picker shown when several prints are running at
+    /// once and one action has to choose between them. A
+    /// ListBox (printer — file) + OK / Cancel; double-click
+    /// a row to pick it.</summary>
+    private sealed class PrintPickerForm : Form
+    {
+        public int SelectedIndex { get; private set; } = -1;
+
+        public PrintPickerForm(string title, IReadOnlyList<(string JobTitle, string PrinterName)> items)
+        {
+            Text = "C3D Print Bridge";
+            StartPosition = FormStartPosition.CenterScreen;
+            Size = new System.Drawing.Size(420, 240);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            var label = new Label { Text = title, AutoSize = true, Location = new System.Drawing.Point(12, 12) };
+            var list = new ListBox { Location = new System.Drawing.Point(12, 38), Size = new System.Drawing.Size(380, 120) };
+            foreach (var (jobTitle, printerName) in items)
+                list.Items.Add($"{printerName} — {jobTitle}");
+            list.DoubleClick += (_, _) =>
+            {
+                SelectedIndex = list.SelectedIndex;
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            var ok = new Button { Text = "OK", DialogResult = DialogResult.OK, Location = new System.Drawing.Point(236, 168), Size = new System.Drawing.Size(75, 26) };
+            ok.Click += (_, _) => SelectedIndex = list.SelectedIndex;
+            var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new System.Drawing.Point(317, 168), Size = new System.Drawing.Size(75, 26) };
+            Controls.Add(label);
+            Controls.Add(list);
+            Controls.Add(ok);
+            Controls.Add(cancel);
+            AcceptButton = ok;
+            CancelButton = cancel;
         }
     }
 
@@ -2142,6 +2365,23 @@ public sealed class TrayApplicationContext : ApplicationContext
             tooltip += $" — {job}";
         if (tooltip.Length > 63) tooltip = tooltip[..63];
         try { _icon.Text = tooltip; } catch { /* keep the old tooltip */ }
+        // TRAY QUICK ACTIONS (Bridge V2b, §F.43): enable per
+        // the live print state — pause when a print is
+        // printing, resume when one is paused, cancel when
+        // one is printing or paused. Disabled, never hidden.
+        try
+        {
+            var prints = _worker?.ActivePrintingJobs() ?? Array.Empty<(FarmJob Job, IPrinterAdapter Adapter)>();
+            var states = Worker.LastStatusesSnapshot.ToDictionary(s => s.Name, s => s.State,
+                StringComparer.OrdinalIgnoreCase);
+            var stateOf = (string printer) => states.TryGetValue(printer, out var st) ? st : "";
+            var anyPrinting = prints.Any(p => string.Equals(stateOf(p.Adapter.Name), "printing", StringComparison.OrdinalIgnoreCase));
+            var anyPaused = prints.Any(p => string.Equals(stateOf(p.Adapter.Name), "paused", StringComparison.OrdinalIgnoreCase));
+            if (_pauseItem is not null) _pauseItem.Enabled = anyPrinting;
+            if (_resumeItem is not null) _resumeItem.Enabled = anyPaused;
+            if (_cancelItem is not null) _cancelItem.Enabled = anyPrinting || anyPaused;
+        }
+        catch { /* keep the previous enable state */ }
     }
 
     // Auto-update (2273). The option lives in bridge-config.json

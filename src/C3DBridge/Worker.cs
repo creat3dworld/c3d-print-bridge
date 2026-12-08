@@ -240,6 +240,14 @@ public sealed class Worker
     private readonly PlateCache _plateCache;
     private readonly TargetedRecovery _targetedRecovery;
     private readonly HashSet<string> _everLivePrinters = new(StringComparer.OrdinalIgnoreCase);
+    // BRIDGE V2b (§F.42/§F.45/§F.44): Wi-Fi signal observations
+    // (SSDP DevSignal, noted per tick), the timelapse attach
+    // record (which files were already attached, per printer),
+    // and the last maintenance-report time per printer (once a
+    // day each).
+    private readonly WifiSignalStore _wifiSignals = new();
+    private readonly TimelapseAttachStore _timelapseAttaches;
+    private readonly Dictionary<string, DateTime> _lastMaintenanceReportUtc = new(StringComparer.OrdinalIgnoreCase);
     private DiskSnapshot? _lastDiskSnapshot;
     private DateTime _lastDiskWatchUtc = DateTime.MinValue;
     private DateTime _lastDiskCleanUtc = DateTime.MinValue;
@@ -254,6 +262,20 @@ public sealed class Worker
     /// diagnostics bundle (the tray holds no Worker
     /// reference). Updated whenever _lastStatuses is.</summary>
     public static IReadOnlyList<PrinterStatus> LastStatusesSnapshot { get; private set; } = Array.Empty<PrinterStatus>();
+
+    /// <summary>TRAY QUICK ACTIONS (Bridge V2b, §F.43): the
+    /// tray's route to the current prints and their
+    /// pause/resume/cancel — thin pass-throughs to the
+    /// FarmPoller, which owns the live-state guards and the
+    /// job reports. The tray confirms each action first; the
+    /// methods themselves never throw.</summary>
+    public IReadOnlyList<(FarmJob Job, IPrinterAdapter Adapter)> ActivePrintingJobs() => _farmPoller.ActivePrintingJobs();
+    public Task<(bool Ok, string Reason)> PauseCurrentPrintAsync(string printerName, CancellationToken ct) =>
+        _farmPoller.PauseCurrentPrintAsync(printerName, ct);
+    public Task<(bool Ok, string Reason)> ResumeCurrentPrintAsync(string printerName, CancellationToken ct) =>
+        _farmPoller.ResumeCurrentPrintAsync(printerName, ct);
+    public Task<(bool Ok, string Reason)> CancelCurrentPrintAsync(string printerName, string reason, CancellationToken ct) =>
+        _farmPoller.CancelCurrentPrintAsync(printerName, reason, ct);
     private SlicePoller _slicePoller;
     private SliceService? _sliceService;
     private bool _sliceServiceStarted;
@@ -473,11 +495,15 @@ public sealed class Worker
         _batchPlans = BatchPlanStore.ForAppDir(Config.AppDir);
         _plateCache = new PlateCache(Config.TempDir);
         _targetedRecovery = new TargetedRecovery();
+        _timelapseAttaches = TimelapseAttachStore.ForAppDir(Config.AppDir);
         _farmPoller.OfflineQueue = _offlineQueue;
         _farmPoller.SpoolTracker = _spoolTracker;
         _farmPoller.PrintHours = _printHours;
         _farmPoller.BatchPlans = _batchPlans;
         _farmPoller.PlateCache = _plateCache;
+        _farmPoller.FirstLayer = new FirstLayerStore();
+        _farmPoller.TempWatch = new TemperatureWatchStore();
+        _farmPoller.TimelapseAttaches = _timelapseAttaches;
         _slicePoller.PlateCache = _plateCache;
         dashboard.Outbox = _offlineQueue;
         foreach (var (key, grams) in cfg.SpoolStartGrams)
@@ -2134,6 +2160,23 @@ public sealed class Worker
                         Program.Log($"[status] Last-known feed failed ({ex.Message}); the tick continues.");
                     }
                     var printingKeys = new List<string>();
+                    // BRIDGE V2b (§F.42): note this tick's heard
+                    // SSDP signals once (the discovery listener
+                    // refreshes LastHeardSsdp every 5 min; the
+                    // store itself expires observations after
+                    // 24 h, so a stale signal never rides the
+                    // push as if it were live).
+                    try
+                    {
+                        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                        foreach (var heard in _networkDiscovery.LastHeardSsdp)
+                            if (heard.SignalDbm is int heardDbm)
+                                _wifiSignals.Note(heard.Serial, heard.Ip, heardDbm, nowUnix);
+                    }
+                    catch (Exception ex)
+                    {
+                        Program.Log($"[status] Wi-Fi signal note failed ({ex.Message}); the tick continues.");
+                    }
                     foreach (var adapter in _printers.All)
                     {
                         if (!statuses.TryGetValue(adapter.Name, out var st)) continue;
@@ -2181,6 +2224,44 @@ public sealed class Worker
                         catch (Exception ex)
                         {
                             Program.Log($"[status] Spool/hours enrichment failed for '{adapter.Name}' ({ex.Message}); the tick continues.");
+                        }
+                        // BRIDGE V2b (§F.42/§F.40/§F.44): Wi-Fi
+                        // signal + U1 storage/history. Overlay the
+                        // latest heard SSDP signal for this printer
+                        // (null = never heard — a U1 has no Wi-Fi
+                        // signal API). For a U1, overlay the
+                        // Moonraker disk usage (cached 5 min inside
+                        // the adapter) and feed the lifetime print
+                        // time into the hours store (cached 1 h;
+                        // basis "printer_total"). A failure here
+                        // never breaks the tick.
+                        try
+                        {
+                            var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                            var (wifiDbm, wifiUnix) = _wifiSignals.Get(st.Serial, st.Ip, nowUnix);
+                            var wifiCur = statuses[adapter.Name];
+                            statuses[adapter.Name] = wifiCur with { WifiSignalDbm = wifiDbm, WifiSignalObservedUnix = wifiUnix };
+                            if (adapter is SnapmakerAdapter snap)
+                            {
+                                var (free, total) = await snap.QueryDiskUsageAsync(ct);
+                                if (free is not null || total is not null)
+                                {
+                                    var diskCur = statuses[adapter.Name];
+                                    statuses[adapter.Name] = diskCur with
+                                    {
+                                        StorageFreeBytes = free,
+                                        StorageTotalBytes = total,
+                                        StorageState = PrinterStorage.Evaluate(free, total),
+                                    };
+                                }
+                                var (totalSecs, totalJobs) = await snap.QueryHistoryTotalsAsync(ct);
+                                if (totalSecs is double secs)
+                                    _printHours.SetPrinterTotal(key, secs / 3600.0, totalJobs ?? 0, DateTime.UtcNow);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Program.Log($"[status] Wi-Fi/storage enrichment failed for '{adapter.Name}' ({ex.Message}); the tick continues.");
                         }
                     }
                     try { _printHours.Tick(printingKeys, DateTime.UtcNow); }
@@ -2335,6 +2416,33 @@ public sealed class Worker
                         catch (Exception ex)
                         {
                             Program.Log($"[status] Daily summary report failed ({ex.Message}); it will be retried tomorrow.");
+                        }
+                        // MAINTENANCE HOURS (Bridge V2b, §F.44):
+                        // once a day per printer, report the
+                        // hours + basis. The due list is empty —
+                        // no printer reports a maintenance
+                        // interval, so the dashboard decides
+                        // due-ness from these hours. A failed
+                        // send is retried tomorrow (the 23 h
+                        // throttle is per printer, in memory).
+                        try
+                        {
+                            foreach (var mst in statuses.Values)
+                            {
+                                var mkey = string.IsNullOrWhiteSpace(mst.Serial) ? mst.Name : mst.Serial;
+                                if (_lastMaintenanceReportUtc.TryGetValue(mkey, out var mlast) &&
+                                    DateTime.UtcNow - mlast < TimeSpan.FromHours(23))
+                                    continue;
+                                var mhours = _printHours.Get(mkey);
+                                if (await _dashboard.ReportMaintenanceAsync(
+                                        MaintenanceHours.Evaluate(mst.Name, mhours.Hours, mhours.Basis), ct))
+                                    _lastMaintenanceReportUtc[mkey] = DateTime.UtcNow;
+                            }
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex)
+                        {
+                            Program.Log($"[status] Maintenance report failed ({ex.Message}); it will be retried tomorrow.");
                         }
                         // 2026.1206.1805-update-notify — the dashboard advertises its latest
                         // bridge version on every status response; check it once per status

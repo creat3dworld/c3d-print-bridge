@@ -105,6 +105,19 @@ public sealed class BambuAdapter : IPrinterAdapter
     /// delivers messages but no usable state counts as
     /// silent.</summary>
     public DateTime LastLivePushUtc { get; private set; } = DateTime.MinValue;
+    /// <summary>TIMELAPSE (Bridge V2b, §F.45): the printer's
+    /// own timelapse setting from its last push report
+    /// (`print.ipcam.timelapse`: enable/disable). Null when
+    /// never reported. Informational only — the send flag is
+    /// what decides whether a bridge-started print produces
+    /// a timelapse.</summary>
+    public bool? IpcamTimelapseEnabled { get; private set; }
+    /// <summary>TIMELAPSE + FIRST-LAYER (Bridge V2b, §F.37/
+    /// §F.45): the flags the last StartPrintAsync sent, so the
+    /// FarmPoller can record per job what was enabled at send.
+    /// Null before the first send.</summary>
+    public bool? LastSendTimelapseEnabled { get; private set; }
+    public bool? LastSendLayerInspectEnabled { get; private set; }
     /// <summary>WAKE (2026.1126.1768-wake-stale-recovery):
     /// the adapter's last live report, for the wake
     /// orchestrator — the live MQTT push clock above.</summary>
@@ -588,6 +601,16 @@ public sealed class BambuAdapter : IPrinterAdapter
             // 2026.1122.1759-printer-controls: live temps /
             // fan from this same report (see ParseTelemetry).
             var telemetry = ParseTelemetry(print);
+            // PRINTER STORAGE (Bridge V2b, §F.40): free/total
+            // from the same report's `print.storage` block
+            // when the firmware reports it; absent = unknown.
+            var storage = ParseStorage(print);
+            // TIMELAPSE (Bridge V2b, §F.45): the printer's own
+            // timelapse setting, for the finish-time diagnostic
+            // when no timelapse file appears.
+            var ipcamTimelapse = ParseIpcamTimelapse(print);
+            if (ipcamTimelapse is bool ipcam)
+                IpcamTimelapseEnabled = ipcam;
             // 2026.1202.1785-fleet-hub-parity (G5): upgrade
             // state, verbatim, from the same report.
             var upgrade = ParseUpgradeState(print);
@@ -694,6 +717,16 @@ public sealed class BambuAdapter : IPrinterAdapter
                 // (see ParseNozzleDiameters). Absent keys
                 // stay an empty map (unknown), never guessed.
                 NozzleDiameters = ParseNozzleDiameters(print, IsDualNozzle),
+                // PRINTER STORAGE (Bridge V2b, §F.40): the
+                // printer's own free/total, when reported.
+                // Absent = unknown (null), never invented.
+                StorageFreeBytes = storage.Free,
+                StorageTotalBytes = storage.Total,
+                StorageState = PrinterStorage.Evaluate(storage.Free, storage.Total),
+                // FIRST-LAYER LIDAR (Bridge V2b, §F.37):
+                // model-derived capability (X2D has lidar,
+                // P2S has a toolhead camera, not lidar).
+                FirstLayerLidar = FirstLayerTracker.HasLidar(ModelFromSerial(_cfg.Serial)),
             };
         }
         catch (Exception ex)
@@ -788,6 +821,69 @@ public sealed class BambuAdapter : IPrinterAdapter
         catch
         {
             return (null, null, null, null, null, null, null, null);
+        }
+    }
+
+    /// <summary>PRINTER STORAGE (Bridge V2b, 2026.1207, §F.40):
+    /// free / total bytes on the printer's own storage, from
+    /// the push report's `print.storage` block — newer Bambu
+    /// firmwares (H2D, X1C) report `{free, total}` there
+    /// (public protocol docs; the P2S/X2D shop printers were
+    /// offline when this was written, so the block is parsed
+    /// when present and absent otherwise). A P1S/A1 with no SD
+    /// card reports no block at all. Numbers, or strings that
+    /// parse as numbers; anything else is absent. Never throws:
+    /// an unreadable block is (null, null) — unknown, never a
+    /// guessed total.</summary>
+    internal static (long? Free, long? Total) ParseStorage(JsonElement print)
+    {
+        try
+        {
+            if (!print.TryGetProperty("storage", out var st) || st.ValueKind != JsonValueKind.Object)
+                return (null, null);
+            long? Long(string field)
+            {
+                if (!st.TryGetProperty(field, out var v)) return null;
+                if (v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var d)) return d;
+                if (v.ValueKind == JsonValueKind.String &&
+                    long.TryParse(v.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var sd))
+                    return sd;
+                return null;
+            }
+            return (Long("free"), Long("total"));
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
+
+    /// <summary>PRINTER STORAGE / TIMELAPSE (Bridge V2b,
+    /// 2026.1207, §F.45): the printer's own timelapse setting
+    /// from the push report's `print.ipcam.timelapse` field
+    /// ("enable" / "disable"). True = enable, false =
+    /// disable, null = not reported. Informational only — the
+    /// send flag is what decides whether a bridge-started
+    /// print produces a timelapse; this says what the printer
+    /// would do for a Studio-sent print. Never throws.</summary>
+    internal static bool? ParseIpcamTimelapse(JsonElement print)
+    {
+        try
+        {
+            if (!print.TryGetProperty("ipcam", out var ipcam) || ipcam.ValueKind != JsonValueKind.Object)
+                return null;
+            if (!ipcam.TryGetProperty("timelapse", out var t) || t.ValueKind != JsonValueKind.String)
+                return null;
+            return t.GetString() switch
+            {
+                "enable" => true,
+                "disable" => false,
+                _ => null,
+            };
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -1986,6 +2082,65 @@ public sealed class BambuAdapter : IPrinterAdapter
         return _cacheFiles;
     }
 
+    /// <summary>TIMELAPSE + PRINTER STORAGE (Bridge V2b, §F.40/
+    /// §F.45): list one directory on the printer over FTPS,
+    /// fresh every call (no cache — a finish-time list must see
+    /// the file the print just wrote). Returns the files as
+    /// StorageFiles (name, size, modified when the listing
+    /// carried a date, timelapse flag by directory), or null
+    /// when the listing fails / no access code is configured.
+    /// The caller decides what the list means (prune victims,
+    /// timelapse candidate); this method never deletes.</summary>
+    public async Task<List<StorageFile>?> ListPrinterFilesAsync(string directory, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
+        {
+            Program.Log($"[Bambu] Printer '{Name}': no LAN access code in config — {directory} cannot be listed.");
+            return null;
+        }
+        var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp)[0].Host;
+        var dir = "/" + directory.Trim('/').ToLowerInvariant();
+        var (ok, entries, reason) = await CurlFtps.ListAsync(host, "bblp", _cfg.AccessCode, ct, dir);
+        if (!ok)
+        {
+            Program.Log($"[Bambu] Printer '{Name}': {dir} listing failed ({reason}).");
+            return null;
+        }
+        var isTimelapse = dir == "/timelapse";
+        return entries
+            .Where(e => !e.IsDirectory)
+            .Select(e => new StorageFile(e.Name, e.Size, e.Modified, isTimelapse))
+            .ToList();
+    }
+
+    /// <summary>TIMELAPSE (Bridge V2b, §F.45): download one
+    /// file from the printer over FTPS to a local path.
+    /// Returns (ok, reason). The local file is left in place
+    /// on failure for the caller to delete.</summary>
+    public async Task<(bool Ok, string Reason)> DownloadPrinterFileAsync(string remotePath, string localPath, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
+            return (false, $"Printer '{Name}': no LAN access code in config — FTPS download is not possible.");
+        var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp)[0].Host;
+        var (ok, reason, _) = await CurlFtps.DownloadAsync(host, "bblp", _cfg.AccessCode, remotePath, localPath, ct);
+        if (!ok) Program.Log($"[Bambu] Printer '{Name}': FTPS download of '{remotePath}' failed ({reason}).");
+        return (ok, reason);
+    }
+
+    /// <summary>PRINTER STORAGE (Bridge V2b, §F.40): delete one
+    /// file on the printer over FTPS. Returns (ok, reason).
+    /// The caller picks the victims (oldest first, never the
+    /// currently printing file); this method only deletes.</summary>
+    public async Task<(bool Ok, string Reason)> DeletePrinterFileAsync(string remotePath, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
+            return (false, $"Printer '{Name}': no LAN access code in config — FTPS delete is not possible.");
+        var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp)[0].Host;
+        var (ok, reason, _) = await CurlFtps.DeleteAsync(host, "bblp", _cfg.AccessCode, remotePath, ct);
+        if (!ok) Program.Log($"[Bambu] Printer '{Name}': FTPS delete of '{remotePath}' failed ({reason}).");
+        return (ok, reason);
+    }
+
     /// <summary>AUTO-START BUILD — identify a Bambu MQTT
     /// candidate by serial: connect to the candidate IP
     /// with the known printer's serial + access code,
@@ -3158,12 +3313,32 @@ public sealed class BambuAdapter : IPrinterAdapter
         // nozzle_offset_cali 2 is Studio's "auto" default for a
         // single-nozzle P2S. subtask_name drops the ".3mf", as
         // the driver does.
-        print["timelapse"] = 0;
+        // TIMELAPSE + FIRST-LAYER INSPECTION (Bridge V2b,
+        // §F.37/§F.45): both were 0 before this build, so no
+        // bridge-started print ever produced a timelapse or a
+        // first-layer inspection — the V2b features would have
+        // had nothing to report. timelapse is now 1 on every
+        // Bambu send (all shop Bambus have cameras; the file
+        // lands on the SD card under /timelapse/ and is
+        // fetched at finish, §F.45). layer_inspect is 1 ONLY
+        // on lidar models (X2D — the X1 class; Bambu Studio's
+        // own default there) and stays 0 on the P2S (toolhead
+        // camera, not lidar — inspection needs lidar, and
+        // sending it to a camera-only printer is a guess
+        // about what the firmware would do with it). The
+        // flags are recorded per job (LastSend*) so the
+        // first-layer + timelapse reports say what was
+        // enabled at send, never what was assumed.
+        var sendTimelapse = true;
+        var sendLayerInspect = FirstLayerTracker.HasLidar(ModelFromSerial(_cfg.Serial)) == true;
+        print["timelapse"] = sendTimelapse ? 1 : 0;
+        LastSendTimelapseEnabled = sendTimelapse;
         print["bed_leveling"] = 1;
         print["auto_bed_leveling"] = 1;
         print["flow_cali"] = 0;
         print["vibration_cali"] = 0;
-        print["layer_inspect"] = 0;
+        print["layer_inspect"] = sendLayerInspect ? 1 : 0;
+        LastSendLayerInspectEnabled = sendLayerInspect;
         print["cfg"] = "0";
         print["extrude_cali_flag"] = 0;
         print["extrude_cali_manual_mode"] = 0;
@@ -5283,7 +5458,10 @@ internal static class ImplicitFtps
                 if (line.Length == 0) continue;
                 // Same parse as CurlFtps.ListAsync: long listing
                 // (name = last token, size = token 4, leading
-                // 'd' = directory) or bare name.
+                // 'd' = directory) or bare name. The date tokens
+                // (month/day/time-or-year, tokens 5–7) yield the
+                // modified time when present (V2b §F.40/§F.45 —
+                // prune order); a bare-name line has no date.
                 var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
                 var name = parts.Length == 0 ? "" : parts[^1];
                 if (name.Length == 0) continue;
@@ -5292,7 +5470,7 @@ internal static class ImplicitFtps
                 if (!isDir && parts.Length >= 9
                     && long.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var s))
                     size = s;
-                entries.Add(new CurlFtps.FtpEntry(name, size, isDir));
+                entries.Add(new CurlFtps.FtpEntry(name, size, isDir, CurlFtps.ParseListDate(parts)));
             }
             return (true, entries, "");
         }
@@ -5953,6 +6131,167 @@ internal static class CurlFtps
         return (false, lastReason, false);
     }
 
+    /// <summary>TIMELAPSE (Bridge V2b, §F.45): download one file
+    /// from the printer over FTPS (curl RETR, same config-file
+    /// credential handling as UploadAsync — temp config file,
+    /// never on the command line, redacted in reasons, deleted
+    /// afterwards). One implicit attempt + one explicit-FTPS
+    /// retry on exit 35 (the plaintext-greeting handshake
+    /// shape), under one total budget (240 s by default). A
+    /// zero-byte download counts as failure — a timelapse that
+    /// small is a truncated transfer, not a file. There is no
+    /// built-in rung (ImplicitFtps has no download); when curl
+    /// is missing the call fails honestly and says so.</summary>
+    public static async Task<(bool Ok, string Reason, bool CurlMissing)> DownloadAsync(
+        string host, string user, string password,
+        string remotePath, string localPath, CancellationToken ct,
+        TimeSpan? totalBudgetOverride = null)
+    {
+        var selection = await SelectCurlExeAsync(ct);
+        if (selection is null) return (false, "curl.exe not found", true);
+        var curlExe = selection.Path;
+        LogCurlVersionOnce(selection);
+        var budget = totalBudgetOverride ?? TimeSpan.FromSeconds(UploadTotalBudgetSeconds);
+        var budgetStarted = DateTime.UtcNow;
+        TimeSpan RemainingBudget() => budget - (DateTime.UtcNow - budgetStarted);
+        string Esc(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        var segments = remotePath.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Select(Uri.EscapeDataString);
+        var urlPath = "/" + string.Join("/", segments);
+        async Task<(bool Ok, string Reason, int ExitCode)> OnceAsync(bool explicitFtps, TimeSpan timeout)
+        {
+            var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                var scheme = explicitFtps ? "ftp" : "ftps";
+                var config = string.Join("\n",
+                    "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
+                    "insecure",
+                    "ssl-reqd",
+                    "tlsv1.2",
+                    "tls-max = 1.2",
+                    "connect-timeout = 30",
+                    "max-time = 300",
+                    "output = \"" + Esc(localPath) + "\"",
+                    "url = \"" + scheme + "://" + host + ":990" + urlPath + "\"",
+                    "silent",
+                    "show-error");
+                await File.WriteAllTextAsync(configPath, config, ct);
+                var (exitCode, _, stderr, timedOut) = await RunCurlProcessAsync(curlExe, configPath, timeout, ct);
+                if (timedOut)
+                    return (false, $"curl FTPS download timed out after {timeout.TotalSeconds:F0}s (no reply from the printer)", CurlTimeoutExitCode);
+                if (exitCode != 0)
+                {
+                    var err = OneLine(Redact(stderr.Trim(), password));
+                    if (err.Length > 2000) err = err[..2000];
+                    return (false, $"curl FTPS download failed (exit {exitCode}): {err}", exitCode);
+                }
+                long len;
+                try { len = new FileInfo(localPath).Length; }
+                catch (Exception ex) { return (false, $"downloaded file cannot be read: {ex.Message}", 0); }
+                if (len <= 0) return (false, "downloaded file is empty (truncated transfer)", 0);
+                return (true, "", 0);
+            }
+            catch (Exception ex)
+            {
+                return (false, $"curl FTPS download failed: {OneLine(Redact(ex.Message, password))}", -1);
+            }
+            finally
+            {
+                try { File.Delete(configPath); } catch { /* best effort */ }
+            }
+        }
+        if (RemainingBudget() <= TimeSpan.Zero)
+            return (false, $"curl FTPS download timed out after {budget.TotalSeconds:F0}s (total budget)", false);
+        var attemptTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
+        var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
+        if (ok) return (true, "", false);
+        if (exitCode == 35 && RemainingBudget() > TimeSpan.Zero)
+        {
+            var explicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
+            var (expOk, expReason, _) = await OnceAsync(explicitFtps: true, explicitTimeout);
+            if (expOk) return (true, "", false);
+            reason = $"{reason}; {expReason}";
+        }
+        return (false, reason, false);
+    }
+
+    /// <summary>PRINTER STORAGE (Bridge V2b, §F.40): delete one
+    /// file on the printer over FTPS (curl with a DELE quote,
+    /// same config-file credential handling as the other rungs).
+    /// One implicit attempt + one explicit-FTPS retry on exit
+    /// 35, under one total budget (60 s by default — a delete
+    /// is fast or it is failing). No built-in rung; when curl
+    /// is missing the call fails honestly and says so.</summary>
+    public static async Task<(bool Ok, string Reason, bool CurlMissing)> DeleteAsync(
+        string host, string user, string password,
+        string remotePath, CancellationToken ct,
+        TimeSpan? totalBudgetOverride = null)
+    {
+        var selection = await SelectCurlExeAsync(ct);
+        if (selection is null) return (false, "curl.exe not found", true);
+        var curlExe = selection.Path;
+        LogCurlVersionOnce(selection);
+        var budget = totalBudgetOverride ?? TimeSpan.FromSeconds(60);
+        var budgetStarted = DateTime.UtcNow;
+        TimeSpan RemainingBudget() => budget - (DateTime.UtcNow - budgetStarted);
+        string Esc(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        var delePath = "/" + string.Join("/", remotePath.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Select(Uri.EscapeDataString));
+        async Task<(bool Ok, string Reason, int ExitCode)> OnceAsync(bool explicitFtps, TimeSpan timeout)
+        {
+            var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                var scheme = explicitFtps ? "ftp" : "ftps";
+                var config = string.Join("\n",
+                    "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
+                    "insecure",
+                    "ssl-reqd",
+                    "tlsv1.2",
+                    "tls-max = 1.2",
+                    "connect-timeout = 30",
+                    "max-time = 60",
+                    "quote = \"DELE " + delePath + "\"",
+                    "url = \"" + scheme + "://" + host + ":990/\"",
+                    "silent",
+                    "show-error");
+                await File.WriteAllTextAsync(configPath, config, ct);
+                var (exitCode, _, stderr, timedOut) = await RunCurlProcessAsync(curlExe, configPath, timeout, ct);
+                if (timedOut)
+                    return (false, $"curl FTPS delete timed out after {timeout.TotalSeconds:F0}s", CurlTimeoutExitCode);
+                if (exitCode != 0)
+                {
+                    var err = OneLine(Redact(stderr.Trim(), password));
+                    if (err.Length > 2000) err = err[..2000];
+                    return (false, $"curl FTPS delete failed (exit {exitCode}): {err}", exitCode);
+                }
+                return (true, "", 0);
+            }
+            catch (Exception ex)
+            {
+                return (false, $"curl FTPS delete failed: {OneLine(Redact(ex.Message, password))}", -1);
+            }
+            finally
+            {
+                try { File.Delete(configPath); } catch { /* best effort */ }
+            }
+        }
+        if (RemainingBudget() <= TimeSpan.Zero)
+            return (false, $"curl FTPS delete timed out after {budget.TotalSeconds:F0}s (total budget)", false);
+        var attemptTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
+        var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
+        if (ok) return (true, "", false);
+        if (exitCode == 35 && RemainingBudget() > TimeSpan.Zero)
+        {
+            var explicitTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
+            var (expOk, expReason, _) = await OnceAsync(explicitFtps: true, explicitTimeout);
+            if (expOk) return (true, "", false);
+            reason = $"{reason}; {expReason}";
+        }
+        return (false, reason, false);
+    }
+
     // One curl upload attempt: fresh temp config file, fresh curl
     // process, verified by %{size_upload} against the local file
     // length. CURL CONFIG HARDENING (2026.1126.1767): ssl-reqd
@@ -6098,7 +6437,44 @@ internal static class CurlFtps
     /// null size never matches a G1 cache check, so a
     /// size-less listing can only report, never skip an
     /// upload.</summary>
-    internal sealed record FtpEntry(string Name, long? Size, bool IsDirectory);
+    internal sealed record FtpEntry(string Name, long? Size, bool IsDirectory, DateTimeOffset? Modified = null);
+
+    /// <summary>TIMELAPSE / PRINTER STORAGE (Bridge V2b, §F.40/
+    /// §F.45): modified time from a Unix long-listing line's
+    /// date tokens — month (parts[5]), day (parts[6]), time
+    /// "HH:MM" or year (parts[7]). A time means the current
+    /// year (ls shows the time for files under ~6 months old;
+    /// a future date reads as last year). A year means Jan 1
+    /// 00:00 of that year is wrong — the month + day still
+    /// apply, only the time is unknown (midnight). Null when
+    /// the tokens are not a date (bare-name lines have no
+    /// date at all). Never throws.</summary>
+    internal static DateTimeOffset? ParseListDate(string[] parts)
+    {
+        try
+        {
+            if (parts.Length < 8) return null;
+            if (!DateTime.TryParseExact(parts[5], "MMM", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out var month)) return null;
+            if (!int.TryParse(parts[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out var day) ||
+                day < 1 || day > 31) return null;
+            var timePart = parts[7];
+            if (timePart.Contains(':') && TimeSpan.TryParseExact(timePart, "hh\\:mm", CultureInfo.InvariantCulture, out var tod))
+            {
+                var year = DateTime.UtcNow.Year;
+                var dt = new DateTimeOffset(year, month.Month, day, tod.Hours, tod.Minutes, 0, TimeSpan.Zero);
+                if (dt > DateTimeOffset.UtcNow.AddDays(1)) dt = dt.AddYears(-1);
+                return dt;
+            }
+            if (int.TryParse(timePart, NumberStyles.Integer, CultureInfo.InvariantCulture, out var yr) && yr >= 1970 && yr <= 2100)
+                return new DateTimeOffset(yr, month.Month, day, 0, 0, 0, TimeSpan.Zero);
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     /// <summary>BRIDGE-CONFIG HEALTH (2026.1109.2139):
     /// list a directory on the printer's FTP root (FTPS,
@@ -6257,7 +6633,10 @@ internal static class CurlFtps
                 // (NLST-style) is the whole line, size
                 // unknown. (Printer file names carry no
                 // spaces, so last-token is the name — the
-                // same assumption the old listing made.)
+                // same assumption the old listing made.) The
+                // date tokens (month/day/time-or-year, tokens
+                // 5–7) yield the modified time when present
+                // (V2b §F.40/§F.45 — prune order).
                 var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
                 var name = parts.Length == 0 ? "" : parts[^1];
                 if (name.Length == 0) continue;
@@ -6266,7 +6645,7 @@ internal static class CurlFtps
                 if (!isDir && parts.Length >= 9
                     && long.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var s))
                     size = s;
-                entries.Add(new FtpEntry(name, size, isDir));
+                entries.Add(new FtpEntry(name, size, isDir, ParseListDate(parts)));
             }
             return (true, entries, "", 0);
         }

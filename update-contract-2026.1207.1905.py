@@ -35,7 +35,10 @@ def update(path):
         "disk_free_bytes", "disk_total_bytes", "disk_state",
         "print_hours", "print_hours_basis",
         "remaining_g", "remaining_known")
-    st["notes"] = (st.get("notes", "") +
+    # Idempotent notes: append only when this version's paragraph
+    # is not already there (a bare += duplicates on every run).
+    if VERSION not in st.get("notes", ""):
+        st["notes"] = (st.get("notes", "") +
         f" {VERSION} (bridge, §F.27–§F.36): top-level disk_free_bytes / disk_total_bytes / disk_state (the drive the bridge works on, read every 5 min; 'ok' | 'warn' | 'critical' | 'unknown'; sent but not read until the dashboard build that renders it). Per-printer: print_hours (accumulated printing hours from the bridge's print-hours.json — tick accumulation, a gap over 10 min credits nothing, never invented; U1 lifetime figures replace the accumulation when the dashboard serves them, V2b) + print_hours_basis ('accumulated' | 'printer_total'). Per AMS slot: remaining_g (remaining filament in grams, null = unknown — no starting amount was ever recorded; unknown is never 0) + remaining_known (false exactly when remaining_g is null). New status capabilities: offline_queue, spool_tracking, batch_mode, parallel_slice (see §D.1).")
 
     eps["POST /wp-json/c3d-shipping/v1/farm/ship-by-warning"] = {

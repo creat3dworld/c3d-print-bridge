@@ -1476,6 +1476,35 @@ public sealed record PrinterStatus
     /// V2b).</summary>
     [JsonPropertyName("print_hours")] public double PrintHours { get; init; }
     [JsonPropertyName("print_hours_basis")] public string PrintHoursBasis { get; init; } = "accumulated";
+    /// <summary>PRINTER STORAGE (Bridge V2b, 2026.1207,
+    /// CONTRACT.md §F.40): free / total bytes on the printer's
+    /// own storage, as the printer reports it — Bambu:
+    /// `print.storage.{free,total}` in the push report (newer
+    /// firmwares; absent on models without an SD card); U1:
+    /// Moonraker disk_usage (Worker overlay). Null = the
+    /// printer reports no figure — never invented. The state
+    /// is the bridge's evaluation of the same reading
+    /// ("ok" | "warn" | "critical" | "unknown"; warn below 10%
+    /// or 500 MiB free, critical below 5% or 200 MiB).</summary>
+    [JsonPropertyName("storage_free_bytes")] public long? StorageFreeBytes { get; init; }
+    [JsonPropertyName("storage_total_bytes")] public long? StorageTotalBytes { get; init; }
+    [JsonPropertyName("storage_state")] public string StorageState { get; init; } = "unknown";
+    /// <summary>WI-FI SIGNAL (Bridge V2b, 2026.1207, §F.42):
+    /// the printer's Wi-Fi signal in dBm, from the SSDP
+    /// announcement (`DevSignal.bambu.com`) the bridge heard
+    /// — Bambu only. Null = never heard (a U1 has no Wi-Fi
+    /// signal API) — never invented. The unix time says when
+    /// the signal was heard; older than 24 h reads as unknown.</summary>
+    [JsonPropertyName("wifi_signal_dbm")] public int? WifiSignalDbm { get; init; }
+    [JsonPropertyName("wifi_signal_observed_unix")] public long WifiSignalObservedUnix { get; init; }
+    /// <summary>FIRST-LAYER LIDAR (Bridge V2b, 2026.1207,
+    /// §F.37): whether this printer can do first-layer
+    /// inspection, derived from the live-read model — X2D
+    /// (X1 class) has lidar per Bambu's spec; P2S (P1 class)
+    /// has a toolhead camera, not lidar. Null = unknown model
+    /// — never guessed. The per-job inspection report rides
+    /// farm/first-layer, not this field.</summary>
+    [JsonPropertyName("first_layer_lidar")] public bool? FirstLayerLidar { get; init; }
     [JsonPropertyName("state")] public string State { get; init; } = "offline";
     // idle | printing | paused | error | offline
     [JsonPropertyName("native_state")] public string NativeState { get; init; } = "";
