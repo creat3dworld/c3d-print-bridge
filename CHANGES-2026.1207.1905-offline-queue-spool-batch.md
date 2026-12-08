@@ -326,7 +326,7 @@ was corrected; §F.33 is batch mode.
 
 - Push to GitHub `main` (this build). Verify by fetching the
   raw `Program.cs` Version exactly as the updater does.
-- Install on 3d1PC via GitHub Get updates only, when idle.
+- Install on 3d1PC via GitHub Get updates only — do NOT wait for an idle farm (Dec 6 rule): install is blocked only while a send/upload or slice is in progress; a running print does not block it.
   Do NOT install via Action1; do NOT touch the live bridge
   otherwise.
 - Live bridge at ship time is still V1

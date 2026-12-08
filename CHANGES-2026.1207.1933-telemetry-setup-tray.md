@@ -378,7 +378,7 @@ part of this fix.
 ## Go-live
 
 Commit + push to GitHub `main` (this file's version). Install via Get
-updates on 3d1PC when idle — never via Action1, live bridge untouched.
+updates on 3d1PC — never wait for an idle farm (Dec 6 rule), never via Action1, live bridge untouched.
 The live bridge on 3d1PC is still V1
 (`2026.1207.1648-farm-discovery-offline`); V2a
 (`2026.1207.1905-offline-queue-spool-batch`) is pushed but also not
