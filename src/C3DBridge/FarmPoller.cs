@@ -132,6 +132,12 @@ public sealed class FarmPoller
     /// today's behaviour, never a crash.</summary>
     public OfflineQueue? OfflineQueue { get; set; }
     public SpoolTracker? SpoolTracker { get; set; }
+    /// <summary>SPOOLMAN (P3, 2026.1208): the Spoolman
+    /// client (config-gated, OFF by default). Null =
+    /// feature off — every use site null-checks, so a
+    /// missing client degrades to today's behaviour,
+    /// never a crash.</summary>
+    public SpoolmanClient? Spoolman { get; set; }
     public PrintHoursStore? PrintHours { get; set; }
     public BatchPlanStore? BatchPlans { get; set; }
     public PlateCache? PlateCache { get; set; }
@@ -1021,8 +1027,15 @@ public sealed class FarmPoller
     /// tracked, so its deduct is skipped and logged
     /// rather than guessed across trays. basis is
     /// "measured" (the printer's own counter, U1) or
-    /// "file_estimate" (the slicer's file total, Bambu).</summary>
-    private void NoteTerminalUse(FarmActive active, PrinterStatus live, double? grams, string basis)
+    /// "file_estimate" (the slicer's file total, Bambu).
+    /// SPOOLMAN (P3, 2026.1208): after the local
+    /// deduction, the same grams are booked to the bound
+    /// spool in Spoolman — but only when Spoolman is
+    /// enabled and a spool is bound for that
+    /// printer+toolhead, and a booking failure never fails
+    /// the local deduction or the job report (see
+    /// BookSpoolmanUseAsync).</summary>
+    private async Task NoteTerminalUse(FarmActive active, PrinterStatus live, double? grams, string basis, CancellationToken ct)
     {
         if (!active.PrintConfirmed) return;
         var key = PrintKey(live);
@@ -1038,6 +1051,86 @@ public sealed class FarmPoller
         if (grams is null or <= 0) return;
         SpoolTracker.Deduct(key, slots[0], grams.Value, basis, DateTime.UtcNow);
         Program.Log($"[farm] Spool tracking: deducted {grams.Value:0.#} g ({basis}) from {key}:{slots[0]} for job {active.Job.JobId}.");
+        await BookSpoolmanUseAsync(live, active.Adapter, slots[0], grams.Value, ct);
+    }
+
+    /// <summary>SPOOLMAN (P3, 2026.1208, Phase 2): book
+    /// the grams the local SpoolTracker just deducted to
+    /// the spool bound to this printer+toolhead in
+    /// Spoolman (location "&lt;printer&gt; T&lt;n&gt;"). The
+    /// Moonraker proxy is used when this printer is a
+    /// Snapmaker (its adapter reuses its own Moonraker
+    /// connection); other printers go direct REST. No
+    /// spool bound means nothing is booked — that is
+    /// normal, not an error. A booking failure is logged
+    /// and swallowed: the local deduction already
+    /// happened and the job report must never fail over
+    /// Spoolman. Never throws.</summary>
+    private async Task BookSpoolmanUseAsync(PrinterStatus live, IPrinterAdapter adapter,
+        string slot, double grams, CancellationToken ct)
+    {
+        try
+        {
+            if (Spoolman is null || !Spoolman.Enabled) return;
+            if (!int.TryParse(slot, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out var toolhead)
+                || toolhead < 1)
+            {
+                Program.Log($"[farm] Spoolman: tray '{slot}' is not a toolhead number, so no spool can be bound for it — grams not booked (local deduction already done).");
+                return;
+            }
+            var printerName = live.Name;
+            var others = _printers.All
+                .Select(a => a.Name)
+                .Where(n => !string.Equals(n, printerName, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            SpoolmanClient.MoonrakerCall? proxy = adapter is SnapmakerAdapter snap
+                ? snap.MoonrakerJsonAsync
+                : null;
+            var spool = await Spoolman.FindBoundSpoolAsync(
+                printerName, toolhead, others, proxy, ct);
+            if (spool is null)
+            {
+                Program.Log($"[farm] Spoolman: no spool is bound to '{printerName} T{toolhead}' — {grams:0.#} g not booked (local deduction already done). Bind the spool in Spoolman by setting its location to '{printerName} T{toolhead}'.");
+                return;
+            }
+            var (ok, error) = await Spoolman.BookGramsAsync(spool.Id, grams, proxy, ct);
+            if (ok)
+                Program.Log($"[farm] Spoolman: booked {grams:0.#} g to spool #{spool.Id} ('{printerName} T{toolhead}').");
+            else
+                Program.Log($"[farm] Spoolman: could not book {grams:0.#} g to spool #{spool.Id} ('{printerName} T{toolhead}') — {error} (local deduction already done; nothing else failed).");
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[farm] Spoolman: booking failed ({ex.Message}) — local deduction already done.");
+        }
+    }
+
+    /// <summary>SPOOLMAN (P3, 2026.1208, Phase 1): the
+    /// read-only inventory snapshot the Worker / dashboard
+    /// can ask for — non-archived spools with remaining
+    /// weight &gt; 0, with vendor / material / colour hex /
+    /// diameter / remaining weight / location. The U1's
+    /// Moonraker proxy is used when a Snapmaker adapter
+    /// exists; otherwise direct REST. Empty when Spoolman
+    /// is disabled or unreachable. Never throws.</summary>
+    public async Task<IReadOnlyList<SpoolmanSpool>> GetSpoolmanInventoryAsync(CancellationToken ct)
+    {
+        try
+        {
+            if (Spoolman is null || !Spoolman.Enabled)
+                return Array.Empty<SpoolmanSpool>();
+            var snap = _printers.All.OfType<SnapmakerAdapter>().FirstOrDefault();
+            SpoolmanClient.MoonrakerCall? proxy = snap is null
+                ? null
+                : new SpoolmanClient.MoonrakerCall(snap.MoonrakerJsonAsync);
+            return await Spoolman.GetInventorySnapshotAsync(proxy, ct);
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[farm] Spoolman: inventory snapshot failed ({ex.Message}).");
+            return Array.Empty<SpoolmanSpool>();
+        }
     }
 
     /// <summary>RUNOUT SWITCH (V2a, §F.29): one decision
@@ -4420,8 +4513,8 @@ public sealed class FarmPoller
                 // printer's hours store. A batch copy marks
                 // itself finished in the plan, so failover
                 // never moves or duplicates it.
-                NoteTerminalUse(active, live, finGrams ?? active.FileTotalGrams,
-                    finGrams is not null ? (finBasis ?? "measured") : "file_estimate");
+                await NoteTerminalUse(active, live, finGrams ?? active.FileTotalGrams,
+                    finGrams is not null ? (finBasis ?? "measured") : "file_estimate", ct);
                 var batchParent = !string.IsNullOrWhiteSpace(active.Job.CopyOf) ? active.Job.CopyOf
                     : (active.Job.BatchMode && active.Job.Qty > 1 ? active.Job.JobId : null);
                 if (BatchPlans is not null && batchParent is not null)
@@ -4473,8 +4566,8 @@ public sealed class FarmPoller
                 // BRIDGE V2a (§F.28/§F.30): a confirmed
                 // failed print still used filament — deduct
                 // it and count the job, exactly as a finish.
-                NoteTerminalUse(active, live, errGrams ?? active.FileTotalGrams,
-                    errGrams is not null ? (errBasis ?? "measured") : "file_estimate");
+                await NoteTerminalUse(active, live, errGrams ?? active.FileTotalGrams,
+                    errGrams is not null ? (errBasis ?? "measured") : "file_estimate", ct);
                 // FIRST-LAYER + PHOTO (Bridge V2b, §F.37/§F.38):
                 // the terminal reports for a failed print (no
                 // timelapse — timelapses attach to finished

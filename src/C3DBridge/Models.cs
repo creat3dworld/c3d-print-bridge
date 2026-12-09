@@ -421,6 +421,28 @@ public sealed record BridgeConfig
     /// never sent to the dashboard. Dashboard follow-up:
     /// serve spool_remaining_g per tray on farm/jobs.</summary>
     [JsonPropertyName("spool_start_grams")] public Dictionary<string, double> SpoolStartGrams { get; init; } = new();
+    /// <summary>SPOOLMAN (P3, 2026.1208,
+    /// u1control-code-review §3 P3): Spoolman on 3d1PC is
+    /// the filament system of record. OFF by default —
+    /// when false the Spoolman client is inert and the
+    /// bridge behaves exactly as before (local
+    /// SpoolTracker only). When true the bridge reads
+    /// Spoolman (Phase 1 snapshot for the dashboard
+    /// filament tabs) and books grams used on finish
+    /// (Phase 2, PUT /spool/{id}/use) for the spool bound
+    /// to the printer+toolhead by its Spoolman location.
+    /// Spoolman stays LAN-only (see spoolman_url) and is
+    /// never exposed publicly; the dashboard never writes
+    /// to it. Bridge-local only, never sent to the
+    /// dashboard.</summary>
+    [JsonPropertyName("spoolman_enabled")] public bool SpoolmanEnabled { get; init; }
+    /// <summary>SPOOLMAN (P3, 2026.1208): direct Spoolman
+    /// base URL, used only when the printer's Moonraker
+    /// has no Spoolman link of its own (the proxy is
+    /// tried first). Default http://localhost:7912 —
+    /// Spoolman on 3d1PC. A non-http(s) value disables
+    /// direct REST; the proxy still works.</summary>
+    [JsonPropertyName("spoolman_url")] public string SpoolmanUrl { get; init; } = "http://localhost:7912";
     [JsonPropertyName("printers")] public List<PrinterConfig> Printers { get; init; } = new();
 }
 

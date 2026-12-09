@@ -137,6 +137,14 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
     // null when the last attempt succeeded. Set on EVERY null
     // return from TryGetSnapshotAsync.
     private string? _lastSnapshotError;
+    // U1 CONTROL P4 (stale-first-picture guard): when the
+    // camera monitor session last (re)connected. The stock
+    // camera's monitor.jpg is the camera's LAST picture,
+    // which can be hours old; TryGetSnapshotAsync does not
+    // trust monitor.jpg within the first 20 s after a
+    // (re)connect. MinValue = no session yet (guard never
+    // triggers — the age check is huge).
+    private DateTime _monitorSessionStartedUtc = DateTime.MinValue;
     // U1 STOCK-CAMERA KEEPALIVE (2026.1119.0710-resume-
     // filament): the stock `unisrv` camera sleeps when idle,
     // so the bridge holds one Moonraker WebSocket per
@@ -273,7 +281,17 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
     {
         _cfg = cfg;
         _port = cfg.Port ?? 7125;
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        // U1 CONTROL P6 (no-redirect transport): the
+        // Moonraker client never follows redirects, so a
+        // redirect cannot carry the API key (or a Paxx
+        // token) to another host. Moonraker does not
+        // redirect in normal use; a redirect answer is
+        // treated as a failure by the caller, never
+        // followed.
+        _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(15),
+        };
     }
 
     /// <summary>2026.1202.0319-watchtower-phase2 (gap #10):
@@ -378,6 +396,14 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
         using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         connectCts.CancelAfter(TimeSpan.FromSeconds(10));
         await ws.ConnectAsync(wsUri, connectCts.Token);
+        // U1 CONTROL P4 (stale-first-picture guard): the
+        // stock camera's monitor.jpg is the camera's LAST
+        // picture, which can be hours old. Stamp when this
+        // monitor session (re)connected; TryGetSnapshotAsync
+        // does not trust monitor.jpg until the monitor has
+        // been running for a while, so a stale bed picture
+        // is never shown as live.
+        _monitorSessionStartedUtc = DateTime.UtcNow;
         LogKeepaliveThrottled($"Camera keepalive connected for '{Name}' (stock-camera monitor session).");
         var id = 0;
         var buffer = new byte[8192];
@@ -621,8 +647,22 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
             return (true, false);
         }
         if (!string.IsNullOrWhiteSpace(_cfg.AccessCode))
-            req.Headers.Add("X-Api-Key", _cfg.AccessCode);
+            req.Headers.Add("X-Api-Key", SanitizeApiKey(_cfg.AccessCode));
         return (true, false);
+    }
+
+    /// <summary>U1 CONTROL P6 (API-key hygiene): strip
+    /// whitespace and control characters from an API key
+    /// before it is placed in a header. A pasted key with
+    /// a trailing line break would otherwise end the
+    /// header early (and could inject headers into a
+    /// hand-made WebSocket handshake). Returns "" when
+    /// nothing usable remains. Never throws.</summary>
+    internal static string SanitizeApiKey(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return "";
+        var cleaned = new string(key.Where(c => !char.IsWhiteSpace(c) && !char.IsControl(c)).ToArray());
+        return cleaned;
     }
 
     public async Task<PrinterStatus> GetStatusAsync(CancellationToken ct)
@@ -669,12 +709,43 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
                 : $"Unrecognized Moonraker print state '{stateRaw}'.";
 
             double? percent = null;
+            double? fileProgress = null;
             if (status.TryGetProperty("virtual_sdcard", out var vs) &&
                 vs.TryGetProperty("progress", out var prog) && prog.ValueKind == JsonValueKind.Number)
-                percent = prog.GetDouble() * 100.0;
-            else if (status.TryGetProperty("display_status", out var ds) &&
+            {
+                fileProgress = prog.GetDouble();
+                percent = fileProgress.Value * 100.0;
+            }
+            double? m73Progress = null;
+            if (status.TryGetProperty("display_status", out var ds) &&
                      ds.TryGetProperty("progress", out var dp) && dp.ValueKind == JsonValueKind.Number)
-                percent = dp.GetDouble() * 100.0;
+            {
+                m73Progress = dp.GetDouble();
+                percent ??= m73Progress.Value * 100.0;
+            }
+
+            // U1 TIME-LEFT (2026.1208-u1control-P1): the
+            // current file + how long the print has run, so
+            // RemainingSeconds can be computed below. The
+            // file comes from virtual_sdcard.file_path (the
+            // file actually printing); print_duration from
+            // print_stats. Both are read-only here — the
+            // metadata fetch + estimate cache live in
+            // GetRemainingSecondsAsync.
+            string? currentFile = null;
+            if (status.TryGetProperty("virtual_sdcard", out var vs2) &&
+                vs2.TryGetProperty("file_path", out var fp) && fp.ValueKind == JsonValueKind.String)
+                currentFile = fp.GetString();
+            double? printDuration = null;
+            if (ps is not null &&
+                ps.Value.TryGetProperty("print_duration", out var pdur) &&
+                pdur.ValueKind == JsonValueKind.Number)
+            {
+                var d = pdur.GetDouble();
+                if (d >= 0) printDuration = d;
+            }
+            var remainingSeconds = await GetRemainingSecondsAsync(
+                state, currentFile, fileProgress, m73Progress, printDuration, ct);
 
             // 2026.1202.0319-watchtower-phase2 (gap #10):
             // measured extrusion for this print, in mm
@@ -734,6 +805,13 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
                 // flat "idle".
                 NativeState = stateRaw,
                 ProgressPercent = percent,
+                // U1 TIME-LEFT (2026.1208-u1control-P1):
+                // the U1's remaining time, computed from the
+                // file's slicer estimate (see
+                // GetRemainingSecondsAsync). Null when the
+                // printer is not printing or no estimate /
+                // progress is available — never a guess.
+                RemainingSeconds = remainingSeconds,
                 FilamentUsedMm = filamentUsedMm,
                 Detail = detail,
                 // 2026.1207.2248-bed-clear-printer-complete:
@@ -760,6 +838,118 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
         {
             return Offline($"Could not reach Moonraker on '{Name}' at {Base}: {ex.Message}");
         }
+    }
+
+    // U1 TIME-LEFT estimate cache (2026.1208-u1control-
+    // P1): the filename the estimate was fetched for +
+    // its slicer estimated_time (seconds). Fetched once
+    // per print; dropped when the print ends or the file
+    // changes (the U1 Control fleet.py pattern — a
+    // re-sliced file with the same name is re-asked).
+    // Null estimate = no usable estimate for this file.
+    private string? _timeLeftFile;
+    private double? _timeLeftEstimate;
+    private bool _timeLeftEstimateKnown;
+
+    /// <summary>U1 TIME-LEFT (2026.1208-u1control-P1):
+    /// seconds left of the print, as the U1's own screen
+    /// shows it — the slicer's estimated_time (from the
+    /// file's Moonraker metadata) times the share of the
+    /// file still to print (virtual_sdcard.progress =
+    /// file position), rounded UP to the minute. Pattern
+    /// from U1 Control's time_left() (bloodf/u1control,
+    /// GPLv3 — reimplemented, not copied), checked
+    /// against two real U1 screens. Fallbacks, in order:
+    /// without the file position, the slicer's M73
+    /// progress (display_status.progress); without an
+    /// estimate, time spent ÷ progress (which the start
+    /// sequence — heating, calibration, purge — inflates
+    /// early in a print). Returns null when the printer
+    /// is not printing/paused, when no progress is
+    /// available, or when neither an estimate nor a
+    /// usable spent/progress ratio exists — never a
+    /// guess. The metadata fetch is once per filename
+    /// (cached); a failed fetch never fails the status
+    /// push — the estimate just stays unknown and the
+    /// fallback (or null) applies.</summary>
+    private async Task<long?> GetRemainingSecondsAsync(
+        string state, string? file, double? fileProgress, double? m73Progress,
+        double? printDuration, CancellationToken ct)
+    {
+        if (state is not ("printing" or "paused"))
+        {
+            _timeLeftFile = null;
+            _timeLeftEstimate = null;
+            _timeLeftEstimateKnown = false;
+            return null;
+        }
+        if (string.IsNullOrWhiteSpace(file))
+            return null;
+        // Progress: file position first (what the U1's
+        // own screen uses), M73 display progress second.
+        double? p = null;
+        if (fileProgress is not null && fileProgress.Value >= 0 && fileProgress.Value < 1)
+            p = fileProgress.Value;
+        else if (m73Progress is not null && m73Progress.Value >= 0 && m73Progress.Value < 1)
+            p = m73Progress.Value;
+        if (p is null)
+        {
+            // Progress is 1 (or invalid): the print is
+            // essentially done, or nothing is measurable.
+            if ((fileProgress is not null && fileProgress.Value >= 1) ||
+                (m73Progress is not null && m73Progress.Value >= 1))
+                return 0;
+            return null;
+        }
+        // Estimate: cached per filename; fetch once when
+        // the file changes or no estimate is known.
+        if (!string.Equals(_timeLeftFile, file, StringComparison.Ordinal) || !_timeLeftEstimateKnown)
+        {
+            _timeLeftFile = file;
+            _timeLeftEstimate = null;
+            _timeLeftEstimateKnown = false;
+            try
+            {
+                var (res, _) = await SendMoonrakerAsync(
+                    b => new HttpRequestMessage(HttpMethod.Get,
+                        b + "/server/files/metadata?filename=" + Uri.EscapeDataString(file)), ct);
+                if (res is not null)
+                {
+                    using var response = res;
+                    if (response.IsSuccessStatusCode)
+                    {
+                        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+                        if (doc.RootElement.TryGetProperty("result", out var r) &&
+                            r.TryGetProperty("estimated_time", out var et) &&
+                            et.ValueKind == JsonValueKind.Number)
+                        {
+                            var est = et.GetDouble();
+                            if (est > 0 && double.IsFinite(est))
+                                _timeLeftEstimate = est;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Metadata fetch failure: the estimate
+                // stays unknown; fallbacks below apply.
+            }
+            _timeLeftEstimateKnown = true;
+        }
+        if (_timeLeftEstimate is not null)
+        {
+            // Slicer estimate × share still to print,
+            // rounded up to the minute.
+            var seconds = _timeLeftEstimate.Value * (1 - p.Value);
+            return (long)Math.Ceiling(seconds / 60.0) * 60;
+        }
+        if (printDuration is not null && p.Value > 0.01)
+        {
+            // No estimate: time spent ÷ progress.
+            return (long)(printDuration.Value * (1 - p.Value) / p.Value);
+        }
+        return null;
     }
 
     // 2026.1123.1762-nozzle-sizes-live — per-toolhead
@@ -3815,18 +4005,120 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
     }
 
     /// <summary>2026.1122.1759-printer-controls: EMERGENCY
-    /// STOP via Moonraker `POST /printer/emergency_stop`
-    /// (Moonraker docs). Immediate — NEVER `M112` through
-    /// `/printer/gcode/script`: Moonraker's own docs warn a
-    /// queued M112 sits behind the G-code queue and will
-    /// not fire immediately. Any state, no gate: a hung or
-    /// unreachable controller is exactly when it is needed.
-    /// It kills the print; the dashboard marks the job
-    /// failed from the control report. There is NO Bambu
-    /// equivalent — Bambu's abort is `stop` (Cancel).
-    /// Only FarmPoller may call this.</summary>
-    public Task<(bool Ok, string Reason)> EmergencyStopAsync(CancellationToken ct)
-        => PostMoonrakerAsync(EmergencyStopPath, null, ct);
+    /// STOP. Tries, in order: (1) Moonraker `POST
+    /// /printer/emergency_stop` (Moonraker docs); (2) the
+    /// same method over the Moonraker WebSocket
+    /// (JSON-RPC `printer.emergency_stop`); (3) `M112`
+    /// through `/printer/gcode/script` as a last resort.
+    /// The chain exists because U1 Control (bloodf/
+    /// u1control, GPLv3 — pattern reimplemented, not
+    /// copied) reports the U1's Moonraker registers
+    /// printer.emergency_stop for websocket/MQTT only, so
+    /// the HTTP POST may 404 on this printer; the HTTP
+    /// attempt is still first, so a printer where HTTP
+    /// works behaves exactly as before. M112 is last
+    /// because Moonraker's own docs warn a queued M112
+    /// sits behind the G-code queue and will not fire
+    /// immediately — but a delayed stop beats no stop.
+    /// Any state, no gate: a hung or unreachable
+    /// controller is exactly when it is needed. It kills
+    /// the print; the dashboard marks the job failed from
+    /// the control report. There is NO Bambu equivalent —
+    /// Bambu's abort is `stop` (Cancel). Only FarmPoller
+    /// may call this. LIVE TEST OWED: whether the HTTP
+    /// step works on the real U1 was not testable from
+    /// the build VM (printers unreachable there); the
+    /// chain logs which step answered, so the first live
+    /// e-stop (or an idle controlled test) shows it.</summary>
+    public async Task<(bool Ok, string Reason)> EmergencyStopAsync(CancellationToken ct)
+    {
+        var http = await PostMoonrakerAsync(EmergencyStopPath, null, ct);
+        if (http.Ok) return http;
+        Program.Log($"[Snapmaker] Emergency stop for '{Name}': HTTP {EmergencyStopPath} did not answer ({http.Reason}); trying the Moonraker WebSocket.");
+        var ws = await WsCallAsync("printer.emergency_stop", null, ct);
+        if (ws.Ok) return (true, "Emergency stop sent over the Moonraker WebSocket (HTTP e-stop did not answer).");
+        Program.Log($"[Snapmaker] Emergency stop for '{Name}': WebSocket printer.emergency_stop did not answer ({ws.Reason}); falling back to M112.");
+        var m112 = await PostGcodeScriptAsync("M112", ct);
+        if (m112.Ok) return (true, "Emergency stop sent via M112 (HTTP and WebSocket e-stop did not answer; M112 is queued behind the G-code queue and may be delayed).");
+        return (false, $"Emergency stop failed on '{Name}': HTTP: {http.Reason}; WebSocket: {ws.Reason}; M112: {m112.Reason}.");
+    }
+
+    /// <summary>One JSON-RPC call over a fresh Moonraker
+    /// WebSocket (ws://ip:port/websocket, token as
+    /// ?token= when this run holds one — the same URI the
+    /// camera keepalive uses). Sends the method with a
+    /// numeric id, waits for the reply with that id
+    /// (3 s), and returns success only on a reply with
+    /// no "error" member. Used by the emergency-stop
+    /// chain for methods the U1's Moonraker registers
+    /// for websocket/MQTT only (U1 Control pattern:
+    /// printer.emergency_stop). A new socket per call:
+    /// the e-stop is rare, and a shared socket would need
+    /// the keepalive's drain loop. Never throws.</summary>
+    private async Task<(bool Ok, string Reason)> WsCallAsync(string method, object? @params, CancellationToken ct)
+    {
+        ClientWebSocket? ws = null;
+        try
+        {
+            var wsBase = Base.Replace("http://", "ws://", StringComparison.OrdinalIgnoreCase)
+                .Replace("https://", "wss://", StringComparison.OrdinalIgnoreCase);
+            var wsUri = string.IsNullOrWhiteSpace(_moonrakerToken)
+                ? new Uri(wsBase + "/websocket")
+                : new Uri(wsBase + "/websocket?token=" + Uri.EscapeDataString(_moonrakerToken));
+            ws = new ClientWebSocket();
+            ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            connectCts.CancelAfter(TimeSpan.FromSeconds(5));
+            await ws.ConnectAsync(wsUri, connectCts.Token);
+            var id = 1;
+            var payload = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                method,
+                @params,
+                id,
+            });
+            using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            sendCts.CancelAfter(TimeSpan.FromSeconds(3));
+            await ws.SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes(payload)), WebSocketMessageType.Text, true, sendCts.Token);
+            var buffer = new byte[8192];
+            using var recvCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            recvCts.CancelAfter(TimeSpan.FromSeconds(3));
+            var ms = new MemoryStream();
+            while (true)
+            {
+                var res = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), recvCts.Token);
+                if (res.MessageType == WebSocketMessageType.Close)
+                    return (false, "WebSocket closed before a reply arrived.");
+                ms.Write(buffer, 0, res.Count);
+                if (!res.EndOfMessage) continue;
+                var text = Encoding.UTF8.GetString(ms.ToArray());
+                using var doc = JsonDocument.Parse(text);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("id", out var rid) && rid.ValueKind == JsonValueKind.Number && rid.GetInt32() == id)
+                {
+                    if (root.TryGetProperty("error", out var err))
+                        return (false, $"Moonraker WebSocket {method} returned an error: {Trim(err.ToString())}");
+                    return (true, "");
+                }
+                // A notification for another id: keep waiting
+                // for our reply (the 3 s cap bounds it).
+                ms.SetLength(0);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+        finally
+        {
+            try { ws?.Dispose(); } catch { /* dispose never fails the call */ }
+        }
+    }
 
     /// <summary>2026.1122.1759-printer-controls: restart
     /// Klippy via Moonraker `POST /printer/restart`
@@ -4002,6 +4294,47 @@ return PostGcodeScriptAsync(BuildFilamentRecordScript(trayIndex.Value, type, rgb
     public async Task<(bool Ok, string Reason)> RebootAsync(CancellationToken ct)
         => await PostMoonrakerAsync("/machine/reboot", null, ct);
 
+    /// <summary>SPOOLMAN (P3, 2026.1208): one generic
+    /// Moonraker JSON call for the Spoolman client — GET
+    /// /server/spoolman/status (the probe that learns
+    /// whether this printer has a Spoolman link) and POST
+    /// /server/spoolman/proxy (Moonraker forwards the
+    /// Spoolman call). Reuses SendMoonrakerAsync, so the
+    /// address fallback and the Paxx login ride along —
+    /// the Spoolman client needs no Moonraker address of
+    /// its own. Returns the raw response body on success;
+    /// never throws.</summary>
+    public async Task<(bool Ok, string? Json, string? Error)> MoonrakerJsonAsync(
+        string method, string path, string? jsonBody, CancellationToken ct)
+    {
+        try
+        {
+            var httpMethod = string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
+                ? HttpMethod.Post : HttpMethod.Get;
+            var (res, failure) = await SendMoonrakerAsync(
+                b =>
+                {
+                    var req = new HttpRequestMessage(httpMethod, b + path);
+                    if (jsonBody is not null)
+                        req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+                    return req;
+                }, ct);
+            if (res is null)
+                return (false, null, failure == "auth"
+                    ? $"Paxx login failed for '{Name}': check the Paxx username/password in Configure."
+                    : $"Moonraker {path} on '{Name}' failed: no address answered ({AttemptHostsDescription}).");
+            using var response = res;
+            var body = await response.Content.ReadAsStringAsync(ct);
+            if (!response.IsSuccessStatusCode)
+                return (false, null, $"Moonraker {path} on '{Name}' answered {(int)response.StatusCode}: {Trim(body)}");
+            return (true, body, null);
+        }
+        catch (Exception ex)
+        {
+            return (false, null, $"Moonraker {path} on '{Name}' failed: {ex.Message}");
+        }
+    }
+
     private async Task<(bool Ok, string Reason)> PostMoonrakerAsync(string path, string? jsonBody, CancellationToken ct)
     {
         try
@@ -4110,7 +4443,7 @@ return PostGcodeScriptAsync(BuildFilamentRecordScript(trayIndex.Value, type, rgb
                 try
                 {
                     using var keyed = new HttpRequestMessage(HttpMethod.Get, url);
-                    keyed.Headers.Add("X-Api-Key", accessCode);
+                    keyed.Headers.Add("X-Api-Key", SanitizeApiKey(accessCode));
                     using var keyedRes = await http.SendAsync(keyed, ct);
                     if (keyedRes.IsSuccessStatusCode)
                         return TryHostname(await keyedRes.Content.ReadAsStringAsync(ct));
@@ -4182,6 +4515,21 @@ return PostGcodeScriptAsync(BuildFilamentRecordScript(trayIndex.Value, type, rgb
         var anyBadPayload = false;
         foreach (var url in candidates)
         {
+            // U1 CONTROL P4 (stale-first-picture guard):
+            // the stock camera's monitor.jpg is the camera's
+            // LAST picture — it can be hours old right after
+            // the monitor (re)starts. Do not trust it within
+            // the first 20 s after the keepalive session
+            // (re)connected; try the other candidates first,
+            // and return null (stale, not a failure to log
+            // as an error) if monitor.jpg is the only one.
+            if (url!.EndsWith("/server/files/camera/monitor.jpg", StringComparison.OrdinalIgnoreCase) &&
+                _monitorSessionStartedUtc != DateTime.MinValue &&
+                DateTime.UtcNow - _monitorSessionStartedUtc < TimeSpan.FromSeconds(20))
+            {
+                lastError = "stale";
+                continue;
+            }
             var (bytes, error) = await FetchJpegAsync(url!, ct);
             if (bytes is not null)
             {

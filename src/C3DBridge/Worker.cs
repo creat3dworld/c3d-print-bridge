@@ -235,6 +235,7 @@ public sealed class Worker
     // restart).
     private readonly OfflineQueue _offlineQueue;
     private readonly SpoolTracker _spoolTracker;
+    private readonly SpoolmanClient _spoolman;
     private readonly PrintHoursStore _printHours;
     private readonly BatchPlanStore _batchPlans;
     private readonly PlateCache _plateCache;
@@ -491,6 +492,12 @@ public sealed class Worker
         // never invented.
         _offlineQueue = OfflineQueue.ForAppDir(Config.AppDir);
         _spoolTracker = SpoolTracker.ForAppDir(Config.AppDir);
+        // SPOOLMAN (P3, 2026.1208): config-gated, OFF by
+        // default (spoolman_enabled). Built once in the
+        // ctor like the spool tracker — a config update
+        // does not rebuild it; a restart picks up a
+        // changed spoolman_enabled / spoolman_url.
+        _spoolman = new SpoolmanClient(cfg.SpoolmanEnabled, cfg.SpoolmanUrl);
         _printHours = PrintHoursStore.ForAppDir(Config.AppDir);
         _batchPlans = BatchPlanStore.ForAppDir(Config.AppDir);
         _plateCache = new PlateCache(Config.TempDir);
@@ -498,6 +505,7 @@ public sealed class Worker
         _timelapseAttaches = TimelapseAttachStore.ForAppDir(Config.AppDir);
         _farmPoller.OfflineQueue = _offlineQueue;
         _farmPoller.SpoolTracker = _spoolTracker;
+        _farmPoller.Spoolman = _spoolman;
         _farmPoller.PrintHours = _printHours;
         _farmPoller.BatchPlans = _batchPlans;
         _farmPoller.PlateCache = _plateCache;
@@ -2927,6 +2935,15 @@ public sealed class Worker
     // requires the printer idle).
     private readonly Dictionary<string, DateTime> _lastBedSnapshotAttempt = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _cameraRefreshServed = new(StringComparer.OrdinalIgnoreCase);
+    // U1 CONTROL P4 (unchanged-frame dedup): SHA-256 of the
+    // last bed snapshot pushed per printer. An identical
+    // frame is not re-uploaded/reported — the dashboard
+    // already shows it, and re-sending it every tick
+    // wastes bandwidth and cycles the same picture. A
+    // refresh request still forces a push (the operator
+    // asked for a fresh picture), and a changed frame
+    // always pushes.
+    private readonly Dictionary<string, string> _lastBedSnapshotHash = new(StringComparer.OrdinalIgnoreCase);
     // AUTO BED CHECK (2026.1118.2137, B3): last camera-discovery
     // attempt per printer (startup run seeds it), so a snapshot
     // request with no known URL re-runs discovery at most once
@@ -3448,6 +3465,23 @@ public sealed class Worker
                 await ReportSnapshotFailureAsync(adapter, refreshRequested, lightVerified, ct);
                 continue;
             }
+            // U1 CONTROL P4 (unchanged-frame dedup): do
+            // not re-upload an identical bed picture. The
+            // dashboard already shows this frame; pushing
+            // it again every tick wastes bandwidth and
+            // cycles the same picture. A refresh request
+            // still forces a push (the operator asked for
+            // a fresh picture), and a changed frame always
+            // pushes. A skipped push is silent — it is not
+            // a failure, so nothing is reported.
+            var snapshotHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+            if (!refreshRequested &&
+                _lastBedSnapshotHash.TryGetValue(adapter.Name, out var lastHash) &&
+                string.Equals(lastHash, snapshotHash, StringComparison.Ordinal))
+            {
+                continue;
+            }
+            _lastBedSnapshotHash[adapter.Name] = snapshotHash;
             var (ok, status) = await _dashboard.PushBedSnapshotAsync(new CameraSnapshot
             {
                 PrinterName = adapter.Name,
