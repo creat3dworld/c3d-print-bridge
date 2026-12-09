@@ -189,3 +189,17 @@ plugin update, and the dashboard does not yet map products to
 print files — jobs without a file are refused safely until then.
 
 Private code — Creat3d World only. Not licensed for public use.
+
+## Updates are automatic — no manual installs past the first one
+(Marlena, Dec 9, 2026.) Past the first install, nobody manually installs
+the bridge. Every push goes to GitHub `main` (as before) AND to the
+dashboard as the served stable release (install card, Bridge releases).
+A running bridge with auto-update on — the default (`auto_update: true`
+in bridge-config.json) — installs a new version itself when idle: it
+waits only for a file transfer or slice to finish, and a print already
+running never blocks it. The dashboard advertises the newest version on
+every heartbeat; the bridge verifies it (dashboard first, GitHub
+fallback) and installs in place, with no UAC prompt when it runs
+elevated. No Action1 installs, no manual PC installs, no Get-updates
+clicks. If a bridge ever needs a manual touch, that is a bug in the
+auto chain, not the process.
