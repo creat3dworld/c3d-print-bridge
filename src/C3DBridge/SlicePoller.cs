@@ -1112,7 +1112,6 @@ public sealed class SlicePoller
                     payload["declared_filament_color"] = declaredColor;
                     payload["plate_type"] = plateType;
                     payload["expected_filaments"] = ExpectedFilaments(gramPlan);
-                    if (isPlate) payload["plate_base64_chunked"] = true;
                 }
                 var (ok, problem, status, received, missing) = await _dashboard.ReportSliceChunkAsync(payload, ct);
                 if (status == 404)
