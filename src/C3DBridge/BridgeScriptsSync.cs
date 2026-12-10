@@ -45,6 +45,21 @@ public sealed class BridgeScriptsSync
     /// of being forgotten.</summary>
     public int LastAppliedScriptsVersion { get; private set; }
 
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B4c/d): the per-script SHA-256 last applied, keyed by
+    /// script name. The dashboard only bumps scripts_version
+    /// on activation, so a deploy without an activation cycle
+    /// never moves the integer — the per-script hashes are
+    /// the real freshness signal. LastSyncStale is true when
+    /// a sync was needed and the needed script flag is still
+    /// absent afterwards: the caller blocks the job instead
+    /// of recording a slice failure. False after a good sync
+    /// or when the dashboard is genuinely unreachable
+    /// (fail-open: a version check must never stop a print
+    /// by itself).</summary>
+    public Dictionary<string, string> LastAppliedScriptHashes { get; } = new(StringComparer.Ordinal);
+    public bool LastSyncStale { get; private set; }
+
     /// <summary>The six scripts the bridge uses, as relative
     /// paths under tools/ (contract §T.1). Anything else in
     /// a dashboard response is ignored.</summary>
@@ -94,6 +109,8 @@ public sealed class BridgeScriptsSync
         foreach (var script in scripts)
         {
             if (ApplyScript(script)) updated++;
+            if (!string.IsNullOrWhiteSpace(script.Sha256))
+                LastAppliedScriptHashes[script.Name] = script.Sha256.Trim().ToLowerInvariant();
         }
         // SCRIPT VERSIONS (2026.1116.0211, contract §T.3):
         // a successful fetch applies the dashboard's
@@ -120,7 +137,7 @@ public sealed class BridgeScriptsSync
     /// be reached the job proceeds on the local scripts
     /// and the reason is logged (fail-open: a version
     /// check must never stop a print by itself).</summary>
-    public async Task EnsureCurrentAsync(CancellationToken ct)
+    public async Task EnsureCurrentAsync(CancellationToken ct, string[]? requiredFlags = null)
     {
         foreach (var name in AllowedScripts)
         {
@@ -147,9 +164,60 @@ public sealed class BridgeScriptsSync
         {
             Program.Log($"[bridge-scripts] Dashboard scripts are v{remote.ScriptsVersion} (this bridge has v{LastAppliedScriptsVersion}); updating before the job starts.");
             await SyncAsync(ct);
+            VerifyRequiredFlags(requiredFlags);
             return;
         }
+        // B4c: the integer version is not trusted alone — a
+        // deploy without an activation cycle never bumps it.
+        // Compare the per-script hashes from the envelope:
+        // fetch the scripts and let SyncAsync apply any hash
+        // that differs, even when the version integer did not
+        // move. A failed fetch stays fail-open (LastSyncStale
+        // untouched — the job proceeds on local scripts).
+        var (envelope, fetchProblem) = await _dashboard.GetBridgeScriptsAsync(ct);
+        if (envelope is null)
+        {
+            Program.Log($"[bridge-scripts] Hash check before the job failed ({fetchProblem}); proceeding on the local scripts (version {LastAppliedScriptsVersion}).");
+            return;
+        }
+        var staleByHash = envelope.Any(sc =>
+            !string.IsNullOrWhiteSpace(sc.Sha256)
+            && (!LastAppliedScriptHashes.TryGetValue(sc.Name, out var applied)
+                || !string.Equals(applied, sc.Sha256.Trim(), StringComparison.OrdinalIgnoreCase)));
+        if (staleByHash)
+        {
+            Program.Log("[bridge-scripts] A script hash differs from the dashboard envelope (version integer unchanged); updating before the job starts.");
+            await SyncAsync(ct);
+            VerifyRequiredFlags(requiredFlags);
+            return;
+        }
+        LastSyncStale = false;
         Program.Log($"[bridge-scripts] Scripts are current (v{LastAppliedScriptsVersion}) before the job starts.");
+    }
+
+    /// <summary>B4d: after a sync, verify the flags the job
+    /// needs exist in the local script text. When they do not,
+    /// the sync failed to deliver them — mark the run stale so
+    /// the caller blocks the job with "bridge scripts are
+    /// stale — update pending" instead of slicing on a script
+    /// that cannot do the job.</summary>
+    public void VerifyRequiredFlags(string[]? requiredFlags, string scriptName = "3mf-to-stl.py")
+    {
+        LastSyncStale = false;
+        if (requiredFlags is null || requiredFlags.Length == 0) return;
+        var local = LocalPath(scriptName);
+        if (local is null || !File.Exists(local))
+        {
+            LastSyncStale = true;
+            Program.Log($"[bridge-scripts] Bridge scripts are stale — update pending: '{scriptName}' is missing after the sync.");
+            return;
+        }
+        var missing = SliceEngine.ScriptMissingFlags(local, requiredFlags);
+        if (missing.Count > 0)
+        {
+            LastSyncStale = true;
+            Program.Log($"[bridge-scripts] Bridge scripts are stale — update pending: '{scriptName}' still lacks {string.Join(", ", missing)} after the sync.");
+        }
     }
 
     /// <summary>Ensure one script exists locally, fetching

@@ -112,6 +112,14 @@ public sealed class SlicePoller
     // cap failure so the next such failure is diagnosable.
     private const long MaxReportBytes = 64L * 1024 * 1024;
 
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B5 + contract §E.2a): chunked slice reports — 8 MiB
+    /// decoded per chunk, used only above the 64 MiB cap;
+    /// the assembled file cap is 512 MiB on the dashboard.</summary>
+    public const long SliceChunkBytes = 8L * 1024 * 1024;
+    public const long SliceReportMaxAssembledBytes = 512L * 1024 * 1024;
+    public static int ChunkTotalFor(long totalBytes) => (int)((totalBytes + SliceChunkBytes - 1) / SliceChunkBytes);
+
     /// <summary>Base64 length of n raw bytes, without
     /// building the string: ((n + 2) / 3) * 4.</summary>
     internal static long Base64Length(long rawBytes) => ((rawBytes + 2) / 3) * 4;
@@ -311,14 +319,20 @@ public sealed class SlicePoller
     /// slice, with the slice_job_id) — one funnel, so no
     /// failure path can report to one channel and forget
     /// the other.</summary>
-    private async Task ReportSliceFailedAsync(SliceJob job, string reason, CancellationToken ct)
+    private async Task ReportSliceFailedAsync(SliceJob job, string reason, CancellationToken ct,
+        string? errorCode = null, int? exitCode = null, string? slicer = null, string? resultMessage = null)
     {
         // SLICE REPORT TIMEOUT (2026.1116.1538): the
         // failure detail is logged when the 'failed' report
         // itself does not reach the dashboard, so a silent
         // report failure is visible in the log instead of
         // leaving the job pending with no explanation.
-        var (reported, reportProblem, _) = await _dashboard.ReportSliceAsync(job.SliceJobId, "failed", reason, null, null, null, ct);
+        // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B1):
+        // named failure fields ride the failed report
+        // (contract §E.2) so the dashboard shows the code,
+        // not just the prose.
+        var (reported, reportProblem, _) = await _dashboard.ReportSliceAsync(job.SliceJobId, "failed", reason, null, null, null, ct,
+            errorCode: errorCode, exitCode: exitCode, slicer: slicer, resultMessage: resultMessage);
         if (!reported)
             Program.Log($"[slice] Job {job.SliceJobId}: the 'failed' report did not reach the dashboard ({reportProblem}); the slice job stays pending.");
         await _errors.ReportAsync("slice_failed", "error", "slice",
@@ -625,6 +639,25 @@ public sealed class SlicePoller
                 return;
             }
             sliceInspection = inspection;
+            // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+            // B3): empty-plate / plate-fit pre-check — fail
+            // BEFORE invoking the slicer, on the Bambu/Orca
+            // path (including quantity 1, which keeps the 3MF
+            // input untouched). The preset text is read
+            // best-effort; an unreadable preset is fail-open.
+            if (slicer == "bambu-studio" || slicer == "orcaslicer")
+            {
+                string? presetJson = null;
+                try { presetJson = File.Exists(printerJson) ? File.ReadAllText(printerJson) : null; } catch { /* fail-open */ }
+                var (boundsOk, boundsCode, boundsReason) = Inspect3mf.CheckPlacedBounds(inspection, presetJson, job.TargetModel ?? Path.GetFileName(inputPath));
+                if (!boundsOk)
+                {
+                    Program.Log($"[slice] Job {job.SliceJobId}: plate pre-check refused the slice ({boundsCode}): {boundsReason}");
+                    await ReportSliceFailedAsync(job, boundsReason!, ct, boundsCode);
+                    RetainFailedSliceDir(workDir, job.SliceJobId);
+                    return;
+                }
+            }
         }
 
         // MULTI-COPY SLICE (2026.1204.1796): a plate sliced
@@ -954,7 +987,8 @@ public sealed class SlicePoller
                 ? $"Failed slice kept in failed-slices\\{kept} on the shop PC; the slicer's output is in bridge.log."
                 : "The failed slice folder could not be retained on the shop PC.";
             Program.Log($"[slice] Job {job.SliceJobId}: {outcome.Error} {logHint}");
-            await ReportSliceFailedAsync(job, $"{outcome.Error} {logHint}", ct);
+            await ReportSliceFailedAsync(job, $"{outcome.Error} {logHint}", ct,
+                outcome.ErrorCode, outcome.ExitCode, outcome.SlicerName ?? job.Slicer, outcome.ResultMessage);
             return;
         }
         // FARM REWRITE (2026.1117.2136, B4): a Bambu Studio
@@ -987,6 +1021,154 @@ public sealed class SlicePoller
     /// Slice-output name rule (Nov 7, 2026): the reported
     /// file name carries no "_" (plateN.gcode); the
     /// slicer's on-disk name is unchanged.</summary>
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B5 + contract §E.2a): report a sliced file larger than
+    /// 64 MiB in 8 MiB decoded chunks, streamed with a
+    /// FileStream (no ReadAllBytes, no whole-file base64
+    /// string). Returns (Sent, Problem, IsRefusal, Is404):
+    /// Sent = the dashboard joined the file; IsRefusal = a 4xx
+    /// (fail honestly, never retry the refused chunk); Is404 =
+    /// the endpoint does not exist (old dashboard). Resume:
+    /// acked indices ({ok, received: index}) are recorded; a
+    /// transport failure (0/5xx only) resumes from the first
+    /// unacked chunk; chunk 0 is never re-sent unless a fresh
+    /// attempt starts (fresh upload_id nonce per attempt); a
+    /// missing index reported at finish is resent alone.</summary>
+    private async Task<(bool Sent, string? Problem, bool IsRefusal, bool Is404)> ReportChunkedAsync(
+        SliceJob job, string pathToReport, string fileName, int plate, string reason,
+        string? thumbnailBase64, List<Dictionary<string, object?>>? gramPlan,
+        string? declaredTool, string? declaredMaterial, string? declaredColor, string plateType,
+        bool isPlate, CancellationToken ct)
+    {
+        var totalBytes = new FileInfo(pathToReport).Length;
+        var chunkTotal = ChunkTotalFor(totalBytes);
+        var uploadId = Guid.NewGuid().ToString("N");
+        string sha256;
+        try
+        {
+            using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            using (var fs = File.OpenRead(pathToReport))
+            {
+                var buf = new byte[1024 * 1024];
+                int read;
+                while ((read = await fs.ReadAsync(buf, ct)) > 0) hash.AppendData(buf, 0, read);
+            }
+            sha256 = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Could not hash the sliced file for the chunked report: {ex.Message}", false, false);
+        }
+        var acked = new HashSet<int>();
+        var attempts = 0;
+        while (attempts < 3)
+        {
+            attempts++;
+            var transportFailed = false;
+            for (var index = 0; index < chunkTotal; index++)
+            {
+                if (acked.Contains(index)) continue;
+                ct.ThrowIfCancellationRequested();
+                var isFinal = index == chunkTotal - 1;
+                byte[] chunkBytes;
+                try
+                {
+                    using var fs = File.OpenRead(pathToReport);
+                    fs.Seek(index * SliceChunkBytes, SeekOrigin.Begin);
+                    var toRead = (int)Math.Min(SliceChunkBytes, totalBytes - index * SliceChunkBytes);
+                    chunkBytes = new byte[toRead];
+                    var got = 0;
+                    while (got < toRead)
+                    {
+                        var r = await fs.ReadAsync(chunkBytes.AsMemory(got, toRead - got), ct);
+                        if (r == 0) break;
+                        got += r;
+                    }
+                    if (got != toRead) Array.Resize(ref chunkBytes, got);
+                }
+                catch (Exception ex)
+                {
+                    return (false, $"Could not read chunk {index} of the sliced file: {ex.Message}", false, false);
+                }
+                var payload = new Dictionary<string, object?>
+                {
+                    ["slice_job_id"] = job.SliceJobId,
+                    ["chunk_index"] = index,
+                    ["chunk_total"] = chunkTotal,
+                    ["chunk_base64"] = Convert.ToBase64String(chunkBytes),
+                    ["file_name"] = fileName,
+                    ["sliced_for"] = job.TargetModel,
+                    ["reason"] = reason,
+                    ["upload_id"] = uploadId,
+                    ["sha256"] = sha256,
+                    ["total_bytes"] = totalBytes,
+                };
+                if (isFinal)
+                {
+                    payload["thumbnail_png_base64"] = thumbnailBase64;
+                    payload["gram_plan"] = gramPlan;
+                    payload["declared_tool"] = declaredTool;
+                    payload["declared_filament_material"] = declaredMaterial;
+                    payload["declared_filament_color"] = declaredColor;
+                    payload["plate_type"] = plateType;
+                    payload["expected_filaments"] = ExpectedFilaments(gramPlan);
+                    if (isPlate) payload["plate_base64_chunked"] = true;
+                }
+                var (ok, problem, status, received, missing) = await _dashboard.ReportSliceChunkAsync(payload, ct);
+                if (status == 404)
+                    return (false, problem, false, true);
+                if (!ok)
+                {
+                    if (status >= 400 && status < 500)
+                        return (false, problem, true, false);
+                    Program.Log($"[slice] Job {job.SliceJobId}: chunk {index}/{chunkTotal} failed ({problem}); resuming from the first unacked chunk.");
+                    transportFailed = true;
+                    break;
+                }
+                acked.Add(received ?? index);
+                if (missing is not null && !acked.Contains(missing.Value))
+                {
+                    Program.Log($"[slice] Job {job.SliceJobId}: dashboard reports chunk {missing.Value} missing at finish; resending just that piece.");
+                    acked.Remove(missing.Value);
+                }
+                if (isFinal && missing is null)
+                {
+                    Program.Log($"[slice] Job {job.SliceJobId}: chunked report complete ({chunkTotal} chunks, {totalBytes} bytes, {fileName}).");
+                    return (true, null, false, false);
+                }
+            }
+            if (!transportFailed)
+            {
+                // All chunks acked but the final ack carried a
+                // missing index that was already resent above;
+                // loop again only while pieces are still unacked.
+                if (acked.Count >= chunkTotal) return (true, null, false, false);
+            }
+            if (attempts < 3)
+                try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { throw; }
+        }
+        return (false, "Chunked slice report did not complete after 3 attempts; the slice job stays pending and will be retried.", false, false);
+    }
+
+    /// <summary>The §E.2a final-chunk expected_filaments: the
+    /// distinct material+color pairs of the gram plan. Null
+    /// when there is no gram plan. Never throws.</summary>
+    public static List<Dictionary<string, object?>>? ExpectedFilaments(List<Dictionary<string, object?>>? gramPlan)
+    {
+        if (gramPlan is null) return null;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<Dictionary<string, object?>>();
+        foreach (var entry in gramPlan)
+        {
+            var material = entry.TryGetValue("material", out var m) ? m?.ToString() ?? "" : "";
+            var color = entry.TryGetValue("color", out var c) ? c?.ToString() ?? "" : "";
+            var key = material + "|" + color;
+            if (!seen.Add(key)) continue;
+            list.Add(new Dictionary<string, object?> { ["material"] = material, ["color"] = color });
+        }
+        return list;
+    }
+
     private async Task ReportGcodeAsync(SliceJob job, string gcodePath, int plate, string workDir, string? cacheKey, bool fromCache, CancellationToken ct)
     {
         var qty = SliceQuantity.NormalizeQuantity(job.Quantity);
@@ -1001,14 +1183,38 @@ public sealed class SlicePoller
             PlateCache.Store(cacheKey, job.SliceJobId, job.LibraryFileId ?? "", gcodePath, DateTime.UtcNow,
                 job.TargetModel ?? "", plate, "gcode", decl?.TotalMinutes, decl?.TotalGrams);
         var pathToReport = reportPath ?? gcodePath;
-        var bytes = await File.ReadAllBytesAsync(pathToReport, ct);
-        if (bytes.Length > MaxReportBytes)
+        var fileLength = new FileInfo(pathToReport).Length;
+        // B5: over the cap the slice is reported in 8 MiB
+        // chunks (§E.2a) instead of failing a slice that
+        // succeeded — the old fail-fast is gone.
+        if (fileLength > MaxReportBytes)
         {
-            var tooBigKept = RetainFailedSliceDir(workDir, job.SliceJobId);
-            Program.Log($"[slice] Job {job.SliceJobId}: sliced G-code is {bytes.Length} bytes raw ({Base64Length(bytes.Length)} bytes base64), over the {MaxReportBytes} report cap. Failed; nothing attached.{EvidenceSuffix(tooBigKept)}");
-            await ReportSliceFailedAsync(job, $"Sliced G-code is too large to report to the dashboard ({bytes.Length} bytes raw, {Base64Length(bytes.Length)} bytes base64; the dashboard accepts {MaxReportBytes} bytes decoded).{EvidenceSuffix(tooBigKept)}", ct);
+            var (sliceToolDecl2, sliceMaterial2, sliceColor2) = SliceDeclarationForReport(decl, gramPlan);
+            var (sentChunk, sendProblemChunk, isRefusal, is404) = await ReportChunkedAsync(job, pathToReport, $"plate{plate}.gcode", plate,
+                SliceDoneReason(job, plate, qty, sliceTool) + OrcaCaveat(job) + (fromCache ? " (reused cached plate; no re-slice)" : ""),
+                thumbnailBase64, gramPlan, sliceToolDecl2, sliceMaterial2, sliceColor2, "gcode", isPlate: false, ct);
+            if (sentChunk)
+            {
+                Program.Log($"[slice] Job {job.SliceJobId}: G-code reported in chunks ({fileLength} bytes, plate{plate}.gcode).");
+                CleanupDir(workDir);
+                return;
+            }
+            if (is404)
+            {
+                var kept404 = RetainFailedSliceDir(workDir, job.SliceJobId);
+                await ReportSliceFailedAsync(job, $"Sliced G-code is {fileLength} bytes — over the {MaxReportBytes} single-shot report cap, and the dashboard has no slice-chunk endpoint (old dashboard) to receive it in chunks.{EvidenceSuffix(kept404)}", ct);
+                return;
+            }
+            if (isRefusal)
+            {
+                var keptRef = RetainFailedSliceDir(workDir, job.SliceJobId);
+                await ReportSliceFailedAsync(job, $"The dashboard refused the chunked slice report ({sendProblemChunk}); the slice will not be retried.{EvidenceSuffix(keptRef)}", ct);
+                return;
+            }
+            Program.Log($"[slice] Job {job.SliceJobId}: chunked G-code report did not reach the dashboard ({sendProblemChunk}); the slice job stays pending and will be retried.");
             return;
         }
+        var bytes = await File.ReadAllBytesAsync(pathToReport, ct);
         var fileName = $"plate{plate}.gcode";
         var (sliceToolDecl, sliceMaterial, sliceColor) = SliceDeclarationForReport(decl, gramPlan);
         var (sent, sendProblem, sendStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",
@@ -1202,16 +1408,41 @@ public sealed class SlicePoller
             PlateCache.Store(cacheKey, job.SliceJobId, job.LibraryFileId ?? "", exportPath, DateTime.UtcNow,
                 job.TargetModel ?? "", plate, "plate", pm, pg);
         }
-        var bytes = await File.ReadAllBytesAsync(exportPath, ct);
-        if (bytes.Length > MaxReportBytes)
+        var usedPositions = BambuPlatePackager.TryReadUsedPositions(exportPath);
+        var plateLength = new FileInfo(exportPath).Length;
+        // B5: over the cap the plate is reported in 8 MiB
+        // chunks (§E.2a) instead of failing a slice that
+        // succeeded — the old fail-fast is gone.
+        if (plateLength > MaxReportBytes)
         {
-            var tooBigKept = RetainFailedSliceDir(workDir, job.SliceJobId);
-            Program.Log($"[slice] Job {job.SliceJobId}: sliced plate is {bytes.Length} bytes raw ({Base64Length(bytes.Length)} bytes base64), over the {MaxReportBytes} report cap. Failed; nothing attached.{EvidenceSuffix(tooBigKept)}");
-            await ReportSliceFailedAsync(job, $"Sliced plate is too large to report to the dashboard ({bytes.Length} bytes raw, {Base64Length(bytes.Length)} bytes base64; the dashboard accepts {MaxReportBytes} bytes decoded).{EvidenceSuffix(tooBigKept)}", ct);
+            var (sliceToolDeclP, sliceMaterialP, sliceColorP) = SliceDeclarationForReport(decl, gramPlan,
+                usedPositions.Length > 0 ? usedPositions[0] : null);
+            var (sentP, sendProblemP, isRefusalP, is404P) = await ReportChunkedAsync(job, exportPath, $"plate{plate}.gcode.3mf", plate,
+                $"Sliced for {job.TargetModel}, plate {plate} (real .gcode.3mf plate{(qty > 1 ? $", {qty} copies" : "")})." + (fromCache ? " (reused cached plate; no re-slice)" : ""),
+                thumbnailBase64, gramPlan, sliceToolDeclP, sliceMaterialP, sliceColorP, "plate", isPlate: true, ct);
+            if (sentP)
+            {
+                Program.Log($"[slice] Job {job.SliceJobId}: plate reported in chunks ({plateLength} bytes, plate{plate}.gcode.3mf).");
+                CleanupDir(workDir);
+                return;
+            }
+            if (is404P)
+            {
+                var kept404 = RetainFailedSliceDir(workDir, job.SliceJobId);
+                await ReportSliceFailedAsync(job, $"Sliced plate is {plateLength} bytes — over the {MaxReportBytes} single-shot report cap, and the dashboard has no slice-chunk endpoint (old dashboard) to receive it in chunks.{EvidenceSuffix(kept404)}", ct);
+                return;
+            }
+            if (isRefusalP)
+            {
+                var keptRef = RetainFailedSliceDir(workDir, job.SliceJobId);
+                await ReportSliceFailedAsync(job, $"The dashboard refused the chunked slice report ({sendProblemP}); the slice will not be retried.{EvidenceSuffix(keptRef)}", ct);
+                return;
+            }
+            Program.Log($"[slice] Job {job.SliceJobId}: chunked plate report did not reach the dashboard ({sendProblemP}); the slice job stays pending and will be retried.");
             return;
         }
+        var bytes = await File.ReadAllBytesAsync(exportPath, ct);
         var fileName = $"plate{plate}.gcode.3mf";
-        var usedPositions = BambuPlatePackager.TryReadUsedPositions(exportPath);
         var (sliceToolDecl, sliceMaterial, sliceColor) = SliceDeclarationForReport(decl, gramPlan,
             usedPositions.Length > 0 ? usedPositions[0] : null);
         var (sent, sendProblem, sendStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",

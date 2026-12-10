@@ -134,7 +134,14 @@ public static class SliceEngine
         string StdErrTail,
         bool PlateTempFilled,
         string PlateTempNote,
-        string? LogPath);
+        string? LogPath,
+        // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B1):
+        // named failure code (contract §E.2), slicer name,
+        // slicer result.json message verbatim, quarantine flag.
+        string? ErrorCode = null,
+        string? SlicerName = null,
+        string? ResultMessage = null,
+        bool Quarantined = false);
 
     /// <summary>A slice in flight. Mutable: a retry replaces
     /// Process / StdOutTask / StdErrTask / StartedAt and
@@ -152,13 +159,19 @@ public static class SliceEngine
         public string? AssembleListPath { get; init; }
         public string? LogPath { get; init; }
         public int Attempt { get; set; } = 1;
+        /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+        /// B2): whether the one fresh-dir retry (access-violation
+        /// crash or no-output slicer fault) has already been used
+        /// on this slice — it is available once per slice
+        /// regardless of a prior clamp retry, and never twice.</summary>
+        public bool FreshRetryUsed { get; set; }
         /// <summary>Whether the U1 zero-temperature fill ran
         /// on the process-preset copy, and its note.</summary>
-        public bool PlateTempFilled { get; init; }
-        public string PlateTempNote { get; init; } = "";
+        public bool PlateTempFilled { get; set; }
+        public string PlateTempNote { get; set; } = "";
         /// <summary>Expert-setting keys dropped as unknown
         /// against the flattened process preset.</summary>
-        public List<string> XDropped { get; init; } = new();
+        public List<string> XDropped { get; set; } = new();
     }
 
     // ---- Shared rules (moved from SlicePoller, verbatim) ----
@@ -561,6 +574,120 @@ public static class SliceEngine
         return (run, null);
     }
 
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B1): named slice failure codes (contract §E.2).</summary>
+    public const string CodeEmptyPlate = "slice_empty_plate";
+    public const string CodeModelFailed = "slice_model_failed";
+    public const string CodeSlicerFault = "slice_slicer_fault";
+    public const string CodeSlicerCrash = "slice_slicer_crash";
+    public const string CodePlateTooBig = "slice_plate_too_big";
+    public const string CodeScriptsStale = "slice_scripts_stale";
+
+    /// <summary>The slicer's own verdict from OutDir/result.json
+    /// (BambuPlatePackager.cs:5 — the file is already on disk;
+    /// the bridge never read it before this build). Bambu Studio
+    /// writes message / plate_index / layer_height / wall_loops.
+    /// Null when the file is absent or unreadable. Never throws.</summary>
+    public sealed record SliceResultJson(string? Message, int? PlateIndex, double? LayerHeight, int? WallLoops);
+
+    public static SliceResultJson? TryReadResultJson(string? outDir)
+    {
+        if (string.IsNullOrWhiteSpace(outDir)) return null;
+        var path = Path.Combine(outDir!, "result.json");
+        if (!File.Exists(path)) return null;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            var root = doc.RootElement;
+            string? msg = root.TryGetProperty("message", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.String ? m.GetString() : null;
+            int? plate = root.TryGetProperty("plate_index", out var pi) && pi.ValueKind == System.Text.Json.JsonValueKind.Number ? pi.GetInt32() : null;
+            double? lh = root.TryGetProperty("layer_height", out var l) && l.ValueKind == System.Text.Json.JsonValueKind.Number ? l.GetDouble() : null;
+            int? wl = root.TryGetProperty("wall_loops", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.Number ? w.GetInt32() : null;
+            return new SliceResultJson(msg, plate, lh, wl);
+        }
+        catch { return null; }
+    }
+
+    /// <summary>Whether a result.json message (or slicer text)
+    /// is the empty-plate verdict: "empty" or "no object fully
+    /// inside". Pure, so the harness pins it.</summary>
+    public static bool IsEmptyPlateMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        var lower = message!.ToLowerInvariant();
+        return lower.Contains("empty") || lower.Contains("no object fully inside");
+    }
+
+    /// <summary>Classify a result.json message into its named
+    /// error code (B1 ladder for -100/-101): a message naming a
+    /// setting out of range reuses the clamp-and-retry path
+    /// (returns null code + Clampable true); generic "Failed
+    /// slicing the model" is slice_model_failed, no retry;
+    /// anything else leaves the code null (caller falls back
+    /// to the text ladder). Pure, so the harness pins it.</summary>
+    public static (string? Code, bool Clampable) ClassifyResultMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return (null, false);
+        var lower = message!.ToLowerInvariant();
+        if (lower.Contains("not in range")) return (null, true);
+        if (lower.Contains("failed slicing the model")) return (CodeModelFailed, false);
+        return (null, false);
+    }
+
+    /// <summary>Diagnosable-failure suffix (B1): slicer exe
+    /// version + SHA-256 (first 12 hex) of the printer and
+    /// process presets, so the next -100/-101 is diagnosable
+    /// from the failure reason without a PC trip. Best-effort,
+    /// never throws.</summary>
+    public static string DiagnosticSuffix(SliceRequest req)
+    {
+        var parts = new List<string>();
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(req.ExePath) && File.Exists(req.ExePath))
+            {
+                var v = FileVersionInfo.GetVersionInfo(req.ExePath).FileVersion;
+                if (!string.IsNullOrWhiteSpace(v)) parts.Add($"slicer {req.Slicer} {v}");
+            }
+        }
+        catch { /* best effort */ }
+        foreach (var (label, path) in new[] { ("printer preset", req.PrinterPresetPath), ("process preset", req.ProcessPresetPath) })
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                    parts.Add($"{label} sha256 {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)))[..12].ToLowerInvariant()}");
+            }
+            catch { /* best effort */ }
+        }
+        return parts.Count == 0 ? "" : " [" + string.Join("; ", parts) + "]";
+    }
+
+    /// <summary>Fingerprint for the AV quarantine (B2): same
+    /// input file + same process preset + same slicer. A second
+    /// crash on the same fingerprint in one bridge run is
+    /// quarantined — no third attempt.</summary>
+    public static string SliceFingerprint(SliceRequest req)
+        => $"{req.Slicer}|{req.InputPath}|{req.ProcessPresetPath}";
+
+    private static readonly HashSet<string> QuarantinedFingerprints = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object QuarantineLock = new();
+
+    public static bool IsQuarantined(string fingerprint)
+    {
+        lock (QuarantineLock) return QuarantinedFingerprints.Contains(fingerprint);
+    }
+
+    public static void Quarantine(string fingerprint)
+    {
+        lock (QuarantineLock) QuarantinedFingerprints.Add(fingerprint);
+    }
+
+    public static void ClearQuarantineForTests()
+    {
+        lock (QuarantineLock) QuarantinedFingerprints.Clear();
+    }
+
     /// <summary>Access-violation exit code (2026.1206.1803,
     /// queue-clearing item 3): Bambu Studio / OrcaSlicer CLI
     /// crashes with 0xC0000005 — seen Dec 6, 2026 04:01 EST on
@@ -570,16 +697,18 @@ public static class SliceEngine
     /// out-of-range clamp retry below: a transient crash
     /// must not terminal-fail a slice job on its first
     /// attempt.</summary>
-    internal const int AccessViolationExitCode = -1073741819;
+    public const int AccessViolationExitCode = -1073741819;
 
     /// <summary>Whether a failed slicer run gets the one
     /// access-violation retry (2026.1206.1803, item 3): the
-    /// first attempt only, and only on the 0xC0000005 exit
-    /// code. A crash on the retry, or a crash after a clamp
-    /// retry, never retries again. Internal static so the
-    /// harness pins the decision without a slicer.</summary>
+    /// once per slice, and only on the 0xC0000005 exit code —
+    /// available even after a clamp retry (the old Attempt == 1
+    /// gate meant a crash after a clamp retry never retried).
+    /// A crash on the retry, or a quarantined fingerprint,
+    /// never retries again. Internal static so the harness
+    /// pins the decision without a slicer.</summary>
     internal static bool ShouldRetryAccessViolation(RunningSlice run, int exitCode) =>
-        run.Attempt == 1 && exitCode == AccessViolationExitCode;
+        !run.FreshRetryUsed && !IsQuarantined(SliceFingerprint(run.Request)) && exitCode == AccessViolationExitCode;
 
     /// <summary>Non-blocking per-tick check. Returns (Done,
     /// Outcome): (false, null) while the slicer is still
@@ -611,56 +740,158 @@ public static class SliceEngine
         if (exitCode != 0)
         {
             LogSlicerOutputTail(req.JobLabel, stdout, stderr);
+            // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B1):
+            // result.json is the slicer's real verdict — read it
+            // FIRST, before any retry or text classification.
+            var result = TryReadResultJson(run.OutDir);
+            var resultMsg = result?.Message;
+            var diag = DiagnosticSuffix(req);
+            string SlicerName() => (req.Slicer ?? "").Trim().ToLowerInvariant() switch
+            {
+                "bambu-studio" => "bambu-studio",
+                "orcaslicer" => "orcaslicer",
+                "snapmaker-orca" => "snapmaker-orca",
+                var other => other,
+            };
+            // Empty plate is deterministic — never retried.
+            if (IsEmptyPlateMessage(resultMsg) || IsEmptyPlateMessage(stdout) || IsEmptyPlateMessage(stderr))
+            {
+                var zeroed = result is not null && result.LayerHeight is 0 && result.WallLoops is 0;
+                var plateNo = result?.PlateIndex ?? req.Plate;
+                var reason = string.IsNullOrWhiteSpace(resultMsg)
+                    ? "The slicer reports the plate is empty (no object fully inside the printable area)."
+                    : resultMsg!.Trim();
+                reason += $" (plate {plateNo})" + (zeroed ? " — layer_height 0.0 / wall_loops 0 confirms nothing sliced." : "") + diag;
+                return (true, new SliceOutcome(false, reason, "bed", exitCode, null, null,
+                    stdout, stderr, run.PlateTempFilled, run.PlateTempNote, run.LogPath,
+                    CodeEmptyPlate, SlicerName(), resultMsg));
+            }
+            // -100/-101 ladder on the result.json message:
+            // out-of-range naming a setting reuses the clamp
+            // path; generic "Failed slicing the model" is a
+            // terminal model failure, no retry.
+            var (resultCode, clampable) = ClassifyResultMessage(resultMsg);
+            if (exitCode is -100 or -101)
+            {
+                if (clampable && TryClampOutOfRange(run, stdout + "\n" + (resultMsg ?? ""), stderr, out var clamped))
+                {
+                    Program.Log($"[slice] Job {req.JobLabel}: slicer reported {clamped}; clamped and re-running once.");
+                    var (retryRun, retryError) = StartAttempt(run, run.Attempt + 1);
+                    if (retryRun is not null)
+                    {
+                        run.Process = retryRun.Process;
+                        run.StdOutTask = retryRun.StdOutTask;
+                        run.StdErrTask = retryRun.StdErrTask;
+                        run.StartedAt = retryRun.StartedAt;
+                        run.Attempt = retryRun.Attempt;
+                        return (false, null);
+                    }
+                    Program.Log($"[slice] Job {req.JobLabel}: retry could not start ({retryError}); the original error stands.");
+                }
+                if (resultCode == CodeModelFailed)
+                {
+                    var reason = $"{resultMsg!.Trim()} — verify all plates in Bambu Studio.{diag}";
+                    return (true, new SliceOutcome(false, reason, "error", exitCode, null, null,
+                        stdout, stderr, run.PlateTempFilled, run.PlateTempNote, run.LogPath,
+                        CodeModelFailed, SlicerName(), resultMsg));
+                }
+            }
             // Out-of-range clamp, one retry (analysis §2.8):
             // the slicer names a setting outside [lo, hi];
             // clamp it in the job's process-settings copy
             // and re-run once. One retry, then the error
             // stands.
-            if (run.Attempt == 1 && TryClampOutOfRange(run, stdout, stderr, out var clamped))
+            if (run.Attempt == 1 && TryClampOutOfRange(run, stdout, stderr, out var clamped2))
             {
-                Program.Log($"[slice] Job {req.JobLabel}: slicer reported {clamped}; clamped and re-running once.");
-                var (retryRun, retryError) = StartAttempt(run);
+                Program.Log($"[slice] Job {req.JobLabel}: slicer reported {clamped2}; clamped and re-running once.");
+                var (retryRun, retryError) = StartAttempt(run, run.Attempt + 1);
                 if (retryRun is not null)
                 {
                     run.Process = retryRun.Process;
                     run.StdOutTask = retryRun.StdOutTask;
                     run.StdErrTask = retryRun.StdErrTask;
                     run.StartedAt = retryRun.StartedAt;
-                    run.Attempt = 2;
+                    run.Attempt = retryRun.Attempt;
                     return (false, null);
                 }
                 Program.Log($"[slice] Job {req.JobLabel}: retry could not start ({retryError}); the original error stands.");
             }
-            // ACCESS-VIOLATION RETRY (2026.1206.1803, item 3):
-            // one retry for a slicer crash with 0xC0000005,
-            // exactly one retry total — the Attempt gate means
-            // a crash on the retry, or a crash after a clamp
-            // retry, stands as the failure. The retry re-runs
-            // the same invocation (same presets, same args):
-            // the Dec 6 crashes look like a transient CLI
-            // fault, not a bad setting, so there is nothing to
-            // clamp first.
+            // ACCESS-VIOLATION RETRY (2026.1206.1803, item 3;
+            // B2 2026.1210.2240): one FRESH-DIR retry for a
+            // slicer crash with 0xC0000005 — available once per
+            // slice even after a clamp retry. A second crash
+            // quarantines the file+preset fingerprint.
             if (ShouldRetryAccessViolation(run, exitCode))
             {
-                Program.Log($"[slice] Job {req.JobLabel}: slicer crashed with an access violation (exit {exitCode} / 0xC0000005); retrying once.");
-                var (avRetryRun, avRetryError) = StartAttempt(run);
+                Program.Log($"[slice] Job {req.JobLabel}: slicer crashed with an access violation (exit {exitCode} / 0xC0000005); retrying once in a fresh work dir.");
+                var (avRetryRun, avRetryError) = StartFreshAttempt(run, run.Attempt + 1);
                 if (avRetryRun is not null)
                 {
                     run.Process = avRetryRun.Process;
                     run.StdOutTask = avRetryRun.StdOutTask;
                     run.StdErrTask = avRetryRun.StdErrTask;
                     run.StartedAt = avRetryRun.StartedAt;
-                    run.Attempt = 2;
+                    run.Attempt = avRetryRun.Attempt;
+                    run.FreshRetryUsed = true;
                     return (false, null);
                 }
                 Program.Log($"[slice] Job {req.JobLabel}: access-violation retry could not start ({avRetryError}); the original error stands.");
             }
-            var (kind, reason) = ClassifyError(stdout, stderr, exitCode,
+            // No result.json and no output at all: the slicer
+            // faulted without saying anything — one fresh-dir
+            // retry, exactly like the AV retry.
+            if (!run.FreshRetryUsed && result is null && string.IsNullOrWhiteSpace(stdout) && string.IsNullOrWhiteSpace(stderr)
+                && string.IsNullOrWhiteSpace(ReadLogText(run)))
+            {
+                Program.Log($"[slice] Job {req.JobLabel}: slicer exited {exitCode} with no result.json and no output; retrying once in a fresh work dir.");
+                var (faultRun, faultError) = StartFreshAttempt(run, run.Attempt + 1);
+                if (faultRun is not null)
+                {
+                    run.Process = faultRun.Process;
+                    run.StdOutTask = faultRun.StdOutTask;
+                    run.StdErrTask = faultRun.StdErrTask;
+                    run.StartedAt = faultRun.StartedAt;
+                    run.Attempt = faultRun.Attempt;
+                    run.FreshRetryUsed = true;
+                    return (false, null);
+                }
+                Program.Log($"[slice] Job {req.JobLabel}: slicer-fault retry could not start ({faultError}); the original error stands.");
+            }
+            var (kind, reason2) = ClassifyError(stdout, stderr, exitCode,
                 logText: ReadLogText(run), quantity: req.Quantity, plate: req.Plate,
                 printerPresetPath: req.PrinterPresetPath,
                 arrangeMinX: AuxReach.EffectiveArrangeMinX(req.ArrangeMinXMm));
-            return (true, new SliceOutcome(false, reason, kind, exitCode, null, null,
-                stdout, stderr, run.PlateTempFilled, run.PlateTempNote, run.LogPath));
+            string? code = null;
+            var quarantined = false;
+            if (exitCode == AccessViolationExitCode)
+            {
+                code = CodeSlicerCrash;
+                var fp = SliceFingerprint(req);
+                Quarantine(fp);
+                quarantined = true;
+                reason2 += $" The slicer crashed twice on this file and preset — quarantined for this bridge run (no further attempt on this file+preset).{diag}";
+            }
+            else if (resultCode == CodeModelFailed)
+            {
+                code = CodeModelFailed;
+                reason2 = $"{resultMsg!.Trim()} — verify all plates in Bambu Studio.{diag}";
+            }
+            else if (result is null && string.IsNullOrWhiteSpace(stdout) && string.IsNullOrWhiteSpace(stderr))
+            {
+                code = CodeSlicerFault;
+                reason2 += diag;
+            }
+            else if (!string.IsNullOrWhiteSpace(resultMsg))
+            {
+                reason2 += $" Slicer result: {TrimReason(resultMsg!)}.{diag}";
+            }
+            else
+            {
+                reason2 += diag;
+            }
+            return (true, new SliceOutcome(false, reason2, kind, exitCode, null, null,
+                stdout, stderr, run.PlateTempFilled, run.PlateTempNote, run.LogPath,
+                code, SlicerName(), resultMsg, quarantined));
         }
         return (true, await VerifyOutputAsync(run, stdout, stderr, exitCode, ct));
     }
@@ -688,10 +919,14 @@ public static class SliceEngine
         }
     }
 
-    private static (RunningSlice? Run, string? Error) StartAttempt(RunningSlice run)
+    private static (RunningSlice? Run, string? Error) StartAttempt(RunningSlice run, int attempt = 2,
+        string? freshWorkDir = null, string? freshPresetCopyPath = null, string? freshAssembleListPath = null)
     {
         var req = run.Request;
-        var args = BuildArguments(req, run.ProcessPresetCopyPath, run.AssembleListPath);
+        var presetCopyPath = freshPresetCopyPath ?? run.ProcessPresetCopyPath;
+        var assembleListPath = freshAssembleListPath ?? run.AssembleListPath;
+        var workDir = freshWorkDir ?? run.WorkDir;
+        var args = BuildArguments(req, presetCopyPath, assembleListPath);
         Program.Log($"[slice] Job {req.JobLabel}: retry running {req.ExePath} {args}");
         var start = new ProcessStartInfo
         {
@@ -715,21 +950,64 @@ public static class SliceEngine
             {
                 Request = req,
                 Process = proc,
-                WorkDir = run.WorkDir,
+                WorkDir = workDir,
                 OutDir = run.OutDir,
                 StartedAt = DateTime.UtcNow,
                 StdOutTask = proc.StandardOutput.ReadToEndAsync(),
                 StdErrTask = proc.StandardError.ReadToEndAsync(),
-                ProcessPresetCopyPath = run.ProcessPresetCopyPath,
-                AssembleListPath = run.AssembleListPath,
+                ProcessPresetCopyPath = presetCopyPath,
+                AssembleListPath = assembleListPath,
                 LogPath = run.LogPath,
-                Attempt = 2,
+                Attempt = attempt,
+                FreshRetryUsed = run.FreshRetryUsed,
             }, null);
         }
         catch (Exception ex)
         {
             return (null, ex.Message);
         }
+    }
+
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B2): start a retry in a FRESH temp work dir with a FRESHLY
+    /// copied process preset (re-run PrepareProcessPreset; never
+    /// reuse run.ProcessPresetCopyPath / WorkDir — a poisoned work
+    /// dir or corrupted preset copy fails identically twice).
+    /// Returns (Run, Error); the run's FreshRetryUsed is set so
+    /// the retry is available once per slice, never twice.</summary>
+    private static (RunningSlice? Run, string? Error) StartFreshAttempt(RunningSlice run, int attempt)
+    {
+        var req = run.Request;
+        var parent = Path.GetDirectoryName(run.WorkDir) ?? Path.GetTempPath();
+        var freshWorkDir = Path.Combine(parent, Path.GetFileName(run.WorkDir) + "-fresh-" + Guid.NewGuid().ToString("N")[..8]);
+        var freshReq = req with { WorkDir = freshWorkDir };
+        var (copyPath, filled, note, dropped, prepError) = PrepareProcessPreset(freshReq);
+        if (prepError is not null || copyPath is null)
+            return (null, prepError ?? "Fresh process preset copy failed.");
+        string? assembleListPath = null;
+        if (ArrangeCopiesFor(req) > 1)
+        {
+            assembleListPath = Path.Combine(freshWorkDir, "assemble.json");
+            try
+            {
+                File.WriteAllText(assembleListPath,
+                    SliceQuantity.BuildAssembleList(req.InputPath, ArrangeCopiesFor(req), req.Plate, req.TargetTool + 1));
+            }
+            catch (Exception ex)
+            {
+                return (null, $"Could not write the copy-arrangement file: {ex.Message}");
+            }
+        }
+        Program.Log($"[slice] Job {req.JobLabel}: retry uses a fresh work dir ({freshWorkDir}) and a freshly copied process preset.");
+        var (retryRun, retryError) = StartAttempt(run, attempt, freshWorkDir, copyPath, assembleListPath);
+        if (retryRun is not null)
+        {
+            retryRun.FreshRetryUsed = true;
+            retryRun.PlateTempFilled = filled;
+            retryRun.PlateTempNote = note;
+            retryRun.XDropped = dropped;
+        }
+        return (retryRun, retryError);
     }
 
     /// <summary>The slicer's --logfile text (slice.log, Orca
@@ -1023,6 +1301,27 @@ public static class SliceEngine
         var bedArg = string.IsNullOrWhiteSpace(bedMm)
             ? ""
             : $" --bed \"{bedMm!.Trim()}\"";
+        // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B4b):
+        // verify capability BEFORE running: check the local
+        // script text for the flags this call needs; if absent,
+        // sync once + re-check, then fail with the named code
+        // slice_scripts_stale instead of letting argparse fail
+        // the job with "unrecognized arguments".
+        var neededFlags = new List<string>();
+        if (plateArg.Length > 0) neededFlags.Add("--plate");
+        if (itemArg.Length > 0) neededFlags.Add("--item-object-id");
+        if (bedArg.Length > 0) neededFlags.Add("--bed");
+        if (neededFlags.Count > 0)
+        {
+            var missing = ScriptMissingFlags(script, neededFlags);
+            if (missing.Count > 0 && scripts is not null)
+            {
+                await scripts.SyncAsync(ct);
+                missing = ScriptMissingFlags(script, neededFlags);
+            }
+            if (missing.Count > 0)
+                return (false, $"{CodeScriptsStale}: the 3MF-to-STL script on this bridge predates {string.Join(", ", missing)}; update the bridge scripts from the dashboard or redeploy the bridge.");
+        }
         var (ok, text, reason) = await RunToolWithOutputAsync(
             pythonExe, $"\"{script}\" --in \"{input3mf}\" --out \"{outputStl}\"{itemArg}{plateArg}{bedArg}", TimeSpan.FromMinutes(5), ct);
         if (!ok && (reason ?? "").Contains("unrecognized arguments", StringComparison.OrdinalIgnoreCase))
@@ -1045,6 +1344,28 @@ public static class SliceEngine
         Program.Log($"[slice] 3MF converted to STL for Snapmaker Orca ({new FileInfo(outputStl).Length} bytes; {TrimReason(text)}).");
         return (true, "");
     }
+
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B4b/d): which of the needed CLI flags the local script
+    /// text does NOT contain. Empty = capable. Never throws.</summary>
+    public static List<string> ScriptMissingFlags(string scriptPath, IEnumerable<string> neededFlags)
+    {
+        var missing = new List<string>();
+        try
+        {
+            var text = File.ReadAllText(scriptPath);
+            foreach (var flag in neededFlags)
+                if (!text.Contains(flag, StringComparison.Ordinal)) missing.Add(flag);
+        }
+        catch
+        {
+            foreach (var flag in neededFlags) missing.Add(flag);
+        }
+        return missing;
+    }
+
+    public static bool ScriptHasFlags(string scriptPath, IEnumerable<string> neededFlags)
+        => ScriptMissingFlags(scriptPath, neededFlags).Count == 0;
 
     /// <summary>U1 PLATE SLICE (2026.1207): the converter
     /// reports a failure as one JSON line on stderr:

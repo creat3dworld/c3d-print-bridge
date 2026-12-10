@@ -86,7 +86,16 @@ public static class Inspect3mf
         // (the Metadata/plate_N.json bbox fallback, whose
         // ids name bounding boxes, not objects).
         int PlateInstanceCount,
-        string FirstPlateItemObjectId);
+        string FirstPlateItemObjectId,
+        // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B3):
+        // the selected plate's placed bounds in the plate's own
+        // frame (mm), or null when they could not be determined
+        // (then the pre-check is fail-open and the slicer stays
+        // the arbiter). From Metadata/plate_N.json when present
+        // (already plate-frame), else from 3dmodel.model
+        // vertices + build-item transforms with the plate-grid
+        // offset applied (same rule as bridge-tools/3mf-to-stl.py).
+        (double MinX, double MaxX, double MinY, double MaxY)? PlacedBounds = null);
 
     /// <summary>Inspect a 3MF file. Plate is 1-based; plate
     /// 0 (slice all) inspects plate 1, the plate the poller
@@ -494,6 +503,7 @@ public static class Inspect3mf
             layerToolchanges = hay.Contains("toolchange", StringComparison.OrdinalIgnoreCase);
         }
 
+        var placedBounds = ComputePlacedBounds(zip, selected, onPlate.Select(o => o.Id).ToList(), isBareModel);
         var record = new Inspection(
             PlateCount: plateCount,
             SelectedPlate: selected,
@@ -515,8 +525,169 @@ public static class Inspect3mf
             SkippedObjects: skipped,
             ConfigParseNote: note,
             PlateInstanceCount: plateInstanceCount,
-            FirstPlateItemObjectId: firstPlateItemObjectId);
+            FirstPlateItemObjectId: firstPlateItemObjectId,
+            PlacedBounds: placedBounds);
         return (true, record, null);
+    }
+
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B3): the selected plate's placed bounds in the plate's
+    /// own frame. First source: Metadata/plate_N.json (its
+    /// bbox_objects are already plate-frame — AuxReach.
+    /// ReadPlateBounds). Second: 3dmodel.model vertices +
+    /// build-item transforms, with the plate-grid offset
+    /// (307.2 mm pitch, plate 1 at the origin) subtracted for
+    /// plates past 1 — the same rule as tools/3mf-to-stl.py.
+    /// Null when neither source yields bounds (fail-open).
+    /// Never throws.</summary>
+    public static (double MinX, double MaxX, double MinY, double MaxY)? ComputePlacedBounds(
+        ZipArchive zip, int plate, List<string> onPlateIds, bool isBareModel)
+    {
+        try
+        {
+            var jsonBounds = AuxReach.ReadPlateBounds(zip, plate);
+            if (jsonBounds is not null)
+                return (jsonBounds.Value.MinX, jsonBounds.Value.MaxX, jsonBounds.Value.MinY, jsonBounds.Value.MaxY);
+            var modelEntry = FindEntry(zip, "3D/3dmodel.model");
+            if (modelEntry is null || modelEntry.Length > 64L * 1024 * 1024) return null;
+            using var stream = modelEntry.Open();
+            var doc = XDocument.Load(stream);
+            XNamespace ns = doc.Root?.Name.Namespace ?? XNamespace.None;
+            var objects = new Dictionary<string, (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ, List<(string ChildId, double[] T)>)>(StringComparer.Ordinal);
+            foreach (var obj in doc.Descendants(ns + "object"))
+            {
+                var id = obj.Attribute("id")?.Value ?? "";
+                if (id.Length == 0) continue;
+                double minX = double.MaxValue, maxX = double.MinValue, minY = double.MaxValue, maxY = double.MinValue, minZ = double.MaxValue, maxZ = double.MinValue;
+                var hasVerts = false;
+                foreach (var v in obj.Descendants(ns + "vertex"))
+                {
+                    if (!TryCoord(v.Attribute("x")?.Value, out var x) || !TryCoord(v.Attribute("y")?.Value, out var y) || !TryCoord(v.Attribute("z")?.Value, out var z)) continue;
+                    hasVerts = true;
+                    minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
+                    minY = Math.Min(minY, y); maxY = Math.Max(maxY, y);
+                    minZ = Math.Min(minZ, z); maxZ = Math.Max(maxZ, z);
+                }
+                var comps = new List<(string, double[])>();
+                foreach (var comp in obj.Descendants(ns + "component"))
+                {
+                    var cid = comp.Attribute("objectid")?.Value ?? "";
+                    var t = ParseTransform(comp.Attribute("transform")?.Value);
+                    if (cid.Length > 0 && t is not null) comps.Add((cid, t));
+                }
+                if (hasVerts || comps.Count > 0)
+                    objects[id] = (minX, maxX, minY, maxY, minZ, maxZ, comps);
+            }
+            (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ)? ObjectBounds(string id, HashSet<string> seen, int depth)
+            {
+                if (depth > 5 || !seen.Add(id) || !objects.TryGetValue(id, out var o)) return null;
+                (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ)? acc = null;
+                if (o.MinX <= o.MaxX)
+                    acc = (o.MinX, o.MaxX, o.MinY, o.MaxY, o.MinZ, o.MaxZ);
+                foreach (var (childId, t) in o.Item7)
+                {
+                    var child = ObjectBounds(childId, seen, depth + 1);
+                    if (child is null) continue;
+                    var tb = TransformBounds(child.Value, t);
+                    acc = acc is null ? tb : (Math.Min(acc.Value.MinX, tb.MinX), Math.Max(acc.Value.MaxX, tb.MaxX),
+                        Math.Min(acc.Value.MinY, tb.MinY), Math.Max(acc.Value.MaxY, tb.MaxY),
+                        Math.Min(acc.Value.MinZ, tb.MinZ), Math.Max(acc.Value.MaxZ, tb.MaxZ));
+                }
+                seen.Remove(id);
+                return acc;
+            }
+            (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ)? union = null;
+            var build = doc.Root?.Element(ns + "build");
+            if (build is null) return null;
+            var wanted = new HashSet<string>(onPlateIds, StringComparer.Ordinal);
+            foreach (var item in build.Elements(ns + "item"))
+            {
+                var oid = item.Attribute("objectid")?.Value ?? "";
+                if (oid.Length == 0) continue;
+                if (!isBareModel && wanted.Count > 0 && !wanted.Contains(oid)) continue;
+                var ob = ObjectBounds(oid, new HashSet<string>(StringComparer.Ordinal), 0);
+                if (ob is null) continue;
+                var t = ParseTransform(item.Attribute("transform")?.Value);
+                var wb = t is null ? ob.Value : TransformBounds(ob.Value, t);
+                union = union is null ? wb : (Math.Min(union.Value.MinX, wb.MinX), Math.Max(union.Value.MaxX, wb.MaxX),
+                    Math.Min(union.Value.MinY, wb.MinY), Math.Max(union.Value.MaxY, wb.MaxY),
+                    Math.Min(union.Value.MinZ, wb.MinZ), Math.Max(union.Value.MaxZ, wb.MaxZ));
+            }
+            if (union is null) return null;
+            // Plate-grid offset (3mf-to-stl.py): plate 1 at the
+            // origin; later plates sit one 307.2 mm pitch right
+            // (2-col grid) / down per cell.
+            var col = (plate - 1) % 2;
+            var row = (plate - 1) / 2;
+            var offX = col * 307.2;
+            var offY = row * 307.2;
+            return (union.Value.MinX - offX, union.Value.MaxX - offX, union.Value.MinY - offY, union.Value.MaxY - offY);
+        }
+        catch { return null; }
+    }
+
+    private static bool TryCoord(string? text, out double value)
+        => double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+
+    private static double[]? ParseTransform(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var parts = text!.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length != 12) return null;
+        var t = new double[12];
+        for (var i = 0; i < 12; i++)
+            if (!double.TryParse(parts[i], NumberStyles.Float, CultureInfo.InvariantCulture, out t[i])) return null;
+        return t;
+    }
+
+    private static (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ) TransformBounds(
+        (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ) b, double[] t)
+    {
+        double minX = double.MaxValue, maxX = double.MinValue, minY = double.MaxValue, maxY = double.MinValue, minZ = double.MaxValue, maxZ = double.MinValue;
+        foreach (var x in new[] { b.MinX, b.MaxX })
+        foreach (var y in new[] { b.MinY, b.MaxY })
+        foreach (var z in new[] { b.MinZ, b.MaxZ })
+        {
+            var nx = t[0] * x + t[1] * y + t[2] * z + t[3];
+            var ny = t[4] * x + t[5] * y + t[6] * z + t[7];
+            var nz = t[8] * x + t[9] * y + t[10] * z + t[11];
+            minX = Math.Min(minX, nx); maxX = Math.Max(maxX, nx);
+            minY = Math.Min(minY, ny); maxY = Math.Max(maxY, ny);
+            minZ = Math.Min(minZ, nz); maxZ = Math.Max(maxZ, nz);
+        }
+        return (minX, maxX, minY, maxY, minZ, maxZ);
+    }
+
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B3): fail BEFORE the slicer when the selected plate's
+    /// placed bounds are not fully inside the printer preset's
+    /// printable_area. A plate wider/deeper than the bed fails
+    /// as slice_plate_too_big; anything else not fully inside
+    /// fails as slice_empty_plate with the spec wording.
+    /// (true, null, null) when the bounds are inside, unknown
+    /// (fail-open), or the preset has no usable area.</summary>
+    public static (bool Ok, string? ErrorCode, string? Reason) CheckPlacedBounds(
+        Inspection inspection, string? printerPresetJson, string fileName)
+    {
+        if (inspection.PlacedBounds is null) return (true, null, null);
+        var area = AuxReach.TryReadPrintableArea(printerPresetJson);
+        if (area is null) return (true, null, null);
+        var b = inspection.PlacedBounds.Value;
+        var bedW = area.Value.MaxX - area.Value.MinX;
+        var bedD = area.Value.MaxY - area.Value.MinY;
+        var w = b.MaxX - b.MinX;
+        var d = b.MaxY - b.MinY;
+        var plate = inspection.SelectedPlate;
+        string F(double v) => AuxReach.FormatCoord(v);
+        if (w > bedW + 0.5 || d > bedD + 0.5)
+            return (false, SliceEngine.CodePlateTooBig,
+                $"Plate {plate} of {fileName} is {F(w)} x {F(d)} mm, larger than the {F(bedW)} x {F(bedD)} mm bed. Open it in Bambu Studio, shrink or split the model, and re-queue.");
+        const double tol = 0.5;
+        if (b.MinX < area.Value.MinX - tol || b.MaxX > area.Value.MaxX + tol
+            || b.MinY < area.Value.MinY - tol || b.MaxY > area.Value.MaxY + tol)
+            return (false, SliceEngine.CodeEmptyPlate,
+                $"Plate {plate} of {fileName} has no object fully inside the {F(bedW)}×{F(bedD)} mm bed (placed bounds {F(b.MinX)}–{F(b.MaxX)} × {F(b.MinY)}–{F(b.MaxY)}). Open it in Bambu Studio, move the object fully onto plate {plate}, and re-queue.");
+        return (true, null, null);
     }
 
     private static string AppendNote(string note, string extra)

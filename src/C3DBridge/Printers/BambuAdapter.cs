@@ -311,6 +311,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     // 10 minutes per printer (SnapshotRules.DiscoveryDue), never
     // on every snapshot tick. See TryAutoDiscoverSnapshotUrlAsync.
     private string? _discoveredSnapshotUrl;
+    private bool _logged6000Skip;
     private DateTime _lastAutoDiscoveryUtc = DateTime.MinValue;
     private bool _rtspGrabWorks;
     private DateTime _lastRtspGrabFailure = DateTime.MinValue;
@@ -394,6 +395,22 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     {
         _cfg = cfg;
         _mqttPort = cfg.Port ?? 8883;
+        // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B8a):
+        // seed the live-report address from the persisted
+        // last-known store (printer-last-known.json, written
+        // by NoteReportAddress on every live-address change):
+        // a bridge restart must not revert to the stale
+        // configured primary when the printer has moved
+        // (P2S .125 -> .127 — the ladder never tried .127
+        // when LiveIp was null on a fresh start).
+        try
+        {
+            var known = LastKnownStateStore.ForAppDir(Config.AppDir).Get(cfg.Serial ?? "");
+            if (known is not null && !string.IsNullOrWhiteSpace(known.Ip)
+                && !string.Equals(known.Ip, cfg.Ip, StringComparison.OrdinalIgnoreCase))
+                _lastReportAddress = known.Ip + ":" + _mqttPort;
+        }
+        catch { /* a corrupt store never blocks construction */ }
         // 2026.1129.1777-access-code-persist — the code this
         // adapter was BUILT with (the disk value at build
         // time), kept apart from the runtime code: PrinterRegistry
@@ -1664,7 +1681,37 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// an open port alone is never an identity. The wait
     /// is the same on every address — a live printer
     /// answers pushall well within it on either path.</summary>
-    private async Task<string?> FetchReportWithWaitAsync(TimeSpan wait, CancellationToken ct)
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B6c): does this raw payload carry a lights_report?
+    /// A printer with empty AMS / external-spool-only never
+    /// yields a "live" report (HasLiveTelemetry needs a
+    /// populated AMS tray), but its lights_report is still a
+    /// valid light verification. Scoped to the verify fetch
+    /// ONLY — global IsLiveReport is unchanged (the MQTT
+    /// watchdog's AMS bar is deliberate Nov 19 history).</summary>
+    public static bool HasLightsReport(string? payload)
+    {
+        if (string.IsNullOrWhiteSpace(payload)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(payload);
+            return ParseLightsReport(doc.RootElement) is not null;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>B6: the lights-report fetch — same connect /
+    /// subscribe / pushall cycle as the status fetch, but it
+    /// accepts a report carrying lights_report (see
+    /// HasLightsReport) and drops the first message after
+    /// subscribe (the broker's retained pre-command report)
+    /// so the verify can never read the old "on" mode and
+    /// fail even though the LED just turned off.</summary>
+    private Task<string?> FetchLightReportWithWaitAsync(TimeSpan wait, CancellationToken ct)
+        => FetchReportWithWaitAsync(wait, ct, accept: HasLightsReport, skipRetainedFirst: true);
+
+    private async Task<string?> FetchReportWithWaitAsync(TimeSpan wait, CancellationToken ct,
+        Func<string, bool>? accept = null, bool skipRetainedFirst = false)
     {
         // BRIDGE PRIORITY (2026.1111.2142): defense in
         // depth — every MQTT connect in this adapter goes
@@ -1686,7 +1733,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         // null, which is what orphaned the FTPS upload.
         foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp, RecordedIp))
         {
-            var payload = await FetchReportFromAsync(attempt.Host, attempt.Port, wait, ct);
+            var payload = await FetchReportFromAsync(attempt.Host, attempt.Port, wait, ct, accept, skipRetainedFirst);
             if (payload is null) continue;
             NoteReportAddress(attempt);
             return payload;
@@ -1705,13 +1752,22 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         if (string.Equals(key, _lastReportAddress, StringComparison.OrdinalIgnoreCase)) return;
         var was = _lastReportAddress;
         _lastReportAddress = key;
+        // B8a: persist the learned LiveIp so a bridge restart
+        // keeps it (same store the Worker feeds; only the IP
+        // changes here — firmware/filaments are preserved).
+        try
+        {
+            LastKnownStateStore.ForAppDir(Config.AppDir).RecordLiveIp(_cfg.Serial, attempt.Host, DateTime.UtcNow);
+        }
+        catch { /* persistence never blocks the report */ }
         if (attempt.IsSecond)
             Program.Log($"[Bambu] Printer '{Name}': primary {_cfg.Ip}:{_mqttPort} did not answer; live reports are coming via second address {attempt.Host}:{attempt.Port}.");
         else if (was is not null)
             Program.Log($"[Bambu] Printer '{Name}': live reports are back on the primary address {_cfg.Ip}:{_mqttPort}.");
     }
 
-    private async Task<string?> FetchReportFromAsync(string host, int port, TimeSpan wait, CancellationToken ct)
+    private async Task<string?> FetchReportFromAsync(string host, int port, TimeSpan wait, CancellationToken ct,
+        Func<string, bool>? accept = null, bool skipRetainedFirst = false)
     {
         // BRIDGE PRIORITY (2026.1111.2142): defense in
         // depth — every MQTT connect in this adapter goes
@@ -1791,7 +1847,17 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 // arrived, so the configured code works: clear any
                 // earlier denial.
                 _lastAuthDenied = false;
-                if (IsLiveReport(payload))
+                if (skipRetainedFirst)
+                {
+                    // B6a: the first message after subscribe is
+                    // the broker's retained pre-command report —
+                    // drop it, whatever it carries, and wait for
+                    // the pushall answer behind it.
+                    skipRetainedFirst = false;
+                    current = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    continue;
+                }
+                if ((accept ?? IsLiveReport)(payload))
                     return payload;
                 // A fragment, not a live report: keep waiting
                 // for the pushall answer behind it.
@@ -2325,9 +2391,16 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 .WithCertificateValidationHandler(_ => true)
                 .WithSslProtocols(SslProtocols.Tls12))
             .Build();
+        // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B7):
+        // a per-attempt connect timeout (10 s): a black-holed
+        // address used to stall the per-printer command queue
+        // unboundedly (only the poll-loop token bounded it).
+        // The publish itself still rides the caller's token.
+        using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        connectTimeout.CancelAfter(TimeSpan.FromSeconds(10));
         try
         {
-            await client.ConnectAsync(options, ct);
+            await client.ConnectAsync(options, connectTimeout.Token);
             await client.PublishAsync(new MqttApplicationMessageBuilder()
                 .WithTopic($"device/{_cfg.Serial}/request")
                 .WithPayload(JsonSerializer.Serialize(command))
@@ -2692,7 +2765,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// entry here before the bridge names it. The serial
     /// itself is printer-proven: MQTT login uses it as the
     /// username, so a wrong serial cannot connect.</summary>
-    internal static string ModelFromSerial(string? serial)
+    public static string ModelFromSerial(string? serial)
     {
         if (string.IsNullOrWhiteSpace(serial)) return "";
         if (serial.StartsWith("20P", StringComparison.OrdinalIgnoreCase)) return "X2D";
@@ -4531,41 +4604,65 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         Program.Log(ok
             ? $"[Bambu] Chamber light ledctrl publish sent to '{Name}' (mode {want})."
             : $"[Bambu] Chamber light ledctrl publish to '{Name}' failed: {reason}");
-        if (!ok) return (false, _verifiedLightMode, reason);
-        var report = await FetchReportAsync(ct);
-        if (report is null)
+        // B6d: the four failure branches stay distinct —
+        // publish-failed / no-report / no-lights_report /
+        // still-on — never collapsed into one wrapper.
+        if (!ok) return (false, _verifiedLightMode, $"publish-failed: {reason}");
+        // B6a/b/c: up to 3 fetch attempts with 2 s gaps; the
+        // fetch drops the broker's retained pre-command report
+        // and accepts a report carrying lights_report even when
+        // it fails the AMS liveness bar (empty AMS /
+        // external-spool-only printers never yield a "live"
+        // report). The final attempt runs the 20 s recovery
+        // wait first (AttemptPushRecoveryAsync), then reads the
+        // lights report it recovered.
+        string? lastReport = null;
+        string? lastDesc = null;
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            // DIAG BUILD (2026.1105): the no-report branch
-            // previously returned its reason silently; the
-            // caller (pre-snapshot ensure) discards the
-            // reason, so nothing in the log said why.
-            Program.Log($"[Bambu] Chamber light verify on '{Name}': verification report request returned no report — not verified.");
-            return (false, _verifiedLightMode, $"Light command sent, but the printer did not answer the verification report request.");
-        }
-        try
-        {
-            using var doc = JsonDocument.Parse(report);
-            var mode = ParseLightsReport(doc.RootElement);
-            // DIAG BUILD (2026.1105): log what the report
-            // actually carried, once per verify attempt.
-            var desc = DescribeLightsReport(doc.RootElement);
-            if (mode is null)
+            if (attempt == 2)
             {
-                Program.Log($"[Bambu] Chamber light verify on '{Name}': {desc}; parsed mode: none — not verified.");
-                return (false, _verifiedLightMode, "Light command sent, but the printer's report carries no lights_report, so the light state is unverified, not on.");
+                var recovered = await AttemptPushRecoveryAsync(ct);
+                Program.Log(recovered
+                    ? $"[Bambu] Chamber light verify on '{Name}': 20 s recovery wait recovered the push feed; reading the lights report."
+                    : $"[Bambu] Chamber light verify on '{Name}': 20 s recovery wait did not recover the push feed; reading the lights report anyway.");
             }
-            _verifiedLightMode = mode;
-            _verifiedLightUtc = DateTime.UtcNow;
-            Program.Log($"[Bambu] Chamber light on '{Name}': printer reports chamber_light mode '{mode}' ({desc}).");
-            return (string.Equals(mode, want, StringComparison.OrdinalIgnoreCase), mode, "");
+            var report = await FetchLightReportWithWaitAsync(TimeSpan.FromSeconds(6), ct);
+            if (report is null)
+            {
+                if (attempt < 2)
+                {
+                    try { await Task.Delay(TimeSpan.FromSeconds(2), ct); } catch (OperationCanceledException) { throw; }
+                    continue;
+                }
+                Program.Log($"[Bambu] Chamber light verify on '{Name}': verification report request returned no report — not verified.");
+                return (false, _verifiedLightMode, "no-report: Light command sent, but the printer did not answer the verification report request.");
+            }
+            lastReport = report;
+            try
+            {
+                using var doc = JsonDocument.Parse(report);
+                var mode = ParseLightsReport(doc.RootElement);
+                lastDesc = DescribeLightsReport(doc.RootElement);
+                if (mode is null)
+                {
+                    Program.Log($"[Bambu] Chamber light verify on '{Name}': {lastDesc}; parsed mode: none — not verified.");
+                    return (false, _verifiedLightMode, "no-lights_report: Light command sent, but the printer's report carries no lights_report, so the light state is unverified, not on.");
+                }
+                _verifiedLightMode = mode;
+                _verifiedLightUtc = DateTime.UtcNow;
+                Program.Log($"[Bambu] Chamber light on '{Name}': printer reports chamber_light mode '{mode}' ({lastDesc}).");
+                if (string.Equals(mode, want, StringComparison.OrdinalIgnoreCase))
+                    return (true, mode, "");
+                return (false, mode, $"still-on: Light command sent, but the printer still reports chamber_light mode '{mode}' (wanted '{want}').");
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"[Bambu] Chamber light verify on '{Name}': verification report could not be read: {ex.Message} — not verified.");
+                return (false, _verifiedLightMode, $"no-report: Light command sent, but the verification report could not be read: {ex.Message}");
+            }
         }
-        catch (Exception ex)
-        {
-            // DIAG BUILD (2026.1105): same silent-return
-            // problem as the no-report branch — log it.
-            Program.Log($"[Bambu] Chamber light verify on '{Name}': verification report could not be read: {ex.Message} — not verified.");
-            return (false, _verifiedLightMode, $"Light command sent, but the verification report could not be read: {ex.Message}");
-        }
+        return (false, _verifiedLightMode, "no-report: Light command sent, but the printer did not answer the verification report request.");
     }
 
     /// <summary>Throttled ensure for bed-view snapshots: make
@@ -5086,9 +5183,15 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         // address from 8 timeouts; this line ends that.
         var cameraHosts = CameraHosts();
         Program.Log($"Bambu camera for '{Name}': trying RTSP at {string.Join(", ", cameraHosts)} (live {(LiveIp is null ? "unknown" : "known")}, recorded {(RecordedIp is null ? "unknown" : "known")}).");
+        // B8c: the whole ladder is capped at 60 s — 30 s x up
+        // to 4 hosts used to overrun the 1-minute snapshot
+        // cadence. Each host gets what is left of the budget.
+        var ladderDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(60);
         foreach (var host in cameraHosts)
         {
-            var bytes = await TryGrabRtspFrameFromHostAsync(host, ct);
+            var remaining = ladderDeadline - DateTime.UtcNow;
+            if (remaining <= TimeSpan.FromSeconds(5)) break;
+            var bytes = await TryGrabRtspFrameFromHostAsync(host, ct, Math.Min(30, (int)remaining.TotalSeconds));
             if (bytes is not null) return bytes;
         }
         // Every known address failed: the backoff starts now,
@@ -5105,8 +5208,9 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// the 10-minute backoff itself — the caller does that
     /// once, after every host has failed. A shutdown
     /// cancellation still rethrows, exactly as before.</summary>
-    private async Task<byte[]?> TryGrabRtspFrameFromHostAsync(string host, CancellationToken ct)
+    private async Task<byte[]?> TryGrabRtspFrameFromHostAsync(string host, CancellationToken ct, int timeoutSeconds = 30)
     {
+        var grabStarted = DateTime.UtcNow;
         try
         {
             // URL built in memory only - never logged. The
@@ -5132,7 +5236,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
                 var stderrTask = proc.StandardError.ReadToEndAsync(timeout.Token);
                 await using var ms = new MemoryStream();
                 await proc.StandardOutput.BaseStream.CopyToAsync(ms, timeout.Token);
@@ -5163,13 +5267,17 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         {
             if (ct.IsCancellationRequested) throw;
             _lastSnapshotError = SnapshotRules.RtspFailed;
-            Program.Log($"Bambu RTSP grab for '{Name}' timed out after 30 seconds at {host}.");
+            Program.Log($"Bambu RTSP grab for '{Name}' timed out after {timeoutSeconds} seconds at {host} (stage: timeout, elapsed {(DateTime.UtcNow - grabStarted).TotalSeconds:0.#} s).");
             return null;
         }
         catch (Exception ex)
         {
             _lastSnapshotError = SnapshotRules.ClassifyRtspSpawnFailure(ex);
-            Program.Log($"Bambu RTSP grab for '{Name}' failed at {host} ({ex.GetType().Name}).");
+            // B8b: log which stage failed per host (connect /
+            // TLS / timeout / exit code) with elapsed time —
+            // never raw ffmpeg stderr (it echoes the URL with
+            // credentials) and never the URL itself.
+            Program.Log($"Bambu RTSP grab for '{Name}' failed at {host} (stage: {(ex is InvalidOperationException ? "exit-code: " + ex.Message : ex.GetType().Name)}, elapsed {(DateTime.UtcNow - grabStarted).TotalSeconds:0.#} s).");
             return null;
         }
     }
@@ -5221,6 +5329,21 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// that moved answers the probe at its new address.</summary>
     public async Task<string?> TryAutoDiscoverSnapshotUrlAsync(CancellationToken ct)
     {
+        // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B8d):
+        // the :6000 HTTP JPEG endpoint is proven absent on
+        // P2S/X2D (its own comment below says so) — never
+        // probe it on those models; snapshots use the RTSP
+        // grab. Other models keep the probe.
+        if (string.Equals(ModelFromSerial(_cfg.Serial), "P2S", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(ModelFromSerial(_cfg.Serial), "X2D", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_logged6000Skip)
+            {
+                _logged6000Skip = true;
+                Program.Log($"Camera auto-discovery for '{Name}': skipped — the :6000 HTTP JPEG endpoint is absent on {ModelFromSerial(_cfg.Serial)}; snapshots use the RTSP frame grab.");
+            }
+            return null;
+        }
         if (!string.IsNullOrWhiteSpace(_cfg.SnapshotUrl)) return null;
         if (!string.IsNullOrWhiteSpace(_discoveredSnapshotUrl)) return _discoveredSnapshotUrl;
         if (!SnapshotRules.DiscoveryDue(_lastAutoDiscoveryUtc, DateTime.UtcNow)) return null;

@@ -2964,6 +2964,7 @@ public sealed class Worker
     // of the same failure is reported only when a refresh was
     // requested or the reason changed.
     private readonly Dictionary<string, string> _lastSnapshotFailureReported = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _staleSnapshotSkipLogged = new(StringComparer.OrdinalIgnoreCase);
     private bool _bedSnapshotEndpointMissing;
     private DateTime _bedSnapshotEndpointMissingSince = DateTime.MinValue;
     // AI FAILURE DETECTION (2026.1206.1807-failure-detection):
@@ -3609,6 +3610,22 @@ public sealed class Worker
         bool refreshRequested, bool lightVerified, CancellationToken ct)
     {
         var reason = adapter.LastSnapshotError ?? SnapshotRules.NoSnapshotSource;
+        // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B9):
+        // do NOT report the P4 freshness guard as
+        // snapshot_failed — skip reporting when the reason is
+        // "stale" (SnapmakerAdapter: the stock camera's
+        // monitor.jpg can be hours old right after the monitor
+        // session (re)connects, so the bridge correctly refuses
+        // a stale picture). The 19 occurrences are the monitor
+        // session restarting, not failed grabs. STILL OWED from
+        // the PC: the keepalive-restart investigation (why the
+        // monitor session restarts that often).
+        if (string.Equals(reason, "stale", StringComparison.OrdinalIgnoreCase))
+        {
+            if (_staleSnapshotSkipLogged.Add(adapter.Name))
+                Program.Log($"[snapshot] Printer '{adapter.Name}': stale monitor picture refused (freshness guard) — not reported as snapshot_failed.");
+            return;
+        }
         if (!refreshRequested &&
             _lastSnapshotFailureReported.TryGetValue(adapter.Name, out var lastReported) &&
             string.Equals(reason, lastReported, StringComparison.Ordinal))

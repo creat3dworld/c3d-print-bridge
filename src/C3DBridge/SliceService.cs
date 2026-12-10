@@ -237,6 +237,10 @@ public sealed class SliceService
         public required string Status { get; set; } // queued|mapping|slicing|done|failed|cancelled
         public string Reason { get; set; } = "";
         public string ErrorKind { get; set; } = "";
+        /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+        /// B1): named failure code (contract §E.2) when the job
+        /// failed in the slicer.</summary>
+        public string? ErrorCode { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime? StartedAt { get; set; }
         public DateTime? FinishedAt { get; set; }
@@ -291,6 +295,7 @@ public sealed class SliceService
                 ["status"] = Status,
                 ["reason"] = Reason,
                 ["error_kind"] = ErrorKind,
+                ["error_code"] = ErrorCode,
                 ["created_at"] = CreatedAt.ToString("o"),
                 ["started_at"] = StartedAt?.ToString("o"),
                 ["finished_at"] = FinishedAt?.ToString("o"),
@@ -654,6 +659,25 @@ public sealed class SliceService
                 await FinishGcodePassthroughAsync(job, job.RunCts.Token);
                 return;
             }
+            // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+            // B4a/d): the same scripts gate the poller runs
+            // (SlicePoller.StartSliceAsync) — the service never
+            // called it. A stale sync blocks the job here with
+            // "bridge scripts are stale — update pending" and
+            // the job stays queued (no slice failure recorded);
+            // a genuinely unreachable dashboard stays fail-open
+            // (EnsureCurrentAsync logs and proceeds).
+            if (_scripts is not null)
+            {
+                await _scripts.EnsureCurrentAsync(job.RunCts.Token);
+                if (_scripts.LastSyncStale)
+                {
+                    Program.Log($"[slice-service] Job {job.Id}: bridge scripts are stale — update pending; job stays queued.");
+                    job.Status = "queued";
+                    SaveJob(job);
+                    return;
+                }
+            }
             var (ok, engineInput, prepError) = await PrepareEngineInputAsync(job, job.RunCts.Token);
             if (!ok || engineInput is null)
             {
@@ -671,7 +695,7 @@ public sealed class SliceService
             }
             if (!outcome.Ok)
             {
-                FailJob(job, outcome.Error ?? "Slicing failed.", outcome.ErrorKind ?? "error");
+                FailJob(job, outcome.Error ?? "Slicing failed.", outcome.ErrorKind ?? "error", outcome.ErrorCode);
                 return;
             }
             await FinishSliceAsync(job, run!, outcome, job.RunCts.Token);
@@ -701,11 +725,12 @@ public sealed class SliceService
         }
     }
 
-    private void FailJob(ServiceJob job, string reason, string kind)
+    private void FailJob(ServiceJob job, string reason, string kind, string? errorCode = null)
     {
         job.Status = "failed";
         job.Reason = reason;
         job.ErrorKind = kind;
+        job.ErrorCode = errorCode;
         job.FinishedAt = DateTime.UtcNow;
         SaveJob(job);
         Program.Log($"[slice-service] Job {job.Id}: failed ({reason}).");

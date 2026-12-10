@@ -637,6 +637,21 @@ public sealed class DashboardClient : IDisposable
         return req;
     }
 
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B10): only a 404 whose body carries WordPress's
+    /// rest_no_route code may say "not installed yet". Any other
+    /// 404 (e.g. the plugin deactivated mid-deploy, when every
+    /// route 404s) logs the URL + status + a body snippet
+    /// instead of misdiagnosing version skew. Pure, so the
+    /// harness pins it.</summary>
+    public static bool IsWordPressNoRoute(string? body)
+        => !string.IsNullOrWhiteSpace(body) && body!.Contains("rest_no_route", StringComparison.Ordinal);
+
+    public static string NotInstalledProblem(string? body, string endpointLabel)
+        => IsWordPressNoRoute(body)
+            ? $"Dashboard {endpointLabel} endpoints are not installed yet."
+            : $"Dashboard {endpointLabel} answered 404 (not a rest_no_route — the route exists but the plugin is not serving it right now, e.g. mid-deploy): {Trim(body ?? "")}";
+
     /// <summary>Send a request. Returns (ok, status, body). A 401 sets
     /// KeyRejected and is reported, never retried in a tight loop.
     /// A 404 means the dashboard-side bridge endpoints are not
@@ -1361,7 +1376,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (null, AuthorizationGateProblem(gate));
             if (status == HttpStatusCode.NotFound)
-                return (null, "Dashboard machine-config endpoint is not installed yet.");
+                return (null, NotInstalledProblem(body, "machine-config"));
             if (status == HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"Machine config fetch failed ({(int)status}): {Trim(body)}");
@@ -1407,7 +1422,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (null, AuthorizationGateProblem(gate));
             if (status == HttpStatusCode.NotFound)
-                return (null, "Dashboard device-config endpoint is not installed yet.");
+                return (null, NotInstalledProblem(body, "device-config"));
             if (status == HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"Device config fetch failed ({(int)status}): {Trim(body)}");
@@ -1454,7 +1469,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (false, null, false, "", AuthorizationGateProblem(gate));
             if (status == HttpStatusCode.NotFound)
-                return (false, null, false, "", "Dashboard printer-access-code endpoint is not installed yet.");
+                return (false, null, false, "", NotInstalledProblem(body, "printer-access-code"));
             if (status == HttpStatusCode.Unauthorized)
                 return (false, null, false, "", "Bridge API key was rejected by the dashboard.");
             return (false, null, false, "", $"Access-code fetch failed ({(int)status}): {Trim(body)}");
@@ -1493,7 +1508,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (null, AuthorizationGateProblem(gate));
             if (status == HttpStatusCode.NotFound)
-                return (null, "Dashboard access-code verify endpoint is not installed yet.");
+                return (null, NotInstalledProblem(body, "access-code verify"));
             if (status == HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"Access-code verify poll failed ({(int)status}): {Trim(body)}");
@@ -1581,7 +1596,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (new List<AiChatRequest>(), null);
             if (status == HttpStatusCode.NotFound)
-                return (null, "Dashboard AI chat endpoints are not installed yet.");
+                return (null, NotInstalledProblem(body, "AI chat"));
             if (status == HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"AI chat poll failed ({(int)status}): {Trim(body)}");
@@ -1623,7 +1638,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (null, AuthorizationGateProblem(gate));
             if (status == HttpStatusCode.NotFound)
-                return (null, "Dashboard bridge-scripts endpoint is not installed yet.");
+                return (null, NotInstalledProblem(body, "bridge-scripts"));
             if (status == HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"Bridge scripts fetch failed ({(int)status}): {Trim(body)}");
@@ -1665,7 +1680,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (new List<DashboardJob>(), null);
             if (status == HttpStatusCode.NotFound)
-                return (null, "Dashboard bridge endpoints are not installed yet (they ship in a later plugin update).");
+                return (null, NotInstalledProblem(body, "bridge"));
             if (status == HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard — it may be revoked or rotated. Re-copy the key from the dashboard settings (see SETUP.md).");
             return (null, $"Job poll failed ({(int)status}): {Trim(body)}");
@@ -1752,7 +1767,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (new List<FarmJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
-                return (null, "Dashboard farm endpoints are not installed yet.");
+                return (null, NotInstalledProblem(body, "farm"));
             if (status == System.Net.HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"Farm job poll failed ({(int)status}): {Trim(body)}");
@@ -2032,7 +2047,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (new List<SliceJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
-                return (null, "Dashboard slice endpoints are not installed yet.");
+                return (null, NotInstalledProblem(body, "slice"));
             if (status == System.Net.HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"Slice job poll failed ({(int)status}): {Trim(body)}");
@@ -2091,7 +2106,11 @@ public sealed class DashboardClient : IDisposable
         string? gcodeBase64, string? fileName, string? slicedFor, CancellationToken ct, string? plateBase64 = null,
         string? thumbnailPngBase64 = null, List<Dictionary<string, object?>>? gramPlan = null,
         string? declaredTool = null, string? declaredFilamentMaterial = null,
-        string? declaredFilamentColor = null, string? plateType = null)
+        string? declaredFilamentColor = null, string? plateType = null,
+        // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B1):
+        // named failure fields (contract §E.2) — sent only
+        // when set, so started/done reports are unchanged.
+        string? errorCode = null, int? exitCode = null, string? slicer = null, string? resultMessage = null)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -2145,10 +2164,53 @@ public sealed class DashboardClient : IDisposable
             ["thumbnail_png_base64"] = thumbnailPngBase64 is not null && thumbnailPngBase64.Length <= 1024 * 1024
                 ? thumbnailPngBase64 : null,
             ["gram_plan"] = gramPlan,
+            // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B1
+            // + contract §E.2): failed slice reports may carry
+            // the named error code, the slicer process exit
+            // code, the slicer name, and the slicer's
+            // result.json message verbatim.
+            ["error_code"] = errorCode,
+            ["exit_code"] = exitCode,
+            ["slicer"] = slicer,
+            ["result_message"] = resultMessage,
         };
         if (_machineId is not null) payload["machine_id"] = _machineId;
         var (ok, code, body) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/slice-report", payload, ct, longTimeout: true);
         return ok ? (true, "", (int)code) : (false, $"Slice report answered {(int)code}: {Trim(body)}", (int)code);
+    }
+
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B5 + contract §E.2a): one chunk of a chunked slice
+    /// report — POST /farm/slice-chunk on the 10-minute
+    /// client. The payload carries slice_job_id, chunk_index
+    /// (0-based), chunk_total, chunk_base64, file_name,
+    /// sliced_for, reason, machine_id, upload_id (fresh nonce
+    /// per upload attempt), sha256 (whole file), total_bytes
+    /// (whole file, decoded bytes); the final chunk
+    /// additionally carries the §E.2 extras. Returns (Ok,
+    /// Reason, StatusCode, Received, MissingIndex): Received
+    /// is the acked index ({ok, received: index}); MissingIndex
+    /// is the piece the dashboard reports missing at finish.
+    /// A 404 means the dashboard has no slice-chunk endpoint
+    /// (old dashboard) — the caller falls back to single-shot
+    /// for files ≤ 64 MiB and fails honestly above it.</summary>
+    public async Task<(bool Ok, string Reason, int StatusCode, int? Received, int? MissingIndex)> ReportSliceChunkAsync(
+        Dictionary<string, object?> chunkPayload, CancellationToken ct)
+    {
+        if (_machineId is not null) chunkPayload["machine_id"] = _machineId;
+        var (ok, code, body) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/slice-chunk", chunkPayload, ct, longTimeout: true);
+        int? received = null;
+        int? missing = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("received", out var r) && r.ValueKind == JsonValueKind.Number) received = r.GetInt32();
+            foreach (var key in new[] { "missing", "missing_index", "missingIndex" })
+                if (doc.RootElement.TryGetProperty(key, out var m) && m.ValueKind == JsonValueKind.Number) missing = m.GetInt32();
+        }
+        catch { /* a non-JSON body carries no ack */ }
+        return ok ? (true, "", (int)code, received, missing)
+            : (false, $"Slice chunk answered {(int)code}: {Trim(body)}", (int)code, received, missing);
     }
 
     /// <summary>THERMAL LABEL PRINTING (2026.1114.2145,
@@ -2171,7 +2233,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (new List<PrintJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
-                return (null, "Dashboard thermal print endpoints are not installed yet.");
+                return (null, NotInstalledProblem(body, "thermal print"));
             if (status == System.Net.HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"Print job poll failed ({(int)status}): {Trim(body)}");
@@ -2237,7 +2299,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (new List<BlenderJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
-                return (null, "Dashboard Blender endpoints are not installed yet.");
+                return (null, NotInstalledProblem(body, "Blender"));
             if (status == System.Net.HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"Blender job poll failed ({(int)status}): {Trim(body)}");
@@ -2311,7 +2373,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (new List<LithophaneJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
-                return (null, "Lithophane generation endpoints are not installed yet.");
+                return (null, NotInstalledProblem(body, "lithophane generation"));
             if (status == System.Net.HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"Lithophane job poll failed ({(int)status}): {Trim(body)}");
@@ -2785,7 +2847,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (new List<FarmControl>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
-                return (null, "Dashboard farm controls endpoint is not installed yet.");
+                return (null, NotInstalledProblem(body, "farm controls"));
             if (status == System.Net.HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"Farm control poll failed ({(int)status}): {Trim(body)}");
@@ -2861,7 +2923,7 @@ public sealed class DashboardClient : IDisposable
             if (ParseAuthorizationGate(status, body) is string gate)
                 return (new List<OcrJob>(), null);
             if (status == System.Net.HttpStatusCode.NotFound)
-                return (null, "Dashboard OCR endpoints are not installed yet.");
+                return (null, NotInstalledProblem(body, "OCR"));
             if (status == System.Net.HttpStatusCode.Unauthorized)
                 return (null, "Bridge API key was rejected by the dashboard.");
             return (null, $"OCR job poll failed ({(int)status}): {Trim(body)}");

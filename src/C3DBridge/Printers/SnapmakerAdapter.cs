@@ -2695,6 +2695,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
     // printer's own answer decides (fail-open on probe
     // error, fail-closed on a definitive absence).
     private HashSet<string>? _gcodeHelpCache;
+    private bool _toolheadCorrectionProbeLogged;
     private DateTime _gcodeHelpCacheAt = DateTime.MinValue;
 
     public async Task<HashSet<string>?> QueryGcodeHelpAsync(CancellationToken ct)
@@ -3915,19 +3916,37 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
     /// this, behind its idle + disagreement +
     /// once-per-episode gates; calling it directly
     /// bypasses those gates.</summary>
-    public Task<(bool Ok, string Reason)> WriteToolheadCorrectionAsync(int slotIndex, ToolheadCorrection correction, CancellationToken ct)
+    public async Task<(bool Ok, string Reason)> WriteToolheadCorrectionAsync(int slotIndex, ToolheadCorrection correction, CancellationToken ct)
     {
         if (slotIndex < 0 || slotIndex > 3)
-            return Task.FromResult((false, "Correction write refused: no toolhead was named (slot 0–3 names the U1 toolhead T0–T3)."));
+            return (false, "Correction write refused: no toolhead was named (slot 0–3 names the U1 toolhead T0–T3).");
         if (correction is null)
-            return Task.FromResult((false, "Correction write refused: no correction was supplied."));
+            return (false, "Correction write refused: no correction was supplied.");
+        // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B11):
+        // probe /printer/gcode/help for SET_PRINT_FILAMENT_CONFIG
+        // before writing (same pattern as the AUTO_FEEDING probe):
+        // skip-and-log-once when the firmware definitively lacks
+        // it. A probe failure stays fail-open (null = unknown)
+        // and the printer's own answer decides. FORCE=1 is NOT
+        // dropped: whether the firmware rejects FORCE=1 needs
+        // the 400 body from bridge.log on the PC, still owed.
+        var help = await QueryGcodeHelpAsync(ct);
+        if (help is not null && !help.Contains("SET_PRINT_FILAMENT_CONFIG"))
+        {
+            if (!_toolheadCorrectionProbeLogged)
+            {
+                _toolheadCorrectionProbeLogged = true;
+                Program.Log("[Snapmaker] Toolhead correction skipped: Moonraker's command list on this U1 does not include SET_PRINT_FILAMENT_CONFIG — the native correction path is absent on this firmware.");
+            }
+            return (true, "Skipped: Moonraker's command list on this U1 does not include SET_PRINT_FILAMENT_CONFIG — the native correction path is absent on this firmware.");
+        }
         var type = Safety.AmsMaterialBase(correction.Material).ToUpperInvariant();
         if (string.IsNullOrWhiteSpace(type) || type.Contains(' ') || type.Contains(';') || type.Contains('='))
-            return Task.FromResult((false, $"Correction write refused: material '{correction.Material}' cannot be written to the printer's record."));
+            return (false, $"Correction write refused: material '{correction.Material}' cannot be written to the printer's record.");
         var color = ToolheadCorrections.ResolveColor(correction.Color);
         if (!TryColorToRgba(color, out var rgba))
-            return Task.FromResult((false, $"Correction write refused: colour '{correction.Color}' has no hex the printer's record takes — a colour name the canonical table does not know cannot be written. The correction still wins at match/send time via the machine-config override."));
-        return PostGcodeScriptAsync(BuildFilamentRecordScript(slotIndex, type, rgba, force: true), ct);
+            return (false, $"Correction write refused: colour '{correction.Color}' has no hex the printer's record takes — a colour name the canonical table does not know cannot be written. The correction still wins at match/send time via the machine-config override.");
+        return await PostGcodeScriptAsync(BuildFilamentRecordScript(slotIndex, type, rgba, force: true), ct);
     }
 
     /// <summary>2026.1122.1759-printer-controls: set a U1

@@ -111,6 +111,15 @@ public sealed class FarmPoller
     private bool _safetyEndpointMissing;
     private readonly ConcurrentDictionary<string, byte> _startedFarm = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, FarmActive> _activeFarm = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B12): the persisted active-farm store (farm-active.json)
+    /// — active jobs survive a bridge restart, so a completion
+    /// is re-sent instead of lost. B10: the last poll problem
+    /// + when it was logged, so a failed poll logs once per
+    /// outage instead of every tick.</summary>
+    private readonly FarmActiveStore _farmActiveStore = FarmActiveStore.ForAppDir(Config.AppDir);
+    private string? _lastPollProblem;
+    private DateTime _lastPollProblemLoggedUtc = DateTime.MinValue;
 
     /// <summary>NETWORK DISCOVERY (2026.1207.1648, §F.18):
     /// set by the Worker after construction (the discovery
@@ -614,12 +623,29 @@ public sealed class FarmPoller
             // when the site returns.
             if (_dashboardUnreachableSinceUtc == DateTime.MinValue)
                 _dashboardUnreachableSinceUtc = DateTime.UtcNow;
-            if (!string.IsNullOrWhiteSpace(problem))
+            // B10: log the failure once per outage (same
+            // problem text, or 10 minutes since the last log)
+            // instead of every tick.
+            if (!string.IsNullOrWhiteSpace(problem)
+                && (!string.Equals(problem, _lastPollProblem, StringComparison.Ordinal)
+                    || DateTime.UtcNow - _lastPollProblemLoggedUtc >= TimeSpan.FromMinutes(10)))
+            {
+                _lastPollProblem = problem;
+                _lastPollProblemLoggedUtc = DateTime.UtcNow;
                 Program.Log($"[farm] Poll failed: {problem}");
+            }
             await HandleOfflineJobsAsync(statuses, ct);
             return;
         }
         _dashboardUnreachableSinceUtc = DateTime.MinValue;
+        _lastPollProblem = null;
+        // B12: reconcile resumed work — a job the dashboard
+        // still shows printing on this bridge's printers, whose
+        // printer is now idle, gets its finish re-sent (the
+        // completion a restart lost). Runs every poll; the
+        // store is the source of truth, _activeFarm the live one.
+        await ReconcileResumedFinishedAsync(jobs, statuses, ct);
+        PersistActiveFarm();
         // OFFLINE-FIRST QUEUE (V2a): the poll succeeded —
         // persist the fresh jobs (verbatim, re-serialized
         // from the modeled record + extension data) so a
@@ -4506,7 +4532,10 @@ public sealed class FarmPoller
                 _startedFarm.TryRemove(active.Job.JobId, out _);
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': finished — printer idle after printing.");
                 var (finGrams, finBasis) = MeasuredGrams(live, active.Job, active.PrintConfirmed);
-                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "finished", "Print finished (printer idle after printing).", finGrams, ct, filamentUsedGBasis: finBasis);
+                var finishedOk = await _dashboard.ReportFarmJobAsync(active.Job.JobId, "finished", "Print finished (printer idle after printing).", finGrams, ct, filamentUsedGBasis: finBasis);
+                if (!finishedOk)
+                    Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': the finished report did not reach the dashboard — it is queued in the outbox, not lost.");
+                _farmActiveStore.Remove(printerName);
                 // BRIDGE V2a (§F.28/§F.30): deduct the used
                 // filament from the feeding spool (single
                 // tray only) and count the job in the
@@ -4655,6 +4684,54 @@ public sealed class FarmPoller
     /// outcome is reported back so the dashboard can clear
     /// the intent and show the result — nothing is silently
     /// dropped, nothing is executed on a guess.</summary>
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B12): persist the in-memory active farm (job id +
+    /// print-confirmed per printer) so a restart resumes it.
+    /// Called every successful poll; the store writes only
+    /// when the set changed. Printers that left _activeFarm
+    /// are removed here too (the finish/fail paths remove
+    /// their own entry as well).</summary>
+    private void PersistActiveFarm()
+    {
+        foreach (var (printerName, active) in _activeFarm)
+            _farmActiveStore.Record(printerName, active.Job.JobId, active.Job.Title, active.PrintConfirmed);
+        foreach (var printerName in _farmActiveStore.All.Keys.ToList())
+            if (!_activeFarm.ContainsKey(printerName))
+                _farmActiveStore.Remove(printerName);
+    }
+
+    /// <summary>B12: for every persisted active job that is
+    /// NOT in the live _activeFarm (a restart dropped it),
+    /// compare the dashboard's view with live printer state:
+    /// when the dashboard still shows the job printing and
+    /// the printer is idle, re-send "finished" and clear the
+    /// persisted entry (the same _lastFinishedByPrinter record
+    /// drives the bed-occupied nudge, so the nudge still
+    /// fires once). A printer still printing, or a job the
+    /// dashboard no longer shows printing, is left alone.</summary>
+    private async Task ReconcileResumedFinishedAsync(List<FarmJob> jobs, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
+    {
+        foreach (var entry in _farmActiveStore.All.Values.ToList())
+        {
+            if (_activeFarm.ContainsKey(entry.Printer)) continue;
+            var dashJob = jobs.FirstOrDefault(j => string.Equals(j.JobId, entry.JobId, StringComparison.OrdinalIgnoreCase));
+            if (dashJob is null) continue;
+            if (!string.Equals((dashJob.Status ?? "").Trim(), "printing", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals((dashJob.Status ?? "").Trim(), "started", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!statuses.TryGetValue(entry.Printer, out var live)) continue;
+            if (!string.Equals((live.State ?? "").Trim(), "idle", StringComparison.OrdinalIgnoreCase)) continue;
+            Program.Log($"[farm] Job {entry.JobId} on '{entry.Printer}': dashboard still shows it printing but the printer is idle after a bridge restart — re-sending finished.");
+            var ok = await _dashboard.ReportFarmJobAsync(entry.JobId, "finished",
+                "Print finished (printer idle after printing) — re-sent after a bridge restart; the completion was lost when the bridge restarted mid-finish.",
+                null, ct);
+            if (!ok)
+                Program.Log($"[farm] Job {entry.JobId} on '{entry.Printer}': the re-sent finished report did not reach the dashboard — it is queued in the outbox, not lost.");
+            _farmActiveStore.Remove(entry.Printer);
+            _lastFinishedByPrinter[entry.Printer] = (entry.JobId, DateTime.UtcNow);
+        }
+    }
+
     private async Task PollControlsAsync(CancellationToken ct)
     {
         var (controls, problem) = await _dashboard.PollFarmControlsAsync(ct);

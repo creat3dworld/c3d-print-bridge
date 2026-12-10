@@ -115,6 +115,25 @@ public sealed class LastKnownStateStore
         if (_dirty && nowUtc - _lastSaveUtc >= MinSaveInterval) Save(nowUtc);
     }
 
+    /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
+    /// B8a): record the host live MQTT reports actually came
+    /// from (BambuAdapter.NoteReportAddress). Only the IP
+    /// changes — firmware/filaments are preserved — and a
+    /// changed IP is saved immediately, not on the 5-minute
+    /// cadence, so a restart right after a printer move keeps
+    /// the live address. Never throws.</summary>
+    public void RecordLiveIp(string? serial, string ip, DateTime nowUtc)
+    {
+        if (string.IsNullOrWhiteSpace(serial) || string.IsNullOrWhiteSpace(ip)) return;
+        var prev = Get(serial);
+        if (prev is not null && string.Equals(prev.Ip, ip, StringComparison.OrdinalIgnoreCase)) return;
+        var next = new LastKnownPrinterState(prev?.Firmware ?? "", ip, prev?.Filaments ?? Array.Empty<LastKnownFilament>(),
+            new DateTimeOffset(nowUtc).ToUnixTimeSeconds());
+        _states[serial!] = next;
+        _dirty = true;
+        Save(nowUtc);
+    }
+
     /// <summary>Write the file now (best effort, never
     /// throws). Called on the 5-minute cadence above and by
     /// the worker shutdown path.</summary>
