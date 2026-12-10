@@ -49,6 +49,12 @@
 //   slice_service (2026.1128.1774) — the LAN slice-service
 //   listener answers GET /health on 127.0.0.1 within 2 s;
 //   `skip` when disabled in bridge-config.
+//   ai_chat_relay (2026.1210-ai-chat-bridge-relay, CONTRACT.md
+//   §Z) — GET /api/tags on 127.0.0.1:11434 proves the bridge can
+//   reach Ollama; `pass` names the installed models, `fail`
+//   when Ollama does not answer. It NEVER sends a chat turn:
+//   a self-test must not spend a model invocation. A fresh
+//   tags call, never the cached presence.
 //
 // BRIDGE PRIORITY (2026.1111.2142): a printer this bridge
 // does not own (machine-config owned_printers) is
@@ -132,6 +138,11 @@ public sealed class SelfTestRunner
         // last scan's summary. `skip` when no discovery is
         // wired on this bridge.
         checks.Add(await CheckNetworkDiscoveryAsync(discovery, ct));
+        // SHOP AI CHAT RELAY (2026.1210-ai-chat-bridge-relay,
+        // CONTRACT.md §Z): the relay path — GET /api/tags on
+        // 127.0.0.1:11434 proves the bridge can reach Ollama.
+        // Never sends a chat turn.
+        checks.Add(await CheckAiChatRelayAsync(ct));
         foreach (var adapter in adapters)
         {
             // BRIDGE PRIORITY (2026.1111.2142): a deferred
@@ -275,6 +286,29 @@ public sealed class SelfTestRunner
         {
             return new SelfTestCheck(check, "", "", "fail", $"Network scan failed: {ex.Message}");
         }
+    }
+
+    /// <summary>SHOP AI CHAT RELAY (2026.1210-ai-chat-bridge-relay,
+    /// CONTRACT.md §Z): the `ai_chat_relay` self-test entry. GET
+    /// /api/tags on 127.0.0.1:11434 proves the bridge can reach
+    /// Ollama. `pass` names the installed models; `fail` when
+    /// Ollama does not answer (not running on this PC). It never
+    /// sends a chat turn: a self-test must not spend a model
+    /// invocation. A fresh tags call, never the cached presence —
+    /// the self-test reports what Ollama does right now. Ollama
+    /// up with no models installed is a pass with the detail
+    /// saying so: the relay path works, the AI Chat tab simply
+    /// has nothing to pick.</summary>
+    private static async Task<SelfTestCheck> CheckAiChatRelayAsync(CancellationToken ct)
+    {
+        const string check = "ai_chat_relay";
+        var (online, models, error) = await OllamaClient.GetTagsAsync(null, ct);
+        if (!online)
+            return new SelfTestCheck(check, "", "", "fail", $"Ollama did not answer GET /api/tags on 127.0.0.1:11434 ({error}). Start Ollama on this PC for the Shop AI chat relay.");
+        var detail = models.Count == 0
+            ? "Ollama answers /api/tags on 127.0.0.1:11434 but reports no installed models — the AI Chat tab has nothing to pick."
+            : $"Ollama answers /api/tags on 127.0.0.1:11434 ({models.Count} model(s) installed: {string.Join(", ", models)}).";
+        return new SelfTestCheck(check, "", "", "pass", detail);
     }
 
     private static async Task<SelfTestCheck> CheckSlicerAsync(BridgeConfig cfg, string slicer, CancellationToken ct)

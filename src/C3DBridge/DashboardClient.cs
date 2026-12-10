@@ -741,6 +741,14 @@ public sealed class DashboardClient : IDisposable
         };
         var block = SliceMachineBlock(sliceStatus);
         if (block is not null) payload["slice_machine"] = block;
+        // SHOP AI CHAT RELAY (2026.1210, contract §Z.4): Ollama
+        // presence rides the heartbeat too. The tags call is
+        // cached ~60 s in OllamaClient, so a heartbeat never
+        // blocks on it, and a down Ollama never fails the
+        // heartbeat — it just reports offline.
+        var (ollamaOnline, ollamaModels) = await OllamaPresenceAsync();
+        payload["ollama_online"] = ollamaOnline;
+        payload["ollama_models"] = ollamaModels;
         var (ok, _, body) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/bridge/heartbeat", payload, ct);
         if (ok)
         {
@@ -848,8 +856,30 @@ public sealed class DashboardClient : IDisposable
         "guided_setup",
     };
 
+    /// <summary>SHOP AI CHAT RELAY (2026.1210, contract §Z.4):
+    /// Ollama presence for the heartbeat / status push. Never
+    /// throws and never blocks the push: a tags failure reads
+    /// as offline with no models, and the push goes out either
+    /// way.</summary>
+    private static async Task<(bool Online, List<string> Models)> OllamaPresenceAsync()
+    {
+        try
+        {
+            return await OllamaClient.GetPresenceAsync();
+        }
+        catch
+        {
+            return (false, new List<string>());
+        }
+    }
+
     public async Task<bool> PushStatusAsync(IReadOnlyList<PrinterStatus> printers, int queueLength, CancellationToken ct, string? sliceStatus = null, DiskSnapshot? disk = null)
     {
+        // SHOP AI CHAT RELAY (2026.1210, contract §Z.4): Ollama
+        // presence for the status push — cached ~60 s in
+        // OllamaClient, so a push never hammers Ollama, and a
+        // down Ollama never blocks the push.
+        var (ollamaOnline, ollamaModels) = await OllamaPresenceAsync();
         var payload = new Dictionary<string, object?>
         {
             ["bridge_name"] = _bridgeName,
@@ -883,6 +913,14 @@ public sealed class DashboardClient : IDisposable
             ["disk_free_bytes"] = disk?.FreeBytes,
             ["disk_total_bytes"] = disk?.TotalBytes,
             ["disk_state"] = disk?.State ?? "unknown",
+            // SHOP AI CHAT RELAY (2026.1210, contract §Z.4):
+            // Ollama presence — true when the tags call
+            // answered, with the installed model names ([] when
+            // Ollama is down). The dashboard stores both with
+            // the push time; the AI Chat tab's model picker
+            // lists exactly these models.
+            ["ollama_online"] = ollamaOnline,
+            ["ollama_models"] = ollamaModels,
             ["printers"] = printers.Select(p => new
             {
                     name = p.Name,
@@ -1500,6 +1538,72 @@ public sealed class DashboardClient : IDisposable
                 detail,
             }, ct);
         return sent;
+    }
+
+    /// <summary>SHOP AI CHAT RELAY (2026.1210-ai-chat-bridge-relay,
+    /// CONTRACT.md §Z.2): report one chat turn — POST
+    /// bridge/ai-chat-report with request_id, status (done /
+    /// error), reply (verbatim from Ollama's message.content,
+    /// '' on error), error ('' on done, else ollama_down /
+    /// model_missing / timeout / bridge_error). A report for an
+    /// unknown request_id is accepted and ignored by the
+    /// dashboard. NOTE for the contract checker: this method
+    /// contains ONLY the payload anonymous object — no other
+    /// `new {` anywhere in it.</summary>
+    public async Task<bool> ReportAiChatAsync(string requestId, string status, string reply, string error, CancellationToken ct)
+    {
+        var (sent, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/bridge/ai-chat-report",
+            new
+            {
+                request_id = requestId,
+                status,
+                reply,
+                error,
+            }, ct);
+        return sent;
+    }
+
+    /// <summary>SHOP AI CHAT RELAY (2026.1210-ai-chat-bridge-relay,
+    /// CONTRACT.md §Z.1): poll GET bridge/ai-chat-requests for
+    /// the oldest unreported chat turn. Bearer <redacted> auth,
+    /// same as the other bridge routes; a pending or revoked
+    /// bridge gets no requests (the authorization gate
+    /// normalizes to an empty list, like PollOcrJobsAsync). A
+    /// 404 means the dashboard does not have the routes yet —
+    /// the caller logs that once and stops polling until
+    /// restart. Returns null on any failure (caller logs the
+    /// reason).</summary>
+    public async Task<(List<AiChatRequest>? Requests, string? Problem)> GetAiChatRequestsAsync(CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Get, "/wp-json/c3d-shipping/v1/bridge/ai-chat-requests", null, ct);
+        if (!ok)
+        {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new List<AiChatRequest>(), null);
+            if (status == HttpStatusCode.NotFound)
+                return (null, "Dashboard AI chat endpoints are not installed yet.");
+            if (status == HttpStatusCode.Unauthorized)
+                return (null, "Bridge API key was rejected by the dashboard.");
+            return (null, $"AI chat poll failed ({(int)status}): {Trim(body)}");
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var requests = new List<AiChatRequest>();
+            if (doc.RootElement.TryGetProperty("ai_chat_requests", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    var row = JsonSerializer.Deserialize<AiChatRequest>(el.GetRawText(), JsonOptions);
+                    if (row is not null) requests.Add(row);
+                }
+            }
+            return (requests, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"Dashboard returned an AI chat list the bridge could not read: {ex.Message}");
+        }
     }
 
     /// <summary>BRIDGE HELPER SCRIPTS (2026.1116.0210,

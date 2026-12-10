@@ -1107,6 +1107,29 @@ public sealed record AccessCodeVerifyRequest
     [JsonPropertyName("access_code")] public string AccessCode { get; init; } = "";
 }
 
+/// <summary>One chat message in a Shop AI chat turn (2026.1210-ai-chat-bridge-relay,
+/// CONTRACT.md §Z.1). role is system / user / assistant; the system prompt is
+/// first, then the conversation (last 20 turns max). Carried verbatim to
+/// Ollama and never logged.</summary>
+public sealed record AiChatMessage
+{
+    [JsonPropertyName("role")] public string Role { get; init; } = "";
+    [JsonPropertyName("content")] public string Content { get; init; } = "";
+}
+
+/// <summary>One queued Shop AI chat turn from GET
+/// /wp-json/c3d-shipping/v1/bridge/ai-chat-requests (2026.1210-ai-chat-bridge-relay,
+/// CONTRACT.md §Z.1). The dashboard serves at most one pending request at a
+/// time (the oldest unreported one); a request is served until it is reported
+/// or expires (15 minutes, same as §R.4). The bridge asks local Ollama for
+/// the turn and reports the reply on POST ai-chat-report.</summary>
+public sealed record AiChatRequest
+{
+    [JsonPropertyName("request_id")] public string RequestId { get; init; } = "";
+    [JsonPropertyName("model")] public string Model { get; init; } = "";
+    [JsonPropertyName("messages")] public List<AiChatMessage> Messages { get; init; } = new();
+}
+
 /// <summary>One bridge helper script from GET
 /// /wp-json/c3d-shipping/v1/bridge/scripts (2026.1116.0210,
 /// contract §T). Name is the relative path under the bridge

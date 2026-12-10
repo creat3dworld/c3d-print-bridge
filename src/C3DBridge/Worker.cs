@@ -292,6 +292,7 @@ public sealed class Worker
     private readonly BlenderPoller _blenderPoller;
     private readonly LithophanePoller _lithophanePoller;
     private readonly OcrPoller _ocrPoller;
+    private readonly AiChatPoller _aiChatPoller;
     // BRIDGE-CONFIG HEALTH (2026.1109.2139): error
     // reporting, machine-config sync, and self-test.
     private readonly ErrorReporter _errorReporter;
@@ -570,6 +571,7 @@ public sealed class Worker
         _blenderPoller = new BlenderPoller(dashboard, cfg, _bridgeScriptsSync);
         _lithophanePoller = new LithophanePoller(dashboard, cfg, _bridgeScriptsSync);
         _ocrPoller = new OcrPoller(dashboard);
+        _aiChatPoller = new AiChatPoller(dashboard);
         // 2026.1129.1777-access-code-persist — the rejected-dashboard-code
         // blocklist survives restarts in bridge-config.json; load it now
         // so the first startup fetch already refuses to re-adopt a code
@@ -2782,6 +2784,14 @@ public sealed class Worker
                         // only posts extracted text back — OCR
                         // jobs are paperwork only.
                         await _ocrPoller.PollAsync(ct);
+                        // SHOP AI CHAT RELAY (2026.1210-ai-chat-bridge-relay,
+                        // CONTRACT.md §Z): one queued chat turn at a time,
+                        // asked of local Ollama on this PC and reported back.
+                        // Same job-poll tick as the other pollers; one turn
+                        // at a time, in the background, so a slow model never
+                        // blocks status polls or heartbeats, and never starts
+                        // a print.
+                        await _aiChatPoller.PollAsync(ct);
                         // THERMAL LABEL PRINTING (2026.1114.2145,
                         // contract §S): shipping-label + packing-
                         // sheet print jobs from the dashboard,
