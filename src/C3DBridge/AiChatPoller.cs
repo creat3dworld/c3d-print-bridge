@@ -38,7 +38,6 @@ public sealed class AiChatPoller
     private readonly DashboardClient _dashboard;
     private readonly HashSet<string> _reported = new(StringComparer.OrdinalIgnoreCase);
     private bool _endpointMissingLogged;
-    private bool _endpointMissing;
     private Task? _runningTask;
 
     public AiChatPoller(DashboardClient dashboard)
@@ -51,10 +50,12 @@ public sealed class AiChatPoller
         if (!_dashboard.HasKey)
             return;
         // 404 = the dashboard AI chat routes are not installed
-        // yet: log once, then stop polling them until restart,
-        // exactly like the bed-snapshot missing-route rule.
-        if (_endpointMissing)
-            return;
+        // yet: log once and keep polling every tick, like the
+        // sibling pollers (OcrPoller, LithophanePoller,
+        // ThermalPrintPoller, BlenderPoller) — a transient 404
+        // during a dashboard redeploy must not kill chat until
+        // restart. Polling resumes the moment the routes answer
+        // again.
         // One turn at a time: while a turn is running, the
         // dashboard keeps serving the same unreported request,
         // so there is nothing new to fetch.
@@ -68,7 +69,6 @@ public sealed class AiChatPoller
                 if (!_endpointMissingLogged)
                 {
                     _endpointMissingLogged = true;
-                    _endpointMissing = true;
                     Program.Log($"[ai-chat] Poll failed: {problem}");
                 }
                 return;
@@ -76,6 +76,14 @@ public sealed class AiChatPoller
             if (!string.IsNullOrWhiteSpace(problem))
                 Program.Log($"[ai-chat] Poll failed: {problem}");
             return;
+        }
+        // A poll succeeded after an earlier 404: the routes are
+        // back, so say so and re-arm the log-once flag for the
+        // next outage.
+        if (_endpointMissingLogged)
+        {
+            _endpointMissingLogged = false;
+            Program.Log("[ai-chat] Poll resumed: dashboard AI chat endpoints are available again.");
         }
         foreach (var req in requests)
         {
