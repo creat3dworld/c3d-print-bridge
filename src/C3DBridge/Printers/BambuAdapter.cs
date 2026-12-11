@@ -224,6 +224,9 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     // it writes; a confirmation with no named signal
     // never becomes a pass there.
     private string _bedCleanConfirmedBy = "";
+    private string _bedVisualState = ""; private int _bedVisualConfidence; private string _bedVisualReason = ""; private long? _bedVisualUnix; private string _bedVisualModel = "";
+    public string BedVisualState => _bedVisualState; public int BedVisualConfidence => _bedVisualConfidence; public string BedVisualReason => _bedVisualReason; public long? BedVisualUnix => _bedVisualUnix; public string BedVisualModel => _bedVisualModel;
+    public void MarkBedVisual(string state, int confidence, string reason, string model) { _bedVisualState = state; _bedVisualConfidence = confidence; _bedVisualReason = reason; _bedVisualModel = model; _bedVisualUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(); }
     /// <summary>G11: current bed-confirm state —
     /// "unknown" / "awaiting_confirm" / "confirmed".</summary>
     public string BedCleanState => _bedCleanState;
@@ -275,7 +278,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         _bedCleanState = "confirmed";
         _bedCleanConfirmedUtc = DateTime.UtcNow;
         _bedCleanAwaitingSinceUtc = DateTime.MinValue;
-        _bedCleanConfirmedBy = source is "bed_clean_control" or "print_started" or "auto_release_30min" or "printer_complete" ? source : "";
+        _bedCleanConfirmedBy = source is "bed_clean_control" or "print_started" or "auto_release_30min" or "printer_complete" or "visual_ai" ? source : "";
     }
     /// <summary>G11: a print on this printer confirmed
     /// started — the native start-time check passed, so
@@ -739,7 +742,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 // MarkBedCleanConfirmed) — the dashboard
                 // names it as the provenance of its
                 // bed-clear pass.
-                BedCleanConfirmedBy = _bedCleanConfirmedBy,
+                BedCleanConfirmedBy = _bedCleanConfirmedBy, BedVisualState = _bedVisualState, BedVisualConfidence = _bedVisualConfidence, BedVisualReason = _bedVisualReason, BedVisualUnix = _bedVisualUnix, BedVisualModel = _bedVisualModel,
                 // 2026.1123.1762-nozzle-sizes-live: live
                 // nozzle diameters from this same report
                 // (see ParseNozzleDiameters). Absent keys

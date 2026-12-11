@@ -376,6 +376,7 @@ public sealed class FarmPoller
     /// adapter's own bed state resets with it, so there
     /// is no stale clock to resume from).</summary>
     private readonly Dictionary<string, (DateTime LastRecheckUtc, DateTime FinishedUtc, DateTime PostFinishDoneForUtc)> _bedRecheck = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> _bedVisualLastUtc = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>2026.1207.2248-bed-clear-printer-complete:
     /// the last native completion word observed per printer
@@ -1415,8 +1416,70 @@ public sealed class FarmPoller
     /// is untouched: the cadence is additive, it never
     /// replaces the dispatch gate, and the 30-minute
     /// bound is the same bound in both places.</summary>
+
+    /// <summary>2026.1211.1715-visual-bed-failure-ai: automatic
+    /// camera bed check, never asks the user. Two frames,
+    /// local vision model, snapshot evidence pushed to the
+    /// dashboard. Clear (both frames, >=85) confirms the bed
+    /// with source visual_ai; object/uncertain holds.</summary>
+    private async Task<BedVisualVerdict> VisualBedCheckAsync(IPrinterAdapter adapter, CancellationToken ct, bool force = false)
+    {
+        if (adapter is not IBedCleanState bed) return BedVisualCheck.Uncertain("no bed state for this printer");
+        var now = DateTime.UtcNow;
+        if (!force && _bedVisualLastUtc.TryGetValue(adapter.Name, out var last) && now - last < TimeSpan.FromSeconds(60))
+            return new BedVisualVerdict(bed.BedVisualState == "" ? "uncertain" : bed.BedVisualState,
+                bed.BedVisualConfidence, bed.BedVisualReason, bed.BedVisualModel);
+        _bedVisualLastUtc[adapter.Name] = now;
+        BedVisualVerdict verdict;
+        byte[]? evidence = null;
+        try
+        {
+            var frame1 = await adapter.TryGetSnapshotAsync(ct);
+            if (frame1 is null || frame1.Length == 0)
+                verdict = BedVisualCheck.Uncertain("camera snapshot unavailable (" + (adapter.LastSnapshotError ?? "no frame") + ")");
+            else
+            {
+                evidence = frame1;
+                var v1 = await OllamaClient.VisionBedAsync(frame1, ct);
+                if (v1.IsObject) verdict = v1;
+                else
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), ct);
+                    var frame2 = await adapter.TryGetSnapshotAsync(ct);
+                    if (frame2 is null || frame2.Length == 0) verdict = BedVisualCheck.Uncertain("second camera frame unavailable");
+                    else { evidence = frame2; verdict = BedVisualCheck.Combine(v1, await OllamaClient.VisionBedAsync(frame2, ct)); }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { verdict = BedVisualCheck.Uncertain("visual check failed: " + ex.Message); }
+        bed.MarkBedVisual(verdict.State, verdict.Confidence, verdict.Reason, verdict.Model);
+        if (evidence is not null)
+        {
+            try { await _dashboard.PushBedSnapshotAsync(new CameraSnapshot {
+                PrinterName = adapter.Name, PrinterIp = adapter.Ip, PrinterType = adapter.Type,
+                CapturedUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                SnapshotBase64 = Convert.ToBase64String(evidence), SnapshotSource = adapter.SnapshotSource,
+                CameraAvailable = true, BedVisualState = verdict.State,
+                BedVisualConfidence = verdict.Confidence, BedVisualReason = verdict.Reason,
+                BedVisualModel = verdict.Model }, ct); } catch { }
+        }
+        Program.Log($"[bed-visual] '{adapter.Name}': {verdict.State} {verdict.Confidence}% — {verdict.Reason}");
+        if (verdict.IsClear) bed.MarkBedCleanConfirmed(BedVisualCheck.Source);
+        return verdict;
+    }
+
     private async Task RecheckBedsAsync(List<FarmJob> jobs, CancellationToken ct)
     {
+        // 2026.1211.1715: visual check first, ALL camera printers (P2S/X2D/U1) awaiting bed clear.
+        foreach (var adapter in _printers.All)
+        {
+            if (adapter is IBedCleanState vb && string.Equals(vb.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase))
+            {
+                var verdict = await VisualBedCheckAsync(adapter, ct);
+                if (verdict.IsClear) foreach (var job in jobs.Where(j => string.Equals((j.Printer ?? "").Trim(), adapter.Name, StringComparison.OrdinalIgnoreCase) || string.Equals((j.PrinterIp ?? "").Trim(), adapter.Ip, StringComparison.OrdinalIgnoreCase))) ClearHold(job.JobId, "bed-clean");
+            }
+        }
         var settings = jobs.Count > 0 ? jobs[0].BedClearRecheckEffective : BedClearRecheckSettings.Defaults;
         var now = DateTime.UtcNow;
         foreach (var bambu in _printers.All.OfType<BambuAdapter>())
@@ -2555,25 +2618,25 @@ public sealed class FarmPoller
         // new print starting (complete -> printing) clears
         // it, so the dashboard's "Awaiting bed clear" count
         // drops from the U1's confirmed push.
-        if (adapter is BambuAdapter bambuHold)
+        // 2026.1211.1715-visual-bed-failure-ai: BEFORE every
+        // print, automatic camera check (P2S/X2D/U1). Recent
+        // clear (<10 min, no finish since) skips re-check;
+        // object/uncertain holds with snapshot evidence.
+        // Never asks the user, no time auto-release.
+        if (adapter is IBedCleanState bedHold)
         {
-            if (string.Equals(bambuHold.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase))
+            var recentClear = bedHold.BedVisualState == "clear" && bedHold.BedVisualUnix is long vu
+                && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - vu < 600
+                && !string.Equals(bedHold.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase);
+            if (!recentClear)
             {
-                var age = DateTime.UtcNow - bambuHold.BedCleanAwaitingSinceUtc;
-                if (age < TimeSpan.FromMinutes(BedCleanHoldMinutes))
+                var verdict = await VisualBedCheckAsync(adapter, ct);
+                if (!verdict.IsClear)
                 {
-                    var releaseAt = bambuHold.BedCleanAwaitingSinceUtc.AddMinutes(BedCleanHoldMinutes);
                     await ReportHoldAsync(job.JobId, "bed-clean",
-                        $"[farm] Job {job.JobId}: printer '{adapter.Name}' finished its last print {(int)age.TotalMinutes} min ago and the bed has not been confirmed clear since. Job left queued — tap \"Confirm bed clear\" on the dashboard, wait for the auto-release at {releaseAt:HH:mm} UTC, or move the job to another printer.", ct);
+                        $"[farm] Job {job.JobId}: automatic camera bed check on '{adapter.Name}' = {verdict.State} ({verdict.Confidence}%) — {verdict.Reason}. Held; snapshot evidence on the dashboard. It re-checks automatically.", ct);
                     return;
                 }
-                // BOUNDED: 30 minutes elapsed — auto-release.
-                // The printer's own start-time check is the
-                // safety net from here: an occupied bed makes
-                // the printer refuse with HMS 0300-8017 and
-                // the bed-watch monitor fails the job fast.
-                bambuHold.MarkBedCleanConfirmed("auto_release_30min");
-                Program.Log($"[farm] Job {job.JobId}: bed-clean hold on '{adapter.Name}' auto-released after {BedCleanHoldMinutes} minutes without confirmation; the printer's start-time check is the safety net.");
             }
             ClearHold(job.JobId, "bed-clean");
         }

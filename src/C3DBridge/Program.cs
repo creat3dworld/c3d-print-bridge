@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1211.1646-prepare-state-ip-reconcile";
+    public const string Version = "2026.1211.1715-visual-bed-failure-ai";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

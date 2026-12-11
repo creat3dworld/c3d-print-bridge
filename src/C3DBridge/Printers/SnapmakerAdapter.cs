@@ -180,6 +180,9 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
     private DateTime _bedCleanAwaitingSinceUtc = DateTime.MinValue;
     private DateTime _bedCleanConfirmedUtc = DateTime.MinValue;
     private string _bedCleanConfirmedBy = "";
+    private string _bedVisualState = ""; private int _bedVisualConfidence; private string _bedVisualReason = ""; private long? _bedVisualUnix; private string _bedVisualModel = "";
+    public string BedVisualState => _bedVisualState; public int BedVisualConfidence => _bedVisualConfidence; public string BedVisualReason => _bedVisualReason; public long? BedVisualUnix => _bedVisualUnix; public string BedVisualModel => _bedVisualModel;
+    public void MarkBedVisual(string state, int confidence, string reason, string model) { _bedVisualState = state; _bedVisualConfidence = confidence; _bedVisualReason = reason; _bedVisualModel = model; _bedVisualUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(); }
     /// <summary>Bed-confirm state — "unknown" /
     /// "awaiting_confirm" / "confirmed".</summary>
     public string BedCleanState => _bedCleanState;
@@ -221,7 +224,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
         _bedCleanState = "confirmed";
         _bedCleanConfirmedUtc = DateTime.UtcNow;
         _bedCleanAwaitingSinceUtc = DateTime.MinValue;
-        _bedCleanConfirmedBy = source is "printer_complete" or "print_started" ? source : "";
+        _bedCleanConfirmedBy = source is "printer_complete" or "print_started" or "visual_ai" ? source : "";
     }
     /// <summary>A print on this printer confirmed started
     /// — the bed was clear at start. Same effect as a
@@ -821,7 +824,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
                 // reports it instead of staying "unknown".
                 BedCleanState = _bedCleanState,
                 BedCleanConfirmedUnix = BedCleanConfirmedUnix,
-                BedCleanConfirmedBy = _bedCleanConfirmedBy,
+                BedCleanConfirmedBy = _bedCleanConfirmedBy, BedVisualState = _bedVisualState, BedVisualConfidence = _bedVisualConfidence, BedVisualReason = _bedVisualReason, BedVisualUnix = _bedVisualUnix, BedVisualModel = _bedVisualModel,
                 // 2026.1122.1759-printer-controls: U1 filament
                 // from print_task_config (+ filament_detect
                 // cross-check), cached 60 s inside

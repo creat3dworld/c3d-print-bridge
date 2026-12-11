@@ -1646,6 +1646,10 @@ public sealed record PrinterStatus
     [JsonPropertyName("aux_feed_color")] public string AuxFeedColor { get; init; } = "";
     [JsonPropertyName("ams")] public AmsState Ams { get; init; } = new();
     [JsonPropertyName("camera_available")] public bool CameraAvailable { get; init; }
+    [JsonPropertyName("bed_visual_state")] public string BedVisualState { get; init; } = "";
+    [JsonPropertyName("bed_visual_confidence")] public int BedVisualConfidence { get; init; }
+    [JsonPropertyName("bed_visual_reason")] public string BedVisualReason { get; init; } = "";
+    [JsonPropertyName("bed_visual_model")] public string BedVisualModel { get; init; } = "";
     /// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed,
     /// CONTRACT.md §LIVE-FEED) — this printer's live-feed
     /// advertisement (relay path, tunnel bases, go2rtc
@@ -1957,6 +1961,13 @@ public sealed record PrinterStatus
     /// confirmation with no named signal never becomes a
     /// pass.</summary>
     [JsonPropertyName("bed_clean_confirmed_by")] public string BedCleanConfirmedBy { get; init; } = "";
+    /// <summary>2026.1211.1715-visual-bed-failure-ai: last automatic
+    /// camera verdict — clear/object/uncertain/"" (not checked).</summary>
+    [JsonPropertyName("bed_visual_state")] public string BedVisualState { get; init; } = "";
+    [JsonPropertyName("bed_visual_confidence")] public int BedVisualConfidence { get; init; }
+    [JsonPropertyName("bed_visual_reason")] public string BedVisualReason { get; init; } = "";
+    [JsonPropertyName("bed_visual_unix")] public long? BedVisualUnix { get; init; }
+    [JsonPropertyName("bed_visual_model")] public string BedVisualModel { get; init; } = "";
     /// <summary>2026.1207-calibration-controls: the
     /// printer's calibration lifecycle, reported on
     /// every status push (CONTRACT.md §D.2 / §F.1).
@@ -2300,6 +2311,10 @@ public sealed record CameraSnapshot
     /// and never receives a credential.</summary>
     [JsonPropertyName("feed_url")] public string? FeedUrl { get; init; }
     [JsonPropertyName("camera_available")] public bool CameraAvailable { get; init; }
+    [JsonPropertyName("bed_visual_state")] public string BedVisualState { get; init; } = "";
+    [JsonPropertyName("bed_visual_confidence")] public int BedVisualConfidence { get; init; }
+    [JsonPropertyName("bed_visual_reason")] public string BedVisualReason { get; init; } = "";
+    [JsonPropertyName("bed_visual_model")] public string BedVisualModel { get; init; } = "";
 }
 
 /// <summary>Per-job progress report back to the dashboard.

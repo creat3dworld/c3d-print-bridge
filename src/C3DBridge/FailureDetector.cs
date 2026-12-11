@@ -62,7 +62,7 @@
 //     classical analysis later behind the same IFailureDetector
 //     interface — the caller (FailureWatch) never sees the difference.
 //
-// CONTRACT.md §U: failure_type values are spaghetti | detached |
+// CONTRACT.md §U: failure_type values are spaghetti | detached | nozzle_blob |
 // layer_shift | air_printing; confidence is an integer 0-100.
 
 namespace C3DBridge;
@@ -261,6 +261,15 @@ public sealed class FailureDetector : IFailureDetector
         {
             var confidence = 55 + (int)Math.Round(40 * Math.Min(1, shift / 12.0));
             return new FailureDetection("layer_shift", Math.Clamp(confidence, 0, 100), progressPercent);
+        }
+
+        // Nozzle blob (2026.1211.1715): dense compact mass
+        // ballooning vs baseline, low edge fraction (a lump,
+        // not tangled strands), still overlapping the print.
+        if (massRatio >= 1.8 && s.EdgeFraction < 0.35 && overlap >= 0.5)
+        {
+            var confidence = 55 + (int)Math.Round(40 * Math.Min(1, (massRatio - 1.8) / 1.2));
+            return new FailureDetection("nozzle_blob", Math.Clamp(confidence, 0, 100), progressPercent);
         }
 
         // Spaghetti: thin structures — a high share of the

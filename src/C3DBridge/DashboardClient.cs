@@ -1388,6 +1388,7 @@ public sealed class DashboardClient : IDisposable
                     // confirmed. The dashboard names it as
                     // the provenance of its bed-clear pass.
                     bed_clean_confirmed_by = p.BedCleanConfirmedBy,
+                    bed_visual_state = p.BedVisualState, bed_visual_confidence = p.BedVisualConfidence, bed_visual_reason = p.BedVisualReason, bed_visual_unix = p.BedVisualUnix, bed_visual_model = p.BedVisualModel,
                     // 2026.1207-calibration-controls: the
                     // printer's calibration lifecycle
                     // (CONTRACT.md §D.2 / §F.1) — calibrating
@@ -1836,7 +1837,7 @@ public sealed class DashboardClient : IDisposable
                 printer_type = snap.PrinterType,
                 captured_unix = snap.CapturedUnix,
                 snapshot_base64 = snap.SnapshotBase64,
-                snapshot_source = snap.SnapshotSource,
+                snapshot_source = snap.SnapshotSource, bed_visual_state = snap.BedVisualState, bed_visual_confidence = snap.BedVisualConfidence, bed_visual_reason = snap.BedVisualReason, bed_visual_model = snap.BedVisualModel,
                 feed_type = snap.FeedType,
                 feed_url = snap.FeedUrl,
                 camera_available = snap.CameraAvailable,

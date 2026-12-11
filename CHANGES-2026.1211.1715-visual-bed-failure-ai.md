@@ -1,0 +1,2 @@
+# Bridge 2026.1211.1715-visual-bed-failure-ai
+Automatic visual bed-clear (P2S/X2D/U1 camera, local Ollama vision, two frames >=85, object/uncertain holds with snapshot evidence, never asks, no time auto-release, auto-pulls qwen2.5vl:7b when no vision model) + nozzle_blob failure detection (auto-pause default ON dashboard-side). Own implementation; Obico/Bambuddy AGPL-3.0 reference only, nothing copied.

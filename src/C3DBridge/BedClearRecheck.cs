@@ -143,13 +143,7 @@ public static class BedClearRecheck
         if (string.Equals((fresh.State ?? "").Trim(), "printing", StringComparison.OrdinalIgnoreCase)
             || string.Equals((fresh.NativeState ?? "").Trim(), "RUNNING", StringComparison.OrdinalIgnoreCase))
             return ("print_started", "printer is printing — its start-time foreign-object check passed");
-        // The 30-minute bound elapsed without
-        // confirmation. The printer's start-time check is
-        // the safety net from here, exactly as the
-        // dispatch path releases it.
-        if (awaitingSinceUtc != DateTime.MinValue
-            && nowUtc - awaitingSinceUtc >= TimeSpan.FromMinutes(HoldMinutes))
-            return ("auto_release_30min", "30-minute bound elapsed without confirmation");
+        // 2026.1211.1715: NO time auto-release — visual check decides; object/uncertain holds.
         // FINISH/FAILED inside the bound, a bare idle
         // word, an error, anything else: no signal, no
         // dismissal. The hold stands until the next due

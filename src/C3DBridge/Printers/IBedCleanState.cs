@@ -34,4 +34,11 @@ public interface IBedCleanState
     /// — the native start-time check passed, so the bed
     /// was clear at start. Same effect as a confirm.</summary>
     void MarkPrintStarted();
+    /// <summary>2026.1211.1715: record automatic camera verdict.</summary>
+    void MarkBedVisual(string state, int confidence, string reason, string model);
+    string BedVisualState { get; }
+    int BedVisualConfidence { get; }
+    string BedVisualReason { get; }
+    long? BedVisualUnix { get; }
+    string BedVisualModel { get; }
 }

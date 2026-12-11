@@ -236,4 +236,62 @@ public static class OllamaClient
         catch { /* an unreadable chat body carries no reply */ }
         return false;
     }
+
+    private static int _visionPullStarted;
+    /// <summary>2026.1211.1715-visual-bed-failure-ai: one bed
+    /// photo to the local vision model. Auto-pulls the default
+    /// vision model once in background when none installed;
+    /// verdict uncertain until it lands — never clear.</summary>
+    public static async Task<BedVisualVerdict> VisionBedAsync(byte[] jpeg, CancellationToken ct)
+    {
+        try
+        {
+            var (online, models) = await GetPresenceAsync(false, null, ct);
+            if (!online) return BedVisualCheck.Uncertain("local AI (Ollama) not running");
+            var model = BedVisualCheck.PickVisionModel(models);
+            if (model is null)
+            {
+                if (Interlocked.Exchange(ref _visionPullStarted, 1) == 0)
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using var http = new HttpClient { Timeout = TimeSpan.FromHours(2) };
+                            using var content = new StringContent(
+                                JsonSerializer.Serialize(new Dictionary<string, object?> { ["model"] = BedVisualCheck.DefaultVisionModel, ["stream"] = false }),
+                                Encoding.UTF8, "application/json");
+                            await http.PostAsync(DefaultBaseUrl + "/api/pull", content);
+                            Program.Log("[bed-visual] Vision model pull finished; next check can judge the bed.");
+                        }
+                        catch (Exception ex) { Program.Log("[bed-visual] Vision model pull failed: " + ex.Message); }
+                        finally { Interlocked.Exchange(ref _visionPullStarted, 0); }
+                    });
+                return BedVisualCheck.Uncertain("no vision model installed yet — pulling " + BedVisualCheck.DefaultVisionModel + " automatically");
+            }
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(180));
+            using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            var body = new Dictionary<string, object?>
+            {
+                ["model"] = model,
+                ["messages"] = new List<Dictionary<string, object?>>
+                {
+                    new() { ["role"] = "user", ["content"] = BedVisualCheck.Prompt,
+                            ["images"] = new List<string> { Convert.ToBase64String(jpeg) } },
+                },
+                ["stream"] = false, ["think"] = false, ["format"] = "json",
+                ["options"] = new Dictionary<string, object?> { ["temperature"] = 0, ["num_predict"] = 200 },
+                ["keep_alive"] = "10m",
+            };
+            using var content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+            using var res = await http.PostAsync(DefaultBaseUrl + "/api/chat", content, timeoutCts.Token);
+            if (!res.IsSuccessStatusCode) return BedVisualCheck.Uncertain("vision model answered " + (int)res.StatusCode, model);
+            var text = await res.Content.ReadAsStringAsync(timeoutCts.Token);
+            return TryParseChatReply(text, out var reply)
+                ? BedVisualCheck.Parse(reply, model)
+                : BedVisualCheck.Uncertain("vision reply unreadable", model);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { return BedVisualCheck.Uncertain("vision check failed: " + ex.Message); }
+    }
 }
