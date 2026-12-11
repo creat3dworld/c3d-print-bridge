@@ -575,6 +575,7 @@ public static class AutoRemap
                 var offer = FilamentCompatibility.NearestWholeJobSubstitute(want.Material, want.Color, live);
                 if (offer is not null)
                     holdDetail += $" Closest match loaded: {offer.Value.Material} {DisplayColor(want.Color)} on tray A{offer.Value.Tray + 1} — the whole job could print in {offer.Value.Material} {DisplayColor(want.Color)} instead (a whole-job change, not a mix; it needs a re-slice for {offer.Value.Material}).";
+                holdDetail += " " + ColourAutofixChecklist.Describe(file, live, holdDetail);
                 return new RemapResult(false, map, false, "", holdDetail, pos);
             }
             var kept = claim is not null && pick.Tray == claim.Value;
@@ -673,7 +674,7 @@ public static class AutoRemap
                 // a colour — because an "any" position has no
                 // colour to name.
                 return new RemapResult(false, map, false, "",
-                    $"filament position {pos + 1} (any {want.Material}) has no free {want.Material} tray",
+                    $"filament position {pos + 1} (any {want.Material}) has no free {want.Material} tray. " + ColourAutofixChecklist.Describe(file, live, $"any {want.Material}"),
                     pos);
             }
             TakeAnyPick(pos, eligible[Random.Shared.Next(eligible.Count)]);
