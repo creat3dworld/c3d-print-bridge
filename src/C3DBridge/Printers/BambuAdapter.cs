@@ -12,7 +12,7 @@
 //     in /cache on the printer's storage.
 //   Report JSON (defensively parsed — missing fields mean
 //     "unverifiable", never a guess):
-//     print.gcode_state: RUNNING / PAUSE / IDLE / FINISH / FAILED
+//     print.gcode_state: RUNNING / PREPARE / PAUSE / IDLE / FINISH / FAILED
 //     print.mc_percent, print.mc_remaining_time
 //     print.ams.ams[].tray[]: tray_type, tray_color (hex, RGB or
 //       RRGGBBAA — alpha LAST). With exactly one populated tray, that tray is the
@@ -639,7 +639,9 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
             var upgrade = ParseUpgradeState(print);
             var state = MapBambuState(gcodeState, printError);
             var faultSummary = BuildFaultSummary(printError, hmsFullCodes);
-            var detail = state == "error" && gcodeState != "FAILED"
+            var detail = state == "printing" && (gcodeState == "PREPARE" || gcodeState == "PREPARING")
+                ? "Preparing to print (heating / levelling)."
+                : state == "error" && gcodeState != "FAILED"
                 ? $"Unrecognized printer state '{gcodeState}'."
                 : gcodeState == "FAILED" && state == "error"
                 ? (faultSummary.Length > 0
@@ -656,7 +658,10 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
             {
                 Name = Name,
                 Type = Type,
-                Ip = Ip,
+                // 2026.1211.1646: report the live-verified
+                // address, not the stale configured one
+                // (P2S cfg 10.0.0.125, live 10.0.0.127).
+                Ip = LiveIp ?? Ip,
                 Serial = SerialKey,
                 Model = ModelFromSerial(_cfg.Serial),
                 State = state,
@@ -4370,7 +4375,10 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     {
         return (gcodeState ?? "").Trim().ToUpperInvariant() switch
         {
-            "RUNNING" => "printing",
+            // 2026.1211.1646: PREPARE/PREPARING is the
+            // printer preparing a print (heating/levelling)
+            // — busy, never an error, never idle.
+            "RUNNING" or "PREPARE" or "PREPARING" => "printing",
             "PAUSE" => "paused",
             "IDLE" or "FINISH" => "idle",
             "FAILED" => printError != 0 ? "error" : "idle",
@@ -5376,7 +5384,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     {
         Name = Name,
         Type = Type,
-        Ip = Ip,
+        Ip = LiveIp ?? Ip,
         Serial = SerialKey,
         Model = ModelFromSerial(_cfg.Serial),
         State = "offline",
