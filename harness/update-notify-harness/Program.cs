@@ -77,7 +77,7 @@ internal static class UpdateNotifyHarness
     private static void SetVerifyStub(Func<Task<UpdateCheckResult>> stub, Action? onCall = null)
     {
         var f = typeof(BridgeUpdateNotifier).GetField("VerifyFunc", BindingFlags.Static | BindingFlags.NonPublic)!;
-        Func<Task<UpdateCheckResult>> wrapped = async () => { onCall?.Invoke(); return await stub(); };
+        Func<DashboardClient, Task<UpdateCheckResult>> wrapped = async _ => { onCall?.Invoke(); return await stub(); };
         f.SetValue(null, wrapped);
     }
 

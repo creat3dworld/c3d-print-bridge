@@ -182,6 +182,30 @@ public sealed class DashboardClient : IDisposable
     /// itself and verifies against GitHub before acting.</summary>
     public bool DashboardUpdateAvailable { get; private set; }
 
+    /// <summary>2026.1211.1540-bridge-updates-dashboard:
+    /// the dashboard's per-bridge auto-update toggle from
+    /// the heartbeat/status response (bridge_auto_update).
+    /// Null = the dashboard did not serve one, so the local
+    /// config toggle stands; when present it OVERRIDES the
+    /// local toggle.</summary>
+    public bool? DashboardAutoUpdate { get; private set; }
+
+    /// <summary>2026.1211.1540: the dashboard's update
+    /// command from the heartbeat/status response
+    /// (bridge_update_command, e.g. "update_now") plus its
+    /// command id when served. Null = no command. The
+    /// notifier dedupes by command id so a command the
+    /// dashboard keeps serving fires once.</summary>
+    public string? BridgeUpdateCommand { get; private set; }
+    public string? BridgeUpdateCommandId { get; private set; }
+    /// <summary>2026.1211.1540: the queued command's
+    /// target_version + channel (§Y command shape {id,
+    /// action, target_version, channel, queued_at}). The
+    /// channel overrides the config channel for the check
+    /// the command triggers.</summary>
+    public string? BridgeUpdateCommandTargetVersion { get; private set; }
+    public string? BridgeUpdateCommandChannel { get; private set; }
+
     /// <summary>SCRIPT VERSIONS (2026.1116.0211, contract
     /// §T.3): the scripts version this bridge has
     /// applied, supplied by the Worker (it owns the
@@ -449,8 +473,96 @@ public sealed class DashboardClient : IDisposable
             if (doc.RootElement.TryGetProperty("bridge_update_available", out var availEl)
                 && (availEl.ValueKind == JsonValueKind.True || availEl.ValueKind == JsonValueKind.False))
                 DashboardUpdateAvailable = availEl.GetBoolean();
+            // 2026.1211.1540: dashboard update controls on
+            // the same response — bridge_auto_update (bool,
+            // overrides the local toggle when present) and
+            // bridge_update_command ("update_now", as a plain
+            // string or an object carrying command + id; a
+            // sibling bridge_update_command_id is also read).
+            // Absent/wrong-typed fields leave the last values
+            // alone, same as the fields above; an explicit
+            // null/empty command clears a served command.
+            if (doc.RootElement.TryGetProperty("bridge_auto_update", out var autoEl)
+                && (autoEl.ValueKind == JsonValueKind.True || autoEl.ValueKind == JsonValueKind.False))
+                DashboardAutoUpdate = autoEl.GetBoolean();
+            if (doc.RootElement.TryGetProperty("bridge_update_command", out var cmdEl))
+            {
+                if (cmdEl.ValueKind == JsonValueKind.Null)
+                {
+                    BridgeUpdateCommand = null;
+                    BridgeUpdateCommandId = null;
+                    BridgeUpdateCommandTargetVersion = null;
+                    BridgeUpdateCommandChannel = null;
+                }
+                else
+                {
+                    var (command, commandId, targetVersion, commandChannel) = Updater.ParseUpdateCommand(cmdEl);
+                    if (command is not null)
+                    {
+                        BridgeUpdateCommand = command;
+                        BridgeUpdateCommandId = commandId;
+                        BridgeUpdateCommandTargetVersion = targetVersion;
+                        BridgeUpdateCommandChannel = commandChannel;
+                    }
+                    else if (cmdEl.ValueKind == JsonValueKind.String)
+                    {
+                        // An explicitly empty string clears.
+                        BridgeUpdateCommand = null;
+                        BridgeUpdateCommandId = null;
+                        BridgeUpdateCommandTargetVersion = null;
+                        BridgeUpdateCommandChannel = null;
+                    }
+                }
+            }
+            if (doc.RootElement.TryGetProperty("bridge_update_command_id", out var cmdIdEl))
+            {
+                if (cmdIdEl.ValueKind == JsonValueKind.String)
+                    BridgeUpdateCommandId = Updater.NullIfBlank(cmdIdEl.GetString());
+                else if (cmdIdEl.ValueKind == JsonValueKind.Number)
+                    BridgeUpdateCommandId = cmdIdEl.GetRawText();
+            }
         }
         catch { return; }
+    }
+
+    /// <summary>2026.1211.1540-bridge-updates-dashboard:
+    /// report update status to the dashboard — POST
+    /// bridge/update/report, Bearer bridge key, body
+    /// {machine_id, version, status, detail, command_id}
+    /// with status checking | downloading | installing |
+    /// succeeded | failed | rolled_back. Called by the
+    /// bridge itself before it exits for an update and on
+    /// next startup from the script's marker; the update
+    /// script never reports (it has no key and must never
+    /// get one). Best-effort and bounded: a failed report
+    /// returns false and is logged, never thrown — an
+    /// update must not hang on its own status report.</summary>
+    public async Task<bool> ReportBridgeUpdateAsync(string status, string? version, string? detail,
+        string? commandId, CancellationToken ct = default)
+    {
+        try
+        {
+            var payload = new Dictionary<string, object?>
+            {
+                ["machine_id"] = _machineId ?? "",
+                ["version"] = string.IsNullOrWhiteSpace(version) ? Program.Version : version.Trim(),
+                ["status"] = (status ?? "").Trim().ToLowerInvariant(),
+                ["detail"] = detail ?? "",
+                ["command_id"] = commandId ?? "",
+            };
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var (ok, code, _) = await SendAsync(HttpMethod.Post,
+                "/wp-json/c3d-shipping/v1/bridge/update/report", payload, timeout.Token);
+            if (!ok)
+                Program.Log($"[update] dashboard status report '{payload["status"]}' was not accepted (HTTP {(int)code}); continuing.");
+            return ok;
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[update] dashboard status report '{status}' failed ({ex.Message}); continuing.");
+            return false;
+        }
     }
 
     /// <summary>CALIBRATION SETTINGS (2026.1207-

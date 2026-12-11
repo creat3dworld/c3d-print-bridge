@@ -2,15 +2,18 @@
 //
 // UPDATE PATHS (2026.1207.1648, CONTRACT.md §Y): TWO paths,
 // in this order.
-//   1. DASHBOARD-SERVED (buyer-facing): the bridge asks its
-//      configured dashboard (GET bridge/update, Bearer bridge
-//      key, channel stable|beta from config) for the latest
-//      version + download URL, and pulls the update from
-//      there. A buyer bridge must never need GitHub.
-//   2. GITHUB (internal/dev + fallback): the public raw
+//   1. DASHBOARD-SERVED (buyer-facing, THE delivery path):
+//      the bridge asks its configured dashboard (GET
+//      bridge/update, Bearer bridge key, channel stable|beta
+//      from config) for the latest version + download URL +
+//      sha256/size, and pulls the update from there. The
+//      dashboard is the delivery mechanism; a buyer bridge
+//      must never need GitHub.
+//   2. GITHUB (internal/dev FALLBACK ONLY): the public raw
 //      Program.cs fetch (+ gh CLI fallback), as before. Used
-//      when the dashboard cannot answer (404/not-implemented/
-//      network/invalid) and for her own shop's dev builds.
+//      ONLY when the dashboard has no release or is
+//      unreachable (404/not-implemented/network/invalid) and
+//      for her own shop's dev builds.
 //      The GitHub repo owner (creat3dworld) stays as the
 //      dev/update source identifier — NOT as a buyer-facing
 //      default and NOT as a dashboard domain.
@@ -72,7 +75,32 @@ public enum UpdateCheckResultKind
     ReinstallLatest,
 }
 
-public sealed record UpdateCheckResult(UpdateCheckResultKind Kind, string CurrentVersion, string? LatestVersion, string Detail, string? DownloadUrl = null, string Source = "github");
+public sealed record UpdateCheckResult(UpdateCheckResultKind Kind, string CurrentVersion, string? LatestVersion, string Detail, string? DownloadUrl = null, string Source = "github",
+    string? Sha256 = null, long? Size = null, bool? DashboardAutoUpdate = null, string? UpdateCommand = null, string? CommandId = null);
+
+/// <summary>2026.1211.1540-bridge-updates-dashboard: the
+/// parsed dashboard update-check response. Sha256/Size pin
+/// the dashboard zip (verified in the update script BEFORE
+/// the bridge is stopped); AutoUpdate/UpdateCommand/
+/// CommandId are the dashboard's update controls riding the
+/// check response (the heartbeat carries the same controls
+/// as bridge_auto_update / bridge_update_command).</summary>
+public sealed record DashboardUpdateInfo(string? LatestVersion, string? DownloadUrl, string? Sha256, long? Size,
+    bool? AutoUpdate, string? UpdateCommand, string? CommandId);
+
+/// <summary>2026.1211.1540: the update marker the update
+/// script writes in the install root (NO secret in it —
+/// versions, command id, status, detail, timestamps only).
+/// The script cannot report to the dashboard itself (that
+/// would need the bridge key in a script file, and
+/// self-elevation would drop any env var carrying it), so
+/// it records the outcome here and the bridge reports it:
+/// terminal statuses (succeeded/failed/rolled_back) on the
+/// next status cycle, and a still-"installing" marker on
+/// the next startup (succeeded when the running version is
+/// the marker's target, failed when it is not).</summary>
+public sealed record UpdateMarker(string? TargetVersion, string? FromVersion, string? CommandId,
+    string Status, string? Detail, DateTime? StartedUtc);
 
 public static class Updater
 {
@@ -97,6 +125,147 @@ public static class Updater
     // set). Owner rule, Dec 3, 2026. Never used to override an
     // existing install's location — the update installs in place.
     public const string DefaultInstallRoot = @"C:\C3D_Bridge";
+
+    /// <summary>2026.1211.1540: marker file name in the
+    /// install root (parent of the app/config dir).</summary>
+    public const string UpdateMarkerFileName = "bridge-update-pending.json";
+
+    public static string UpdateMarkerPath(string? installRoot = null)
+    {
+        var root = installRoot;
+        if (string.IsNullOrWhiteSpace(root))
+            root = Directory.GetParent(Config.AppDir)?.FullName ?? Config.AppDir;
+        return Path.Combine(root, UpdateMarkerFileName);
+    }
+
+    /// <summary>Read the update marker, or null when absent /
+    /// unreadable / not a marker. Never throws: a corrupt
+    /// marker must never block startup.</summary>
+    public static UpdateMarker? ReadUpdateMarker(string? installRoot = null)
+    {
+        try
+        {
+            var path = UpdateMarkerPath(installRoot);
+            if (!File.Exists(path)) return null;
+            return ParseUpdateMarker(File.ReadAllText(path));
+        }
+        catch { return null; }
+    }
+
+    internal static UpdateMarker? ParseUpdateMarker(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            string? Str(string name) =>
+                root.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String
+                    ? NullIfBlank(el.GetString()) : null;
+            var status = (Str("status") ?? "").Trim().ToLowerInvariant();
+            if (status.Length == 0) return null;
+            DateTime? started = null;
+            var startedRaw = Str("started_utc");
+            if (startedRaw is not null && DateTime.TryParse(startedRaw,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal,
+                    out var parsed))
+                started = parsed;
+            return new UpdateMarker(Str("target_version"), Str("from_version"),
+                Str("command_id"), status, Str("detail"), started);
+        }
+        catch { return null; }
+    }
+
+    internal static string? NullIfBlank(string? value)
+        => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    /// <summary>2026.1211.1540: parse an update command value
+    /// in either shape the dashboard may serve it: a plain
+    /// string ("update_now") or an object carrying the
+    /// command under command/action/type plus its id under
+    /// command_id/id — the dashboard's shape is
+    /// {id, action: 'update_now', target_version, channel,
+    /// queued_at} (§Y). Returns (command, commandId,
+    /// targetVersion, channel), any possibly null. Never
+    /// throws.</summary>
+    internal static (string? Command, string? CommandId, string? TargetVersion, string? Channel) ParseUpdateCommand(JsonElement el)
+    {
+        try
+        {
+            if (el.ValueKind == JsonValueKind.String)
+                return (NullIfBlank(el.GetString())?.ToLowerInvariant(), null, null, null);
+            if (el.ValueKind != JsonValueKind.Object) return (null, null, null, null);
+            string? command = null, commandId = null;
+            foreach (var name in new[] { "command", "action", "type" })
+                if (command is null && el.TryGetProperty(name, out var c) && c.ValueKind == JsonValueKind.String)
+                    command = NullIfBlank(c.GetString())?.ToLowerInvariant();
+            foreach (var name in new[] { "command_id", "id" })
+            {
+                if (commandId is not null || !el.TryGetProperty(name, out var idEl)) continue;
+                commandId = idEl.ValueKind switch
+                {
+                    JsonValueKind.String => NullIfBlank(idEl.GetString()),
+                    JsonValueKind.Number => idEl.GetRawText(),
+                    _ => null,
+                };
+            }
+            string? targetVersion = null, channel = null;
+            if (el.TryGetProperty("target_version", out var tvEl) && tvEl.ValueKind == JsonValueKind.String)
+                targetVersion = NullIfBlank(tvEl.GetString());
+            if (el.TryGetProperty("channel", out var chEl) && chEl.ValueKind == JsonValueKind.String)
+            {
+                var ch = NullIfBlank(chEl.GetString())?.ToLowerInvariant();
+                if (ch is "stable" or "beta") channel = ch;
+            }
+            return (command, commandId, targetVersion, channel);
+        }
+        catch { return (null, null, null, null); }
+    }
+
+    /// <summary>2026.1211.1540: parse the dashboard
+    /// update-check response body: latest_version,
+    /// download_url, sha256, size, auto_update,
+    /// update_command (+ command_id alongside it). Every
+    /// field is optional and type-checked — a wrong-typed
+    /// field reads as absent, never as a guess. A sha256
+    /// that is not 64 hex chars is dropped (it could never
+    /// verify; the script then has no pin rather than a
+    /// broken one). Pure, so the harness pins it.</summary>
+    internal static DashboardUpdateInfo ParseDashboardUpdateResponse(string json)
+    {
+        var empty = new DashboardUpdateInfo(null, null, null, null, null, null, null);
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return empty;
+            string? Str(string name) =>
+                root.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String
+                    ? NullIfBlank(el.GetString()) : null;
+            var sha = Str("sha256")?.ToLowerInvariant();
+            if (sha is not null && !(sha.Length == 64 && sha.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+                sha = null;
+            long? size = null;
+            if (root.TryGetProperty("size", out var sizeEl) && sizeEl.ValueKind == JsonValueKind.Number
+                && sizeEl.TryGetInt64(out var sizeVal) && sizeVal > 0)
+                size = sizeVal;
+            bool? autoUpdate = null;
+            if (root.TryGetProperty("auto_update", out var auEl)
+                && auEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                autoUpdate = auEl.GetBoolean();
+            string? command = null, commandId = Str("command_id");
+            if (root.TryGetProperty("update_command", out var cmdEl))
+            {
+                var (parsedCommand, embeddedId, _, _) = ParseUpdateCommand(cmdEl);
+                command = parsedCommand;
+                commandId ??= embeddedId;
+            }
+            return new DashboardUpdateInfo(Str("latest_version"), Str("download_url"),
+                sha, size, autoUpdate, command, commandId);
+        }
+        catch { return empty; }
+    }
 
     // Cache-buster: GitHub's raw file cache can serve the previous
     // version for minutes after a push, so Get updates wrongly
@@ -230,25 +399,29 @@ public static class Updater
     }
 
     /// <summary>DASHBOARD-SERVED UPDATES (2026.1207.1648,
-    /// CONTRACT.md §Y): ask the configured dashboard for
-    /// the latest bridge version + download URL. GitHub
-    /// stays the internal/dev channel and the fallback; a
-    /// buyer bridge must never need GitHub. Returns (ok,
-    /// latestVersion, downloadUrl, detail). ok=false means
-    /// the dashboard could not answer (404/not-implemented/
-    /// network/invalid) — the caller falls back to the
-    /// GitHub check and logs plainly. Never throws; never
-    /// reports up-to-date on a failed check.</summary>
-    public static async Task<(bool Ok, string? LatestVersion, string? DownloadUrl, string Detail)> CheckForDashboardUpdateAsync(
-        string dashboardBaseUrl, string? apiKey, string channel, CancellationToken ct = default)
+    /// CONTRACT.md §Y; 2026.1211.1540): ask the configured
+    /// dashboard — THE delivery path — for the latest bridge
+    /// version + download URL + sha256/size pin + its
+    /// auto_update / update_command controls. GitHub stays
+    /// the internal/dev fallback ONLY, for when the
+    /// dashboard has no release or is unreachable; a buyer
+    /// bridge must never need GitHub. Returns (ok, info,
+    /// detail). ok=false means the dashboard could not
+    /// answer (404/not-implemented/network/invalid/no
+    /// release) — the caller falls back to the GitHub check
+    /// and logs plainly. Never throws; never reports
+    /// up-to-date on a failed check.</summary>
+    public static async Task<(bool Ok, DashboardUpdateInfo? Info, string Detail)> CheckForDashboardUpdateAsync(
+        string dashboardBaseUrl, string? apiKey, string channel, CancellationToken ct = default, string? machineId = null)
     {
         var current = Program.Version;
         var baseUrl = (dashboardBaseUrl ?? "").Trim().TrimEnd('/');
         if (baseUrl.Length == 0)
-            return (false, null, null, "no dashboard URL configured");
+            return (false, null, "no dashboard URL configured");
         var safeChannel = string.IsNullOrWhiteSpace(channel) ? "stable" : channel.Trim().ToLowerInvariant();
         if (safeChannel is not ("stable" or "beta")) safeChannel = "stable";
-        var url = $"{baseUrl}/wp-json/c3d-shipping/v1/bridge/update?channel={Uri.EscapeDataString(safeChannel)}&current={Uri.EscapeDataString(current)}";
+        var url = $"{baseUrl}/wp-json/c3d-shipping/v1/bridge/update?channel={Uri.EscapeDataString(safeChannel)}&current={Uri.EscapeDataString(current)}"
+            + (string.IsNullOrWhiteSpace(machineId) ? "" : $"&machine_id={Uri.EscapeDataString(machineId.Trim())}");
         try
         {
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
@@ -256,48 +429,49 @@ public static class Updater
                 http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey.Trim());
             using var res = await http.GetAsync(url, ct);
             if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
-                return (false, null, null, "dashboard update endpoint not implemented (404)");
+                return (false, null, "dashboard update endpoint not implemented (404)");
             if (!res.IsSuccessStatusCode)
-                return (false, null, null, $"dashboard update check got HTTP {(int)res.StatusCode}");
+                return (false, null, $"dashboard update check got HTTP {(int)res.StatusCode}");
             var json = await res.Content.ReadAsStringAsync(ct);
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            var latest = root.TryGetProperty("latest_version", out var lv) ? lv.GetString() : null;
-            var downloadUrl = root.TryGetProperty("download_url", out var du) ? du.GetString() : null;
-            if (string.IsNullOrWhiteSpace(latest))
-                return (false, null, null, "dashboard answered but gave no usable latest_version");
-            return (true, latest.Trim(), string.IsNullOrWhiteSpace(downloadUrl) ? null : downloadUrl.Trim(),
-                $"Dashboard ({safeChannel} channel) reports latest v{latest.Trim()}.");
+            var info = ParseDashboardUpdateResponse(json);
+            if (string.IsNullOrWhiteSpace(info.LatestVersion))
+                return (false, null, "dashboard answered but gave no usable latest_version (no release)");
+            return (true, info,
+                $"Dashboard ({safeChannel} channel) reports latest v{info.LatestVersion}.");
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
-            return (false, null, null, $"dashboard update check failed: {ex.Message}");
+            return (false, null, $"dashboard update check failed: {ex.Message}");
         }
     }
 
     /// <summary>DASHBOARD-SERVED UPDATES (2026.1207.1648,
-    /// §Y): the combined check — dashboard first, GitHub
-    /// fallback. A buyer bridge updates from its own
-    /// dashboard; a dev build still comes from GitHub when
-    /// the dashboard cannot answer. The result's Source
-    /// says which path answered ("dashboard" | "github");
-    /// DownloadUrl is set only on a dashboard Available.</summary>
+    /// §Y; 2026.1211.1540): the combined check — dashboard
+    /// first (it is the delivery path), GitHub fallback
+    /// ONLY when the dashboard has no release or is
+    /// unreachable. The result's Source says which path
+    /// answered ("dashboard" | "github"); DownloadUrl +
+    /// Sha256/Size + the dashboard's auto_update /
+    /// update_command controls ride a dashboard result.</summary>
     public static async Task<UpdateCheckResult> CheckForUpdateWithDashboardAsync(
-        string dashboardBaseUrl, string? apiKey, string channel, CancellationToken ct = default)
+        string dashboardBaseUrl, string? apiKey, string channel, CancellationToken ct = default, string? machineId = null)
     {
         var current = Program.Version;
-        var (ok, latest, downloadUrl, detail) = await CheckForDashboardUpdateAsync(dashboardBaseUrl, apiKey, channel, ct);
-        if (!ok)
+        var (ok, info, detail) = await CheckForDashboardUpdateAsync(dashboardBaseUrl, apiKey, channel, ct, machineId);
+        if (!ok || info is null)
         {
-            Program.Log($"Update check: {detail}; falling back to the GitHub check.");
+            Program.Log($"Update check: {detail}; falling back to the GitHub check (fallback only — the dashboard is the delivery path).");
             return await CheckForUpdateAsync();
         }
-        if (CompareVersions(latest!, current) <= 0)
-            return new UpdateCheckResult(UpdateCheckResultKind.UpToDate, current, latest,
-                $"Already up to date (v{current}) — checked against your dashboard.", null, "dashboard");
-        return new UpdateCheckResult(UpdateCheckResultKind.Available, current, latest,
-            $"Version v{latest} is available from your dashboard (you have v{current}).", downloadUrl, "dashboard");
+        if (CompareVersions(info.LatestVersion!, current) <= 0)
+            return new UpdateCheckResult(UpdateCheckResultKind.UpToDate, current, info.LatestVersion,
+                $"Already up to date (v{current}) — checked against your dashboard.", null, "dashboard",
+                info.Sha256, info.Size, info.AutoUpdate, info.UpdateCommand, info.CommandId);
+        return new UpdateCheckResult(UpdateCheckResultKind.Available, current, info.LatestVersion,
+            $"Version v{info.LatestVersion} is available from your dashboard (you have v{current}).",
+            info.DownloadUrl, "dashboard",
+            info.Sha256, info.Size, info.AutoUpdate, info.UpdateCommand, info.CommandId);
     }
 
     public static async Task<UpdateCheckResult> CheckForUpdateAsync()
@@ -423,20 +597,39 @@ public static class Updater
 
     /// <summary>Launch the update script and return. The caller
     /// must close the tray app right after this returns, so the
-    /// installer can overwrite the exe. The script itself runs
-    /// the installer, verifies the new --version, reports the
-    /// result in its own message box, and starts the bridge task.
+    /// installer can overwrite the exe. The script itself
+    /// downloads + verifies the update BEFORE stopping the
+    /// bridge, backs up the app dir, runs the installer,
+    /// verifies the new --version, rolls back to the backup
+    /// when verification fails, writes the outcome marker
+    /// (no secret — the bridge reports it to the dashboard),
+    /// reports the result in its own message box, and starts
+    /// the bridge task on every outcome.
     /// latestVersion is null for a reinstall-latest (the version
     /// could not be read): the script then verifies the new exe
     /// reports ANY version instead of matching a specific one.
-    /// downloadUrl (dashboard-served update, §Y) replaces the
-    /// git-pull/GitHub-zip source: the script downloads that zip
-    /// (self-authenticating URL) instead. Returns false (with a
-    /// reason) when the update cannot even be started; a started
-    /// update reports its own outcome.</summary>
-    public static bool StartUpdate(string? latestVersion, out string reason, string? downloadUrl = null)
+    /// downloadUrl (dashboard-served update, §Y — the dashboard
+    /// is the delivery path) replaces the git-pull/GitHub-zip
+    /// fallback source: the script downloads that zip
+    /// (self-authenticating URL) instead, and when sha256 is
+    /// set it verifies the downloaded zip's SHA-256 (and size,
+    /// when set) before expanding or installing anything — a
+    /// mismatch aborts with the old bridge untouched.
+    /// commandId rides into the marker so the bridge's status
+    /// reports can name the dashboard command. Returns false
+    /// (with a reason) when the update cannot even be started;
+    /// a started update reports its own outcome.</summary>
+    public static bool StartUpdate(string? latestVersion, out string reason, string? downloadUrl = null,
+        string? sha256 = null, string? commandId = null, long? size = null)
     {
         reason = "";
+        var normalizedSha = NullIfBlank(sha256)?.ToLowerInvariant();
+        if (normalizedSha is not null
+            && !(normalizedSha.Length == 64 && normalizedSha.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+        {
+            reason = "Could not start the update: the dashboard gave a SHA-256 that is not 64 hex characters, so the download could not be verified.";
+            return false;
+        }
         try
         {
             var appDir = Config.AppDir;
@@ -451,12 +644,13 @@ public static class Updater
             {
                 // No source folder yet (e.g. installed from a zip, not the
                 // installer): do NOT fail here. The update script below
-                // downloads the public repo zip into the source folder
+                // downloads the update zip into the source folder
                 // first, so the installer exists by the time it runs.
-                Program.Log("Update: no installer in the source folder; the update script will download the repo first.");
+                Program.Log("Update: no installer in the source folder; the update script will download the update first.");
             }
             var scriptPath = Path.Combine(Path.GetTempPath(), "C3DBridge-update.ps1");
-            var script = BuildUpdateScript(parent, sourceDir, installer, appDir, latestVersion, downloadUrl);
+            var script = BuildUpdateScript(parent, sourceDir, installer, appDir, latestVersion, downloadUrl,
+                normalizedSha, commandId, size);
             File.WriteAllText(scriptPath, script);
             // PROMPT-FREE UPDATES (2026.1206.1806): record
             // whether this process is elevated before the
@@ -493,65 +687,97 @@ public static class Updater
         }
     }
 
-    private static string BuildUpdateScript(string installRoot, string sourceDir, string installer, string appDir, string? latestVersion, string? downloadUrl = null)
+    private static string Ps(string? value) => (value ?? "").Replace("'", "''");
+
+    private static string BuildUpdateScript(string installRoot, string sourceDir, string installer, string appDir, string? latestVersion, string? downloadUrl = null,
+        string? sha256 = null, string? commandId = null, long? size = null)
     {
-        // No secrets in this script: public repo URLs only, plus
-        // local paths. The private-repo fallback (gh) is not used
-        // here: if the repo was still private, the check above
-        // already required gh sign-in, and git/gh then use that
-        // sign-in for the fetch. A public repo needs no auth.
-        // A dashboard download URL (§Y) is self-authenticating
-        // (short-lived token in the query string) and needs no
-        // header either — it is the ONLY source when set: the
-        // git-pull branch is skipped, because the dashboard zip
-        // is authoritative for that update. The zip shape must
-        // match the GitHub archive: a single top-level folder
-        // containing the source tree with
-        // src/C3DBridge/C3DBridge.csproj + the installer.
+        // No secrets in this script: the dashboard download URL
+        // is self-authenticating (short-lived token), the
+        // GitHub fallback URLs are public, and the marker it
+        // writes carries versions/command id/status only. The
+        // bridge key is NEVER in here and never passed by env
+        // var (self-elevation would drop it anyway) — the
+        // bridge itself reports status to the dashboard before
+        // exiting and again on next startup from the marker.
+        // A dashboard download URL (§Y) is the ONLY source when
+        // set: the git-pull branch is skipped, because the
+        // dashboard zip is authoritative for that update — the
+        // dashboard is the delivery path, GitHub is fallback
+        // only. The zip shape matches the GitHub archive (a
+        // single top-level folder containing the source tree),
+        // with a root-level source tree also accepted.
         // latestVersion is null for a reinstall-latest (the
         // version could not be read): the script then verifies
         // the new exe reports ANY version instead of matching
         // a specific one.
+        //
+        // ORDER (2026.1211.1540): backup-log, then download +
+        // SHA-256/size verify + expand, ALL before the bridge
+        // is stopped — a bad download aborts with the old
+        // bridge untouched and its task restarted. Only then:
+        // stop, back up the app dir, install, verify the new
+        // version, and roll the app dir back from the backup
+        // when verification fails.
         var zipUrl = $@"https://github.com/{RepoOwner}/{RepoName}/archive/refs/heads/{Branch}.zip";
-        var dashboardZipUrl = string.IsNullOrWhiteSpace(downloadUrl) ? null : downloadUrl.Trim().Replace("'", "''");
-        var sourceStep = dashboardZipUrl is null
-            ? $@"
-if (Test-Path '{sourceDir}\\.git') {{
-    Write-Host 'Updating the bridge source (git pull)...'
-    git -C '{sourceDir}' pull
-}} else {{
-    Write-Host 'Refreshing the bridge source (public download)...'
-    $zip = Join-Path $env:TEMP 'c3d-bridge-update.zip'
-    Invoke-WebRequest -Uri '{zipUrl}' -OutFile $zip -UseBasicParsing
+        var dashboardZipUrl = string.IsNullOrWhiteSpace(downloadUrl) ? null : Ps(downloadUrl.Trim());
+        var expectedSha = NullIfBlank(sha256)?.ToLowerInvariant();
+        var expandStep = $@"
     $tmp = Join-Path $env:TEMP 'c3d-bridge-update-src'
     if (Test-Path $tmp) {{ Remove-Item $tmp -Recurse -Force }}
     Expand-Archive $zip $tmp
-    $inner = Get-ChildItem $tmp -Directory | Select-Object -First 1
-    if (Test-Path '{sourceDir}') {{ Remove-Item '{sourceDir}' -Recurse -Force }}
-    Move-Item $inner.FullName '{sourceDir}'
+    if (Test-Path (Join-Path $tmp 'src\C3DBridge\C3DBridge.csproj')) {{
+        $innerPath = $tmp
+    }} else {{
+        $inner = Get-ChildItem $tmp -Directory | Select-Object -First 1
+        if (-not $inner) {{ throw 'The downloaded update zip is empty or has no source folder.' }}
+        $innerPath = $inner.FullName
+    }}
+    if (Test-Path '{Ps(sourceDir)}') {{ Remove-Item '{Ps(sourceDir)}' -Recurse -Force }}
+    Move-Item $innerPath '{Ps(sourceDir)}'
     Remove-Item $zip -Force -ErrorAction SilentlyContinue
-    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-}}"
-            : $@"
+    if (Test-Path $tmp) {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}";
+        string sourceStep;
+        if (dashboardZipUrl is null)
+        {
+            sourceStep = $@"
+if (Test-Path '{Ps(sourceDir)}\.git') {{
+    Write-Host 'Updating the bridge source (git pull, GitHub fallback)...'
+    git -C '{Ps(sourceDir)}' pull
+    if ($LASTEXITCODE -ne 0) {{ throw ('git pull failed (exit code ' + $LASTEXITCODE + ').') }}
+}} else {{
+    Write-Host 'Refreshing the bridge source (public GitHub download, fallback)...'
+    $zip = Join-Path $env:TEMP 'c3d-bridge-update.zip'
+    Invoke-WebRequest -Uri '{zipUrl}' -OutFile $zip -UseBasicParsing{expandStep}
+}}";
+        }
+        else
+        {
+            var verifyStep = "";
+            if (size is > 0)
+                verifyStep += $@"
+$downloadedSize = (Get-Item $zip).Length
+if ($downloadedSize -ne {size.Value}) {{
+    throw ('Downloaded update size mismatch: expected {size.Value} bytes, got ' + $downloadedSize + '. Aborting before install; the old bridge was not touched.')
+}}";
+            if (expectedSha is not null)
+                verifyStep += $@"
+$actualSha256 = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+if ($actualSha256 -ne '{expectedSha}') {{
+    throw ('Downloaded update SHA-256 mismatch: expected {expectedSha}, got ' + $actualSha256 + '. Aborting before install; the old bridge was not touched.')
+}}
+Write-Host 'Downloaded update SHA-256 verified.'";
+            sourceStep = $@"
 Write-Host 'Downloading the bridge update from the dashboard...'
 $zip = Join-Path $env:TEMP 'c3d-bridge-update.zip'
-Invoke-WebRequest -Uri '{dashboardZipUrl}' -OutFile $zip -UseBasicParsing
-$tmp = Join-Path $env:TEMP 'c3d-bridge-update-src'
-if (Test-Path $tmp) {{ Remove-Item $tmp -Recurse -Force }}
-Expand-Archive $zip $tmp
-$inner = Get-ChildItem $tmp -Directory | Select-Object -First 1
-if (Test-Path '{sourceDir}') {{ Remove-Item '{sourceDir}' -Recurse -Force }}
-Move-Item $inner.FullName '{sourceDir}'
-Remove-Item $zip -Force -ErrorAction SilentlyContinue
-Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue";
+Invoke-WebRequest -Uri '{dashboardZipUrl}' -OutFile $zip -UseBasicParsing{verifyStep}{expandStep}";
+        }
         var versionLabel = latestVersion is null ? "the latest version" : $"v{latestVersion}";
         var versionMatch = latestVersion is null ? @"C3D Print Bridge \d" : Regex.Escape(latestVersion);
+        var fromVersionMatch = Regex.Escape(Program.Version);
         var successText = latestVersion is null
             ? "'Bridge reinstalled to the latest version (' + $ver + '). It is starting now.'"
             : "'Bridge updated to ' + $ver + '. It is starting now.'";
-        var failText = latestVersion is null
-            ? "'Bridge reinstall did not verify: the installed program reports ' + $ver + '. Your old config and key were preserved. Try Get updates again, or reinstall with the normal install command.'"
-            : $"'Bridge update did not verify: expected v{latestVersion}, the installed program reports ' + $ver + '. Your old config and key were preserved. Try Get updates again, or reinstall with the normal install command.'";
         return $@"
 $ErrorActionPreference = 'Stop'
 # Self-elevate (admin + Bypass) before doing any work; the non-elevated
@@ -559,7 +785,7 @@ $ErrorActionPreference = 'Stop'
 # PROMPT-FREE UPDATES (2026.1206.1806): this branch fires ONLY when
 # the bridge itself runs non-elevated. The 1806 installer registers
 # the bridge task at RunLevel Highest, so a bridge installed by
-# 1806+ is elevated and never reaches this branch — no UAC prompt,
+# 1806+ is elevated and never reaches this branch - no UAC prompt,
 # no waiting on a tap. A bridge still running from an older install
 # (task without RunLevel) prompts once here; the 1806 install then
 # fixes the task, so later updates are prompt-free.
@@ -568,55 +794,150 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
     exit
 }}
-# 2026.1204.1795-watchdog: tell the watchdog an update is
-# running — it must not restart the bridge mid-install. The
-# installer creates the same lock and removes it at its end;
-# this copy covers the git-pull/download window before the
-# installer starts. Removed after the version check below,
-# on the success path and the failure path alike.
-New-Item -ItemType File -Force -Path '{installRoot}\bridge-updating.lock' | Out-Null
-Write-Host 'C3D Print Bridge updater — updating to {versionLabel}...'
-# QUEUE-CLEARING (2026.1206.1803, item 3): back up the
-# diagnostic evidence BEFORE stopping the bridge — the
-# 08:01 Dec 6 update wiped bridge.log and the failed-slices
-# folders, destroying the only record of two 04:01 Bambu
-# Studio access-violation crashes. The backup runs while the
-# bridge is still alive (its own --backup-log), and a backup
-# failure ABORTS the update: a failed evidence copy is a
-# reason not to update, never a reason to update blind.
-# The installer also preserves failed-slices + bridge.log
-# from the app dir itself, so the evidence survives even if
-# this step's Bridge-Backup copy is the only one.
-Write-Host 'Backing up bridge.log and failed slices before the update...'
-& '{appDir}\C3DBridge.exe' --backup-log
-if ($LASTEXITCODE -ne 0) {{
+# 2026.1211.1540-bridge-updates-dashboard: outcome marker in
+# the install root. NO secret in it (versions, command id,
+# status, detail, timestamps only) - the bridge reports it
+# to the dashboard on its next status cycle / next startup,
+# because this script has no bridge key and must never get
+# one (self-elevation would drop an env var anyway).
+$markerPath = '{Ps(installRoot)}\{UpdateMarkerFileName}'
+$lockPath = '{Ps(installRoot)}\bridge-updating.lock'
+$rollbackDir = '{Ps(installRoot)}\app-rollback'
+$targetVersion = '{Ps(latestVersion)}'
+$fromVersion = '{Ps(Program.Version)}'
+$commandId = '{Ps(commandId)}'
+$startedUtc = (Get-Date).ToUniversalTime().ToString('o')
+function Write-UpdateMarker($status, $detail) {{
+    try {{
+        [ordered]@{{
+            target_version = $targetVersion
+            from_version = $fromVersion
+            command_id = $commandId
+            status = $status
+            detail = [string]$detail
+            started_utc = $startedUtc
+            updated_utc = (Get-Date).ToUniversalTime().ToString('o')
+        }} | ConvertTo-Json | Set-Content -Path $markerPath -Encoding ASCII
+    }} catch {{ }}
+}}
+function Show-UpdateMessage($text) {{
     Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.MessageBox]::Show('Bridge update aborted: the pre-update backup failed (exit code ' + $LASTEXITCODE + '). The bridge was NOT stopped and NOT updated — the diagnostic evidence could not be copied first. Try Get updates again, or back up the log manually.', 'C3D Print Bridge')
-    Remove-Item '{installRoot}\bridge-updating.lock' -Force -ErrorAction SilentlyContinue
+    [System.Windows.Forms.MessageBox]::Show($text, 'C3D Print Bridge')
+}}
+function Restart-BridgeTask {{
+    Start-ScheduledTask -TaskName 'C3D Print Bridge' -ErrorAction SilentlyContinue
+}}
+function Stop-BridgeProcesses {{
+    Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 15; $i++) {{
+        if (-not (Get-Process C3DBridge -ErrorAction SilentlyContinue)) {{ return $true }}
+        Start-Sleep -Seconds 1
+    }}
+    return (-not (Get-Process C3DBridge -ErrorAction SilentlyContinue))
+}}
+# 2026.1204.1795-watchdog: tell the watchdog an update is
+# running - it must not restart the bridge mid-install. The
+# installer creates the same lock and removes it at its end;
+# this copy covers the download window before the installer
+# starts. Removed on every outcome path below.
+New-Item -ItemType File -Force -Path $lockPath | Out-Null
+Write-UpdateMarker 'installing' 'Update to {Ps(versionLabel)} started.'
+Write-Host 'C3D Print Bridge updater - updating to {Ps(versionLabel)}...'
+try {{
+    # QUEUE-CLEARING (2026.1206.1803, item 3): back up the
+    # diagnostic evidence BEFORE stopping the bridge - the
+    # 08:01 Dec 6 update wiped bridge.log and the failed-slices
+    # folders, destroying the only record of two 04:01 Bambu
+    # Studio access-violation crashes. The backup runs while the
+    # bridge is still alive (its own --backup-log), and a backup
+    # failure ABORTS the update: a failed evidence copy is a
+    # reason not to update, never a reason to update blind.
+    Write-Host 'Backing up bridge.log and failed slices before the update...'
+    & '{Ps(appDir)}\C3DBridge.exe' --backup-log
+    if ($LASTEXITCODE -ne 0) {{
+        throw ('the pre-update backup failed (exit code ' + $LASTEXITCODE + ') - the diagnostic evidence could not be copied first')
+    }}
+    # DOWNLOAD + VERIFY BEFORE STOPPING THE BRIDGE
+    # (2026.1211.1540): the dashboard zip is downloaded and
+    # its SHA-256/size checked here, while the old bridge is
+    # still intact. Any failure in this block aborts with
+    # the old bridge untouched.
+{sourceStep}
+    if (-not (Test-Path '{Ps(sourceDir)}\src\C3DBridge\C3DBridge.csproj')) {{
+        throw 'the update source is incomplete: project file not found in {Ps(sourceDir)}'
+    }}
+    if (-not (Test-Path '{Ps(installer)}')) {{
+        throw 'the update source is incomplete: installer not found in {Ps(sourceDir)}'
+    }}
+}} catch {{
+    $abortDetail = $_.Exception.Message
+    Write-UpdateMarker 'failed' ('Update aborted before install: ' + $abortDetail)
+    Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
+    Restart-BridgeTask
+    Show-UpdateMessage ('Bridge update aborted before install: ' + $abortDetail + '. The old bridge was NOT touched and is starting again. Try Get updates again, or reinstall with the normal install command.')
     exit 1
 }}
+# Download verified - only now stop the bridge.
 Start-Sleep -Seconds 3
-Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 2
-{sourceStep}
-if (-not (Test-Path '{sourceDir}\src\C3DBridge\C3DBridge.csproj')) {{
-    $foundProj = Get-ChildItem '{sourceDir}' -Recurse -Filter 'C3DBridge.csproj' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $foundProj) {{
-        Add-Type -AssemblyName System.Windows.Forms
-        [System.Windows.Forms.MessageBox]::Show('Update source is incomplete: project file not found in {sourceDir}. The old bridge was NOT touched. Try Get updates again, or install the prebuilt version instead.', 'C3D Print Bridge')
-        exit 1
-    }}
+if (-not (Stop-BridgeProcesses)) {{
+    Write-UpdateMarker 'failed' 'Update aborted: the running bridge would not stop, so nothing was installed.'
+    Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
+    Show-UpdateMessage 'Bridge update aborted: the running bridge would not stop, so nothing was installed. The old bridge is still running. Try Get updates again.'
+    exit 1
 }}
-Write-Host 'Running the installer in place ({installRoot}) — your config and key are preserved...'
-powershell -NoProfile -ExecutionPolicy Bypass -File '{installer}' -InstallDir '{installRoot}' -SourceDir '{sourceDir}' -FromUpdate
-$ver = & '{installRoot}\app\C3DBridge.exe' --version 2>$null
-Remove-Item '{installRoot}\bridge-updating.lock' -Force -ErrorAction SilentlyContinue
-Add-Type -AssemblyName System.Windows.Forms
-if ($ver -match '{versionMatch}') {{
-    Start-ScheduledTask -TaskName 'C3D Print Bridge' -ErrorAction SilentlyContinue
-    [System.Windows.Forms.MessageBox]::Show({successText}, 'C3D Print Bridge')
-}} else {{
-    [System.Windows.Forms.MessageBox]::Show({failText}, 'C3D Print Bridge')
+# FAILURE ROLLBACK (2026.1211.1540): copy the whole app dir
+# aside before the installer touches it. If the new version
+# does not verify, this copy is restored and the scheduled
+# task restarted, so a bad build never strands the farm.
+try {{
+    if (Test-Path $rollbackDir) {{ Remove-Item $rollbackDir -Recurse -Force }}
+    New-Item -ItemType Directory -Path $rollbackDir | Out-Null
+    Copy-Item '{Ps(appDir)}\*' $rollbackDir -Recurse -Force
+}} catch {{
+    $backupDetail = $_.Exception.Message
+    Write-UpdateMarker 'failed' ('Update aborted: the pre-install app backup failed: ' + $backupDetail)
+    Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
+    Restart-BridgeTask
+    Show-UpdateMessage ('Bridge update aborted: the pre-install backup of the current bridge failed (' + $backupDetail + '). The old bridge was NOT touched and is starting again.')
+    exit 1
+}}
+Write-Host 'Running the installer in place ({Ps(installRoot)}) - your config and key are preserved...'
+powershell -NoProfile -ExecutionPolicy Bypass -File '{Ps(installer)}' -InstallDir '{Ps(installRoot)}' -SourceDir '{Ps(sourceDir)}' -FromUpdate
+$installerExit = $LASTEXITCODE
+$ver = & '{Ps(installRoot)}\app\C3DBridge.exe' --version 2>$null
+if ($null -eq $ver) {{ $ver = '' }}
+if ($installerExit -eq 0 -and $ver -match '{versionMatch}') {{
+    Write-UpdateMarker 'succeeded' ('Bridge updated to ' + $ver + '.')
+    Remove-Item $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
+    Restart-BridgeTask
+    Show-UpdateMessage {successText}
+    exit 0
+}}
+# Version verify failed - roll the app dir back.
+$failDetail = 'installer exit code ' + $installerExit + '; installed program reports ' + $ver + '; expected {Ps(versionLabel)}'
+try {{
+    if (-not (Stop-BridgeProcesses)) {{ throw 'the failed bridge would not stop for rollback' }}
+    Remove-Item '{Ps(appDir)}' -Recurse -Force
+    New-Item -ItemType Directory -Path '{Ps(appDir)}' | Out-Null
+    Copy-Item ($rollbackDir + '\*') '{Ps(appDir)}' -Recurse -Force
+    $oldVer = & '{Ps(appDir)}\C3DBridge.exe' --version 2>$null
+    if ($null -eq $oldVer -or $oldVer -notmatch '{fromVersionMatch}') {{
+        throw ('the restored program reports ' + $oldVer)
+    }}
+    Write-UpdateMarker 'rolled_back' ('Update did not verify (' + $failDetail + '); rolled back to ' + $oldVer + '.')
+    Remove-Item $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
+    Restart-BridgeTask
+    Show-UpdateMessage ('Bridge update did not verify (' + $failDetail + '). The previous bridge (' + $oldVer + ') was restored and is starting now. Your config and key were preserved. Try Get updates again, or reinstall with the normal install command.')
+    exit 1
+}} catch {{
+    $rollbackDetail = $_.Exception.Message
+    Write-UpdateMarker 'failed' ('Update did not verify (' + $failDetail + ') and rollback failed: ' + $rollbackDetail + '. App backup kept at ' + $rollbackDir + '.')
+    Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
+    Restart-BridgeTask
+    Show-UpdateMessage ('Bridge update did not verify (' + $failDetail + ') and the rollback also failed (' + $rollbackDetail + '). The previous bridge backup is kept at ' + $rollbackDir + ' - restore it over the app folder, then start the C3D Print Bridge task.')
+    exit 1
 }}
 ";
     }

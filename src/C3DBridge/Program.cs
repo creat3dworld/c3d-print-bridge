@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1211.1532-hourly-system-info";
+    public const string Version = "2026.1211.1540-bridge-updates-dashboard";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -328,6 +328,14 @@ public static class Program
             }
             return 0;
         }
+
+        // 2026.1211.1540-bridge-updates-dashboard: surface a
+        // leftover update marker at startup; the notifier
+        // reports its outcome to the dashboard on the first
+        // status cycle (succeeded when this running version
+        // is the marker's target, failed/rolled_back when the
+        // marker says so).
+        BridgeUpdateNotifier.LogPendingMarkerOnStartup();
 
         var (cfg, error) = Config.Load();
         if (cfg is null)

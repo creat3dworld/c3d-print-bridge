@@ -2702,13 +2702,83 @@ public sealed class TrayApplicationContext : ApplicationContext
             // 2026.1207.1648 (§Y): the dashboard download URL rides along when the
             // dashboard verified the update; otherwise the GitHub path runs.
             if (_autoUpdateRunning || _exitRequested) return;
-            if (!Updater.StartUpdate(version, out var reason, BridgeUpdateNotifier.PendingDownloadUrl))
+            _autoUpdateRunning = true;
+            _ = InstallPendingUpdateAsync(version);
+        };
+    }
+
+    // 2026.1211.1540-bridge-updates-dashboard: report one
+    // update status to the dashboard from the tray. Uses the
+    // Worker's DashboardClient when it is running; otherwise
+    // a short-lived client from config + stored key. The
+    // bridge reports checking/downloading/installing itself
+    // before exiting; the outcome comes back via the update
+    // script's marker on the next status cycle / startup —
+    // the script never gets the bridge key. Best-effort:
+    // a failed report never blocks an update.
+    private async Task ReportUpdateStatusAsync(string status, string? version, string? detail, string? commandId)
+    {
+        try
+        {
+            if (_dashboard is not null)
             {
-                Program.Log($"[update-notify] update could not start: {reason}");
+                await BridgeUpdateNotifier.ReportStatusAsync(_dashboard, status, version, detail, commandId);
                 return;
             }
+            var (cfg, _) = Config.Load();
+            if (cfg is null) return;
+            using var dashboard = new DashboardClient(cfg.DashboardBaseUrl, cfg.BridgeName, Config.ReadKey(), cfg);
+            await BridgeUpdateNotifier.ReportStatusAsync(dashboard, status, version, detail, commandId);
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[update] status report '{status}' failed (continuing): {ex.Message}");
+        }
+    }
+
+    // 2026.1211.1540: the shared install start — report
+    // downloading, launch the update script (which verifies
+    // the dashboard zip's SHA-256 before stopping the
+    // bridge), report installing, and let the caller exit.
+    // A start failure is reported as failed. Returns whether
+    // the update script was launched.
+    private async Task<bool> StartUpdateWithReportsAsync(string? version, string? downloadUrl,
+        string? sha256, string? commandId, long? size)
+    {
+        await ReportUpdateStatusAsync("downloading", version,
+            "Downloading the bridge update" + (downloadUrl is null ? " (GitHub fallback)." : " from the dashboard."),
+            commandId);
+        if (!Updater.StartUpdate(version, out var reason, downloadUrl, sha256, commandId, size))
+        {
+            Program.Log($"[update] update could not start: {reason}");
+            await ReportUpdateStatusAsync("failed", version, reason, commandId);
+            return false;
+        }
+        await ReportUpdateStatusAsync("installing", version,
+            "Update downloaded/verified by the update script; installing now.", commandId);
+        return true;
+    }
+
+    private async Task InstallPendingUpdateAsync(string version)
+    {
+        try
+        {
+            // 2026.1211.1540: the pending dashboard pin +
+            // command id ride into the update script/marker.
+            if (!await StartUpdateWithReportsAsync(version, BridgeUpdateNotifier.PendingDownloadUrl,
+                    BridgeUpdateNotifier.PendingSha256, BridgeUpdateNotifier.PendingCommandId,
+                    BridgeUpdateNotifier.PendingSize))
+                return;
             ExitApp();
-        };
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[update-notify] install failed to start (continuing): {ex.Message}");
+        }
+        finally
+        {
+            if (!_exitRequested) _autoUpdateRunning = false;
+        }
     }
 
     /// <summary>Silent auto-update check. Unlike manual Get
@@ -2743,7 +2813,9 @@ public sealed class TrayApplicationContext : ApplicationContext
         try
         {
             var (cfg, _) = Config.Load();
-            if (cfg is null || !cfg.AutoUpdate) return;
+            // 2026.1211.1540: the dashboard's bridge_auto_update
+            // overrides the local toggle when present.
+            if (cfg is null || !(_dashboard?.DashboardAutoUpdate ?? cfg.AutoUpdate)) return;
             // The Action1 client check keeps its old guard: it
             // can pop an admin prompt, so it still runs only
             // when no print is running. The VERSION check below
@@ -2771,20 +2843,28 @@ public sealed class TrayApplicationContext : ApplicationContext
                 }
             }
             // DASHBOARD-SERVED UPDATES (2026.1207.1648, §Y):
-            // dashboard first (channel from config), GitHub
-            // fallback — the check itself decides the source.
+            // dashboard first (channel from config) — the
+            // dashboard is the delivery path; GitHub fallback
+            // only when it has no release or is unreachable.
+            await ReportUpdateStatusAsync("checking", Program.Version,
+                "Auto-update check started.", null);
             var result = await Updater.CheckForUpdateWithDashboardAsync(
-                cfg.DashboardBaseUrl, Config.ReadKey(), cfg.UpdateChannel);
+                cfg.DashboardBaseUrl, Config.ReadKey(), cfg.UpdateChannel, default, cfg.MachineId);
             switch (result.Kind)
             {
                 case UpdateCheckResultKind.Available:
-                    Program.Log($"Auto-update: {result.Detail} Updating now.");
-                    if (!await WaitForInstallReadyAsync()) break;
-                    if (!Updater.StartUpdate(result.LatestVersion!, out var reason, result.DownloadUrl))
+                    // The check response's auto_update also
+                    // overrides the local toggle for this check.
+                    if (result.DashboardAutoUpdate == false)
                     {
-                        Program.Log($"Auto-update could not start: {reason}");
+                        Program.Log($"Auto-update: {result.Detail} Dashboard auto-update is OFF; not installing.");
                         break;
                     }
+                    Program.Log($"Auto-update: {result.Detail} Updating now.");
+                    if (!await WaitForInstallReadyAsync()) break;
+                    if (!await StartUpdateWithReportsAsync(result.LatestVersion!, result.DownloadUrl,
+                            result.Sha256, result.CommandId, result.Size))
+                        break;
                     ExitApp();
                     break;
                 case UpdateCheckResultKind.ReinstallLatest:
@@ -2793,11 +2873,8 @@ public sealed class TrayApplicationContext : ApplicationContext
                     // latest instead of getting stuck.
                     Program.Log($"Auto-update: {result.Detail} Reinstalling the latest now.");
                     if (!await WaitForInstallReadyAsync()) break;
-                    if (!Updater.StartUpdate(null, out var reinstallReason))
-                    {
-                        Program.Log($"Auto-update could not start: {reinstallReason}");
+                    if (!await StartUpdateWithReportsAsync(null, null, null, null, null))
                         break;
-                    }
                     ExitApp();
                     break;
                 default:
@@ -2837,7 +2914,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             // The wait can outlast a settings change: re-read
             // auto-update before installing.
             var (cfg, _) = Config.Load();
-            if (cfg is null || !cfg.AutoUpdate)
+            if (cfg is null || !(_dashboard?.DashboardAutoUpdate ?? cfg.AutoUpdate))
             {
                 Program.Log("Auto-update: install deferred — auto-update was turned off while waiting for the transfer to finish.");
                 return false;
@@ -2856,11 +2933,15 @@ public sealed class TrayApplicationContext : ApplicationContext
         try
         {
             // DASHBOARD-SERVED UPDATES (2026.1207.1648, §Y):
-            // dashboard first (channel from config), GitHub
-            // fallback — the check itself decides the source.
+            // dashboard first (channel from config) — the
+            // dashboard is the delivery path; GitHub fallback
+            // only when it has no release or is unreachable.
             var (cfg, _) = Config.Load();
+            await ReportUpdateStatusAsync("checking", Program.Version,
+                "Manual Get updates check started.", null);
             var result = await Updater.CheckForUpdateWithDashboardAsync(
-                cfg?.DashboardBaseUrl ?? "", Config.ReadKey(), cfg?.UpdateChannel ?? "stable");
+                cfg?.DashboardBaseUrl ?? "", Config.ReadKey(), cfg?.UpdateChannel ?? "stable",
+                default, cfg?.MachineId);
             switch (result.Kind)
             {
                 case UpdateCheckResultKind.UpToDate:
@@ -2889,9 +2970,10 @@ public sealed class TrayApplicationContext : ApplicationContext
                         $"{result.Detail}\n\nUpdate now? The bridge will close so the installer can replace it, then start again with your config and key preserved.",
                         "C3D Print Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                     if (answer != DialogResult.Yes) break;
-                    if (!Updater.StartUpdate(result.LatestVersion!, out var reason, result.DownloadUrl))
+                    if (!await StartUpdateWithReportsAsync(result.LatestVersion!, result.DownloadUrl,
+                            result.Sha256, result.CommandId, result.Size))
                     {
-                        MessageBox.Show($"Update could not start: {reason}", "C3D Print Bridge",
+                        MessageBox.Show("Update could not start — see bridge.log for the reason.", "C3D Print Bridge",
                             MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         break;
                     }
@@ -2918,9 +3000,9 @@ public sealed class TrayApplicationContext : ApplicationContext
                         $"{result.Detail}\n\nReinstall the latest bridge now? The bridge will close so the installer can replace it, then start again with your config and key preserved.",
                         "C3D Print Bridge", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                     if (reinstallAnswer != DialogResult.Yes) break;
-                    if (!Updater.StartUpdate(null, out var reinstallReason))
+                    if (!await StartUpdateWithReportsAsync(null, null, null, null, null))
                     {
-                        MessageBox.Show($"Update could not start: {reinstallReason}", "C3D Print Bridge",
+                        MessageBox.Show("Update could not start — see bridge.log for the reason.", "C3D Print Bridge",
                             MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         break;
                     }
