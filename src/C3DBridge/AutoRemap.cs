@@ -414,7 +414,8 @@ public static class AutoRemap
         int[] usedPositions,
         int?[]? claimed,
         IReadOnlyList<LiveTray> live,
-        IReadOnlyDictionary<int, int>? cachedAnyPicks = null)
+        IReadOnlyDictionary<int, int>? cachedAnyPicks = null,
+        IReadOnlyCollection<int>? supportPositions = null)
     {
         var count = file.Count;
         var size = Math.Max(count, 1);
@@ -504,6 +505,22 @@ public static class AutoRemap
 
             LiveTray? ScanFor(Func<string, string, bool> colorMatch)
             {
+                // LESS PURGE WASTE (2026.1211.0103, Marlena Dec
+                // 11 01:02): among the trays that match at this
+                // tier, prefer one on an AMS unit this job
+                // already uses — fewer unit switches, fewer
+                // purges. The tier still decides first (an
+                // exact shade on another unit beats a same-name
+                // tray on this one); the unit is only the
+                // tie-break inside one tier.
+                var usedUnits = new HashSet<int>();
+                foreach (var takenTray in taken.Keys)
+                {
+                    var takenLive = live.FirstOrDefault(t => t.Tray == takenTray);
+                    if (takenLive is not null)
+                        usedUnits.Add(takenLive.AmsId);
+                }
+                LiveTray? first = null;
                 foreach (var tray in live)
                 {
                     if (string.IsNullOrWhiteSpace(tray.Material))
@@ -514,9 +531,11 @@ public static class AutoRemap
                         continue;
                     if (taken.TryGetValue(tray.Tray, out var served) && !SameFilament(served, want))
                         continue;
-                    return tray;
+                    first ??= tray;
+                    if (usedUnits.Contains(tray.AmsId))
+                        return tray;
                 }
-                return null;
+                return first;
             }
 
             var pick = ClaimIf(ColorsMatchExact) ?? ScanFor(ColorsMatchExact);
@@ -543,9 +562,20 @@ public static class AutoRemap
                 // library file; the file_parsed report now
                 // carries the plate's filaments so the
                 // dashboard can flag the disagreement.
-                return new RemapResult(false, map, false, "",
-                    $"filament position {pos + 1} ({want.Material} {DisplayColor(want.Color)}) has no live AMS tray holding it — load {want.Material} {DisplayColor(want.Color)} or set the tray, job left queued",
-                    pos);
+                // CLOSEST MATCH (2026.1211.0103, Marlena Dec
+                // 11 01:02): when the exact filament is not
+                // loaded, name the nearest whole-job
+                // substitute that IS loaded (same colour,
+                // substitute material — the whole job would
+                // print in it, never a mix). An offer only:
+                // applying it needs a re-slice for the new
+                // material, so the bridge never swaps the
+                // material here.
+                var holdDetail = $"filament position {pos + 1} ({want.Material} {DisplayColor(want.Color)}) has no live AMS tray holding it — load {want.Material} {DisplayColor(want.Color)} or set the tray, job left queued";
+                var offer = FilamentCompatibility.NearestWholeJobSubstitute(want.Material, want.Color, live);
+                if (offer is not null)
+                    holdDetail += $" Closest match loaded: {offer.Value.Material} {DisplayColor(want.Color)} on tray A{offer.Value.Tray + 1} — the whole job could print in {offer.Value.Material} {DisplayColor(want.Color)} instead (a whole-job change, not a mix; it needs a re-slice for {offer.Value.Material}).";
+                return new RemapResult(false, map, false, "", holdDetail, pos);
             }
             var kept = claim is not null && pick.Tray == claim.Value;
             map[pos] = pick.Tray;
@@ -648,8 +678,74 @@ public static class AutoRemap
             }
             TakeAnyPick(pos, eligible[Random.Shared.Next(eligible.Count)]);
         }
+        // NO-MIX GATE (2026.1211.0103, Marlena Dec 11 01:02):
+        // the resolved materials across the OBJECT positions
+        // must all bond together — a mix would fail the print.
+        // Support positions are exempt (supports are meant to
+        // separate, so a support material may be a different
+        // type). A mix fails with a plain-words reason naming
+        // both positions and the fix; the job never ships
+        // mixed. A whole-job change is NOT a mix: when every
+        // object position resolves to the SAME substitute
+        // material, the gate passes (the substitution itself
+        // is decided upstream — an override or a re-slice —
+        // never here).
+        var mixRefusal = CheckObjectCompatibility(file, usedPositions, map, live, supportPositions);
+        if (mixRefusal is not null)
+            return mixRefusal;
         var detail = "auto-remap: " + string.Join("; ", lines) + "; file still declares its original trays";
         return new RemapResult(true, map, changed, detail, null);
+    }
+
+    /// <summary>NO-MIX GATE (2026.1211.0103): the resolved
+    /// material per used OBJECT position must bond with every
+    /// other object position's resolved material
+    /// (FilamentCompatibility.MaterialsBond). Support positions
+    /// are exempt. Returns a failed RemapResult naming the
+    /// mix in plain words, or null when the job is uniform
+    /// (or uniformly substituted). The resolved material is
+    /// the live tray's material for the position's mapped
+    /// tray, falling back to the file's declared material
+    /// when the tray is not in the live list.</summary>
+    internal static RemapResult? CheckObjectCompatibility(
+        IReadOnlyList<PlateFilament> file,
+        int[] usedPositions,
+        int?[] map,
+        IReadOnlyList<LiveTray> live,
+        IReadOnlyCollection<int>? supportPositions)
+    {
+        string? ResolvedMaterial(int pos)
+        {
+            if (pos >= 0 && pos < map.Length && map[pos] is int trayIdx)
+            {
+                var tray = live.FirstOrDefault(t => t.Tray == trayIdx);
+                if (tray is not null && !string.IsNullOrWhiteSpace(tray.Material))
+                    return tray.Material;
+            }
+            return pos >= 0 && pos < file.Count ? file[pos].Material : null;
+        }
+        var objectPositions = usedPositions
+            .Where(p => p >= 0 && p < file.Count)
+            .Where(p => supportPositions is null || !supportPositions.Contains(p))
+            .ToArray();
+        for (var i = 0; i < objectPositions.Length; i++)
+        {
+            for (var j = i + 1; j < objectPositions.Length; j++)
+            {
+                var a = objectPositions[i];
+                var b = objectPositions[j];
+                var ma = ResolvedMaterial(a);
+                var mb = ResolvedMaterial(b);
+                if (string.IsNullOrWhiteSpace(ma) || string.IsNullOrWhiteSpace(mb))
+                    continue;
+                if (FilamentCompatibility.MaterialsBond(ma, mb))
+                    continue;
+                return new RemapResult(false, map, false, "",
+                    $"filament position {b + 1} resolved to {mb} but filament position {a + 1} is {ma} — {ma} and {mb} do not bond together, so the print would fail. Load matching filament for all object positions, or change the whole job to one material (support material may differ).",
+                    b);
+            }
+        }
+        return null;
     }
 
     private static bool SameFilament((string Material, string Color) a, PlateFilament b) =>

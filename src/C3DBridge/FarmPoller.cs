@@ -2253,7 +2253,14 @@ public sealed class FarmPoller
             if (AnyTrayCache.TryGetValue(job.JobId, out var cached))
                 cachedAnyPicks = new Dictionary<int, int>(cached);
         }
-        var result = AutoRemap.Remap(file, usedPositions, claimed, liveTrays, cachedAnyPicks);
+        // SUPPORT EXCEPTION (2026.1211.0103): the plate's own
+        // support positions (from its embedded header) ride
+        // into the remap, so the no-mix gate exempts exactly
+        // the positions the file defines as support. A plate
+        // that carries no support info passes none — the gate
+        // is strict for it.
+        var supportPositions = BambuPlatePackager.ReadPlateSupportPositions(platePath);
+        var result = AutoRemap.Remap(file, usedPositions, claimed, liveTrays, cachedAnyPicks, supportPositions);
         if (!result.Ok)
         {
             // Name the override when the failing position
@@ -2348,6 +2355,29 @@ public sealed class FarmPoller
     /// job that must not be re-sliced.</summary>
     internal static bool LiveResliceDiagnosisApplies(FarmJob job) =>
         string.Equals((job.Status ?? "").Trim(), "queued", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>TOOL-HEAD REMATCH (2026.1211.0103-tool-remap-
+    /// autoslice-queue-filament, Marlena Dec 11, 2026, 00:57):
+    /// true for a QUEUED or a bridge-confirmation-PENDING job —
+    /// the two statuses a dispatch-to-start may run for. The
+    /// dispatch-time tool remap (plain G-code + Bambu plate)
+    /// rewrites tool numbers in a TEMP file at send time,
+    /// BEFORE the start command is sent, so a pending job's
+    /// start has not been forwarded yet and the remap cannot
+    /// strand a confirmation. Deliberately wider than
+    /// LiveResliceDiagnosisApplies (queued only): a re-slice
+    /// diagnosis for a pending job WOULD strand the
+    /// confirmation, so that stays queued-only — but the remap
+    /// is not a re-slice, it is the fix that lets the pending
+    /// job start instead of re-parsing and holding forever
+    /// (the Concave Arches case: file T0, slot T1,
+    /// pending_bridge_confirmation, remap never fired because
+    /// this gate read queued-only). A printing job never
+    /// reaches a remap (the dispatch guard already returns
+    /// early for any other status).</summary>
+    internal static bool DispatchToolRemapApplies(FarmJob job) =>
+        string.Equals((job.Status ?? "").Trim(), "queued", StringComparison.OrdinalIgnoreCase)
+        || string.Equals((job.Status ?? "").Trim(), "pending_bridge_confirmation", StringComparison.OrdinalIgnoreCase);
 
     private async Task TryStartFarmJobAsync(FarmJob job, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
@@ -2980,10 +3010,12 @@ public sealed class FarmPoller
         // remap runs AFTER the parse and BEFORE the file-tool
         // gate, for non-Bambu plates only, with the `slice`
         // gate ON only (OFF sends the file as-is — no remap),
-        // and for QUEUED jobs only (LiveResliceDiagnosisApplies
-        // — a printing or bridge-confirmation-pending job never
-        // reaches a remap; the dispatch path already requires
-        // idle, and this is the dispatch-to-start method only).
+        // and for a QUEUED or bridge-confirmation-PENDING job
+        // (DispatchToolRemapApplies — the remap rewrites a temp
+        // file before the start is sent, so a pending job's
+        // start has not been forwarded yet; a printing job never
+        // reaches a remap, and this is the dispatch-to-start
+        // method only).
         // Bambu plates never remap (isBambuPlate → skip). A
         // failed plan or a failed verification falls through
         // to the existing file-tool gate unchanged (it holds
@@ -3001,7 +3033,7 @@ public sealed class FarmPoller
         // the file-tool hold reason below can carry it to the
         // dashboard instead of leaving it in the log only.
         var toolRemapRefusal = "";
-        if (!isBambuPlate && gates.Slice && LiveResliceDiagnosisApplies(job))
+        if (!isBambuPlate && gates.Slice && DispatchToolRemapApplies(job))
         {
             var liveHead = Safety.LiveHeadForJob(job.Material, job.Color, live);
             if (liveHead is not null && declaredIdx is not null && liveHead.Value != declaredIdx.Value)
@@ -3274,10 +3306,12 @@ public sealed class FarmPoller
         // plate, never the original. Conditions, all required:
         // a Bambu plate on a DUAL-nozzle printer (a P2S has no
         // aux nozzle to remap away from), the `slice` gate ON
-        // (OFF sends the file as-is — no remap), a QUEUED job
-        // only (LiveResliceDiagnosisApplies — a printing or
-        // bridge-confirmation-pending job never reaches a
-        // remap), and the live head for the job's
+        // (OFF sends the file as-is — no remap), a QUEUED or
+        // bridge-confirmation-PENDING job
+        // (DispatchToolRemapApplies — the remap rewrites a temp
+        // plate before the start is sent, so a pending job's
+        // start has not been forwarded yet), and the live head
+        // for the job's
         // material+color IS the job's own tray (Safety.
         // LiveHeadForJob — table-aware for named colors — must
         // equal trayIdx: a stale slot means the dashboard
@@ -3299,7 +3333,7 @@ public sealed class FarmPoller
         // file_parsed totals report below (the 1772 pattern:
         // the report describes the bytes about to be sent),
         // and the started reason carries the remap note.
-        if (isBambuPlate && adapter is BambuAdapter bambuRemap && bambuRemap.IsDualNozzle && gates.Slice && LiveResliceDiagnosisApplies(job))
+        if (isBambuPlate && adapter is BambuAdapter bambuRemap && bambuRemap.IsDualNozzle && gates.Slice && DispatchToolRemapApplies(job))
         {
             double? liveNozzleMm = null;
             if (live.NozzleDiameters.TryGetValue(

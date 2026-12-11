@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1210.2240-bridge-errors-permanent-fixes";
+    public const string Version = "2026.1211.0114-tool-remap-filament-compat";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

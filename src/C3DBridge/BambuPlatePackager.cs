@@ -1241,6 +1241,18 @@ public static class BambuPlatePackager
         public string? NozzleDiameter;
         public string? PrinterModel;
         public bool? SupportEnabled;
+        /// <summary>SUPPORT EXCEPTION (2026.1211.0103): the
+        /// slicer's support filament index into the filament
+        /// list (0-based, the same value
+        /// project_settings.config carries — the dashboard's
+        /// read_3mf_support_filament reads it as an array
+        /// index). Null when the header does not carry it.</summary>
+        public int? SupportFilament;
+        /// <summary>SUPPORT EXCEPTION (2026.1211.0103): the
+        /// per-filament support flags (filament_is_support,
+        /// 0/1 in filament order). Empty when the header
+        /// does not carry them.</summary>
+        public List<int> FilamentIsSupport { get; } = new();
     }
 
     /// <summary>Read the slicer settings block at the top of a
@@ -1298,6 +1310,39 @@ public static class BambuPlatePackager
         catch
         {
             return (Array.Empty<(string, string)>(), new[] { 0 });
+        }
+    }
+
+    /// <summary>SUPPORT EXCEPTION (2026.1211.0103-tool-remap-
+    /// autoslice-queue-filament): the used filament positions
+    /// that are the file's support filament — from the
+    /// embedded G-code header (support_filament index and/or
+    /// filament_is_support flags). Empty when the plate
+    /// carries neither, when support is disabled, or when the
+    /// plate cannot be read — never throws, never guesses.
+    /// The no-mix gate exempts exactly these positions.</summary>
+    internal static int[] ReadPlateSupportPositions(string platePath)
+    {
+        try
+        {
+            using var zip = ZipFile.OpenRead(platePath);
+            var gcodeEntry = zip.GetEntry("Metadata/plate_1.gcode");
+            if (gcodeEntry is null)
+                return Array.Empty<int>();
+            using var gcodeStream = gcodeEntry.Open();
+            var header = ParseGcodeHeader(gcodeStream);
+            var used = PreSendVerifier.ReadUsedPositions(zip);
+            var support = new HashSet<int>();
+            if (header.SupportFilament is int sup && sup >= 0)
+                support.Add(sup);
+            for (var i = 0; i < header.FilamentIsSupport.Count; i++)
+                if (header.FilamentIsSupport[i] == 1)
+                    support.Add(i);
+            return used.Where(p => support.Contains(p)).ToArray();
+        }
+        catch
+        {
+            return Array.Empty<int>();
         }
     }
 
@@ -1376,6 +1421,21 @@ public static class BambuPlatePackager
                         {
                             if (int.TryParse(t.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var n)
                                 && n >= 1 && n <= 2) h.FilamentMap.Add(n);
+                        }
+                        break;
+                    case "support_filament":
+                        // SUPPORT EXCEPTION (2026.1211.0103):
+                        // the slicer's support filament index
+                        // (0-based, same value as
+                        // project_settings.config).
+                        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sup)
+                            && sup >= 0) h.SupportFilament = sup;
+                        break;
+                    case "filament_is_support":
+                        foreach (var t in value.Split(';'))
+                        {
+                            if (int.TryParse(t.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var f)
+                                && (f == 0 || f == 1)) h.FilamentIsSupport.Add(f);
                         }
                         break;
                     case "physical_extruder_map":
