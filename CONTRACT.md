@@ -317,7 +317,9 @@ When the bridge authenticates with the previous key, the heartbeat/status respon
 | cpu | Free text (hardware probe) |
 | gpu | Free text |
 | ram | Free text |
-| storage | Free text |
+| storage | Free text — legacy aggregate, derived from the same hourly snapshot as `drives` |
+| drives | Array of `{ drive, total_bytes, free_bytes }` — every fixed, ready drive present at the last hourly system-info refresh (bridge 2026.1211.1532-hourly-system-info). Dynamic enumeration (`DriveInfo.GetDrives()`): no hardcoded drive letters; a drive added/removed mid-run appears/disappears at the next refresh without a bridge restart. `drive` is the label as enumerated, e.g. `C:`; byte counts are integers at refresh time. |
+| system_info_updated_at | Integer, Unix seconds — when the hourly system-info snapshot (cpu/gpu/ram/os/drives/storage) was collected. The bridge re-enumerates the devices themselves at most once an hour: all drives present then, GPU/display adapters, CPU, RAM, OS. Local printers re-enumerate on their 5-minute background cache and slicers are checked live on every heartbeat, so every device class is re-enumerated within an hour and newly added/removed devices appear without a restart. |
 | os | Free text |
 | slicers | Array, subset of `bambu-studio` / `snapmaker-orca` / `orcaslicer` |
 | slice_status | `idle` / `busy` / absent |

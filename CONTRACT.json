@@ -1301,10 +1301,13 @@
     "gpu",
     "ram",
     "storage",
+    "drives",
+    "system_info_updated_at",
     "os",
     "slicers",
     "slice_status",
     "slicer_config",
+    "slicer_status",
     "local_printers",
     "thermal_printer_name",
     "scripts_version"

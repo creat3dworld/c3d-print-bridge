@@ -57,7 +57,7 @@ public static class MachineInfo
     /// null and the dashboard keeps its stored value.</summary>
     public static object? BuildSliceMachineBlock(string machineId, string? machineName, BridgeConfig cfg, string? sliceStatus, int scriptsVersion)
     {
-        var hw = Hardware.Value;
+        var hw = HardwareCache.Get().Value;
         var status = sliceStatus == "busy" ? "busy" : sliceStatus == "idle" ? "idle" : null;
         // LOCAL PRINTER DETECTION (2026.1115.2147, contract
         // §Q.6): the installed Windows queues + the effective
@@ -75,6 +75,14 @@ public static class MachineInfo
             gpu = hw.Gpu,
             ram = hw.Ram,
             storage = hw.Storage,
+            // HOURLY SYSTEM INFO (2026.1211.1532-hourly-system-info,
+            // contract §D.4): per-drive fixed ready drives as
+            // enumerated at the last hourly refresh — dynamic, no
+            // hardcoded drive letters — plus when that snapshot
+            // was taken (Unix seconds). Legacy storage aggregate
+            // above is kept, derived from the same snapshot.
+            drives = hw.Drives,
+            system_info_updated_at = hw.SystemInfoUpdatedAt,
             os = hw.Os,
             slicers = SlicersPresent(cfg),
             slice_status = status,
@@ -153,7 +161,7 @@ public static class MachineInfo
     private static DateTime _localPrintersCacheAt = DateTime.MinValue;
     private static DateTime _localPrintersLastAttempt = DateTime.MinValue;
     private static bool _localPrintersRefreshRunning;
-    private static readonly TimeSpan LocalPrintersCacheTtl = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan LocalPrintersCacheTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan LocalPrintersAttemptThrottle = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan LocalPrintersEnumerateTimeout = TimeSpan.FromSeconds(10);
     private static readonly IReadOnlyList<LocalPrinter> NoLocalPrinters = Array.Empty<LocalPrinter>();
@@ -412,21 +420,154 @@ public static class MachineInfo
         try { return File.Exists(path.Trim()); } catch { return false; }
     }
 
-    // Hardware does not change while the bridge runs, so it is
-    // probed once and cached. A probe that throws returns ""
-    // for that field — never a crash, never a guess.
-    private sealed record HardwareInfo(string Cpu, string Gpu, string Ram, string Storage, string Os);
+    // HOURLY SYSTEM INFO (2026.1211.1532-hourly-system-info):
+    // hardware is re-enumerated at most once an hour, not probed
+    // once and cached forever. Every refresh re-runs the whole
+    // enumeration — CPU, GPU/display adapters (registry display
+    // class), RAM, OS, and ALL fixed ready drives present at
+    // that moment (DriveInfo.GetDrives(), dynamic: a drive
+    // added/removed mid-run appears/disappears at the next
+    // refresh without a bridge restart; no drive letter is
+    // hardcoded). Printers refresh faster (LocalPrinters, 5-min
+    // background cache) and slicers are checked live on every
+    // heartbeat (SlicersPresent / SlicerResolver), so every
+    // device class is re-enumerated within an hour. A probe
+    // that throws returns "" / skips that one drive — never a
+    // crash, never a guess.
+    public static readonly TimeSpan SystemInfoCacheTtl = TimeSpan.FromHours(1);
 
-    private static readonly Lazy<HardwareInfo> Hardware = new(CollectHardware);
+    /// <summary>One fixed ready drive in the slice_machine
+    /// block (contract §D.4): drive label as enumerated
+    /// (e.g. "C:"), total and free bytes at refresh time.</summary>
+    public sealed record DriveEntry(
+        [property: JsonPropertyName("drive")] string Drive,
+        [property: JsonPropertyName("total_bytes")] long TotalBytes,
+        [property: JsonPropertyName("free_bytes")] long FreeBytes);
 
-    private static HardwareInfo CollectHardware()
+    /// <summary>One raw drive candidate before filtering —
+    /// the pure input SelectFixedReadyDrives tests against,
+    /// so enumeration refresh (drive added/removed) is
+    /// provable without real hardware.</summary>
+    public sealed record DriveCandidate(
+        string Drive, bool IsFixed, bool IsReady, long TotalBytes, long FreeBytes);
+
+    /// <summary>Keep only fixed, ready drives with a usable
+    /// label, normalize "C:\\" to "C:", de-duplicate by
+    /// label (first wins), sort by label. Dynamic: whatever
+    /// the enumeration returned is what is reported.</summary>
+    public static List<DriveEntry> SelectFixedReadyDrives(IEnumerable<DriveCandidate> candidates)
     {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<DriveEntry>();
+        foreach (var c in candidates)
+        {
+            if (!c.IsFixed || !c.IsReady) continue;
+            var label = (c.Drive ?? "").Trim().TrimEnd('\\', '/');
+            if (label.Length == 0) label = (c.Drive ?? "").Trim();
+            if (label.Length == 0 || !seen.Add(label)) continue;
+            list.Add(new DriveEntry(label, Math.Max(0, c.TotalBytes), Math.Max(0, c.FreeBytes)));
+        }
+        list.Sort((a, b) => string.Compare(a.Drive, b.Drive, StringComparison.OrdinalIgnoreCase));
+        return list;
+    }
+
+    /// <summary>Thread-safe expiring cache with an injected
+    /// clock and collector, so cache-expiry / re-enumeration
+    /// is unit-testable: Get() serves the cached value while
+    /// younger than the TTL and re-collects (under the lock,
+    /// so concurrent heartbeats trigger exactly one refresh)
+    /// once it is at least TTL old. A collector that throws
+    /// keeps the last good value (its timestamp stays old, so
+    /// the next Get retries); with no good value yet the
+    /// exception propagates. The collector receives the
+    /// collection timestamp so the snapshot can stamp itself
+    /// (system_info_updated_at) with exactly that moment.</summary>
+    public sealed class ExpiringCache<T>
+    {
+        private readonly object _lock = new();
+        private readonly Func<DateTimeOffset, T> _collect;
+        private readonly Func<DateTimeOffset> _clock;
+        private readonly TimeSpan _ttl;
+        private T? _value;
+        private DateTimeOffset _collectedAt;
+        private bool _hasValue;
+
+        public ExpiringCache(Func<DateTimeOffset, T> collect, Func<DateTimeOffset> clock, TimeSpan ttl)
+        {
+            _collect = collect;
+            _clock = clock;
+            _ttl = ttl;
+        }
+
+        public (T Value, DateTimeOffset CollectedAt) Get()
+        {
+            lock (_lock)
+            {
+                var now = _clock();
+                if (_hasValue && now - _collectedAt < _ttl)
+                    return (_value!, _collectedAt);
+                try
+                {
+                    var fresh = _collect(now);
+                    _value = fresh;
+                    _collectedAt = now;
+                    _hasValue = true;
+                    return (fresh, now);
+                }
+                catch
+                {
+                    if (_hasValue) return (_value!, _collectedAt);
+                    throw;
+                }
+            }
+        }
+    }
+
+    private sealed record HardwareInfo(
+        string Cpu, string Gpu, string Ram, string Storage, string Os,
+        IReadOnlyList<DriveEntry> Drives, long SystemInfoUpdatedAt);
+
+    private static readonly ExpiringCache<HardwareInfo> HardwareCache = new(
+        CollectHardware, () => DateTimeOffset.UtcNow, SystemInfoCacheTtl);
+
+    private static HardwareInfo CollectHardware(DateTimeOffset collectedAt)
+    {
+        var drives = CollectDrives();
         return new HardwareInfo(
             Cpu: CpuDescription(),
             Gpu: GpuDescription(),
             Ram: RamDescription(),
-            Storage: StorageDescription(),
-            Os: OsDescription());
+            Storage: StorageDescription(drives),
+            Os: OsDescription(),
+            Drives: drives,
+            SystemInfoUpdatedAt: collectedAt.ToUnixTimeSeconds());
+    }
+
+    /// <summary>Enumerate every drive present right now and
+    /// keep the fixed ready ones. Per-drive try/catch: one
+    /// unreadable drive must not hide the rest.</summary>
+    private static List<DriveEntry> CollectDrives()
+    {
+        var candidates = new List<DriveCandidate>();
+        try
+        {
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                try
+                {
+                    var ready = drive.IsReady;
+                    candidates.Add(new DriveCandidate(
+                        drive.Name,
+                        drive.DriveType == DriveType.Fixed,
+                        ready,
+                        ready ? drive.TotalSize : 0,
+                        ready ? drive.TotalFreeSpace : 0));
+                }
+                catch { /* one unreadable drive must not hide the rest */ }
+            }
+        }
+        catch { return new List<DriveEntry>(); }
+        return SelectFixedReadyDrives(candidates);
     }
 
     private static string CpuDescription()
@@ -482,28 +623,16 @@ public static class MachineInfo
         catch { return ""; }
     }
 
-    private static string StorageDescription()
+    /// <summary>Legacy aggregate storage string, derived
+    /// from the same hourly drive snapshot as drives[] so
+    /// the two can never disagree.</summary>
+    private static string StorageDescription(IReadOnlyList<DriveEntry> drives)
     {
-        try
-        {
-            long total = 0, free = 0;
-            var count = 0;
-            foreach (var drive in DriveInfo.GetDrives())
-            {
-                if (drive.DriveType != DriveType.Fixed || !drive.IsReady) continue;
-                try
-                {
-                    total += drive.TotalSize;
-                    free += drive.TotalFreeSpace;
-                    count++;
-                }
-                catch { /* one unreadable drive must not hide the rest */ }
-            }
-            if (count == 0 || total <= 0) return "";
-            const double gb = 1024.0 * 1024.0 * 1024.0;
-            return $"{total / gb:N0} GB total across {count} drive(s) ({free / gb:N0} GB free)";
-        }
-        catch { return ""; }
+        long total = 0, free = 0;
+        foreach (var d in drives) { total += d.TotalBytes; free += d.FreeBytes; }
+        if (drives.Count == 0 || total <= 0) return "";
+        const double gb = 1024.0 * 1024.0 * 1024.0;
+        return $"{total / gb:N0} GB total across {drives.Count} drive(s) ({free / gb:N0} GB free)";
     }
 
     private static string OsDescription()
