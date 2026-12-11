@@ -17,6 +17,11 @@ Hourly system info in the `slice_machine` heartbeat/status block
   (Unix seconds, when the snapshot was collected). Legacy
   `storage` aggregate string is kept, derived from the same
   snapshot so the two never disagree.
+- Startup scan kept (Marlena, Dec 11 2026): the cache starts
+  empty, so the first heartbeat/status after bridge start
+  always does the full enumeration — the hourly re-scan never
+  replaces or delays the startup check; the 1-hour TTL only
+  applies after that first collection.
 - Every other device class already re-enumerates within the
   hour and is unchanged: local printers on their 5-minute
   background cache, slicers checked live on every heartbeat

@@ -57,6 +57,15 @@ public static class MachineInfo
     /// null and the dashboard keeps its stored value.</summary>
     public static object? BuildSliceMachineBlock(string machineId, string? machineName, BridgeConfig cfg, string? sliceStatus, int scriptsVersion)
     {
+        // STARTUP SCAN (Marlena, Dec 11 2026): the cache starts
+        // empty, so the FIRST heartbeat/status after bridge
+        // start always does the full device enumeration
+        // (CPU/GPU/RAM/OS/all drives) — the hourly re-scan
+        // never replaces or delays the startup check. Only
+        // after that first collection does the 1-hour TTL
+        // apply. Printers likewise start enumerating on the
+        // first call (5-min background cache) and slicers are
+        // checked live below on every heartbeat.
         var hw = HardwareCache.Get().Value;
         var status = sliceStatus == "busy" ? "busy" : sliceStatus == "idle" ? "idle" : null;
         // LOCAL PRINTER DETECTION (2026.1115.2147, contract

@@ -28,8 +28,12 @@ var cache = new MachineInfo.ExpiringCache<List<string>>(
     at => { collections++; return new List<string>(devices); },
     () => now, MachineInfo.SystemInfoCacheTtl);
 Check(MachineInfo.SystemInfoCacheTtl == TimeSpan.FromHours(1), "system-info TTL is exactly 1h");
+// STARTUP: a fresh cache (bridge just started) must collect on
+// the very first Get — the first heartbeat after start does the
+// full enumeration, it does not wait an hour for the re-scan.
+Check(collections == 0, "startup: nothing collected before first heartbeat");
 var first = cache.Get();
-Check(collections == 1 && first.Value.Contains("D:") && first.CollectedAt == now, "first Get collects + stamps");
+Check(collections == 1 && first.Value.Contains("D:") && first.CollectedAt == now, "startup: first heartbeat full enumeration collects + stamps (hourly TTL only after this)");
 devices = new List<string> { "C:", "E:", "F:", "GPU-B", "Printer-2" }; // D: removed, E:/F: added, GPU+printer swapped
 now = now.AddMinutes(59);
 var cached = cache.Get();
