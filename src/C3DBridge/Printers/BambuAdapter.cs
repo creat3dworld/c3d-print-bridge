@@ -2622,25 +2622,10 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 // for the data channel, which Bambu printers on current
                 // firmware require (proven live Nov 3, 2026: 90MB via curl
                 // succeeded where the built-in uploader failed).
-                if (FtpsPool.CurlBroken(attempt.Host))
-                {
-                    var direct = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
-                    // STALL RETRY (2026.1212.1006): a stall abort
-                    // freed the session; drain, then ONE built-in
-                    // retry on a fresh session before failing.
-                    if (!direct.Ok && direct.Reason.Contains("stalled", StringComparison.OrdinalIgnoreCase)
-                        && DateTime.UtcNow - uploadStarted < overallBudget)
-                    {
-                        FtpsHealth.NoteStall(attempt.Host); Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host} stalled ({CurlFtps.OneLine(direct.Reason)}); draining {FtpsPool.CongestionDrain.TotalMinutes:F0} min and retrying built-in once (single probe).");
-                        FtpsPool.MarkCongested(attempt.Host, direct.Reason);
-                        await Task.Delay(FtpsPool.CongestionDrain, ct);
-                        direct = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
-                    }
-                    if (direct.Ok) { LogUploadTarget(attempt.Host); RecordCacheUpload(uploadFileName, localPath); return (true, ""); }
-                    firstReason ??= "built-in uploader (curl rung skipped, TLS broken): " + CurlFtps.OneLine(direct.Reason);
-                    Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 via built-in only failed ({CurlFtps.OneLine(direct.Reason)})");
-                    continue;
-                }
+                // 2026.1212.1412-ftps-explicit-curl-shift: no
+                // CurlBroken built-in-only branch — explicit curl
+                // is always probed first (CurlFtps.UploadAsync),
+                // implicit curl fallback, built-in last.
                 var curl = await CurlFtps.UploadAsync(attempt.Host, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
                 if (curl.Ok)
                 {
@@ -2664,6 +2649,18 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 // printer's single slot before built-in connects.
                 await Task.Delay(FtpsPool.IsCongestion(curl.Reason) ? FtpsPool.CongestionDrain : FtpsPool.Drain, ct);
                 var implicitResult = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
+                // STALL RETRY (2026.1212.1006, kept from the old
+                // CurlBroken branch): a stall abort freed the
+                // session; drain, then ONE built-in retry.
+                if (!implicitResult.Ok && implicitResult.Reason.Contains("stalled", StringComparison.OrdinalIgnoreCase)
+                    && DateTime.UtcNow - uploadStarted < overallBudget)
+                {
+                    FtpsHealth.NoteStall(attempt.Host);
+                    Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host} stalled ({CurlFtps.OneLine(implicitResult.Reason)}); draining {FtpsPool.CongestionDrain.TotalMinutes:F0} min and retrying built-in once (single probe).");
+                    FtpsPool.MarkCongested(attempt.Host, implicitResult.Reason);
+                    await Task.Delay(FtpsPool.CongestionDrain, ct);
+                    implicitResult = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
+                }
                 if (implicitResult.Ok)
                 {
                     LogUploadTarget(attempt.Host);
@@ -5506,17 +5503,43 @@ internal static class FtpsPool
     public static bool IsCurlTlsBroken(string? reason, int exitCode = 0) =>
         exitCode == 35 || (reason?.Contains("SEC_E_INVALID_TOKEN", StringComparison.OrdinalIgnoreCase) ?? false)
         || (reason?.Contains("0x80090308", StringComparison.OrdinalIgnoreCase) ?? false);
-    public static void MarkCurlBroken(string host)
+    private static void PersistCurlBroken()
     {
-        CurlBrokenUntil[host] = DateTime.UtcNow.AddHours(24);
         lock (CurlBrokenGate)
         {
             try { File.WriteAllText(CurlBrokenFile,
                 System.Text.Json.JsonSerializer.Serialize(
-                    CurlBrokenUntil.ToDictionary(kv => kv.Key, kv => kv.Value))); }
+                    CurlBrokenUntil.Where(kv => kv.Value > DateTime.UtcNow)
+                        .ToDictionary(kv => kv.Key, kv => kv.Value))); }
             catch { }
         }
-        Program.Log($"[FtpsPool] {host}: curl FTPS TLS deterministically broken (SEC_E_INVALID_TOKEN) — skipping curl rung for 24h (persisted), built-in uploader only");
+    }
+    // 2026.1212.1412-ftps-explicit-curl-shift: MarkCurlBroken is
+    // called ONLY when BOTH curl shapes failed exit 35 (explicit
+    // AUTH TLS and implicit) — never on an implicit exit 35
+    // alone. The old rule marked on implicit 35 before the
+    // explicit retry even ran, then skipped ALL curl for 24h,
+    // leaving only the built-in SslStream uploader, whose fresh
+    // data-channel TLS session Bambu refuses (session reuse
+    // required, Nov 3) — live Dec 12 attempt 52: X2D power cycle
+    // cleared the 421, upload still died on the built-in
+    // data-channel handshake timeout because curl was poisoned.
+    // The flag now suppresses only the implicit curl rung; the
+    // explicit rung is ALWAYS probed (one attempt), and any
+    // explicit (or implicit) curl success clears the flag.
+    public static void MarkCurlBroken(string host)
+    {
+        CurlBrokenUntil[host] = DateTime.UtcNow.AddHours(24);
+        PersistCurlBroken();
+        Program.Log($"[FtpsPool] {host}: curl FTPS TLS broken on BOTH explicit and implicit (exit 35) — implicit curl rung skipped for 24h (persisted); explicit curl still probed once per operation, built-in uploader last");
+    }
+    public static void ClearCurlBroken(string host)
+    {
+        if (CurlBrokenUntil.TryRemove(host, out _))
+        {
+            PersistCurlBroken();
+            Program.Log($"[FtpsPool] {host}: curl FTPS succeeded — curl-broken flag cleared");
+        }
     }
     // 2026.1212.1045: exponential congestion drain, minutes
     // not 20s (20s re-hammered X2D's single slot Dec 12).
@@ -5733,6 +5756,15 @@ internal static class ImplicitFtps
     // CancellationToken at all. 30 s bounds it; the caller's
     // step-named catch turns the timeout into a clean error.
     private const int TlsHandshakeTimeoutSeconds = 30;
+    // 2026.1212.1412-ftps-explicit-curl-shift: the DATA-channel
+    // handshake gets 15 s, not 30. On a LAN a handshake the
+    // server will accept completes in milliseconds; the
+    // session-reuse refusal shape is a stall (live attempt 52
+    // burned the full 30 s), so 15 s is still orders of
+    // magnitude beyond LAN RTT while halving the time to the
+    // PROT C plain-data fallback below. Control stays 30 s
+    // (a booting printer may answer slowly there).
+    private const int DataTlsHandshakeTimeoutSeconds = 15;
     // WEDGE (2026.1207.0137-ftps-upload-nonblocking): a control
     // reply that never arrives used to hang forever — the
     // Dec 7 wedge stalled on a server silent after login, and
@@ -5760,10 +5792,11 @@ internal static class ImplicitFtps
     // nothing there — it only stops the mapped-address path.
     private static TcpClient NewIpv4TcpClient() => new(AddressFamily.InterNetwork);
 
-    private static async Task AuthenticateAsClientWithTimeoutAsync(SslStream stream, string host, CancellationToken ct)
+    private static async Task AuthenticateAsClientWithTimeoutAsync(SslStream stream, string host, CancellationToken ct,
+        int timeoutSeconds = TlsHandshakeTimeoutSeconds)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(TlsHandshakeTimeoutSeconds));
+        timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
         // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the handshake's own 30 s
         // timeout surfaces as a TimeoutException (not the
         // bare OperationCanceledException the token throws),
@@ -5786,7 +5819,7 @@ internal static class ImplicitFtps
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            throw new TimeoutException($"FTPS TLS handshake timed out after {TlsHandshakeTimeoutSeconds}s");
+            throw new TimeoutException($"FTPS TLS handshake timed out after {timeoutSeconds}s");
         }
     }
     public static async Task<(bool Ok, string Reason)> UploadAsync(
@@ -5799,10 +5832,50 @@ internal static class ImplicitFtps
         if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host, r.Reason);
         return r;
     }
+    // 2026.1212.1412-ftps-explicit-curl-shift PROT C FALLBACK:
+    // Bambu requires TLS session reuse on the data channel;
+    // SslStream cannot reuse the control session, so the PROT P
+    // data handshake stalls/refuses (Nov 3, live attempt 52).
+    // Plain data under PROT C has no data TLS session at all,
+    // so there is nothing to reuse — control channel stays TLS
+    // (credentials + commands encrypted), data is the print
+    // file on the LAN only. One fresh-session retry, only when
+    // the PROT P attempt failed AT the data handshake stage;
+    // a PROT C refusal returns the printer's exact reply.
+    private static bool IsDataTlsHandshakeFailure(string reason) =>
+        reason.Contains("at data-channel TLS handshake", StringComparison.Ordinal);
+
     private static async Task<(bool Ok, string Reason)> UploadCoreAsync(
         string host, int port, string user, string password,
         string localPath, string remotePath, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
+    {
+        var started = DateTime.UtcNow;
+        long fileBytes = 0;
+        try { fileBytes = new FileInfo(localPath).Length; } catch { /* floor budget */ }
+        var budget = totalBudgetOverride ?? UploadBudget.ForBytes(fileBytes);
+        var first = await UploadAttemptAsync(host, port, user, password, localPath, remotePath, ct,
+            plainData: false, totalBudgetOverride);
+        if (first.Ok || !IsDataTlsHandshakeFailure(first.Reason)) return first;
+        var remaining = budget - (DateTime.UtcNow - started);
+        if (remaining <= TimeSpan.FromSeconds(5))
+            return (false, first.Reason + "; PROT C plain-data fallback not tried: upload budget exhausted");
+        Program.Log($"[ImplicitFtps] {host}: PROT P data-channel TLS handshake failed ({CurlFtps.OneLine(first.Reason)}) — retrying once on a fresh session with PROT C plain data (control stays TLS, LAN only; bypasses data-channel session-reuse requirement)");
+        await Task.Delay(TimeSpan.FromSeconds(2), ct); // let printer reap its single FTPS slot
+        var second = await UploadAttemptAsync(host, port, user, password, localPath, remotePath, ct,
+            plainData: true, remaining);
+        if (second.Ok)
+        {
+            Program.Log($"[ImplicitFtps] {host}: upload succeeded via PROT C plain-data fallback");
+            return second;
+        }
+        return (false, $"{first.Reason}; PROT C plain-data fallback: {second.Reason}");
+    }
+
+    private static async Task<(bool Ok, string Reason)> UploadAttemptAsync(
+        string host, int port, string user, string password,
+        string localPath, string remotePath, CancellationToken ct,
+        bool plainData, TimeSpan? totalBudgetOverride = null)
     {
         // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the whole upload — login,
         // PASV, data connect, handshake, STOR, transfer,
@@ -5836,7 +5909,7 @@ internal static class ImplicitFtps
         string loginReason = "";
         try
         {
-            (controlStream, loginReason) = await ConnectAndLoginAsync(host, port, user, password, ct);
+            (controlStream, loginReason) = await ConnectAndLoginAsync(host, port, user, password, ct, plainData);
         }
         catch (OperationCanceledException) when (callerCt.IsCancellationRequested) { throw; }
         catch (OperationCanceledException)
@@ -5870,14 +5943,26 @@ internal static class ImplicitFtps
             stage = "data-channel TCP connect";
             using var data = NewIpv4TcpClient();
             await ConnectWithTimeoutAsync(data, dataHost, dataPort, ct);
-            using var dataStream = new SslStream(data.GetStream(), leaveInnerStreamOpen: false,
-                (sender, cert, chain, errors) => true);
-            // Implicit FTPS: the data channel is TLS from the
-            // first byte, so its handshake runs immediately on
-            // connect — before STOR. (The old code sent STOR
-            // first, racing the server's data-channel wait.)
-            stage = "data-channel TLS handshake";
-            await AuthenticateAsClientWithTimeoutAsync(dataStream, host, ct);
+            Stream dataStream;
+            if (plainData)
+            {
+                // PROT C: plain data channel, no TLS session to
+                // reuse. Control channel remains TLS.
+                dataStream = data.GetStream();
+            }
+            else
+            {
+                var ssl = new SslStream(data.GetStream(), leaveInnerStreamOpen: false,
+                    (sender, cert, chain, errors) => true);
+                // Implicit FTPS: the data channel is TLS from the
+                // first byte, so its handshake runs immediately on
+                // connect — before STOR. (The old code sent STOR
+                // first, racing the server's data-channel wait.)
+                stage = "data-channel TLS handshake";
+                await AuthenticateAsClientWithTimeoutAsync(ssl, host, ct, DataTlsHandshakeTimeoutSeconds);
+                dataStream = ssl;
+            }
+            using var _dataStream = dataStream;
             stage = "STOR";
             await SendAsync(controlStream, $"STOR {remotePath}", ct);
             // STOR REPLY (2026.1212.1006): read the preliminary
@@ -5976,6 +6061,27 @@ internal static class ImplicitFtps
         string host, int port, string user, string password, string path, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
+        // PROT C fallback, same shape as UploadCoreAsync.
+        var started = DateTime.UtcNow;
+        var budget = totalBudgetOverride ?? TimeSpan.FromSeconds(ListTotalBudgetSeconds);
+        var first = await ListAttemptAsync(host, port, user, password, path, ct,
+            plainData: false, totalBudgetOverride);
+        if (first.Ok || !IsDataTlsHandshakeFailure(first.Reason)) return first;
+        var remaining = budget - (DateTime.UtcNow - started);
+        if (remaining <= TimeSpan.FromSeconds(5))
+            return (false, first.Entries, first.Reason + "; PROT C plain-data fallback not tried: listing budget exhausted");
+        Program.Log($"[ImplicitFtps] {host}: PROT P data-channel TLS handshake failed on list ({CurlFtps.OneLine(first.Reason)}) — retrying once with PROT C plain data (control stays TLS, LAN only)");
+        await Task.Delay(TimeSpan.FromSeconds(2), ct);
+        var second = await ListAttemptAsync(host, port, user, password, path, ct,
+            plainData: true, remaining);
+        if (second.Ok) return second;
+        return (false, second.Entries, $"{first.Reason}; PROT C plain-data fallback: {second.Reason}");
+    }
+
+    private static async Task<(bool Ok, List<CurlFtps.FtpEntry> Entries, string Reason)> ListAttemptAsync(
+        string host, int port, string user, string password, string path, CancellationToken ct,
+        bool plainData, TimeSpan? totalBudgetOverride = null)
+    {
         // WEDGE (2026.1207.0137-ftps-upload-nonblocking): same total budget as the
         // upload (180 s by default) — see UploadAsync.
         var callerCt = ct;
@@ -5992,7 +6098,7 @@ internal static class ImplicitFtps
         string loginReason = "";
         try
         {
-            (controlStream, loginReason) = await ConnectAndLoginAsync(host, port, user, password, ct);
+            (controlStream, loginReason) = await ConnectAndLoginAsync(host, port, user, password, ct, plainData);
         }
         catch (OperationCanceledException) when (callerCt.IsCancellationRequested) { throw; }
         catch (OperationCanceledException)
@@ -6016,10 +6122,20 @@ internal static class ImplicitFtps
             stage = "data-channel TCP connect";
             using var data = NewIpv4TcpClient();
             await ConnectWithTimeoutAsync(data, dataHost, dataPort, ct);
-            using var dataStream = new SslStream(data.GetStream(), leaveInnerStreamOpen: false,
-                (sender, cert, chain, errors) => true);
-            stage = "data-channel TLS handshake";
-            await AuthenticateAsClientWithTimeoutAsync(dataStream, host, ct);
+            Stream dataStream;
+            if (plainData)
+            {
+                dataStream = data.GetStream();
+            }
+            else
+            {
+                var ssl = new SslStream(data.GetStream(), leaveInnerStreamOpen: false,
+                    (sender, cert, chain, errors) => true);
+                stage = "data-channel TLS handshake";
+                await AuthenticateAsClientWithTimeoutAsync(ssl, host, ct, DataTlsHandshakeTimeoutSeconds);
+                dataStream = ssl;
+            }
+            using var _dataStream = dataStream;
             stage = "LIST";
             await SendAsync(controlStream, $"LIST {path}", ct);
             stage = "data transfer";
@@ -6081,15 +6197,18 @@ internal static class ImplicitFtps
         }
         catch (Exception ex)
         {
-            return (false, new List<CurlFtps.FtpEntry>(), $"FTPS listing via built-in uploader failed ({ex.GetType().Name}: {ex.Message})");
+            return (false, new List<CurlFtps.FtpEntry>(), $"FTPS listing via built-in uploader failed at {stage} ({ex.GetType().Name}: {ex.Message})");
         }
         finally { await QuitGracefullyAsync(controlStream); }
     }
 
 
-    private static async Task CloseDataStreamBoundedAsync(SslStream stream)
+    private static async Task CloseDataStreamBoundedAsync(Stream stream)
     {
-        try { await stream.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(2)); } catch { /* best effort */ }
+        if (stream is SslStream ssl)
+        {
+            try { await ssl.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(2)); } catch { /* best effort */ }
+        }
         try { stream.Dispose(); } catch { /* best effort */ }
     }
 
@@ -6126,7 +6245,8 @@ internal static class ImplicitFtps
     // TCP connection); on failure the stream is already disposed
     // and the reason names the step that failed.
     private static async Task<(SslStream? Stream, string Reason)> ConnectAndLoginAsync(
-        string host, int port, string user, string password, CancellationToken ct)
+        string host, int port, string user, string password, CancellationToken ct,
+        bool plainData = false)
     {
         var tcp = NewIpv4TcpClient();
         try
@@ -6199,12 +6319,14 @@ internal static class ImplicitFtps
                 stream.Dispose();
                 return (null, $"FTPS PBSZ rejected by the printer: {pbsz.Trim()}");
             }
-            await SendAsync(stream, "PROT P", ct);
+            await SendAsync(stream, plainData ? "PROT C" : "PROT P", ct);
             var prot = await ReadReplyAsync(stream, ct);
             if (!prot.StartsWith("200"))
             {
                 stream.Dispose();
-                return (null, $"FTPS PROT rejected by the printer: {prot.Trim()}");
+                return (null, plainData
+                    ? $"FTPS PROT C refused by the printer: {prot.Trim()}"
+                    : $"FTPS PROT rejected by the printer: {prot.Trim()}");
             }
             return (stream, "");
         }
@@ -6707,7 +6829,22 @@ internal static class CurlFtps
         TimeSpan RemainingBudget() => budget - (DateTime.UtcNow - budgetStarted);
         string lastReason = "";
         var lastExitCode = -1;
-        for (var attempt = 1; attempt <= MaxUploadAttempts; attempt++)
+        // 2026.1212.1412-ftps-explicit-curl-shift: EXPLICIT FTPS
+        // (ftp:// + ssl-reqd, AUTH TLS) is the PRIMARY curl rung.
+        // The printers send a plaintext greeting first on 990, so
+        // implicit TLS deterministically exit-35s, while explicit
+        // reads the greeting and curl reuses the control TLS
+        // session for data (the session reuse Bambu requires).
+        // CurlBroken NEVER skips explicit: a marked host gets
+        // exactly one explicit probe per upload (a power cycle
+        // may have fixed it — live Dec 12 attempt 52), success
+        // clears the flag, and the flag is (re)marked only when
+        // explicit AND implicit both exit 35. Implicit is the
+        // fallback rung; built-in (with PROT C) is last, in the
+        // caller.
+        var curlBroken = FtpsPool.CurlBroken(host);
+        var maxExplicitAttempts = curlBroken ? 1 : MaxUploadAttempts;
+        for (var attempt = 1; attempt <= maxExplicitAttempts; attempt++)
         {
             if (RemainingBudget() <= TimeSpan.Zero)
             {
@@ -6717,75 +6854,48 @@ internal static class CurlFtps
             }
             var attemptTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
             var started = DateTime.UtcNow;
-            // FTPS TLS FIX (2026.1204.1799-ftps-fix): the final
-            // attempt runs verbose when an earlier attempt already
-            // failed, so a deterministic TLS failure leaves its
-            // handshake trace in the bridge log (see
-            // UploadOnceAsync) instead of only the one-line reason.
-            // QUEUE-CLEARING (2026.1206.1803, item B7): the FIRST
-            // attempt runs verbose too — the raw handshake trace
-            // must exist even if the retry loop never reaches the
-            // final attempt (cancellation, process exit). Two
-            // traces at most per host per upload (attempts 1 and
-            // 3), each tail-only and redacted.
-            var verbose = attempt == 1 || attempt == MaxUploadAttempts;
-            var (ok, reason, exitCode) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, attempt == 1, explicitFtps: false, attemptTimeout, ct);
+            var verbose = attempt == 1 || attempt == maxExplicitAttempts;
+            var (ok, reason, exitCode) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, attempt == 1, explicitFtps: true, attemptTimeout, ct);
             var elapsed = DateTime.UtcNow - started;
             if (ok)
             {
-                if (attempt > 1)
-                    Program.Log($"[CurlFtps] Upload succeeded on attempt {attempt} of {MaxUploadAttempts} after {elapsed.TotalSeconds:F1}s");
+                FtpsPool.ClearCurlBroken(host);
+                if (attempt > 1 || curlBroken)
+                    Program.Log($"[CurlFtps] Upload succeeded via explicit FTPS on attempt {attempt} of {maxExplicitAttempts} after {elapsed.TotalSeconds:F1}s");
                 return (true, "", false);
             }
             lastReason = reason;
             lastExitCode = exitCode;
-            Program.Log($"[CurlFtps] Upload attempt {attempt} of {MaxUploadAttempts} failed after {elapsed.TotalSeconds:F1}s: {reason}");
-            // 2026.1211.2125: exit 35 is deterministic — retrying
-            // identical implicit TLS only exhausts the single
-            // FTPS slot. Congestion likewise: stop, drain, let
-            // built-in/backoff handle it. One explicit retry below.
-            if (exitCode == 35) { FtpsPool.MarkCurlBroken(host); break; }
+            Program.Log($"[CurlFtps] Explicit FTPS upload attempt {attempt} of {maxExplicitAttempts} failed after {elapsed.TotalSeconds:F1}s: {reason}");
+            if (exitCode == 35) break;
             if (FtpsPool.IsCongestion(reason, exitCode)) break;
-            if (attempt < MaxUploadAttempts && RemainingBudget() > TimeSpan.Zero)
-            {
-                // Congestion (too-many/EOF): drain the printer's
-                // session table before retrying, don't hammer.
-                var delay = FtpsPool.IsCongestion(reason, exitCode)
-                    ? TimeSpan.FromSeconds(15 * attempt) : TimeSpan.FromSeconds(RetryDelaySeconds);
-                if (delay > TimeSpan.FromSeconds(RetryDelaySeconds))
-                    Program.Log($"[CurlFtps] Congestion on {host} — draining {delay.TotalSeconds:F0}s before retry {attempt + 1}");
-                await Task.Delay(TimeSpan.FromSeconds(Math.Min(delay.TotalSeconds, RemainingBudget().TotalSeconds)), ct);
-            }
+            if (attempt < maxExplicitAttempts && RemainingBudget() > TimeSpan.Zero)
+                await Task.Delay(TimeSpan.FromSeconds(Math.Min(RetryDelaySeconds, RemainingBudget().TotalSeconds)), ct);
         }
-        // FTPS HANDSHAKE (2026.1206.2307-ftps-handshake):
-        // every implicit attempt failed at the TLS handshake
-        // (exit 35) — the server sends a plaintext greeting
-        // first, which implicit TLS cannot read. ONE explicit
-        // FTPS retry (ftp:// + ssl-reqd): curl reads the
-        // greeting and sends AUTH TLS itself. Only on exit 35
-        // — a timeout (28), a size mismatch (exit 0), or any
-        // other failure is not a handshake-shape failure and
-        // gets no explicit retry. A deterministic exit-35
-        // server costs 3 fast implicit attempts + 1 explicit
-        // attempt per host, then the caller ladders to the
-        // built-in uploader as before. Only while budget
-        // remains — a budget-exhausted ladder does not
-        // spend another attempt.
-        if ((lastExitCode == 35 || lastExitCode == 56 || lastExitCode == 60) && !FtpsPool.IsCongestion(lastReason) && RemainingBudget() > TimeSpan.Zero)
+        // Implicit fallback: one attempt, only on a handshake-
+        // shape explicit failure, never when CurlBroken already
+        // proved implicit exit-35s on this host, never into
+        // congestion (protect the single slot).
+        if ((lastExitCode == 35 || lastExitCode == 56 || lastExitCode == 60)
+            && !curlBroken && !FtpsPool.IsCongestion(lastReason) && RemainingBudget() > TimeSpan.Zero)
         {
-            if (FtpsPool.IsCongestion(lastReason, lastExitCode))
-                await Task.Delay(TimeSpan.FromSeconds(Math.Min(15, RemainingBudget().TotalSeconds)), ct);
             var started = DateTime.UtcNow;
-            var explicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
-            var (expOk, expReason, _) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose: true, logArgs: true, explicitFtps: true, explicitTimeout, ct);
+            var implicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
+            var (impOk, impReason, impExit) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose: true, logArgs: true, explicitFtps: false, implicitTimeout, ct);
             var elapsed = DateTime.UtcNow - started;
-            if (expOk)
+            if (impOk)
             {
-                Program.Log($"[CurlFtps] Upload succeeded via explicit FTPS (AUTH TLS) after implicit exit 35, in {elapsed.TotalSeconds:F1}s");
+                FtpsPool.ClearCurlBroken(host);
+                Program.Log($"[CurlFtps] Upload succeeded via implicit FTPS fallback after explicit exit {lastExitCode}, in {elapsed.TotalSeconds:F1}s");
                 return (true, "", false);
             }
-            lastReason = $"{lastReason}; {expReason}";
-            Program.Log($"[CurlFtps] Explicit FTPS retry failed after {elapsed.TotalSeconds:F1}s: {expReason}");
+            Program.Log($"[CurlFtps] Implicit FTPS fallback failed after {elapsed.TotalSeconds:F1}s: {impReason}");
+            if (lastExitCode == 35 && impExit == 35) FtpsPool.MarkCurlBroken(host);
+            lastReason = $"{lastReason}; {impReason}";
+        }
+        else if (lastExitCode == 35 && curlBroken)
+        {
+            FtpsPool.MarkCurlBroken(host);
         }
         return (false, lastReason, false);
     }
@@ -6816,10 +6926,8 @@ internal static class CurlFtps
         string remotePath, string localPath, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
-        // 2026.1212.0927: curl TLS broken on this host — fail
-        // fast, never burn the single FTPS slot retrying it.
-        if (FtpsPool.CurlBroken(host))
-            return (false, "curl FTPS TLS broken on this printer (SEC_E_INVALID_TOKEN, persisted) — download skipped, built-in uploader only for uploads", false);
+        // 2026.1212.1412-ftps-explicit-curl-shift: CurlBroken
+        // never skips explicit curl (see UploadCoreAsync).
         var selection = await SelectCurlExeAsync(ct);
         if (selection is null) return (false, "curl.exe not found", true);
         var curlExe = selection.Path;
@@ -6877,16 +6985,18 @@ internal static class CurlFtps
         if (RemainingBudget() <= TimeSpan.Zero)
             return (false, $"curl FTPS download timed out after {budget.TotalSeconds:F0}s (total budget)", false);
         var attemptTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
-        var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
-        if (ok) return (true, "", false);
-        if (exitCode == 35) FtpsPool.MarkCurlBroken(host);
-        if ((exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
+        var (ok, reason, exitCode) = await OnceAsync(explicitFtps: true, attemptTimeout);
+        if (ok) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
+        if ((exitCode == 35 || exitCode == 56 || exitCode == 60)
+            && !FtpsPool.CurlBroken(host) && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
         {
-            var explicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
-            var (expOk, expReason, _) = await OnceAsync(explicitFtps: true, explicitTimeout);
-            if (expOk) return (true, "", false);
-            reason = $"{reason}; {expReason}";
+            var implicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
+            var (impOk, impReason, impExit) = await OnceAsync(explicitFtps: false, implicitTimeout);
+            if (impOk) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
+            if (exitCode == 35 && impExit == 35) FtpsPool.MarkCurlBroken(host);
+            reason = $"{reason}; {impReason}";
         }
+        else if (exitCode == 35 && FtpsPool.CurlBroken(host)) FtpsPool.MarkCurlBroken(host);
         return (false, reason, false);
     }
 
@@ -6912,8 +7022,7 @@ internal static class CurlFtps
         string remotePath, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
-        if (FtpsPool.CurlBroken(host))
-            return (false, "curl FTPS TLS broken on this printer (SEC_E_INVALID_TOKEN, persisted) — delete skipped, built-in uploader only for uploads", false);
+        // CurlBroken never skips explicit curl (2026.1212.1412).
         var selection = await SelectCurlExeAsync(ct);
         if (selection is null) return (false, "curl.exe not found", true);
         var curlExe = selection.Path;
@@ -6966,16 +7075,18 @@ internal static class CurlFtps
         if (RemainingBudget() <= TimeSpan.Zero)
             return (false, $"curl FTPS delete timed out after {budget.TotalSeconds:F0}s (total budget)", false);
         var attemptTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
-        var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
-        if (ok) return (true, "", false);
-        if (exitCode == 35) FtpsPool.MarkCurlBroken(host);
-        if ((exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
+        var (ok, reason, exitCode) = await OnceAsync(explicitFtps: true, attemptTimeout);
+        if (ok) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
+        if ((exitCode == 35 || exitCode == 56 || exitCode == 60)
+            && !FtpsPool.CurlBroken(host) && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
         {
-            var explicitTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
-            var (expOk, expReason, _) = await OnceAsync(explicitFtps: true, explicitTimeout);
-            if (expOk) return (true, "", false);
-            reason = $"{reason}; {expReason}";
+            var implicitTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
+            var (impOk, impReason, impExit) = await OnceAsync(explicitFtps: false, implicitTimeout);
+            if (impOk) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
+            if (exitCode == 35 && impExit == 35) FtpsPool.MarkCurlBroken(host);
+            reason = $"{reason}; {impReason}";
         }
+        else if (exitCode == 35 && FtpsPool.CurlBroken(host)) FtpsPool.MarkCurlBroken(host);
         return (false, reason, false);
     }
 
@@ -7203,8 +7314,8 @@ internal static class CurlFtps
         var budgetStarted = DateTime.UtcNow;
         TimeSpan RemainingBudget() => budget - (DateTime.UtcNow - budgetStarted);
         TimeSpan AttemptTimeout() => TimeSpan.FromSeconds(Math.Min(ListAttemptTimeoutSeconds, Math.Max(1, RemainingBudget().TotalSeconds)));
-        if (FtpsPool.CurlBroken(host))
-            return await ImplicitFtps.ListAsync(host, port, user, password, path, ct, totalBudgetOverride: budget);
+        // CurlBroken never skips explicit curl (2026.1212.1412):
+        // explicit list runs first even on a marked host.
         var selection = await SelectCurlExeAsync(ct);
         if (selection is null)
         {
@@ -7214,8 +7325,8 @@ internal static class CurlFtps
         }
         var curlExe = selection.Path;
         LogCurlVersionOnce(selection);
-        var (ok, entries, reason, exitCode) = await ListOnceAsync(curlExe, host, user, password, path, verbose, explicitFtps: false, port, AttemptTimeout(), ct);
-        if (ok) return (true, entries, "");
+        var (ok, entries, reason, exitCode) = await ListOnceAsync(curlExe, host, user, password, path, verbose, explicitFtps: true, port, AttemptTimeout(), ct);
+        if (ok) { FtpsPool.ClearCurlBroken(host); return (true, entries, ""); }
         if (verbose) return (false, new List<FtpEntry>(), reason);
         // FTPS HANDSHAKE (2026.1206.2307-ftps-handshake):
         // exit 35 only. First the diagnostic verbose re-run
@@ -7224,13 +7335,15 @@ internal static class CurlFtps
         // list already cost its timeout once). Then ONE
         // explicit FTPS retry: the server sends a plaintext
         // greeting first, which implicit TLS cannot read.
-        if (exitCode == 35) FtpsPool.MarkCurlBroken(host);
-        if ((exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
+        if ((exitCode == 35 || exitCode == 56 || exitCode == 60)
+            && !FtpsPool.CurlBroken(host) && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
         {
-            var (expOk, expEntries, expReason, _) = await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: true, port, AttemptTimeout(), ct);
-            if (expOk) return (true, expEntries, "");
-            reason = $"{reason}; {expReason}";
+            var (impOk2, impEntries2, impReason2, impExit) = await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: false, port, AttemptTimeout(), ct);
+            if (impOk2) { FtpsPool.ClearCurlBroken(host); return (true, impEntries2, ""); }
+            if (exitCode == 35 && impExit == 35) FtpsPool.MarkCurlBroken(host);
+            reason = $"{reason}; {impReason2}";
         }
+        else if (exitCode == 35 && FtpsPool.CurlBroken(host)) FtpsPool.MarkCurlBroken(host);
         // FTPS LADDER, SECOND RUNG (2026.1204.1800-ftps-fix):
         // the curl rung failed — try the built-in uploader
         // before failing. The curl reason is still what is
