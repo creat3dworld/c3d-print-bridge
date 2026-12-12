@@ -1357,7 +1357,7 @@ public sealed class FarmPoller
                     || string.Equals((j.Status ?? "").Trim(), "pending_bridge_confirmation", StringComparison.OrdinalIgnoreCase))
                 && (string.Equals((j.Printer ?? "").Trim(), bambu.Name, StringComparison.OrdinalIgnoreCase)
                     || (string.Equals((j.PrinterIp ?? "").Trim(), bambu.Ip, StringComparison.OrdinalIgnoreCase)
-                    || (bambu.LiveIp is not null && string.Equals((j.PrinterIp ?? "").Trim(), bambu.LiveIp, StringComparison.OrdinalIgnoreCase))));
+                    || (bambu.LiveIp is not null && string.Equals((j.PrinterIp ?? "").Trim(), bambu.LiveIp, StringComparison.OrdinalIgnoreCase)))));
             if (!BedCleanRestore.ShouldRestore(bambu.BedCleanState, live.State, live.NativeState, waiting)) continue;
             NoteBedFinished(bambu);
             Program.Log($"[farm] Restored pre-restart bed-clean hold for '{bambu.Name}': printer reports {live.NativeState} with a job waiting; the finish time is not on the wire (farm/jobs never serves done jobs or a finished time), so the 30-minute bound is measured from now ({DateTime.UtcNow:u}), not the true finish — the re-check still needs a real signal to dismiss it.");
@@ -1495,7 +1495,7 @@ public sealed class FarmPoller
                     || string.Equals((j.Status ?? "").Trim(), "pending_bridge_confirmation", StringComparison.OrdinalIgnoreCase))
                 && (string.Equals((j.Printer ?? "").Trim(), bambu.Name, StringComparison.OrdinalIgnoreCase)
                     || (string.Equals((j.PrinterIp ?? "").Trim(), bambu.Ip, StringComparison.OrdinalIgnoreCase)
-                    || (bambu.LiveIp is not null && string.Equals((j.PrinterIp ?? "").Trim(), bambu.LiveIp, StringComparison.OrdinalIgnoreCase))));
+                    || (bambu.LiveIp is not null && string.Equals((j.PrinterIp ?? "").Trim(), bambu.LiveIp, StringComparison.OrdinalIgnoreCase)))));
             var (waitingDue, idleDue, postFinishDue) = BedClearRecheck.DueReasons(
                 now, state.LastRecheckUtc, waiting, state.FinishedUtc, state.PostFinishDoneForUtc, settings);
             if (!waitingDue && !idleDue && !postFinishDue)
@@ -1525,7 +1525,7 @@ public sealed class FarmPoller
                         || string.Equals((job.Status ?? "").Trim(), "pending_bridge_confirmation", StringComparison.OrdinalIgnoreCase))
                     && (string.Equals((job.Printer ?? "").Trim(), bambu.Name, StringComparison.OrdinalIgnoreCase)
                         || (string.Equals((job.PrinterIp ?? "").Trim(), bambu.Ip, StringComparison.OrdinalIgnoreCase)
-                        || (bambu.LiveIp is not null && string.Equals((job.PrinterIp ?? "").Trim(), bambu.LiveIp, StringComparison.OrdinalIgnoreCase)));
+                        || (bambu.LiveIp is not null && string.Equals((job.PrinterIp ?? "").Trim(), bambu.LiveIp, StringComparison.OrdinalIgnoreCase))));
                 if (isWaiting)
                     ClearHold(job.JobId, "bed-clean");
             }

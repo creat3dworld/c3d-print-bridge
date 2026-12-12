@@ -1646,10 +1646,6 @@ public sealed record PrinterStatus
     [JsonPropertyName("aux_feed_color")] public string AuxFeedColor { get; init; } = "";
     [JsonPropertyName("ams")] public AmsState Ams { get; init; } = new();
     [JsonPropertyName("camera_available")] public bool CameraAvailable { get; init; }
-    [JsonPropertyName("bed_visual_state")] public string BedVisualState { get; init; } = "";
-    [JsonPropertyName("bed_visual_confidence")] public int BedVisualConfidence { get; init; }
-    [JsonPropertyName("bed_visual_reason")] public string BedVisualReason { get; init; } = "";
-    [JsonPropertyName("bed_visual_model")] public string BedVisualModel { get; init; } = "";
     /// <summary>LIVE CAMERA FEED (2026.1206.2219-live-feed,
     /// CONTRACT.md §LIVE-FEED) — this printer's live-feed
     /// advertisement (relay path, tunnel bases, go2rtc
