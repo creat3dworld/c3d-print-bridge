@@ -475,7 +475,7 @@ public sealed class FarmPoller
         _errors = errors;
         _firmwarePush = new FirmwarePushService(
             config,
-            (ip, status, detail, rollout, ct) => dashboard.ReportFirmwareControlAsync(ip, status, status != "firmware_failed", detail, rollout, ct, FirmwarePushService.ControlIdFor(ip)),
+            (ip, status, detail, rollout, ct, controlId) => dashboard.ReportFirmwareControlAsync(ip, status, status != "firmware_failed", detail, rollout, ct, controlId),
             AssignedJobLabel,
             () => Updater.UpdateStarted,
             new SshNetSessionFactory());
@@ -3733,7 +3733,7 @@ public sealed class FarmPoller
         // Losing the race here (another job claimed during
         // prep) leaves this job queued with the exact hold —
         // never a second concurrent send to one printer.
-        if (!C3DBridge.Printers.PrinterSendGate.TryClaim(adapter.Name, job.JobId, out var claimHolder))
+        if (!C3DBridge.Printers.PrinterSendGate.TryClaimNew(adapter.Name, job.JobId, out var claimHolder))
         {
             CleanupStartFiles();
             await ReportHoldAsync(job.JobId, "printer-send-busy",
@@ -3748,13 +3748,22 @@ public sealed class FarmPoller
         // a second background send.
         if (!_sendingFarm.TryAdd(job.JobId, DateTime.UtcNow))
         {
-            C3DBridge.Printers.PrinterSendGate.Release(adapter.Name, job.JobId);
+            // TryClaimNew already refused a same-job duplicate
+            // claim; reaching here means the marker exists
+            // without our claim — releasing would free the
+            // in-flight send's gate. Release only if we are
+            // provably the holder AND no send is registered.
+            if (SendRegistry.InFlight(adapter.Name) == 0
+                && string.Equals(C3DBridge.Printers.PrinterSendGate.Holder(adapter.Name), job.JobId, StringComparison.OrdinalIgnoreCase))
+                C3DBridge.Printers.PrinterSendGate.Release(adapter.Name, job.JobId);
             CleanupStartFiles();
             await ReportHoldAsync(job.JobId, "send-in-flight",
                 $"[farm] Job {job.JobId}: send already in flight; duplicate launch refused.", ct);
             return;
         }
         Program.Log($"[farm] Job {job.JobId} ('{job.Title}') send launched in the background to '{adapter.Name}' (poll loop continues).");
+        try
+        {
         // SEND-TOKEN FIX (2026.1212): the background send must NOT
         // inherit the dispatch section's 120s cancellation token.
         // A slow/congested FTPS upload (bounded at ~10 min inside
@@ -3783,6 +3792,19 @@ public sealed class FarmPoller
             }
             finally { SendRegistry.Unregister(job.JobId); sendCts.Dispose(); }
         });
+        }
+        catch (Exception ex)
+        {
+            // Launch itself failed after the claim: never leak
+            // the gate/marker (printer wedged until stale-steal).
+            _sendingFarm.TryRemove(job.JobId, out _);
+            SendRegistry.Unregister(job.JobId);
+            C3DBridge.Printers.PrinterSendGate.Release(adapter.Name, job.JobId);
+            CleanupStartFiles();
+            Program.Log($"[farm] Job {job.JobId} send launch failed after claim ({ex.Message}) — gate released, job stays queued.");
+            await ReportHoldAsync(job.JobId, "send-launch-failed",
+                $"[farm] Job {job.JobId}: send launch failed ({ex.Message}); gate released, dispatch retries automatically.", ct);
+        }
     }
 
     // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the
@@ -3925,6 +3947,8 @@ public sealed class FarmPoller
                 C3DBridge.Printers.PrinterSendGate.Release(adapter.Name, job.JobId);
             }
         }
+        try
+        {
         cleanupStartFiles();
         _startedFarm.TryAdd(job.JobId, 0);
         // QUEUE-CLEARING (2026.1206.1803, item 8): the
@@ -3946,10 +3970,15 @@ public sealed class FarmPoller
             TimelapseEnabled: bambuSend?.LastSendTimelapseEnabled ?? false,
             LayerInspectEnabled: bambuSend?.LastSendLayerInspectEnabled ?? false,
             SentFileName: fileName);
-        // (F) _activeFarm now tracks this job: safe to
-        // release the send gate + sending marker.
-        _sendingFarm.TryRemove(job.JobId, out _);
-        C3DBridge.Printers.PrinterSendGate.Release(adapter.Name, job.JobId);
+        }
+        finally
+        {
+            // (F) _activeFarm now tracks this job (or the tail
+            // threw): either way the gate + marker release —
+            // never leaked by a success-tail exception.
+            _sendingFarm.TryRemove(job.JobId, out _);
+            C3DBridge.Printers.PrinterSendGate.Release(adapter.Name, job.JobId);
+        }
         if (bedDelegated)
         {
             // BED WATCH: the "started" report waits until the
@@ -6157,7 +6186,7 @@ public sealed class FarmPoller
             // target model, re-verified by the service
             // against the file name at execution.
             control.FirmwareModel ?? "",
-            control.ControlId ?? "");
+            control.ControlId);
         var cts = new CancellationTokenSource(TimeSpan.FromMinutes(45));
         _ = Task.Run(async () =>
         {
@@ -7314,18 +7343,31 @@ public sealed class FarmPoller
         if (ResetLadderState.AutoResetOff) return; // OFF: no ladder step fires, ever
         foreach (var entry in ResetLadderState.DueEscalations())
         {
-            if (ResetLadderState.AutoResetOff) return; // recheck at execution, per step
+            // Generation rechecked at every destructive step:
+            // a cancel landing while this entry was in flight
+            // (status fetch awaited) stops it cold.
+            bool Current() => ResetLadderState.IsCurrent(entry.Generation);
+            if (!Current()) return;
             var (printer, step, reason) = (entry.Printer, entry.NextStep, entry.Reason);
+            try
+            {
             var adapter = _printers.All.FirstOrDefault(a =>
                 string.Equals(a.Name, printer, StringComparison.OrdinalIgnoreCase));
-            if (adapter is null) continue;
+            if (adapter is null)
+            {
+                if (DateTime.UtcNow - entry.StartedUtc < TimeSpan.FromHours(2) && Current())
+                    ResetLadderState.ScheduleEscalation(printer, step, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
+                else
+                    Program.Log($"[reset] {printer}: escalation step {step} dropped — printer not configured on this bridge for 2h.");
+                continue;
+            }
             // Cleared? No in-flight send and printer idle/error
             // with no FTPS failure since reset = ladder done.
             var live = await adapter.GetStatusAsync(ct);
             if (IsPrintingOrPaused(live.State))
             {
-                ResetLadderState.Record(printer, step, reason,
-                    $"{printer}: ladder stopped at step {step} — printer is {live.State}; never drop printing/paused", TimeSpan.Zero);
+                ResetLadderState.RecordIfCurrent(printer, step, reason,
+                    $"{printer}: ladder stopped at step {step} — printer is {live.State}; never drop printing/paused", TimeSpan.Zero, entry.Generation);
                 continue;
             }
             var host = LiveHost(adapter);
@@ -7337,8 +7379,8 @@ public sealed class FarmPoller
             var cleared = ResetLadderState.OutcomeCleared(host, entry.StartedUtc, live.State);
             if (cleared && step > 1)
             {
-                ResetLadderState.Record(printer, step - 1, reason,
-                    $"{printer}: reset cleared at step {step - 1} — outcome proven (FTPS success or printing after ladder start), printer {live.State}", TimeSpan.Zero);
+                ResetLadderState.RecordIfCurrent(printer, step - 1, reason,
+                    $"{printer}: reset cleared at step {step - 1} — outcome proven (FTPS success or printing after ladder start), printer {live.State}", TimeSpan.Zero, entry.Generation);
                 Program.Log($"[reset] {printer}: ladder cleared before step {step}.");
                 continue;
             }
@@ -7349,8 +7391,8 @@ public sealed class FarmPoller
                 var sil = C3DBridge.Printers.FtpsPool.SilenceUntilUtc(host);
                 result = $"{printer}: step 2 connection reconnect — live state {fresh.State}"
                     + (sil is { } su ? $"; FTPS 421 silence until {su:HH:mm:ss} UTC (no FTPS connect), ladder continues to bridge restart then printer reboot if 421 persists" : "");
-                ResetLadderState.Record(printer, 2, reason, result,
-                    sil is { } su2 ? su2 - DateTime.UtcNow : TimeSpan.Zero);
+                ResetLadderState.RecordIfCurrent(printer, 2, reason, result,
+                    sil is { } su2 ? su2 - DateTime.UtcNow : TimeSpan.Zero, entry.Generation);
                 // Step 3 due after silence ends + 2-min probe
                 // window: if probe still 421, outcome advances.
                 var due3 = sil is { } su3 && su3 + TimeSpan.FromMinutes(2) > DateTime.UtcNow + ResetLadderState.EscalateAfter
@@ -7362,10 +7404,11 @@ public sealed class FarmPoller
                 // 2026.1212.1503: never restart while a send is
                 // in flight / pending-ready, and at most once
                 // per hour (persisted claim). Defer, don't drop.
-                if (SendRegistry.InFlight(null) > 0 || _sendingFarm.Count > 0)
+                if (SendRegistry.InFlight(null) > 0 || _sendingFarm.Count > 0
+                    || !C3DBridge.Printers.PrinterSendGate.TryBlockDispatch(TimeSpan.FromMinutes(2)))
                 {
                     result = $"{printer}: step 3 bridge restart deferred — send in flight/pending-ready ({SendRegistry.InFlight(null)} in flight), retry in 5 min; dispatch wins";
-                    ResetLadderState.Record(printer, 3, reason, result, TimeSpan.Zero);
+                    ResetLadderState.RecordIfCurrent(printer, 3, reason, result, TimeSpan.Zero, entry.Generation);
                     ResetLadderState.ScheduleEscalation(printer, 3, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
                     Program.Log($"[reset] {result}");
                     await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
@@ -7374,19 +7417,37 @@ public sealed class FarmPoller
                 }
                 if (!ResetLadderState.TryClaimBridgeRestart(out var nextOk))
                 {
+                    C3DBridge.Printers.PrinterSendGate.UnblockDispatch();
                     result = $"{printer}: step 3 bridge restart deferred — ladder already restarted the bridge within the hour, next allowed {nextOk:HH:mm:ss} UTC";
-                    ResetLadderState.Record(printer, 3, reason, result, TimeSpan.Zero);
+                    ResetLadderState.RecordIfCurrent(printer, 3, reason, result, TimeSpan.Zero, entry.Generation);
                     ResetLadderState.ScheduleEscalation(printer, 3, reason, nextOk);
                     Program.Log($"[reset] {result}");
                     await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
                         $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
                     continue;
                 }
+                // Dispatch is blocked + no claim existed at
+                // block time; recheck the registries and the
+                // cancel generation before the restart fires.
+                if (SendRegistry.InFlight(null) > 0 || _sendingFarm.Count > 0 || !Current())
+                {
+                    C3DBridge.Printers.PrinterSendGate.UnblockDispatch();
+                    if (Current())
+                        ResetLadderState.ScheduleEscalation(printer, 3, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
+                    Program.Log($"[reset] {printer}: step 3 bridge restart aborted at fire time — send appeared or ladder was cancelled; dispatch unblocked.");
+                    continue;
+                }
                 result = $"{printer}: step 3 bridge restart — restarting bridge process via its scheduled task";
-                ResetLadderState.Record(printer, 3, reason, result, TimeSpan.Zero);
+                ResetLadderState.RecordIfCurrent(printer, 3, reason, result, TimeSpan.Zero, entry.Generation);
                 ResetLadderState.ScheduleEscalation(printer, 4, reason);
                 await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
                     $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
+                if (!Current())
+                {
+                    C3DBridge.Printers.PrinterSendGate.UnblockDispatch();
+                    Program.Log($"[reset] {printer}: step 3 cancelled after ack — bridge NOT restarted, dispatch unblocked.");
+                    return;
+                }
                 RestartBridgeProcess();
                 return; // process is going away
             }
@@ -7396,24 +7457,54 @@ public sealed class FarmPoller
                 if (live.State != "idle" && live.State != "error")
                 {
                     result = $"{printer}: step 4 skipped — printer is {live.State}, reboot only if idle/error";
-                    ResetLadderState.Record(printer, 4, reason, result, TimeSpan.Zero);
+                    ResetLadderState.RecordIfCurrent(printer, 4, reason, result, TimeSpan.Zero, entry.Generation);
+                }
+                else if (!C3DBridge.Printers.PrinterSendGate.TryClaimNew(printer, "reset-escalation-step4", out var sendHolder))
+                {
+                    result = $"{printer}: step 4 printer reboot deferred — send in flight (job {sendHolder}), retry in 5 min; dispatch wins";
+                    ResetLadderState.RecordIfCurrent(printer, 4, reason, result, TimeSpan.Zero, entry.Generation);
+                    if (Current())
+                        ResetLadderState.ScheduleEscalation(printer, 4, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
                 }
                 else
                 {
-                    var (ok, why, det) = adapter switch
+                    try
                     {
-                        BambuAdapter b => await ExecBambuRebootAsync(b, ct),
-                        SnapmakerAdapter sn => await ExecSnapmakerRebootAsync(sn, ct),
-                        _ => (false, $"Reboot not supported for '{adapter.Type}'.", ""),
-                    };
-                    result = $"{printer}: step 4 printer reboot {(ok ? "sent" : "failed")}: {(ok ? det : why)}"
-                        + (ok ? "" : " Bambu MQTT system/reboot is unproven on X2D/P2S; FTPS 421 silence window (10 min, no connect) remains the fallback — single probe after, countdown on card.");
-                    ResetLadderState.Record(printer, 4, reason, result, TimeSpan.Zero);
+                        var freshLive = await adapter.GetStatusAsync(ct);
+                        if (!Current() || IsPrintingOrPaused(freshLive.State)
+                            || (freshLive.State != "idle" && freshLive.State != "error"))
+                        {
+                            result = $"{printer}: step 4 skipped at fire time — printer is {freshLive.State} or ladder cancelled; reboot only if idle/error";
+                            ResetLadderState.RecordIfCurrent(printer, 4, reason, result, TimeSpan.Zero, entry.Generation);
+                        }
+                        else
+                        {
+                            var (ok, why, det) = adapter switch
+                            {
+                                BambuAdapter b => await ExecBambuRebootAsync(b, ct),
+                                SnapmakerAdapter sn => await ExecSnapmakerRebootAsync(sn, ct),
+                                _ => (false, $"Reboot not supported for '{adapter.Type}'.", ""),
+                            };
+                            result = $"{printer}: step 4 printer reboot {(ok ? "sent" : "failed")}: {(ok ? det : why)}"
+                                + (ok ? "" : " Bambu MQTT system/reboot is unproven on X2D/P2S; FTPS 421 silence window (10 min, no connect) remains the fallback — single probe after, countdown on card.");
+                            ResetLadderState.RecordIfCurrent(printer, 4, reason, result, TimeSpan.Zero, entry.Generation);
+                        }
+                    }
+                    finally { C3DBridge.Printers.PrinterSendGate.Release(printer, "reset-escalation-step4"); }
                 }
             }
+            if (!Current()) continue;
             Program.Log($"[reset] {result} (reason: {reason})");
             await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
                 $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                Program.Log($"[reset] {entry.Printer}: escalation step {entry.NextStep} failed ({ex.Message}) — rescheduled in 5 min, not dropped.");
+                if (ResetLadderState.IsCurrent(entry.Generation))
+                    ResetLadderState.ScheduleEscalation(entry.Printer, entry.NextStep, entry.Reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
+            }
         }
     }
 

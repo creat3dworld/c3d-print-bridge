@@ -978,18 +978,11 @@ public static class UpdateSupervisor
         }
         if (!string.IsNullOrWhiteSpace(newEtag)) state.ManifestEtag = newEtag;
         state.DesiredVersion = manifest.DesiredVersion;
-        if (IsQuarantined(state, manifest.DesiredVersion, manifest.Sha256, DateTime.UtcNow, out var quarantineUntil))
-        {
-            await EnsureBridgeAliveAsync(installRoot, state, "rollback quarantine");
-            await ReportAsync(installRoot, cfg, state, "pending", manifest.DesiredVersion,
-                $"quarantined after {state.QuarantineFailures} failed install(s) of this exact version+sha ({state.QuarantineReason}); retry at {quarantineUntil:yyyy-MM-dd'T'HH:mm:ss'Z'} — publishing a changed version or sha bypasses quarantine at once");
-            return 0;
-        }
-        if (!string.Equals(state.QuarantineVersion, manifest.DesiredVersion, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(state.QuarantineSha256, manifest.Sha256, StringComparison.OrdinalIgnoreCase))
-            ClearQuarantine(state);
-
-        // 3. Desired-state decision.
+        // 3. Desired-state decision. Quarantine is judged
+        // AFTER up-to-date: a desired version already running
+        // (rollback republish / manual install) is up_to_date
+        // and clears quarantine, never "pending quarantined"
+        // forever (2026.1212.1617-reaudit-fixes).
         var healthPath = Path.Combine(activeDir, "bridge-health.json");
         var busy = BusyReason(File.Exists(healthPath) ? File.ReadAllText(healthPath) : null);
         var decision = Decide(manifest.DesiredVersion, state.ActiveVersion,
@@ -1015,6 +1008,16 @@ public static class UpdateSupervisor
                 manifest.DesiredVersion, decision.Reason);
             return 0;
         }
+        if (IsQuarantined(state, manifest.DesiredVersion, manifest.Sha256, DateTime.UtcNow, out var quarantineUntil))
+        {
+            await EnsureBridgeAliveAsync(installRoot, state, "rollback quarantine");
+            await ReportAsync(installRoot, cfg, state, "pending", manifest.DesiredVersion,
+                $"quarantined after {state.QuarantineFailures} failed install(s) of this exact version+sha ({state.QuarantineReason}); retry at {quarantineUntil:yyyy-MM-dd'T'HH:mm:ss'Z'} — publishing a changed version or sha bypasses quarantine at once");
+            return 0;
+        }
+        if (!string.Equals(state.QuarantineVersion, manifest.DesiredVersion, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(state.QuarantineSha256, manifest.Sha256, StringComparison.OrdinalIgnoreCase))
+            ClearQuarantine(state);
         if (decision.Kind == UpdateDecisionKind.Pending)
             Log(installRoot, $"busy ({busy}) — downloading/building slot anyway; switch waits at most the {DrainBound.TotalMinutes:0}-min drain bound, then preempts");
 

@@ -34,15 +34,47 @@ internal static class PrinterSendGate
     private sealed record Claim(string JobId, DateTime SinceUtc);
     private static readonly ConcurrentDictionary<string, Claim> Claims =
         new(StringComparer.OrdinalIgnoreCase);
+    // 2026.1212.1617-reaudit-fixes: claim/block decisions are
+    // serialized so escalation step 3 (bridge restart) can
+    // atomically prove no send is claimed AND block new
+    // claims — checking InFlight then restarting raced a
+    // dispatch launching in between.
+    private static readonly object GateLock = new();
+    private static DateTime _dispatchBlockedUntilUtc = DateTime.MinValue;
+    internal static bool DispatchBlocked
+    { get { lock (GateLock) return DateTime.UtcNow < _dispatchBlockedUntilUtc; } }
+    internal static bool TryBlockDispatch(TimeSpan span)
+    {
+        lock (GateLock)
+        {
+            if (Claims.Count > 0) return false;
+            _dispatchBlockedUntilUtc = DateTime.UtcNow + span;
+            return true;
+        }
+    }
+    internal static void UnblockDispatch()
+    { lock (GateLock) _dispatchBlockedUntilUtc = DateTime.MinValue; }
 
     /// <summary>Atomically claim the one in-flight send slot
     /// for a printer. True = claimed (or already held by
     /// this same job). False = another job holds it;
     /// holder names it for the exact hold reason.</summary>
-    internal static bool TryClaim(string printer, string jobId, out string holder)
+    internal static bool TryClaim(string printer, string jobId, out string holder) =>
+        TryClaimCore(printer, jobId, allowSameJob: true, out holder);
+    /// <summary>Launch claim: a duplicate launch of the SAME
+    /// job is refused (holder = that job) instead of passing
+    /// and then releasing the original send's claim.</summary>
+    internal static bool TryClaimNew(string printer, string jobId, out string holder) =>
+        TryClaimCore(printer, jobId, allowSameJob: false, out holder);
+    private static bool TryClaimCore(string printer, string jobId, bool allowSameJob, out string holder)
     {
         holder = "";
         if (string.IsNullOrWhiteSpace(printer)) return true;
+        lock (GateLock)
+        {
+        if (DateTime.UtcNow < _dispatchBlockedUntilUtc
+            && !jobId.StartsWith("reset-escalation", StringComparison.OrdinalIgnoreCase))
+        { holder = "reset-escalation"; return false; }
         var now = DateTime.UtcNow;
         while (true)
         {
@@ -50,7 +82,11 @@ internal static class PrinterSendGate
             if (Claims.TryAdd(printer, fresh)) return true;
             if (!Claims.TryGetValue(printer, out var existing)) continue;
             if (string.Equals(existing.JobId, jobId, StringComparison.OrdinalIgnoreCase))
-                return true;
+            {
+                if (allowSameJob) return true;
+                holder = existing.JobId;
+                return false;
+            }
             if (now - existing.SinceUtc > StaleAfter)
             {
                 // Wedged holder: steal, loudly. The old send's
@@ -66,6 +102,7 @@ internal static class PrinterSendGate
             }
             holder = existing.JobId;
             return false;
+        }
         }
     }
 
@@ -89,12 +126,15 @@ internal static class PrinterSendGate
     /// cannot free a later claim.</summary>
     internal static void ForceClear(string? printer)
     {
-        if (string.IsNullOrWhiteSpace(printer)) { Claims.Clear(); return; }
-        Claims.TryRemove(printer, out _);
+        lock (GateLock)
+        {
+            if (string.IsNullOrWhiteSpace(printer)) { Claims.Clear(); return; }
+            Claims.TryRemove(printer, out _);
+        }
     }
 
     // Test seam: harness isolation between cases.
-    internal static void ClearForTest() => Claims.Clear();
+    internal static void ClearForTest() { lock (GateLock) { Claims.Clear(); _dispatchBlockedUntilUtc = DateTime.MinValue; } }
 }
 
 /// <summary>File-sized FTPS upload budgets. The flat

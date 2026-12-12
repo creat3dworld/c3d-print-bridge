@@ -74,7 +74,7 @@ internal static class ResetLadderState
     // restart (step 3 restart killed step 4). StartedUtc is
     // the outcome baseline: ladder clears ONLY on FTPS
     // success / printing after StartedUtc, never on ack.
-    internal sealed record PendingEntry(string Printer, int NextStep, DateTime DueUtc, string Reason, DateTime StartedUtc);
+    internal sealed record PendingEntry(string Printer, int NextStep, DateTime DueUtc, string Reason, DateTime StartedUtc, long Generation = 0);
     private static readonly ConcurrentDictionary<string, PendingEntry> Pending =
         new(StringComparer.OrdinalIgnoreCase);
 
@@ -93,6 +93,12 @@ internal static class ResetLadderState
     private sealed record Persisted(List<ResetState> States, List<PendingEntry> Pending, DateTime LastBridgeRestartUtc = default, bool AutoResetOff = false, long CancelledAtUnix = 0, long CancelledSeq = 0);
     private static DateTime _lastBridgeRestartUtc;
     private static bool _autoResetOff;
+    // 2026.1212.1617-reaudit-fixes: ladder generation. A
+    // cancel (or ON transition) bumps it; a due entry removed
+    // before the cancel carries the old generation and must
+    // not execute/record/schedule after it.
+    private static long _generation;
+    internal static long Generation { get { EnsureLoaded(); lock (PersistGate) return _generation; } }
     private static long _cancelledAtUnix;
     private static long _cancelledSeq;
     private static void EnsureLoaded()
@@ -175,10 +181,10 @@ internal static class ResetLadderState
         // escalation does not).
         lock (PersistGate)
         {
-            if (_autoResetOff) return new PendingEntry(printer, nextStep, DateTime.MaxValue, reason, DateTime.UtcNow);
+            if (_autoResetOff) return new PendingEntry(printer, nextStep, DateTime.MaxValue, reason, DateTime.UtcNow, _generation);
             if (Pending.TryGetValue(printer, out var cur) && cur.NextStep >= nextStep) return cur;
             var started = cur?.StartedUtc ?? DateTime.UtcNow;
-            var entry = new PendingEntry(printer, nextStep, dueUtc ?? DateTime.UtcNow + EscalateAfter, reason, started);
+            var entry = new PendingEntry(printer, nextStep, dueUtc ?? DateTime.UtcNow + EscalateAfter, reason, started, _generation);
             Pending[printer] = entry; Persist(); return entry;
         }
     }
@@ -201,6 +207,7 @@ internal static class ResetLadderState
             EnsureLoaded();
             var n = Pending.Count; var s = States.Count;
             Pending.Clear(); States.Clear();
+            _generation++;
             _autoResetOff = true;
             if (cancelledAtUnix > 0) _cancelledAtUnix = Math.Max(_cancelledAtUnix, cancelledAtUnix);
             if (cancelledSeq > 0) _cancelledSeq = Math.Max(_cancelledSeq, cancelledSeq);
@@ -228,7 +235,15 @@ internal static class ResetLadderState
             : setUnix > CancelledAtUnix;
     internal static bool AutoResetOff { get { EnsureLoaded(); return _autoResetOff; } }
     internal static long CancelledAtUnix { get { EnsureLoaded(); return _cancelledAtUnix; } }
-    internal static void NoteAutoResetOn() { lock (PersistGate) { EnsureLoaded(); if (_autoResetOff) { _autoResetOff = false; _cancelledSeq = 0; Persist(); } } }
+    internal static void NoteAutoResetOn() { lock (PersistGate) { EnsureLoaded(); if (_autoResetOff) { _autoResetOff = false; _cancelledSeq = 0; _generation++; Persist(); } } }
+    internal static bool IsCurrent(long generation)
+    { lock (PersistGate) { EnsureLoaded(); return !_autoResetOff && generation == _generation; } }
+    internal static bool RecordIfCurrent(string printer, int step, string reason, string result, TimeSpan drain, long generation)
+    {
+        if (!IsCurrent(generation)) return false;
+        Record(printer, step, reason, result, drain);
+        return IsCurrent(generation);
+    }
     // Ladder bridge restart at most once per hour, persisted
     // across the restart itself. Claim only when firing.
     internal static bool TryClaimBridgeRestart(out DateTime nextAllowedUtc)
@@ -256,7 +271,8 @@ internal static class ResetLadderState
             if (_autoResetOff) { if (Pending.Count > 0) { Pending.Clear(); Persist(); } return new List<PendingEntry>(); }
             var due = new List<PendingEntry>();
             foreach (var (printer, p) in Pending.ToList())
-                if (p.DueUtc <= DateTime.UtcNow && Pending.TryRemove(printer, out _)) due.Add(p);
+                if (p.DueUtc <= DateTime.UtcNow && Pending.TryRemove(printer, out _)
+                    && p.Generation == _generation) due.Add(p);
             if (due.Count > 0) Persist();
             return due;
         }

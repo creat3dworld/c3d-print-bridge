@@ -83,7 +83,7 @@ public sealed record FirmwarePushRequest(
     string FirmwareChannel,
     string RolloutId,
     string FirmwareModel = "",
-    string ControlId = "");
+    string? ControlId = null);
 
 /// <summary>2026.1206.1809-firmware-push: one transport run's
 /// outcome. TransportUnavailable means the transport itself
@@ -424,7 +424,7 @@ public sealed class FirmwarePushService
     public static readonly TimeSpan ProbeTtl = TimeSpan.FromMinutes(10);
 
     private readonly BridgeConfig _config;
-    private readonly Func<string, string, string, string?, CancellationToken, Task> _reportControl;
+    private readonly Func<string, string, string, string?, CancellationToken, string?, Task> _reportControl;
     private readonly Func<string, string, string?> _assignedJobFor;
     private readonly Func<bool> _bridgeUpdating;
     private readonly ISshSessionFactory _sshFactory;
@@ -447,7 +447,7 @@ public sealed class FirmwarePushService
     /// harness seams (null = build the real transports).</summary>
     public FirmwarePushService(
         BridgeConfig config,
-        Func<string, string, string, string?, CancellationToken, Task> reportControl,
+        Func<string, string, string, string?, CancellationToken, string?, Task> reportControl,
         Func<string, string, string?> assignedJobFor,
         Func<bool> bridgeUpdating,
         ISshSessionFactory sshFactory,
@@ -663,11 +663,12 @@ public sealed class FirmwarePushService
         }
     }
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> ControlIdsByIp =
-        new(StringComparer.OrdinalIgnoreCase);
-    internal static string? ControlIdFor(string ip) =>
-        ControlIdsByIp.TryGetValue(ip ?? "", out var id) ? id : null;
-    private async Task ReportAsync(string printerIp, string status, string detail, string? rolloutId)
+    // 2026.1212.1617-reaudit-fixes: control_id is threaded
+    // per-push, never stored by IP — a refused second push
+    // hijacked the running push's reports through the old
+    // static map, and a finished push's id lingered for the
+    // next legacy report at that (possibly reused) IP.
+    private async Task ReportAsync(string printerIp, string status, string detail, string? rolloutId, string? controlId = null)
     {
         try
         {
@@ -676,7 +677,7 @@ public sealed class FirmwarePushService
             // push itself timed out. The rollout id rides
             // along so the dashboard can attribute the report
             // to its rollout (a fleet runs several at once).
-            await _reportControl(printerIp, status, detail, rolloutId, CancellationToken.None);
+            await _reportControl(printerIp, status, detail, rolloutId, CancellationToken.None, string.IsNullOrWhiteSpace(controlId) ? null : controlId);
         }
         catch (Exception ex)
         {
@@ -684,15 +685,15 @@ public sealed class FirmwarePushService
         }
     }
 
-    private async Task FailAsync(string printerName, string printerIp, string reason, string? rolloutId)
+    private async Task FailAsync(string printerName, string printerIp, string reason, string? rolloutId, string? controlId = null)
     {
         var detail = string.IsNullOrWhiteSpace(rolloutId) ? reason : $"{reason} (rollout {rolloutId})";
         SetPushState(printerName, "failed", detail);
         Program.Log($"[firmware-push] Push to '{printerName}' failed: {reason}");
-        await ReportAsync(printerIp, "firmware_failed", detail, rolloutId);
+        await ReportAsync(printerIp, "firmware_failed", detail, rolloutId, controlId);
     }
 
-    private async Task OnPhaseAsync(string printerName, string printerIp, string phase, string target, string? rolloutId)
+    private async Task OnPhaseAsync(string printerName, string printerIp, string phase, string target, string? rolloutId, string? controlId = null)
     {
         var status = phase switch
         {
@@ -716,7 +717,7 @@ public sealed class FirmwarePushService
         if (!string.IsNullOrWhiteSpace(rolloutId))
             detail += $" (rollout {rolloutId})";
         SetPushState(printerName, status.Replace("firmware_", ""), detail);
-        await ReportAsync(printerIp, status, detail, rolloutId);
+        await ReportAsync(printerIp, status, detail, rolloutId, controlId);
     }
 
     // --- SSH probe (status payload) ---
@@ -866,7 +867,7 @@ public sealed class FirmwarePushService
         var ip = !string.IsNullOrWhiteSpace(request.PrinterIp) ? request.PrinterIp : (adapter.LiveIp ?? adapter.Ip);
         var target = (request.FirmwareVersion ?? "").Trim();
         var rollout = string.IsNullOrWhiteSpace(request.RolloutId) ? null : request.RolloutId.Trim();
-        if (!string.IsNullOrWhiteSpace(request.ControlId)) ControlIdsByIp[ip] = request.ControlId;
+        var controlId = string.IsNullOrWhiteSpace(request.ControlId) ? null : request.ControlId.Trim();
         if (!TryBeginPush(name))
         {
             // Refused WITHOUT touching the push state: the
@@ -876,7 +877,7 @@ public sealed class FirmwarePushService
             if (rollout is not null)
                 detail += $" (rollout {rollout})";
             Program.Log($"[firmware-push] Push to '{name}' refused: {detail}");
-            await ReportAsync(ip, "firmware_failed", detail, rollout);
+            await ReportAsync(ip, "firmware_failed", detail, rollout, controlId);
             return;
         }
         try
@@ -886,7 +887,7 @@ public sealed class FirmwarePushService
             // its own updater would kill this process mid-push.
             if (_bridgeUpdating())
             {
-                await FailAsync(name, ip, "the bridge is updating itself right now — try the firmware push again after the bridge restarts.", rollout);
+                await FailAsync(name, ip, "the bridge is updating itself right now — try the firmware push again after the bridge restarts.", rollout, controlId);
                 return;
             }
             // Gate 2: the fields, before anything talks to the
@@ -896,22 +897,22 @@ public sealed class FirmwarePushService
             // rather than silently skipped.
             if (!IsValidFirmwareUrl(request.FirmwareUrl ?? ""))
             {
-                await FailAsync(name, ip, "the firmware URL is not a valid http/https URL — the push was refused.", rollout);
+                await FailAsync(name, ip, "the firmware URL is not a valid http/https URL — the push was refused.", rollout, controlId);
                 return;
             }
             if (target.Length == 0)
             {
-                await FailAsync(name, ip, "no target firmware version was supplied — the push was refused.", rollout);
+                await FailAsync(name, ip, "no target firmware version was supplied — the push was refused.", rollout, controlId);
                 return;
             }
             if (!string.IsNullOrWhiteSpace(request.FirmwareSha256) && !IsValidSha256(request.FirmwareSha256.Trim()))
             {
-                await FailAsync(name, ip, "the supplied SHA256 is not 64 hex characters — the push was refused.", rollout);
+                await FailAsync(name, ip, "the supplied SHA256 is not 64 hex characters — the push was refused.", rollout, controlId);
                 return;
             }
             if (request.FirmwareSize is <= 0)
             {
-                await FailAsync(name, ip, "the supplied firmware size is not positive — the push was refused.", rollout);
+                await FailAsync(name, ip, "the supplied firmware size is not positive — the push was refused.", rollout, controlId);
                 return;
             }
             // Gate 3: live idle, read at execution time — a
@@ -920,7 +921,7 @@ public sealed class FirmwarePushService
             var liveState = (live.State ?? "").Trim().ToLowerInvariant();
             if (liveState != "idle")
             {
-                await FailAsync(name, ip, $"printer is {liveState} — firmware is only pushed to an idle printer.", rollout);
+                await FailAsync(name, ip, $"printer is {liveState} — firmware is only pushed to an idle printer.", rollout, controlId);
                 return;
             }
             // Gate 4: no job assigned that would auto-send the
@@ -929,7 +930,7 @@ public sealed class FirmwarePushService
             var assigned = _assignedJobFor(name, ip);
             if (assigned is not null)
             {
-                await FailAsync(name, ip, $"a job is assigned to this printer and would auto-send ({assigned}) — move or hold the job first, then push.", rollout);
+                await FailAsync(name, ip, $"a job is assigned to this printer and would auto-send ({assigned}) — move or hold the job first, then push.", rollout, controlId);
                 return;
             }
             // Gate 5: eligibility from the LIVE version string.
@@ -939,12 +940,12 @@ public sealed class FirmwarePushService
             var (known, isPaxx) = ClassifyFirmware(sw, cfg);
             if (!known)
             {
-                await FailAsync(name, ip, "could not read the printer's firmware version — the printer may be offline.", rollout);
+                await FailAsync(name, ip, "could not read the printer's firmware version — the printer may be offline.", rollout, controlId);
                 return;
             }
             if (!isPaxx)
             {
-                await FailAsync(name, ip, "not eligible — stock firmware, USB install only.", rollout);
+                await FailAsync(name, ip, "not eligible — stock firmware, USB install only.", rollout, controlId);
                 return;
             }
             // Gate 6: compatibility, re-verified at execution
@@ -962,23 +963,23 @@ public sealed class FirmwarePushService
             var model = (request.FirmwareModel ?? "").Trim();
             if (model.Length == 0)
             {
-                await FailAsync(name, ip, "no target printer model was supplied — the push was refused.", rollout);
+                await FailAsync(name, ip, "no target printer model was supplied — the push was refused.", rollout, controlId);
                 return;
             }
             if (model != "snapmaker-u1")
             {
-                await FailAsync(name, ip, $"the target printer model is '{model}' — a firmware push only supports the Snapmaker U1.", rollout);
+                await FailAsync(name, ip, $"the target printer model is '{model}' — a firmware push only supports the Snapmaker U1.", rollout, controlId);
                 return;
             }
             var channel = (request.FirmwareChannel ?? "").Trim().ToLowerInvariant();
             if (channel != "stable" && channel != "testing" && channel != "develop")
             {
-                await FailAsync(name, ip, "no known release channel was supplied — the push was refused.", rollout);
+                await FailAsync(name, ip, "no known release channel was supplied — the push was refused.", rollout, controlId);
                 return;
             }
             if (!IsPaxxReleaseUrl(request.FirmwareUrl ?? ""))
             {
-                await FailAsync(name, ip, "the firmware URL is not a Paxx GitHub release download — the push was refused.", rollout);
+                await FailAsync(name, ip, "the firmware URL is not a Paxx GitHub release download — the push was refused.", rollout, controlId);
                 return;
             }
             string fileName;
@@ -988,23 +989,23 @@ public sealed class FirmwarePushService
             }
             catch (UriFormatException)
             {
-                await FailAsync(name, ip, "the firmware URL could not be read — the push was refused.", rollout);
+                await FailAsync(name, ip, "the firmware URL could not be read — the push was refused.", rollout, controlId);
                 return;
             }
             var profile = (request.FirmwareProfile ?? "").Trim().ToLowerInvariant();
             if (!TryParsePaxxAssetName(fileName, out var fileProfile, out var fileVersion))
             {
-                await FailAsync(name, ip, $"the firmware file name '{fileName}' does not match the expected Paxx U1 release format — the push was refused.", rollout);
+                await FailAsync(name, ip, $"the firmware file name '{fileName}' does not match the expected Paxx U1 release format — the push was refused.", rollout, controlId);
                 return;
             }
             if (!string.Equals(fileProfile, profile, StringComparison.Ordinal))
             {
-                await FailAsync(name, ip, $"the firmware file is the {fileProfile} build, but the push asks for {profile} — the push was refused.", rollout);
+                await FailAsync(name, ip, $"the firmware file is the {fileProfile} build, but the push asks for {profile} — the push was refused.", rollout, controlId);
                 return;
             }
             if (!string.Equals(fileVersion, target, StringComparison.Ordinal))
             {
-                await FailAsync(name, ip, $"the firmware file is version {fileVersion}, but the push asks for {target} — the push was refused.", rollout);
+                await FailAsync(name, ip, $"the firmware file is version {fileVersion}, but the push asks for {target} — the push was refused.", rollout, controlId);
                 return;
             }
             // Transport: firmware-config POST first (Paxx's own
@@ -1014,7 +1015,7 @@ public sealed class FirmwarePushService
             // ?? "" is for the compiler's flow analysis on the
             // init-only record property, not a real null path.
             var firmwareUrl = request.FirmwareUrl ?? "";
-            var onPhase = (string phase) => OnPhaseAsync(name, ip, phase, target, rollout);
+            var onPhase = (string phase) => OnPhaseAsync(name, ip, phase, target, rollout, controlId);
             var post = BuildPostTransport(adapter, request);
             var run = await post.RunAsync(firmwareUrl, request.FirmwareSize, request.FirmwareSha256, onPhase, ct);
             var transportUsed = "firmware-config POST";
@@ -1028,7 +1029,7 @@ public sealed class FirmwarePushService
             }
             if (run.Outcome == PushOutcome.Failed)
             {
-                await FailAsync(name, ip, $"{run.Detail} (via {transportUsed})", rollout);
+                await FailAsync(name, ip, $"{run.Detail} (via {transportUsed})", rollout, controlId);
                 return;
             }
             // The install ran (stop token seen, or ended
@@ -1036,11 +1037,11 @@ public sealed class FirmwarePushService
             // way). The printer is rebooting; poll Moonraker
             // until it answers again, then verify the version.
             SetPushState(name, "rebooting", $"the printer is rebooting after installing {target} (via {transportUsed})");
-            await ReportAsync(ip, "firmware_rebooting", $"the printer is rebooting after installing {target} (via {transportUsed}) — waiting for it to answer again{(rollout is null ? "" : $" (rollout {rollout})")}.", rollout);
+            await ReportAsync(ip, "firmware_rebooting", $"the printer is rebooting after installing {target} (via {transportUsed}) — waiting for it to answer again{(rollout is null ? "" : $" (rollout {rollout})")}.", rollout, controlId);
             var (verified, matched, actual) = await WaitForVersionAsync(adapter, target, ct);
             if (!verified)
             {
-                await FailAsync(name, ip, actual, rollout);
+                await FailAsync(name, ip, actual, rollout, controlId);
                 return;
             }
             var doneDetail = $"printer is back on {matched} (target {target}) via {transportUsed}.";
@@ -1048,15 +1049,15 @@ public sealed class FirmwarePushService
                 doneDetail += $" (rollout {rollout})";
             SetPushState(name, "done", doneDetail);
             Program.Log($"[firmware-push] Push to '{name}' done: {doneDetail}");
-            await ReportAsync(ip, "firmware_done", doneDetail, rollout);
+            await ReportAsync(ip, "firmware_done", doneDetail, rollout, controlId);
         }
         catch (OperationCanceledException)
         {
-            await FailAsync(name, ip, "the push timed out — check the printer; it may still have rebooted, and the next status tick shows its live version.", rollout);
+            await FailAsync(name, ip, "the push timed out — check the printer; it may still have rebooted, and the next status tick shows its live version.", rollout, controlId);
         }
         catch (Exception ex)
         {
-            await FailAsync(name, ip, $"the push failed unexpectedly: {Trim(ex.Message)}", rollout);
+            await FailAsync(name, ip, $"the push failed unexpectedly: {Trim(ex.Message)}", rollout, controlId);
         }
         finally
         {

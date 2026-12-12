@@ -3268,13 +3268,15 @@ public sealed class Worker
             // send per printer across BOTH send paths. Held by
             // another job = stays queued for a later poll,
             // never a second concurrent send to one printer.
-            if (!C3DBridge.Printers.PrinterSendGate.TryClaim(job.PrinterName, job.JobKey, out var sendHolder))
+            if (!C3DBridge.Printers.PrinterSendGate.TryClaimNew(job.PrinterName, job.JobKey, out var sendHolder))
             {
                 Program.Log($"Job {job.JobKey}: printer '{job.PrinterName}' already has a send in flight (job {sendHolder}); waiting queued.");
                 Cleanup(tempPath);
                 continue;
             }
             var readySendSucceeded = false;
+            try
+            {
             BeginSend($"upload of job {job.JobKey} to '{job.PrinterName}'");
             // Drop-all & reset: linked token registered per job.
             using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -3346,10 +3348,25 @@ public sealed class Worker
                 if (!readySendSucceeded)
                     C3DBridge.Printers.PrinterSendGate.Release(job.PrinterName, job.JobKey);
             }
-
-            _active[job.PrinterName] = new ActiveJob(job, adapter, tempPath,
-                DateTime.UtcNow, false, -1, DateTime.MinValue, DateTime.UtcNow);
-            C3DBridge.Printers.PrinterSendGate.Release(job.PrinterName, job.JobKey);
+            }
+            catch
+            {
+                // BeginSend/Register threw before the inner
+                // finally existed: release, never leak the gate.
+                SendRegistry.Unregister(job.JobKey);
+                if (!readySendSucceeded)
+                    C3DBridge.Printers.PrinterSendGate.Release(job.PrinterName, job.JobKey);
+                throw;
+            }
+            try
+            {
+                _active[job.PrinterName] = new ActiveJob(job, adapter, tempPath,
+                    DateTime.UtcNow, false, -1, DateTime.MinValue, DateTime.UtcNow);
+            }
+            finally
+            {
+                C3DBridge.Printers.PrinterSendGate.Release(job.PrinterName, job.JobKey);
+            }
             await _dashboard.ReportJobAsync(new JobReport
             {
                 JobKey = job.JobKey, OrderId = job.OrderId, PrinterName = job.PrinterName,

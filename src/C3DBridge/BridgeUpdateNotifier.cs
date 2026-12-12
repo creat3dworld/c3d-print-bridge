@@ -115,7 +115,7 @@ public static class BridgeUpdateNotifier
     {
         if (!wanted || PendingVersion is null)
         {
-            NoteInstallWanted(false);
+            InstallWanted = false;
             InstallWantedSinceUtc = null;
             _installWantedVersion = null;
             return;

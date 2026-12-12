@@ -1282,7 +1282,8 @@ public sealed record FarmControl
     // 2026.1212.1603: dashboard-assigned ack correlation +
     // monotonic order + expiry (CONTRACT §F.1). Empty/0 on
     // legacy dashboard records.
-    [JsonPropertyName("control_id")] public string ControlId { get; init; } = "";
+    [JsonPropertyName("control_id")] public string? ControlId { get => _controlId; init => _controlId = string.IsNullOrWhiteSpace(value) ? null : value.Trim(); }
+    private readonly string? _controlId;
     [JsonPropertyName("control_seq")] public long ControlSeq { get; init; }
     [JsonPropertyName("expires_unix")] public long ExpiresUnix { get; init; }
     [JsonPropertyName("attempt")] public int Attempt { get; init; }
