@@ -250,6 +250,7 @@ public static class Sections
     {
         public Task? InFlight;
         public DateTime RunningSinceUtc;
+        public TimeSpan AbandonAfter;
         public DateTime? LastCompletedUtc;
         public long LastDurationMs;
         public long Runs;
@@ -295,6 +296,20 @@ public static class Sections
         {
             if (s.InFlight is { IsCompleted: false })
             {
+                // GATE LEASE (2026.1212): abandoned work that
+                // ignores cancellation forever must not wedge a
+                // section (dispatch/slice) for the life of the
+                // process. Past abandon + 180s the gate is
+                // force-released with a loud log; job-level
+                // guards (_sendingFarm, dashboard revalidation
+                // before start) prevent a duplicate send.
+                if (DateTime.UtcNow - s.RunningSinceUtc > s.AbandonAfter + TimeSpan.FromSeconds(180))
+                {
+                    Program.Log($"[section] '{name}' gate force-released: abandoned work still running since {s.RunningSinceUtc:HH:mm:ss}Z, past its lease. Section resumes; job-level guards prevent duplicates.");
+                    s.InFlight = null;
+                }
+                else
+                {
                 s.Skipped++;
                 if (DateTime.UtcNow - s.LastSkipLogUtc >= TimeSpan.FromMinutes(1))
                 {
@@ -302,6 +317,7 @@ public static class Sections
                     Program.Log($"[section] '{name}' still running since {s.RunningSinceUtc:HH:mm:ss}Z (abandoned earlier or long); skipping this tick, other sections continue.");
                 }
                 return false;
+                }
             }
             s.InFlight = null;
             s.RunningSinceUtc = DateTime.UtcNow;
@@ -328,6 +344,7 @@ public static class Sections
         CancellationToken ct, T fallback)
     {
         var s = For(name);
+        lock (Gate) s.AbandonAfter = abandonAfter;
         if (!TryClaim(name, s))
             return new Bounded.Result<T>(false, fallback,
                 "skipped: previous run still in flight", true, 0);

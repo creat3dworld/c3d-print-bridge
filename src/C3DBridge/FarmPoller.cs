@@ -3616,9 +3616,27 @@ public sealed class FarmPoller
         }
         _sendingFarm.TryAdd(job.JobId, 0);
         Program.Log($"[farm] Job {job.JobId} ('{job.Title}') send launched in the background to '{adapter.Name}' (poll loop continues).");
-        _ = SendFarmJobInBackgroundAsync(job, adapter, startPath, fileName,
-            trayIdx, trayMap, bedDelegated, remapSatisfiedGate, remapNote,
-            autoRemapNote, CleanupStartFiles, ct, fileTotalGrams: needGrams, feedingSlots: feedingSlots);
+        // SEND-TOKEN FIX (2026.1212): the background send must NOT
+        // inherit the dispatch section's 120s cancellation token.
+        // A slow/congested FTPS upload (bounded at ~10 min inside
+        // the adapter) was cancelled at 120s, caught as
+        // "shutdown", no retry scheduled, and re-launched from
+        // zero every poll — the Revolution ornament shape: start
+        // sent, waiting bridge pickup, never printing. The send
+        // gets its own 15-minute token; every step inside stays
+        // individually bounded, and _sendingFarm still prevents
+        // a duplicate send for the same job.
+        var sendCts = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await SendFarmJobInBackgroundAsync(job, adapter, startPath, fileName,
+                    trayIdx, trayMap, bedDelegated, remapSatisfiedGate, remapNote,
+                    autoRemapNote, CleanupStartFiles, sendCts.Token, fileTotalGrams: needGrams, feedingSlots: feedingSlots);
+            }
+            finally { sendCts.Dispose(); }
+        });
     }
 
     // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the
@@ -6513,6 +6531,16 @@ public sealed class FarmPoller
 
     /// <summary>2026.1122.1759-printer-controls: Bambu clear
     /// error — error state only.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _clearRebootLastUtc = new(StringComparer.OrdinalIgnoreCase);
+    private static bool TryClaimClearReboot(string printerName)
+    {
+        var now = DateTime.UtcNow;
+        if (_clearRebootLastUtc.TryGetValue(printerName, out var last) && now - last < TimeSpan.FromMinutes(30))
+            return false;
+        _clearRebootLastUtc[printerName] = now;
+        return true;
+    }
+
     private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuClearErrorAsync(BambuAdapter bambu, CancellationToken ct)
     {
         var (allowed, _, refusal) = await RequireStateAsync(bambu, "Clear error", new[] { "error" }, ct);
@@ -6542,7 +6570,44 @@ public sealed class FarmPoller
         }
         var liveState = (live.State ?? "").Trim().ToLowerInvariant();
         if (liveState == "error")
-            return (false, $"Clear error sent to {bambu.Name} but the printer still reports error ({live.NativeState} / {live.FaultSummary}). The clear did not take effect.", "");
+        {
+            // CLEAR-ESCALATION (2026.1212): two verified clears
+            // ignored = latched fault clean_print_error cannot
+            // drop (P2S 0x0300400C, 83x). Escalate in software:
+            // reboot the errored printer (never printing/paused —
+            // state just verified error), wait for it to return,
+            // clear once more. Throttled to one reboot per
+            // printer per 30 min so a real physical fault (cover
+            // off / HMS) is named, not reboot-looped.
+            if (TryClaimClearReboot(bambu.Name))
+            {
+                Program.Log($"[farm] Clear error ignored twice on '{bambu.Name}' ({live.NativeState} / {live.FaultSummary}) — escalating to a printer reboot, then re-clear.");
+                var (rebootOk, rebootReason) = await bambu.RebootAsync(ct);
+                if (rebootOk)
+                {
+                    for (var i = 0; i < 6; i++)
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                        live = await bambu.GetStatusAsync(ct);
+                        liveState = (live.State ?? "").Trim().ToLowerInvariant();
+                        if (liveState == "idle") break;
+                        if (liveState == "error" && i >= 3)
+                        {
+                            await bambu.ClearPrintErrorAsync(ct);
+                            await Task.Delay(TimeSpan.FromSeconds(3), ct);
+                            live = await bambu.GetStatusAsync(ct);
+                            liveState = (live.State ?? "").Trim().ToLowerInvariant();
+                            break;
+                        }
+                    }
+                    if (liveState == "idle")
+                        return (true, "", $"Clear error was ignored on {bambu.Name}, so the bridge rebooted the printer and re-cleared; it now reports idle. The job's failed state is unchanged and the print does not restart.");
+                    return (false, $"Clear error ignored on {bambu.Name}; bridge rebooted the printer and re-cleared, but it still reports {liveState} ({live.NativeState} / {live.FaultSummary}). Physical latch check needed on the printer screen (cover/HMS).", "");
+                }
+                return (false, $"Clear error sent to {bambu.Name} but still error, and the escalation reboot failed: {rebootReason}", "");
+            }
+            return (false, $"Clear error sent to {bambu.Name} but the printer still reports error ({live.NativeState} / {live.FaultSummary}). The clear did not take effect; reboot escalation already used within 30 min — physical latch check needed (cover/HMS).", "");
+        }
         if (liveState == "offline")
             return (false, $"Clear error sent to {bambu.Name} but the printer did not answer the verification read — the clear is unverified.", "");
         return (true, "", $"Clear error sent to {bambu.Name}. The printer's error latch is cleared; the job's failed state in the dashboard is unchanged and the print does not restart.");

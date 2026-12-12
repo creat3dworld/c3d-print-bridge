@@ -269,7 +269,7 @@ public static class OllamaClient
                 return BedVisualCheck.Uncertain("no vision model installed yet — pulling " + BedVisualCheck.DefaultVisionModel + " automatically");
             }
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(180));
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(45)); // 2026.1212: two frames must fit the 120s dispatch section
             using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             var body = new Dictionary<string, object?>
             {

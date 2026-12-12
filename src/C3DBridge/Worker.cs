@@ -2856,7 +2856,7 @@ public sealed class Worker
                         // CLI → verified G-code back). One slice
                         // at a time, in the background; it never
                         // blocks status polls or heartbeats.
-                        await Sec("poll:slice", token => _slicePoller.PollAsync(token), 30, 35, ct);
+                        await Sec("poll:slice", token => _slicePoller.PollAsync(token), 90, 100, ct); // 2026.1212: starting a slice downloads the input file; 30s cancelled it mid-download
                         // BLENDER MESH TOOL (2026.1109.0163):
                         // mesh check / mesh fix jobs from the
                         // library rows, run by Blender headless
