@@ -1272,6 +1272,10 @@ public sealed record FarmControl
     /// that `lights` refuses.</summary>
     [JsonPropertyName("printer_serial")] public string PrinterSerial { get; init; } = "";
     [JsonPropertyName("command")] public string Command { get; init; } = "";
+    // Drop-all & reset (2026.1212.1101, CONTRACT §F.1):
+    // reset_scope printer|all, reset_reason plain trigger.
+    [JsonPropertyName("reset_scope")] public string ResetScope { get; init; } = "";
+    [JsonPropertyName("reset_reason")] public string ResetReason { get; init; } = "";
     [JsonPropertyName("set_at")] public string SetAt { get; init; } = "";
     [JsonPropertyName("set_unix")] public long SetUnix { get; init; }
     [JsonPropertyName("tray_index")] public int? TrayIndex { get; init; }

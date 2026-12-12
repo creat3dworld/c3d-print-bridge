@@ -1,0 +1,156 @@
+// C3D Print Bridge — drop-all & reset ladder
+// (2026.1212.1101-drop-all-reset-ladder, Marlena Dec 12 2026:
+// "Dashboard should be able to send a drop all and reset
+// command" + approved bundle: reset ladder, auto-trigger,
+// never drop printing/paused, drain countdown + last reset
+// visible, bridge ack, queue preserved, health score).
+//
+// Ladder (per printer, auto-escalates if not cleared):
+//   1 drop sends + FTPS reset (cancel in-flight send tokens,
+//     dispose FTPS pool lease/queue, clear send gate, drain)
+//   2 MQTT/connection reconnect (fresh live status fetch)
+//   3 bridge restart (detached schtasks End+Run as Admin task)
+//   4 printer reboot ONLY if idle (never printing/paused)
+// Each step acks to the dashboard (control-report detail +
+// status-push reset fields). Jobs are never failed/deleted:
+// dropped sends return to queued dashboard-side with the
+// exact reason and software redispatches after drain.
+
+using System.Collections.Concurrent;
+
+namespace C3DBridge;
+
+/// <summary>In-flight send cancellation registry: every
+/// background send registers its token source by printer+job
+/// so drop-all can cancel it immediately (disposing FTPS
+/// sockets via the upload's own cancellation paths).</summary>
+internal static class SendRegistry
+{
+    private static readonly ConcurrentDictionary<string, (string Printer, CancellationTokenSource Cts)> Sends =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal static void Register(string printer, string jobId, CancellationTokenSource cts) =>
+        Sends[jobId] = (printer, cts);
+
+    internal static void Unregister(string jobId) => Sends.TryRemove(jobId, out _);
+
+    /// <summary>Cancel every in-flight send for one printer
+    /// (null/empty = all printers). Returns dropped job ids.</summary>
+    internal static List<string> DropAll(string? printer)
+    {
+        var dropped = new List<string>();
+        foreach (var (jobId, entry) in Sends.ToList())
+        {
+            if (!string.IsNullOrWhiteSpace(printer)
+                && !string.Equals(entry.Printer, printer, StringComparison.OrdinalIgnoreCase))
+                continue;
+            try { entry.Cts.Cancel(); } catch { /* already disposed */ }
+            dropped.Add(jobId);
+            Sends.TryRemove(jobId, out _);
+        }
+        return dropped;
+    }
+
+    internal static int InFlight(string? printer) => Sends.Values.Count(e =>
+        string.IsNullOrWhiteSpace(printer)
+        || string.Equals(e.Printer, printer, StringComparison.OrdinalIgnoreCase));
+}
+
+/// <summary>Per-printer reset state shown on the dashboard:
+/// last reset time/reason/result/step + drain countdown.</summary>
+internal sealed record ResetState(
+    string Printer, int Step, string Reason, string Result,
+    DateTime AtUtc, DateTime DrainUntilUtc);
+
+internal static class ResetLadderState
+{
+    private static readonly ConcurrentDictionary<string, ResetState> States =
+        new(StringComparer.OrdinalIgnoreCase);
+    // Escalation bookkeeping: when the current ladder started
+    // and which step runs next if the fault has not cleared.
+    private static readonly ConcurrentDictionary<string, (int NextStep, DateTime DueUtc, string Reason)> Pending =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal static readonly TimeSpan EscalateAfter = TimeSpan.FromMinutes(3);
+    internal static readonly TimeSpan DrainAfterReset = TimeSpan.FromSeconds(60);
+
+    internal static void Record(string printer, int step, string reason, string result, TimeSpan drain)
+    {
+        var now = DateTime.UtcNow;
+        States[printer] = new ResetState(printer, step, reason, result, now, now + drain);
+    }
+
+    internal static ResetState? For(string printer) =>
+        States.TryGetValue(printer, out var s) ? s : null;
+
+    internal static IReadOnlyCollection<ResetState> All => States.Values.ToList();
+
+    internal static void ScheduleEscalation(string printer, int nextStep, string reason) =>
+        Pending[printer] = (nextStep, DateTime.UtcNow + EscalateAfter, reason);
+
+    internal static void ClearEscalation(string printer) => Pending.TryRemove(printer, out _);
+
+    /// <summary>Escalations due now (removed as returned).</summary>
+    internal static List<(string Printer, int Step, string Reason)> DueEscalations()
+    {
+        var due = new List<(string, int, string)>();
+        foreach (var (printer, p) in Pending.ToList())
+        {
+            if (p.DueUtc <= DateTime.UtcNow && Pending.TryRemove(printer, out _))
+                due.Add((printer, p.NextStep, p.Reason));
+        }
+        return due;
+    }
+
+    /// <summary>Health score 0-100 from FTPS failures/stalls
+    /// (last hour) + heartbeat age. 100 = clean. Auto-suggest
+    /// reset below 60.</summary>
+    internal static int HealthScore(int ftpsFailuresHour, int stallsHour, double heartbeatAgeSeconds)
+    {
+        var score = 100
+            - Math.Min(50, ftpsFailuresHour * 10)
+            - Math.Min(30, stallsHour * 15)
+            - (heartbeatAgeSeconds > 180 ? 30 : heartbeatAgeSeconds > 90 ? 15 : heartbeatAgeSeconds > 45 ? 5 : 0);
+        return Math.Clamp(score, 0, 100);
+    }
+
+    internal static bool SuggestReset(int score) => score < 60;
+}
+
+/// <summary>FTPS failure/stall counters per host (rolling
+/// hour) feeding the health score.</summary>
+internal static class FtpsHealth
+{
+    private static readonly ConcurrentDictionary<string, List<DateTime>> Failures =
+        new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, List<DateTime>> Stalls =
+        new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object Gate = new();
+
+    private static void Add(ConcurrentDictionary<string, List<DateTime>> map, string host)
+    {
+        lock (Gate)
+        {
+            var list = map.GetOrAdd(host, _ => new List<DateTime>());
+            list.Add(DateTime.UtcNow);
+            Prune(list);
+        }
+    }
+
+    private static void Prune(List<DateTime> list) =>
+        list.RemoveAll(t => t < DateTime.UtcNow.AddHours(-1));
+
+    internal static void NoteFailure(string host) => Add(Failures, host);
+    internal static void NoteStall(string host) => Add(Stalls, host);
+
+    internal static (int Failures, int Stalls) Counts(string host)
+    {
+        lock (Gate)
+        {
+            var f = Failures.TryGetValue(host, out var fl) ? fl : new List<DateTime>();
+            var s = Stalls.TryGetValue(host, out var sl) ? sl : new List<DateTime>();
+            Prune(f); Prune(s);
+            return (f.Count, s.Count);
+        }
+    }
+}

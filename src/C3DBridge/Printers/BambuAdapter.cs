@@ -2625,7 +2625,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                     if (!direct.Ok && direct.Reason.Contains("stalled", StringComparison.OrdinalIgnoreCase)
                         && DateTime.UtcNow - uploadStarted < overallBudget)
                     {
-                        Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host} stalled ({CurlFtps.OneLine(direct.Reason)}); draining {FtpsPool.CongestionDrain.TotalMinutes:F0} min and retrying built-in once (single probe).");
+                        FtpsHealth.NoteStall(attempt.Host); Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host} stalled ({CurlFtps.OneLine(direct.Reason)}); draining {FtpsPool.CongestionDrain.TotalMinutes:F0} min and retrying built-in once (single probe).");
                         FtpsPool.MarkCongested(attempt.Host);
                         await Task.Delay(FtpsPool.CongestionDrain, ct);
                         direct = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
@@ -5535,6 +5535,7 @@ internal static class FtpsPool
 
     public static TimeSpan MarkCongested(string host)
     {
+        FtpsHealth.NoteFailure(host);
         var level = CongestionLevel.AddOrUpdate(host, 1, (_, old) => Math.Min(old + 1, 4));
         var drain = CongestionDrainForLevel(level);
         var until = DateTime.UtcNow + drain;
@@ -5593,6 +5594,28 @@ internal static class FtpsPool
         }
         return new Lease(gate, host, true, prevHeld);
     }
+
+    /// <summary>Drop-all & reset (2026.1212.1101): clear this
+    /// host's pool lease/queue/drain state. The gate semaphore
+    /// is REPLACED — waiters queued on the old gate are freed
+    /// by their send-token cancellation (drop-all cancels
+    /// first), and a late Lease.Dispose releases the OLD gate,
+    /// never the new one. Drain is set to the reset drain so
+    /// the printer reaps its single FTPS slot before the
+    /// software redispatches (countdown shown dashboard-side).
+    /// Congestion level is kept: a 421 host stays cautious.</summary>
+    public static DateTime ResetHost(string host, TimeSpan drain)
+    {
+        Gates[host] = new SemaphoreSlim(1, 1);
+        Holders.TryRemove(host, out _);
+        var until = DateTime.UtcNow + drain;
+        DrainUntil[host] = until;
+        Program.Log($"[FtpsPool] {host}: drop-all reset — pool lease/queue cleared, draining {drain.TotalSeconds:F0}s before redispatch");
+        return until;
+    }
+
+    public static DateTime? DrainUntilUtc(string host) =>
+        DrainUntil.TryGetValue(host, out var u) && u > DateTime.UtcNow ? u : null;
 
     public sealed class LeaseHandle : IDisposable { private readonly IDisposable _inner; internal LeaseHandle(IDisposable inner)=>_inner=inner; public void Dispose()=>_inner.Dispose(); }
     public static async Task<LeaseHandle> AcquireHandleAsync(string host,string op,CancellationToken ct)=>new((Lease)await AcquireAsync(host,op,ct));

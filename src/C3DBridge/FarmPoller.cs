@@ -637,6 +637,7 @@ public sealed class FarmPoller
             return;
         RestoreCalibrationStates();
         await PollControlsAsync(ct);
+        await ResetEscalationTickAsync(ct);
         var (jobs, problem) = await _dashboard.PollFarmJobsAsync(ct);
         if (jobs is null)
         {
@@ -3698,6 +3699,9 @@ public sealed class FarmPoller
         try { sendBytes = new FileInfo(startPath).Length; } catch { /* budget floor applies */ }
         var sendCts = new CancellationTokenSource(
             C3DBridge.Printers.UploadBudget.SendTokenForBytes(sendBytes));
+        // Drop-all & reset: register so dashboard command can
+        // cancel this send (and its FTPS sockets) at once.
+        SendRegistry.Register(adapter.Name, job.JobId, sendCts);
         _ = Task.Run(async () =>
         {
             try
@@ -3706,7 +3710,7 @@ public sealed class FarmPoller
                     trayIdx, trayMap, bedDelegated, remapSatisfiedGate, remapNote,
                     autoRemapNote, CleanupStartFiles, sendCts.Token, fileTotalGrams: needGrams, feedingSlots: feedingSlots);
             }
-            finally { sendCts.Dispose(); }
+            finally { SendRegistry.Unregister(job.JobId); sendCts.Dispose(); }
         });
     }
 
@@ -3810,10 +3814,13 @@ public sealed class FarmPoller
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // Shutdown mid-send: the finally below clears
-            // the marker; nothing to report — the job stays
-            // queued and the next bridge run retries it.
-            Program.Log($"[farm] Job {job.JobId} background send cancelled by shutdown.");
+            // Drop-all & reset cancel (or shutdown): job stays
+            // queued, never failed; dashboard already reverted
+            // it with 'dropped by dashboard reset — will retry
+            // automatically'. Clear retry backoff so software
+            // redispatches after the reset drain.
+            _sendRetry.TryRemove(job.JobId, out _);
+            Program.Log($"[farm] Job {job.JobId} background send dropped (dashboard reset or shutdown) — job stays queued, will retry automatically.");
             return;
         }
         catch (Exception ex)
@@ -5006,6 +5013,22 @@ public sealed class FarmPoller
                 HandleInstallSlicersControl(control);
                 continue;
             }
+            if (command == "restart_bridge")
+            {
+                // RESTART BRIDGE (2026.1212.1101): machine-level,
+                // separate scope from printer reset. Ack first,
+                // then detached schtasks End+Run of the bridge
+                // task (Admin context preserved by the task).
+                await HandleRestartBridgeControlAsync(control, ct);
+                continue;
+            }
+            if (command == "drop_all_reset"
+                && (string.Equals(control.ResetScope, "all", StringComparison.OrdinalIgnoreCase)
+                    || string.IsNullOrWhiteSpace(control.PrinterName)))
+            {
+                await HandleDropAllResetAsync(control, null, ct);
+                continue;
+            }
             if (command == "scan_now")
             {
                 // NETWORK DISCOVERY (2026.1207.1648, §F.18):
@@ -5120,6 +5143,11 @@ public sealed class FarmPoller
                 : $"Control '{command}' refused: printer '{adapter.Name}' is calibrating — wait for the run to finish.";
             Program.Log($"[farm] Control '{control.Command}' for {adapter.Name} not executed: {calReason}");
             await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, calReason, ct);
+            return;
+        }
+        if (command == "drop_all_reset")
+        {
+            await HandleDropAllResetAsync(control, adapter, ct);
             return;
         }
         if (command == "lights")
@@ -6992,4 +7020,162 @@ public sealed class FarmPoller
         name = FileNames.Hyphenate(name);
         return string.IsNullOrWhiteSpace(name) ? "print-file" : name;
     }
+
+    // ---- Drop-all & reset ladder (2026.1212.1101) ----
+    private static bool IsPrintingOrPaused(string? state)
+    {
+        var st = (state ?? "").ToLowerInvariant();
+        return st.Contains("print") || st.Contains("paus");
+    }
+
+    private async Task HandleDropAllResetAsync(FarmControl control, IPrinterAdapter? only, CancellationToken ct)
+    {
+        var reason = string.IsNullOrWhiteSpace(control.ResetReason)
+            ? "dashboard drop all & reset" : control.ResetReason.Trim();
+        var targets = only is not null
+            ? new List<IPrinterAdapter> { only }
+            : _printers.All.ToList();
+        var results = new List<string>();
+        foreach (var adapter in targets)
+        {
+            var live = await adapter.GetStatusAsync(ct);
+            if (IsPrintingOrPaused(live.State))
+            {
+                // Never drop printing/paused — skip with reason.
+                var skip = $"{adapter.Name}: skipped — printer is {live.State}; printing/paused jobs are never dropped";
+                results.Add(skip);
+                ResetLadderState.Record(adapter.Name, 0, reason, skip, TimeSpan.Zero);
+                Program.Log($"[reset] {skip}");
+                continue;
+            }
+            results.Add(await ResetStep1Async(adapter, reason, ct));
+            ResetLadderState.ScheduleEscalation(adapter.Name, 2, reason);
+        }
+        var detail = $"Drop all & reset ack {DateTime.UtcNow:HH:mm:ss} UTC: " + string.Join("; ", results)
+            + ". Jobs return to queued (dropped by dashboard reset — will retry automatically); software redispatches after drain. Ladder auto-escalates in 3 min if not cleared (MQTT reconnect, bridge restart, printer reboot only if idle).";
+        await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, true, detail, ct);
+    }
+
+    private async Task<string> ResetStep1Async(IPrinterAdapter adapter, string reason, CancellationToken ct)
+    {
+        var dropped = SendRegistry.DropAll(adapter.Name);
+        foreach (var jobId in dropped) _sendingFarm.TryRemove(jobId, out _);
+        C3DBridge.Printers.PrinterSendGate.ForceClear(adapter.Name);
+        var host = adapter.LiveIp ?? adapter.Ip;
+        var drainUntil = C3DBridge.Printers.FtpsPool.ResetHost(host, ResetLadderState.DrainAfterReset);
+        var result = $"{adapter.Name}: step 1 drop sends + FTPS reset — dropped {dropped.Count} in-flight send(s)"
+            + (dropped.Count > 0 ? $" ({string.Join(", ", dropped)})" : "")
+            + $", FTPS pool cleared, drain until {drainUntil:HH:mm:ss} UTC";
+        ResetLadderState.Record(adapter.Name, 1, reason, result, ResetLadderState.DrainAfterReset);
+        Program.Log($"[reset] {result} (reason: {reason})");
+        await Task.CompletedTask;
+        return result;
+    }
+
+    private async Task ResetEscalationTickAsync(CancellationToken ct)
+    {
+        foreach (var (printer, step, reason) in ResetLadderState.DueEscalations())
+        {
+            var adapter = _printers.All.FirstOrDefault(a =>
+                string.Equals(a.Name, printer, StringComparison.OrdinalIgnoreCase));
+            if (adapter is null) continue;
+            // Cleared? No in-flight send and printer idle/error
+            // with no FTPS failure since reset = ladder done.
+            var live = await adapter.GetStatusAsync(ct);
+            if (IsPrintingOrPaused(live.State))
+            {
+                ResetLadderState.Record(printer, step, reason,
+                    $"{printer}: ladder stopped at step {step} — printer is {live.State}; never drop printing/paused", TimeSpan.Zero);
+                continue;
+            }
+            var host = adapter.LiveIp ?? adapter.Ip;
+            var (fails, _) = FtpsHealth.Counts(host);
+            var lastReset = ResetLadderState.For(printer);
+            var cleared = SendRegistry.InFlight(printer) == 0
+                && (live.State == "idle" || live.State == "error")
+                && lastReset is not null && fails == 0;
+            if (cleared && step > 1)
+            {
+                ResetLadderState.Record(printer, step - 1, reason,
+                    $"{printer}: reset cleared at step {step - 1} — printer {live.State}, no in-flight send, no new FTPS failure", TimeSpan.Zero);
+                Program.Log($"[reset] {printer}: ladder cleared before step {step}.");
+                continue;
+            }
+            string result;
+            if (step == 2)
+            {
+                // MQTT/connection reconnect: fresh live fetch
+                // (per-call MQTT client / Moonraker) proves it.
+                var fresh = await adapter.GetStatusAsync(ct);
+                result = $"{printer}: step 2 connection reconnect — live state {fresh.State}";
+                ResetLadderState.Record(printer, 2, reason, result, TimeSpan.Zero);
+                ResetLadderState.ScheduleEscalation(printer, 3, reason);
+            }
+            else if (step == 3)
+            {
+                result = $"{printer}: step 3 bridge restart — restarting bridge process via its scheduled task";
+                ResetLadderState.Record(printer, 3, reason, result, TimeSpan.Zero);
+                ResetLadderState.ScheduleEscalation(printer, 4, reason);
+                await _dashboard.ReportControlAsync(adapter.Ip, "drop_all_reset", true,
+                    $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct);
+                RestartBridgeProcess();
+                return; // process is going away
+            }
+            else
+            {
+                // Step 4: printer reboot only if idle.
+                if (live.State != "idle" && live.State != "error")
+                {
+                    result = $"{printer}: step 4 skipped — printer is {live.State}, reboot only if idle/error";
+                    ResetLadderState.Record(printer, 4, reason, result, TimeSpan.Zero);
+                }
+                else
+                {
+                    var (ok, why, det) = adapter switch
+                    {
+                        BambuAdapter b => await ExecBambuRebootAsync(b, ct),
+                        SnapmakerAdapter sn => await ExecSnapmakerRebootAsync(sn, ct),
+                        _ => (false, $"Reboot not supported for '{adapter.Type}'.", ""),
+                    };
+                    result = $"{printer}: step 4 printer reboot {(ok ? "sent" : "failed")}: {(ok ? det : why)}";
+                    ResetLadderState.Record(printer, 4, reason, result, TimeSpan.Zero);
+                }
+            }
+            Program.Log($"[reset] {result} (reason: {reason})");
+            await _dashboard.ReportControlAsync(adapter.Ip, "drop_all_reset", true,
+                $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct);
+        }
+    }
+
+    private async Task HandleRestartBridgeControlAsync(FarmControl control, CancellationToken ct)
+    {
+        var reason = string.IsNullOrWhiteSpace(control.ResetReason)
+            ? "dashboard restart bridge" : control.ResetReason.Trim();
+        foreach (var adapter in _printers.All)
+            ResetLadderState.Record(adapter.Name, 3, reason,
+                $"{adapter.Name}: bridge restart requested from dashboard", TimeSpan.Zero);
+        await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, true,
+            $"Restart bridge ack {DateTime.UtcNow:HH:mm:ss} UTC: restarting bridge process via its scheduled task (Admin context). Queue preserved; software redispatches after restart.", ct);
+        RestartBridgeProcess();
+    }
+
+    /// <summary>Detached restart via the bridge's own scheduled
+    /// task (End, zero-check, Run) so the new process keeps the
+    /// Admin/Highest context and DPAPI key access. Never SYSTEM.</summary>
+    private static void RestartBridgeProcess()
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe",
+                "-NoProfile -ExecutionPolicy Bypass -Command \"Start-Sleep -Seconds 2; schtasks /End /TN 'C3D Print Bridge'; Start-Sleep -Seconds 3; schtasks /Run /TN 'C3D Print Bridge'\"")
+            { CreateNoWindow = true, UseShellExecute = false };
+            System.Diagnostics.Process.Start(psi);
+            Program.Log("[reset] Bridge restart issued via scheduled task 'C3D Print Bridge' (detached).");
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[reset] Bridge restart could not be issued: {ex.Message}");
+        }
+    }
+
 }

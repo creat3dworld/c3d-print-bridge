@@ -83,6 +83,16 @@ internal static class PrinterSendGate
     internal static string? Holder(string printer) =>
         Claims.TryGetValue(printer, out var c) ? c.JobId : null;
 
+    /// <summary>Drop-all & reset: force-clear one printer's
+    /// claim (or all when printer empty) regardless of holder.
+    /// The dropped send's finally Release is job-checked and
+    /// cannot free a later claim.</summary>
+    internal static void ForceClear(string? printer)
+    {
+        if (string.IsNullOrWhiteSpace(printer)) { Claims.Clear(); return; }
+        Claims.TryRemove(printer, out _);
+    }
+
     // Test seam: harness isolation between cases.
     internal static void ClearForTest() => Claims.Clear();
 }

@@ -980,7 +980,7 @@ public sealed class DashboardClient : IDisposable
         "first_layer_report", "job_photo", "temperature_watch",
         "wifi_signal", "printer_storage", "tray_quick_actions",
         "maintenance_hours", "timelapse", "chamber_check",
-        "guided_setup",
+        "guided_setup", "drop_all_reset", "restart_bridge",
     };
 
     /// <summary>SHOP AI CHAT RELAY (2026.1210, contract §Z.4):
@@ -1099,6 +1099,17 @@ public sealed class DashboardClient : IDisposable
                     wifi_signal_observed_unix = p.WifiSignalObservedUnix,
                     first_layer_lidar = p.FirstLayerLidar,
                     current_job_key = p.CurrentJobKey,
+                    // Drop-all & reset (2026.1212.1101): last
+                    // reset time/reason/result/step, drain
+                    // countdown target, health score inputs.
+                    reset_last_unix = ResetLadderState.For(p.Name) is { } rs ? new DateTimeOffset(rs.AtUtc).ToUnixTimeSeconds() : 0,
+                    reset_last_reason = ResetLadderState.For(p.Name)?.Reason ?? "",
+                    reset_last_result = ResetLadderState.For(p.Name)?.Result ?? "",
+                    reset_last_step = ResetLadderState.For(p.Name)?.Step ?? 0,
+                    reset_drain_until_unix = ResetLadderState.For(p.Name) is { } rd && rd.DrainUntilUtc > DateTime.UtcNow ? new DateTimeOffset(rd.DrainUntilUtc).ToUnixTimeSeconds() : 0,
+                    ftps_failures_hour = FtpsHealth.Counts(p.Ip).Failures,
+                    ftps_stalls_hour = FtpsHealth.Counts(p.Ip).Stalls,
+                    health_score = ResetLadderState.HealthScore(FtpsHealth.Counts(p.Ip).Failures, FtpsHealth.Counts(p.Ip).Stalls, 0),
                     detail = p.Detail,
                     // FLEET-HUB PARITY GAP G4 (2026.1202.1785):
                     // the fault codes the printer currently

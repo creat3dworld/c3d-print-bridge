@@ -3233,6 +3233,10 @@ public sealed class Worker
                 continue;
             }
             BeginSend($"upload of job {job.JobKey} to '{job.PrinterName}'");
+            // Drop-all & reset: linked token registered per job.
+            using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            SendRegistry.Register(job.PrinterName, job.JobKey, sendCts);
+            var sendCt = sendCts.Token;
             try
             {
             // G1 CACHED-FILE REPRINT (2026.1202.1785-fleet-
@@ -3243,7 +3247,7 @@ public sealed class Worker
             // upload is skipped and the start below still runs
             // for the cached file. Any doubt uploads exactly
             // as before.
-            var (cacheHit, cacheDetail) = await CachedFileReprint.TrySkipUploadAsync(adapter, tempPath, fileName, ct);
+            var (cacheHit, cacheDetail) = await CachedFileReprint.TrySkipUploadAsync(adapter, tempPath, fileName, sendCt);
             if (cacheHit)
             {
                 Program.Log($"Job {job.JobKey} upload skipped: {cacheDetail}");
@@ -3251,7 +3255,7 @@ public sealed class Worker
             else
             {
                 Program.Log($"Job {job.JobKey} {cacheDetail}");
-                var (upOk, upReason) = await adapter.UploadFileAsync(tempPath, fileName, ct);
+                var (upOk, upReason) = await adapter.UploadFileAsync(tempPath, fileName, sendCt);
                 if (!upOk)
                 {
                     Cleanup(tempPath);
@@ -3277,7 +3281,7 @@ public sealed class Worker
             // never starts a farm job; the refusal is the safe
             // behaviour if a ready non-farm job ever arrives
             // here without a slot.
-            var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobKey, ct, tempPath, trayIndex: null);
+            var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobKey, sendCt, tempPath, trayIndex: null);
             if (!startOk)
             {
                 Cleanup(tempPath);
@@ -3291,6 +3295,7 @@ public sealed class Worker
             }
             finally
             {
+                SendRegistry.Unregister(job.JobKey);
                 EndSend();
                 C3DBridge.Printers.PrinterSendGate.Release(job.PrinterName, job.JobKey);
             }
