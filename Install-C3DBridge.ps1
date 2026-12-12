@@ -288,9 +288,21 @@ Write-Host "Using .NET: $dotnetVersion"
 Write-Host "Project: $projectFile"
 $buildLog = Join-Path $env:TEMP 'C3DBridge-build.log'
 Write-Host "Build log: $buildLog"
-& $dotnet publish $projectPath -c Release -r win-x64 --self-contained false -o $appDir > $buildLog 2>&1
+$publishProc = Start-Process -FilePath $dotnet -ArgumentList @('publish', $projectPath, '-c', 'Release', '-r', 'win-x64', '--self-contained', 'false', '-o', $appDir) -PassThru -NoNewWindow -RedirectStandardOutput $buildLog -RedirectStandardError "$buildLog.err"
+$publishDeadline = (Get-Date).AddSeconds(420)
+while (-not $publishProc.HasExited) {
+    if ((Get-Date) -gt $publishDeadline) {
+        Write-Host 'dotnet publish timed out after 420s - killing it; previous app will be restored.' -ForegroundColor Red
+        & taskkill.exe /PID $publishProc.Id /T /F 2>$null | Out-Null
+        break
+    }
+    try { (Get-Item $updateLock).LastWriteTime = Get-Date } catch { }
+    Start-Sleep -Seconds 5
+    $publishProc.Refresh()
+}
+if (Test-Path "$buildLog.err") { Get-Content "$buildLog.err" | Add-Content $buildLog -ErrorAction SilentlyContinue }
 if (Test-Path $buildLog) { Get-Content $buildLog | ForEach-Object { Write-Host $_ } }
-$publishExit = $LASTEXITCODE
+$publishExit = if ($publishProc.HasExited) { $publishProc.ExitCode } else { 124 }
 if (Test-Path $preserveDir) {
     $hadKey = Test-Path (Join-Path $preserveDir 'bridge-key.txt')
     $hadCfg = Test-Path (Join-Path $preserveDir 'bridge-config.json')
@@ -499,6 +511,15 @@ try {
         }
         if ($found) {
             Write-Host "Slicer $($slicer.Key): found at $found" -ForegroundColor Green
+        } elseif ($FromUpdate) {
+            # UPDATE-TIMEOUT (2026.1211.2153): an update must
+            # never download/install slicers - false-negative
+            # detection re-downloaded ~439MB per slicer while
+            # the bridge sat stopped and the watchdog was
+            # locked out. Fresh installs still install them;
+            # updates only record what is already present.
+            Write-Host "Slicer $($slicer.Key): not found at default locations; skipping download during bridge update (bridge SlicerSetup/self-test will surface it)." -ForegroundColor Yellow
+            continue
         } else {
             Write-Host "Slicer $($slicer.Key): not found at the default location or C:\Program Files - downloading the latest release from $($slicer.Repo)..." -ForegroundColor Yellow
             $url = Get-GitHubLatestInstallerUrl -Repo $slicer.Repo -AssetPattern $slicer.Pattern
@@ -526,7 +547,12 @@ try {
             try {
                 # /D must be the last argument and is left unquoted
                 # even when the path contains spaces (NSIS rule).
-                $proc = Start-Process -FilePath $installerPath -ArgumentList "/S /D=$defaultDir" -Wait -PassThru -ErrorAction Stop
+                $proc = Start-Process -FilePath $installerPath -ArgumentList "/S /D=$defaultDir" -PassThru -ErrorAction Stop
+                if (-not $proc.WaitForExit(300000)) {
+                    & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+                    Write-Host "FAILED for slicer $($slicer.Key): installer timed out after 300s and was killed." -ForegroundColor Red
+                    continue
+                }
                 if ($proc.ExitCode -ne 0) {
                     Write-Host "FAILED for slicer $($slicer.Key): the installer exited with code $($proc.ExitCode). Nothing recorded in bridge-config.json." -ForegroundColor Red
                     continue
@@ -662,7 +688,17 @@ try {
 # --- 5. Self-test ------------------------------------------------------
 Write-Host ''
 Write-Host '--- Self-test ---' -ForegroundColor Cyan
-& (Join-Path $appDir 'C3DBridge.exe') --self-test
+if ($FromUpdate) {
+    # A hung self-test (ftp_cache) must not hold an update
+    # open; the running bridge self-tests on its own cycle.
+    Write-Host 'Skipped during bridge update (bridge runs its own self-test after start).'
+} else {
+    $stProc = Start-Process -FilePath (Join-Path $appDir 'C3DBridge.exe') -ArgumentList '--self-test' -PassThru -NoNewWindow
+    if (-not $stProc.WaitForExit(120000)) {
+        Write-Host 'Self-test timed out after 120s - killing it; install continues.' -ForegroundColor Yellow
+        & taskkill.exe /PID $stProc.Id /T /F 2>$null | Out-Null
+    }
+}
 Write-Host ''
 Write-Host '=== Installer finished ===' -ForegroundColor Cyan
 Write-Host "App folder: $appDir"

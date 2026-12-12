@@ -743,12 +743,12 @@ public static class Updater
             sourceStep = $@"
 if (Test-Path '{Ps(sourceDir)}\.git') {{
     Write-Host 'Updating the bridge source (git pull, GitHub fallback)...'
-    git -C '{Ps(sourceDir)}' pull
-    if ($LASTEXITCODE -ne 0) {{ throw ('git pull failed (exit code ' + $LASTEXITCODE + ').') }}
+    $gitExit = Invoke-Bounded 'git' @('-C', '{Ps(sourceDir)}', 'pull') 180
+    if ($gitExit -ne 0) {{ throw ('git pull failed or timed out (exit code ' + $gitExit + ').') }}
 }} else {{
     Write-Host 'Refreshing the bridge source (public GitHub download, fallback)...'
     $zip = Join-Path $env:TEMP 'c3d-bridge-update.zip'
-    Invoke-WebRequest -Uri '{zipUrl}' -OutFile $zip -UseBasicParsing{expandStep}
+    Invoke-WebRequest -Uri '{zipUrl}' -OutFile $zip -UseBasicParsing -TimeoutSec 180{expandStep}
 }}";
         }
         else
@@ -770,7 +770,7 @@ Write-Host 'Downloaded update SHA-256 verified.'";
             sourceStep = $@"
 Write-Host 'Downloading the bridge update from the dashboard...'
 $zip = Join-Path $env:TEMP 'c3d-bridge-update.zip'
-Invoke-WebRequest -Uri '{dashboardZipUrl}' -OutFile $zip -UseBasicParsing{verifyStep}{expandStep}";
+Invoke-WebRequest -Uri '{dashboardZipUrl}' -OutFile $zip -UseBasicParsing -TimeoutSec 180{verifyStep}{expandStep}";
         }
         var versionLabel = latestVersion is null ? "the latest version" : $"v{latestVersion}";
         var versionMatch = latestVersion is null ? @"C3D Print Bridge \d" : Regex.Escape(latestVersion);
@@ -821,8 +821,49 @@ function Write-UpdateMarker($status, $detail) {{
     }} catch {{ }}
 }}
 function Show-UpdateMessage($text) {{
-    Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.MessageBox]::Show($text, 'C3D Print Bridge')
+    # 2026.1211.2153-update-timeout-rollback: NEVER a modal MessageBox - nobody may be at the PC,
+    # and an unclicked box hung the updater (and its lock)
+    # forever. Log + marker are the report; dashboard shows it.
+    Write-Host $text
+    try {{ Add-Content -Path ('{Ps(installRoot)}\bridge-update.log') -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $text) }} catch {{ }}
+}}
+function Touch-UpdateLock {{
+    try {{ (Get-Item $lockPath).LastWriteTime = Get-Date }} catch {{ }}
+}}
+function Invoke-Bounded($file, $argList, $timeoutSec) {{
+    # Run a child with a hard timeout, touching the update
+    # lock every 15s so the watchdog can tell a live update
+    # from a hung one. On timeout kill the whole tree and
+    # return 124. Never blocks forever.
+    try {{
+        $proc = Start-Process -FilePath $file -ArgumentList $argList -PassThru -NoNewWindow
+    }} catch {{ return 127 }}
+    $deadline = (Get-Date).AddSeconds($timeoutSec)
+    while (-not $proc.HasExited) {{
+        if ((Get-Date) -gt $deadline) {{
+            Write-Host ('Step timed out after ' + $timeoutSec + 's: ' + $file + ' - killing it.')
+            & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+            return 124
+        }}
+        Touch-UpdateLock
+        Start-Sleep -Seconds 5
+        $proc.Refresh()
+    }}
+    return $proc.ExitCode
+}}
+function Get-BoundedVersion($exe) {{
+    # --version with a 30s cap via a temp output file.
+    $outFile = Join-Path $env:TEMP 'c3d-bridge-version.txt'
+    Remove-Item $outFile -Force -ErrorAction SilentlyContinue
+    try {{
+        $proc = Start-Process -FilePath $exe -ArgumentList '--version' -PassThru -NoNewWindow -RedirectStandardOutput $outFile
+    }} catch {{ return '' }}
+    if (-not $proc.WaitForExit(30000)) {{
+        & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+        return ''
+    }}
+    if (Test-Path $outFile) {{ return (Get-Content $outFile -Raw).Trim() }}
+    return ''
 }}
 function Restart-BridgeTask {{
     Start-ScheduledTask -TaskName 'C3D Print Bridge' -ErrorAction SilentlyContinue
@@ -853,9 +894,9 @@ try {{
     # failure ABORTS the update: a failed evidence copy is a
     # reason not to update, never a reason to update blind.
     Write-Host 'Backing up bridge.log and failed slices before the update...'
-    & '{Ps(appDir)}\C3DBridge.exe' --backup-log
-    if ($LASTEXITCODE -ne 0) {{
-        throw ('the pre-update backup failed (exit code ' + $LASTEXITCODE + ') - the diagnostic evidence could not be copied first')
+    $backupExit = Invoke-Bounded '{Ps(appDir)}\C3DBridge.exe' @('--backup-log') 120
+    if ($backupExit -ne 0) {{
+        throw ('the pre-update backup failed or timed out (exit code ' + $backupExit + ') - the diagnostic evidence could not be copied first')
     }}
     # DOWNLOAD + VERIFY BEFORE STOPPING THE BRIDGE
     # (2026.1211.1540): the dashboard zip is downloaded and
@@ -902,10 +943,8 @@ try {{
     exit 1
 }}
 Write-Host 'Running the installer in place ({Ps(installRoot)}) - your config and key are preserved...'
-powershell -NoProfile -ExecutionPolicy Bypass -File '{Ps(installer)}' -InstallDir '{Ps(installRoot)}' -SourceDir '{Ps(sourceDir)}' -FromUpdate
-$installerExit = $LASTEXITCODE
-$ver = & '{Ps(installRoot)}\app\C3DBridge.exe' --version 2>$null
-if ($null -eq $ver) {{ $ver = '' }}
+$installerExit = Invoke-Bounded 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '{Ps(installer)}', '-InstallDir', '{Ps(installRoot)}', '-SourceDir', '{Ps(sourceDir)}', '-FromUpdate') 480
+$ver = Get-BoundedVersion '{Ps(installRoot)}\app\C3DBridge.exe'
 if ($installerExit -eq 0 -and $ver -match '{versionMatch}') {{
     Write-UpdateMarker 'succeeded' ('Bridge updated to ' + $ver + '.')
     Remove-Item $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -921,8 +960,8 @@ try {{
     Remove-Item '{Ps(appDir)}' -Recurse -Force
     New-Item -ItemType Directory -Path '{Ps(appDir)}' | Out-Null
     Copy-Item ($rollbackDir + '\*') '{Ps(appDir)}' -Recurse -Force
-    $oldVer = & '{Ps(appDir)}\C3DBridge.exe' --version 2>$null
-    if ($null -eq $oldVer -or $oldVer -notmatch '{fromVersionMatch}') {{
+    $oldVer = Get-BoundedVersion '{Ps(appDir)}\C3DBridge.exe'
+    if ($oldVer -notmatch '{fromVersionMatch}') {{
         throw ('the restored program reports ' + $oldVer)
     }}
     Write-UpdateMarker 'rolled_back' ('Update did not verify (' + $failDetail + '); rolled back to ' + $oldVer + '.')

@@ -166,15 +166,74 @@ function Test-UpdateInProgress {
     if (-not (Test-Path $UpdateLockPath)) { return $false }
     try {
         $age = (Get-Date) - (Get-Item $UpdateLockPath).LastWriteTime
-        if ($age.TotalMinutes -gt 60) {
-            Remove-Item $UpdateLockPath -Force -ErrorAction SilentlyContinue
-            Write-WatchdogLog "Update lock was older than 60 minutes (stale install); removed it."
+        if ($age.TotalMinutes -gt 12) {
+            # UPDATE-TIMEOUT (2026.1211.2153): the updater and
+            # installer touch this lock every few seconds
+            # while alive, so 12 min untouched = hung update.
+            # Recover instead of skipping for 60 min while
+            # printers idle: kill stuck updater/installer,
+            # roll back from app-rollback when present,
+            # clear the lock, restart the bridge.
+            Write-WatchdogLog "Update lock untouched for $([math]::Floor($age.TotalMinutes)) minutes (hung update); recovering."
+            Recover-StuckUpdate
             return $false
         }
         return $true
     } catch {
         return $true
     }
+}
+
+function Recover-StuckUpdate {
+    # Kill only processes whose command line names the
+    # updater/installer scripts - never anything else.
+    try {
+        $stuck = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.CommandLine -and ($_.CommandLine -match 'C3DBridge-update\.ps1' -or $_.CommandLine -match 'Install-C3DBridge\.ps1') -and $_.ProcessId -ne $PID
+        })
+        foreach ($s in $stuck) {
+            Write-WatchdogLog "Killing stuck update process PID $($s.ProcessId)."
+            & taskkill.exe /PID $s.ProcessId /T /F 2>$null | Out-Null
+        }
+    } catch {
+        Write-WatchdogLog "WARNING: stuck-update process scan failed ($($_.Exception.Message))."
+    }
+    Start-Sleep -Seconds 3
+    Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    $rollbackDir = Join-Path $InstallDir 'app-rollback'
+    $markerPath = Join-Path $InstallDir 'bridge-update-pending.json'
+    $rolledBack = $false
+    if (Test-Path (Join-Path $rollbackDir 'C3DBridge.exe')) {
+        try {
+            if (Test-Path $AppDir) { Remove-Item $AppDir -Recurse -Force -ErrorAction Stop }
+            New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
+            Copy-Item (Join-Path $rollbackDir '*') $AppDir -Recurse -Force -ErrorAction Stop
+            Remove-Item $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
+            $rolledBack = $true
+            Write-WatchdogLog 'Rolled back to the pre-update bridge (app-rollback restored).'
+        } catch {
+            Write-WatchdogLog "WARNING: rollback restore failed ($($_.Exception.Message)); app-rollback kept at $rollbackDir."
+        }
+    }
+    try {
+        $status = if ($rolledBack) { 'rolled_back' } else { 'failed' }
+        $detail = if ($rolledBack) { 'Watchdog: update hung (lock untouched 12+ min); killed updater and rolled back.' } else { 'Watchdog: update hung (lock untouched 12+ min); killed updater, no rollback copy present.' }
+        $prev = $null
+        if (Test-Path $markerPath) { try { $prev = Get-Content $markerPath -Raw | ConvertFrom-Json } catch { } }
+        [ordered]@{
+            target_version = if ($prev) { [string]$prev.target_version } else { '' }
+            from_version = if ($prev) { [string]$prev.from_version } else { '' }
+            command_id = if ($prev) { [string]$prev.command_id } else { '' }
+            status = $status
+            detail = $detail
+            started_utc = if ($prev) { [string]$prev.started_utc } else { '' }
+            updated_utc = (Get-Date).ToUniversalTime().ToString('o')
+        } | ConvertTo-Json | Set-Content -Path $markerPath -Encoding ASCII
+    } catch { }
+    Remove-Item $UpdateLockPath -Force -ErrorAction SilentlyContinue
+    $null = & schtasks.exe /Run /TN $BridgeTaskName 2>&1
+    Write-WatchdogLog 'Stuck-update recovery done; bridge task restarted.'
 }
 
 function Test-ActivelyProgressing {
