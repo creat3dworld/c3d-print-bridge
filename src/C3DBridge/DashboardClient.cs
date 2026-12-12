@@ -2981,6 +2981,15 @@ public sealed class DashboardClient : IDisposable
         {
             using var doc = JsonDocument.Parse(body);
             var controls = new List<FarmControl>();
+            // 2026.1212.1527: dashboard auto-reset state rides
+            // every controls poll so OFF/ON is known bridge-side
+            // even if the cancel control was missed.
+            if (doc.RootElement.TryGetProperty("auto_reset_enabled", out var are)
+                && (are.ValueKind == JsonValueKind.True || are.ValueKind == JsonValueKind.False))
+            {
+                if (are.GetBoolean()) ResetLadderState.NoteAutoResetOn();
+                else if (!ResetLadderState.AutoResetOff) ResetLadderState.ClearAll();
+            }
             if (doc.RootElement.TryGetProperty("controls", out var arr) && arr.ValueKind == JsonValueKind.Array)
             {
                 foreach (var el in arr.EnumerateArray())

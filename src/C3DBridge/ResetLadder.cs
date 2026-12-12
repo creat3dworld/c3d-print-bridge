@@ -90,8 +90,10 @@ internal static class ResetLadderState
     private static string StateFile => Path.Combine(Config.AppDir, "reset-ladder-state.json");
     private static bool _loaded;
     private static readonly object PersistGate = new();
-    private sealed record Persisted(List<ResetState> States, List<PendingEntry> Pending, DateTime LastBridgeRestartUtc = default);
+    private sealed record Persisted(List<ResetState> States, List<PendingEntry> Pending, DateTime LastBridgeRestartUtc = default, bool AutoResetOff = false, long CancelledAtUnix = 0);
     private static DateTime _lastBridgeRestartUtc;
+    private static bool _autoResetOff;
+    private static long _cancelledAtUnix;
     private static void EnsureLoaded()
     {
         lock (PersistGate)
@@ -104,6 +106,7 @@ internal static class ResetLadderState
                 if (doc is null) return;
                 foreach (var st in doc.States) States[st.Printer] = st;
                 _lastBridgeRestartUtc = doc.LastBridgeRestartUtc;
+                _autoResetOff = doc.AutoResetOff; _cancelledAtUnix = doc.CancelledAtUnix;
                 foreach (var pe in doc.Pending)
                     if (pe.NextStep is >= 2 and <= 4 && !string.IsNullOrWhiteSpace(pe.Printer))
                         Pending[pe.Printer] = pe with { StartedUtc = pe.StartedUtc == default ? DateTime.UtcNow : pe.StartedUtc };
@@ -118,7 +121,7 @@ internal static class ResetLadderState
             try
             {
                 Directory.CreateDirectory(Config.AppDir);
-                var doc = new Persisted(States.Values.ToList(), Pending.Values.ToList(), _lastBridgeRestartUtc);
+                var doc = new Persisted(States.Values.ToList(), Pending.Values.ToList(), _lastBridgeRestartUtc, _autoResetOff, _cancelledAtUnix);
                 File.WriteAllText(StateFile, JsonSerializer.Serialize(doc));
             }
             catch { }
@@ -146,6 +149,10 @@ internal static class ResetLadderState
     internal static PendingEntry ScheduleEscalation(string printer, int nextStep, string reason, DateTime? dueUtc = null)
     {
         EnsureLoaded();
+        // 2026.1212.1527: OFF known = no ladder step is
+        // ever scheduled (manual step 1 still runs; its
+        // escalation does not).
+        if (_autoResetOff) return new PendingEntry(printer, nextStep, DateTime.MaxValue, reason, DateTime.UtcNow);
         if (Pending.TryGetValue(printer, out var cur) && cur.NextStep >= nextStep) return cur;
         var started = cur?.StartedUtc ?? DateTime.UtcNow;
         var entry = new PendingEntry(printer, nextStep, dueUtc ?? DateTime.UtcNow + EscalateAfter, reason, started);
@@ -163,13 +170,19 @@ internal static class ResetLadderState
     // restarting the bridge and the collar never dispatched
     // after 14:48. Cancel = wipe ALL pending + state,
     // persisted, so no step can fire after. Returns counts.
-    internal static (int Pending, int States) ClearAll()
+    internal static (int Pending, int States) ClearAll(long cancelledAtUnix = 0)
     {
         EnsureLoaded();
         var n = Pending.Count; var s = States.Count;
-        Pending.Clear(); States.Clear(); Persist();
+        Pending.Clear(); States.Clear();
+        _autoResetOff = true;
+        if (cancelledAtUnix > 0) _cancelledAtUnix = Math.Max(_cancelledAtUnix, cancelledAtUnix);
+        Persist();
         return (n, s);
     }
+    internal static bool AutoResetOff { get { EnsureLoaded(); return _autoResetOff; } }
+    internal static long CancelledAtUnix { get { EnsureLoaded(); return _cancelledAtUnix; } }
+    internal static void NoteAutoResetOn() { EnsureLoaded(); if (_autoResetOff) { _autoResetOff = false; Persist(); } }
     // Ladder bridge restart at most once per hour, persisted
     // across the restart itself. Claim only when firing.
     internal static bool TryClaimBridgeRestart(out DateTime nextAllowedUtc)
@@ -189,6 +202,7 @@ internal static class ResetLadderState
     internal static List<PendingEntry> DueEscalations()
     {
         EnsureLoaded();
+        if (_autoResetOff) { if (Pending.Count > 0) { Pending.Clear(); Persist(); } return new List<PendingEntry>(); }
         var due = new List<PendingEntry>();
         foreach (var (printer, p) in Pending.ToList())
             if (p.DueUtc <= DateTime.UtcNow && Pending.TryRemove(printer, out _)) due.Add(p);

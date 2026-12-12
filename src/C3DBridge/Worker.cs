@@ -1776,9 +1776,9 @@ public sealed class Worker
         // SUPERVISOR: startup sections are bounded — neither may
         // delay the loop/heartbeat (a hung camera probe at startup
         // is the same shape as tonight's Moonraker wedge).
-        await Bounded.RunAsync("startup:camera-discovery",
+        Sections.StartDetached("startup:camera-discovery",
             token => DiscoverCameraUrlsAsync(token),
-            TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(25), ct);
+            TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(25));
         // 2026.1112.2143-printer-access-codes — fetch the
         // dashboard-stored LAN code for each Bambu printer at
         // startup, so a fresh bridge with no code in its local
@@ -1788,9 +1788,9 @@ public sealed class Worker
         // a local one). A failed fetch is silent here; the
         // per-tick pass retries.
         if (_dashboard.HasKey)
-            await Bounded.RunAsync("startup:access-code-sync",
+            Sections.StartDetached("startup:access-code-sync",
                 token => SyncAccessCodesFromDashboardAsync(token),
-                TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(35), ct);
+                TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(35));
         if (!_dashboard.HasKey)
             Program.Log("WARNING: no bridge API key stored. Dashboard reporting is disabled until setup stores a key (see SETUP.md). Local printer polling continues.");
 
@@ -2707,6 +2707,20 @@ public sealed class Worker
                 // polling is running.
                 CheckPollStall(now);
 
+                // 2026.1212.1527-off-blocks-resets-jobs-first:
+                // farm job poll + dispatch runs FIRST after
+                // live status — before discovery rescans,
+                // config, self-test, slice/blender/thermal
+                // pollers. Discovery never gates dispatch;
+                // a reset ladder restarting the bridge every
+                // ~2 min starved the collar because dispatch
+                // sat at the END of a long tick (Dec 12).
+                if (_dashboard.HasKey && !_dashboard.KeyRejected)
+                {
+                    await Sec("dispatch", token => _farmPoller.PollAsync(statuses, token), 120, 135, ct);
+                    _health.LastFarmPollUtc = DateTime.UtcNow;
+                }
+
                 // AUTO-RESCAN ON OFFLINE (2026.1130.1782,
                 // CONTRACT.md §F.4 — Marlena, Nov 30, 2026:
                 // "When a printer goes offline it needs to
@@ -2988,13 +3002,6 @@ public sealed class Worker
                 // mirror poll: a mirror failure no longer
                 // blocks a farm start, since farm/jobs has
                 // its own failure handling inside PollAsync.
-                if (_dashboard.HasKey && !_dashboard.KeyRejected)
-                {
-                    await Sec("dispatch", token => _farmPoller.PollAsync(statuses, token), 120, 135, ct);
-                    // 2026.1204.1795-watchdog — the farm poll
-                    // completed: stamp it.
-                    _health.LastFarmPollUtc = DateTime.UtcNow;
-                }
 
                 // MQTT-PUSH WATCHDOG (2026.1109.2140): a
                 // Bambu printer whose push feed has gone

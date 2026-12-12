@@ -1276,6 +1276,7 @@ public sealed record FarmControl
     // reset_scope printer|all, reset_reason plain trigger.
     [JsonPropertyName("reset_scope")] public string ResetScope { get; init; } = "";
     [JsonPropertyName("reset_reason")] public string ResetReason { get; init; } = "";
+    [JsonPropertyName("reset_source")] public string ResetSource { get; init; } = "";
     [JsonPropertyName("set_at")] public string SetAt { get; init; } = "";
     [JsonPropertyName("set_unix")] public long SetUnix { get; init; }
     [JsonPropertyName("tray_index")] public int? TrayIndex { get; init; }

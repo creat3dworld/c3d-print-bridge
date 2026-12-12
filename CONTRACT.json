@@ -512,7 +512,8 @@
     "rollout_id",
     "firmware_model",
     "reset_scope",
-    "reset_reason"
+    "reset_reason",
+     "reset_source"
    ],
    "dashboard_serves": [
     "printer_ip",

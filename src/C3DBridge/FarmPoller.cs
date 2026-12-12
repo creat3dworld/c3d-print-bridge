@@ -638,8 +638,11 @@ public sealed class FarmPoller
         if (!_dashboard.HasKey)
             return;
         RestoreCalibrationStates();
-        await PollControlsAsync(ct);
-        await ResetEscalationTickAsync(ct);
+        // 2026.1212.1527-off-blocks-resets-jobs-first: job
+        // poll + dispatch BEFORE controls/escalation — a
+        // reset control or ladder step must never again
+        // restart the bridge before the collar dispatch
+        // gets its tick (Dec 12 15:23 loop, collar zero).
         var (jobs, problem) = await _dashboard.PollFarmJobsAsync(ct);
         if (jobs is null)
         {
@@ -667,6 +670,7 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Poll failed: {problem}");
             }
             await HandleOfflineJobsAsync(statuses, ct);
+            await PollControlsAsync(ct);
             return;
         }
         _dashboardUnreachableSinceUtc = DateTime.MinValue;
@@ -700,6 +704,8 @@ public sealed class FarmPoller
                 Program.Log($"[offline-queue] Dashboard reachable again — flushed {flushed} queued result(s).");
         }
         await HandleJobsAsync(jobs, statuses, ct);
+        await PollControlsAsync(ct);
+        await ResetEscalationTickAsync(ct);
     }
 
     /// <summary>OFFLINE-FIRST QUEUE (V2a, §F.27): dispatch
@@ -4997,6 +5003,57 @@ public sealed class FarmPoller
         // Controls naming no printer this bridge serves are
         // still logged AND reported as failed right here
         // (no printer I/O, so nothing waits on them).
+        // 2026.1212.1527: cancel first, whatever the queue
+        // order; it clears queued auto/stale resets in the
+        // same batch (set at/before the cancel, or auto
+        // source). While OFF is known, auto resets are
+        // acked-ignored, never executed.
+        var cancel = controls.FirstOrDefault(c => string.Equals(c.Command.Trim(), "cancel_reset_ladder", StringComparison.OrdinalIgnoreCase));
+        if (cancel is not null)
+        {
+            var (pend0, states0) = ResetLadderState.ClearAll(cancel.SetUnix);
+            var msg0 = $"Reset ladder cancelled {DateTime.UtcNow:HH:mm:ss} UTC: auto-reset OFF — cleared {pend0} pending escalation(s) + {states0} reset state(s), no ladder step will fire; dispatch resumes";
+            Program.Log($"[reset] {msg0}");
+            await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), cancel), cancel.Command, true, msg0, ct);
+            var kept = new List<FarmControl>();
+            foreach (var c in controls)
+            {
+                var cc = c.Command.Trim().ToLowerInvariant();
+                if (cc == "cancel_reset_ladder") continue;
+                if ((cc == "drop_all_reset" || cc == "restart_bridge")
+                    && (string.Equals(c.ResetSource, "auto_reset", StringComparison.OrdinalIgnoreCase)
+                        || (cancel.SetUnix > 0 && c.SetUnix <= cancel.SetUnix)
+                        || (c.ResetReason ?? "").StartsWith("auto:", StringComparison.OrdinalIgnoreCase)))
+                {
+                    Program.Log($"[reset] Queued {cc} ignored — auto-reset OFF cancel clears queued resets (source '{c.ResetSource}', set_unix {c.SetUnix}).");
+                    await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), c), c.Command, true,
+                        "Ignored: auto-reset OFF — queued reset cleared by cancel_reset_ladder; no ladder step will fire.", ct);
+                    continue;
+                }
+                kept.Add(c);
+            }
+            controls = kept;
+        }
+        else if (ResetLadderState.AutoResetOff)
+        {
+            var kept = new List<FarmControl>();
+            foreach (var c in controls)
+            {
+                var cc = c.Command.Trim().ToLowerInvariant();
+                if ((cc == "drop_all_reset" || cc == "restart_bridge")
+                    && (string.Equals(c.ResetSource, "auto_reset", StringComparison.OrdinalIgnoreCase)
+                        || (ResetLadderState.CancelledAtUnix > 0 && c.SetUnix <= ResetLadderState.CancelledAtUnix)
+                        || (c.ResetReason ?? "").StartsWith("auto:", StringComparison.OrdinalIgnoreCase)))
+                {
+                    Program.Log($"[reset] Queued {cc} ignored — auto-reset OFF is known on this bridge (source '{c.ResetSource}', set_unix {c.SetUnix}).");
+                    await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), c), c.Command, true,
+                        "Ignored: auto-reset OFF — automatic resets (incl. stale heartbeat) are blocked; no ladder step will fire.", ct);
+                    continue;
+                }
+                kept.Add(c);
+            }
+            controls = kept;
+        }
         var groups = new Dictionary<IPrinterAdapter, List<(FarmControl Control, bool ByIdentity)>>();
         foreach (var control in controls)
         {
@@ -5019,7 +5076,7 @@ public sealed class FarmPoller
             {
                 // 2026.1212.1503: auto-reset OFF cancels the
                 // persisted ladder immediately, all printers.
-                var (pend, states) = ResetLadderState.ClearAll();
+                var (pend, states) = ResetLadderState.ClearAll(control.SetUnix);
                 var msg = $"Reset ladder cancelled {DateTime.UtcNow:HH:mm:ss} UTC: auto-reset OFF — cleared {pend} pending escalation(s) + {states} reset state(s), no ladder step will fire; dispatch resumes";
                 Program.Log($"[reset] {msg}");
                 await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), control), control.Command, true, msg, ct);
@@ -7125,6 +7182,7 @@ public sealed class FarmPoller
 
     private async Task ResetEscalationTickAsync(CancellationToken ct)
     {
+        if (ResetLadderState.AutoResetOff) return; // OFF: no ladder step fires, ever
         foreach (var entry in ResetLadderState.DueEscalations())
         {
             var (printer, step, reason) = (entry.Printer, entry.NextStep, entry.Reason);
