@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1211.1958-revolution-aux-ftps-u1-stale";
+    public const string Version = "2026.1211.2007-qwen-memory-learn";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
