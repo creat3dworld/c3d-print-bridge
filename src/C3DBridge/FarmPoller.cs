@@ -231,6 +231,31 @@ public sealed class FarmPoller
     // and _sendingFarm guards against a second send for
     // the same job while one is in flight.
     private readonly ConcurrentDictionary<string, byte> _sendingFarm = new(StringComparer.OrdinalIgnoreCase);
+    // 2026.1211.2044-failure-recovery-cycle (Marlena Dec 11):
+    // a failed send (FTPS upload / start command / background
+    // send) NEVER gives up and never reports the job failed.
+    // It schedules the next attempt with exponential backoff
+    // (30s,60s,120s,240s,480s, then 900s cap, unlimited) and
+    // reports held send-retry so the dashboard runs the
+    // recovery sequence: colour checklist (temp-shift to a
+    // printer holding the colour, reslice missing, remap),
+    // auto-fix checklist, clear latched error, visual bed
+    // recheck, then dispatch when backoff expires.
+    private readonly ConcurrentDictionary<string, (int Attempt, DateTime NextUtc)> _sendRetry = new(StringComparer.OrdinalIgnoreCase);
+    internal static int SendRetryBackoffSeconds(int attempt) =>
+        Math.Min(900, 30 << Math.Min(Math.Max(attempt - 1, 0), 5));
+    private async Task ScheduleSendRetryAsync(FarmJob job, IPrinterAdapter adapter, string stage, string reason, CancellationToken ct)
+    {
+        var attempt = _sendRetry.TryGetValue(job.JobId, out var prev) ? prev.Attempt + 1 : 1;
+        var wait = SendRetryBackoffSeconds(attempt);
+        _sendRetry[job.JobId] = (attempt, DateTime.UtcNow.AddSeconds(wait));
+        var msg = $"send-retry: {stage} to '{adapter.Name}' failed (attempt {attempt}): {reason} " +
+            $"Recovery cycle: colour checklist (temp-shift to printer holding colour, reslice missing colour/type, remap tray), " +
+            $"auto-fix checklist, clear latched error/IP rediscover, visual bed recheck, then dispatch. " +
+            $"Next automatic retry in {wait}s; job stays queued, never failed, never manual.";
+        Program.Log($"[farm] Job {job.JobId} {msg}");
+        try { await _dashboard.ReportFarmJobAsync(job.JobId, "held", msg, null, ct); } catch { /* next poll re-reports via dispatch */ }
+    }
     private readonly ConcurrentDictionary<string, string> _lightStates = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>BRIDGE-READS BUILD: last streaming G-code parse
     /// per printer name, for the Worker status overlay (same
@@ -2462,6 +2487,12 @@ public sealed class FarmPoller
         // an upload is in flight.
         if (_sendingFarm.ContainsKey(job.JobId))
             return;
+        // FAILURE RECOVERY backoff gate: not yet due = wait
+        // (other ready jobs proceed); due = fall through the
+        // full gate sequence again (AMS/remap/reslice/bed
+        // visual/clear-error all re-run before dispatch).
+        if (_sendRetry.TryGetValue(job.JobId, out var retry) && retry.NextUtc > DateTime.UtcNow)
+            return;
         // Only queued / pending jobs start. A printing job
         // still carries its start dispatch until its
         // 'finished' report clears it, so the status guard
@@ -3653,8 +3684,7 @@ public sealed class FarmPoller
             if (!upOk)
             {
                 cleanupStartFiles();
-                Program.Log($"[farm] Job {job.JobId} upload to '{adapter.Name}' failed: {upReason}");
-                await _dashboard.ReportFarmJobAsync(job.JobId, "failed", upReason, null, ct);
+                await ScheduleSendRetryAsync(job, adapter, "FTPS upload", upReason, ct);
                 // BRIDGE-CONFIG HEALTH (2026.1109.2139): an
                 // FTPS upload failure is an error report too
                 // (upload_failed, source upload, with job_id) —
@@ -3679,11 +3709,13 @@ public sealed class FarmPoller
                 return;
             }
             var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx, trayMap);
+            if (startOk) _sendRetry.TryRemove(job.JobId, out _);
             if (!startOk)
             {
                 cleanupStartFiles();
-                Program.Log($"[farm] Job {job.JobId} start on '{adapter.Name}' failed: {startReason}");
-                await _dashboard.ReportFarmJobAsync(job.JobId, "failed", startReason, null, ct);
+                await ScheduleSendRetryAsync(job, adapter, "start command", startReason, ct);
+                await _errors.ReportAsync("start_failed", "error", "farm",
+                    $"Start of farm job {job.JobId} on '{adapter.Name}' failed; recovery cycle scheduled.", startReason, job.JobId, "", ct);
                 return;
             }
         }
@@ -3702,7 +3734,7 @@ public sealed class FarmPoller
             // in-flight marker so the next poll can retry.
             cleanupStartFiles();
             Program.Log($"[farm] Job {job.JobId} background send failed unexpectedly: {ex.Message}");
-            try { await _dashboard.ReportFarmJobAsync(job.JobId, "failed", $"Background send failed: {ex.Message}", null, ct); } catch { /* best effort */ }
+            try { await ScheduleSendRetryAsync(job, adapter, "background send", ex.Message, ct); } catch { /* best effort */ }
             try { await _errors.ReportAsync("background_send_failed", "error", "farm", $"Background send of farm job {job.JobId} failed.", ex.Message, job.JobId, "", ct); } catch { /* best effort */ }
             return;
         }
