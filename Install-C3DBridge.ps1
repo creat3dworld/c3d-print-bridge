@@ -824,8 +824,14 @@ if (-not $SlotDir) {
         $supTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 5)
         $supSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
         $supPrincipal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+        # Respect a deliberately disabled supervisor task:
+        # Register -Force re-enabled it Dec 12 2026 and the
+        # loop resumed. Preserve Disabled across installs.
+        $supWasDisabled = $false
+        try { $existingSup = Get-ScheduledTask -TaskName 'C3D Bridge Update Supervisor' -ErrorAction Stop; if ($existingSup.State -eq 'Disabled') { $supWasDisabled = $true } } catch { }
         Register-ScheduledTask -TaskName 'C3D Bridge Update Supervisor' -Action $supAction -Trigger $supTrigger -Settings $supSettings -Principal $supPrincipal -Force | Out-Null
-        Write-Host 'Scheduled Task "C3D Bridge Update Supervisor" registered: read-only manifest pull every 5 minutes.' -ForegroundColor Green
+        if ($supWasDisabled) { Disable-ScheduledTask -TaskName 'C3D Bridge Update Supervisor' | Out-Null; Write-Host 'Update supervisor task was Disabled and stays Disabled (deliberate state preserved).' -ForegroundColor Yellow }
+        else { Write-Host 'Scheduled Task "C3D Bridge Update Supervisor" registered: read-only manifest pull every 5 minutes.' -ForegroundColor Green }
     } catch {
         Write-Host "WARNING: A/B supervisor migration failed ($($_.Exception.Message)). Legacy updater still works; migration retries on the next install." -ForegroundColor Yellow
     }

@@ -255,7 +255,7 @@ public static class UpdateSupervisor
 
     /// <summary>Bridge-down judge (2026.1212.0927-bridge-never-down):
     /// down = no bridge process, or health heartbeat older
-    /// than 3 minutes, or status stopped. Pure.</summary>
+    /// than 10 minutes, or status stopped. Pure.</summary>
     public static string? BridgeDownReason(string? healthJson, bool processRunning, DateTime nowUtc)
     {
         if (!processRunning) return "no C3DBridge process running";
@@ -271,8 +271,8 @@ public static class UpdateSupervisor
                 System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var t))
                 return "no heartbeat timestamp in health file";
             var age = nowUtc - t;
-            return age > TimeSpan.FromMinutes(3)
-                ? $"heartbeat {(int)age.TotalSeconds}s old (>3min)" : null;
+            return age > TimeSpan.FromMinutes(10)
+                ? $"heartbeat {(int)age.TotalSeconds}s old (>10min; tick sections can sum past 6min)" : null;
         }
         catch (Exception ex) { return $"health file unreadable: {ex.Message}"; }
     }
@@ -778,6 +778,12 @@ public static class UpdateSupervisor
         catch { return null; }
     }
 
+    // Permalink-independent REST URL (2026.1212.1045):
+    // live manifest/status returned HTTP 404 while routes
+    // exist in code — pretty-permalink rewrite is the
+    // suspect. ?rest_route= bypasses rewrite rules.
+    public static string RestUrl(string baseUrl, string route, string query = "")
+        => $"{baseUrl.TrimEnd('/')}/?rest_route=/c3d-shipping/v1/{route.TrimStart('/')}{(query.Length>0?"&"+query.TrimStart('?','&'):"")}";
     private static HttpClient Client(LocalConfig cfg, int timeoutSeconds)
     {
         var http = new HttpClient { Timeout = TimeSpan.FromSeconds(timeoutSeconds) };
@@ -814,9 +820,9 @@ public static class UpdateSupervisor
             });
             using var content = new StringContent(body, Encoding.UTF8, "application/json");
             using var resp = await http.PostAsync(
-                $"{cfg.DashboardBaseUrl}/wp-json/c3d-shipping/v1/bridge/update/status", content);
+                RestUrl(cfg.DashboardBaseUrl,"bridge/update/status"), content);
             if (!resp.IsSuccessStatusCode)
-                Log(installRoot, $"status report HTTP {(int)resp.StatusCode} (update unaffected)");
+                Log(installRoot, $"status report HTTP {(int)resp.StatusCode} (update unaffected): {(await resp.Content.ReadAsStringAsync())[..Math.Min(300,(await resp.Content.ReadAsStringAsync()).Length)]}");
         }
         catch (Exception ex)
         {
@@ -861,7 +867,7 @@ public static class UpdateSupervisor
         {
             using var http = Client(cfg, 15);
             using var req = new HttpRequestMessage(HttpMethod.Get,
-                $"{cfg.DashboardBaseUrl}/wp-json/c3d-shipping/v1/bridge/update/manifest?channel={cfg.Channel}");
+                RestUrl(cfg.DashboardBaseUrl,"bridge/update/manifest",$"channel={cfg.Channel}"));
             // Never 304-skip while a desired != active is
             // pending (busy-wait built slot): full manifest
             // every pass until the switch lands.
@@ -882,7 +888,7 @@ public static class UpdateSupervisor
             {
                 await EnsureBridgeAliveAsync(installRoot, state, "manifest HTTP failure");
                 await ReportAsync(installRoot, cfg, state, "failed", "",
-                    $"manifest read HTTP {(int)resp.StatusCode}");
+                    $"manifest read HTTP {(int)resp.StatusCode}: {(await resp.Content.ReadAsStringAsync())[..Math.Min(300,(await resp.Content.ReadAsStringAsync()).Length)]}");
                 return 1;
             }
             newEtag = resp.Headers.ETag?.ToString();
@@ -965,7 +971,7 @@ public static class UpdateSupervisor
         {
             using var http = Client(cfg, 180);
             using var resp = await http.GetAsync(
-                cfg.DashboardBaseUrl + manifest.DownloadPath,
+                cfg.DashboardBaseUrl + manifest.DownloadPath.Replace("/wp-json/c3d-shipping/v1/bridge/update/manifest/download?","/?rest_route=/c3d-shipping/v1/bridge/update/manifest/download&"),
                 HttpCompletionOption.ResponseHeadersRead);
             if (!resp.IsSuccessStatusCode)
                 throw new InvalidOperationException($"download HTTP {(int)resp.StatusCode}");

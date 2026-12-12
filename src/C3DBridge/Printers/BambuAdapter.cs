@@ -2625,7 +2625,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                     if (!direct.Ok && direct.Reason.Contains("stalled", StringComparison.OrdinalIgnoreCase)
                         && DateTime.UtcNow - uploadStarted < overallBudget)
                     {
-                        Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host} stalled ({CurlFtps.OneLine(direct.Reason)}); draining {FtpsPool.CongestionDrain.TotalSeconds:F0}s and retrying built-in once.");
+                        Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host} stalled ({CurlFtps.OneLine(direct.Reason)}); draining {FtpsPool.CongestionDrain.TotalMinutes:F0} min and retrying built-in once (single probe).");
                         FtpsPool.MarkCongested(attempt.Host);
                         await Task.Delay(FtpsPool.CongestionDrain, ct);
                         direct = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
@@ -5513,7 +5513,15 @@ internal static class FtpsPool
         }
         Program.Log($"[FtpsPool] {host}: curl FTPS TLS deterministically broken (SEC_E_INVALID_TOKEN) — skipping curl rung for 24h (persisted), built-in uploader only");
     }
-    public static readonly TimeSpan CongestionDrain = TimeSpan.FromSeconds(20);
+    // 2026.1212.1045: exponential congestion drain, minutes
+    // not 20s (20s re-hammered X2D's single slot Dec 12).
+    public static readonly TimeSpan CongestionDrain = TimeSpan.FromMinutes(1);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string,int> CongestionLevel=new(StringComparer.OrdinalIgnoreCase);
+    public static TimeSpan CongestionDrainForLevel(int level)=>TimeSpan.FromMinutes(Math.Min(8,1<<Math.Clamp(level-1,0,3)));
+    public sealed class FtpsSuppressedException(string m):Exception(m){}
+    public static bool IsSendOp(string op)=>op.Contains("upload",StringComparison.OrdinalIgnoreCase);
+    public static bool CongestionActive(string host,out TimeSpan remaining){remaining=TimeSpan.Zero; if(CongestionLevel.TryGetValue(host,out var l)&&l>0&&DrainUntil.TryGetValue(host,out var u)&&u>DateTime.UtcNow){remaining=u-DateTime.UtcNow;return true;} return false;}
+    public static void MarkSuccess(string host){CongestionLevel.TryRemove(host,out _);}
 
     public static bool IsCongestion(string? reason, int exitCode = 0)
     {
@@ -5521,15 +5529,18 @@ internal static class FtpsPool
         if (string.IsNullOrEmpty(reason)) return false;
         string[] marks = { "too many", "421", "425", "unexpected eof", "tls eof", "eof occurred",
             "connection reset", "connection aborted", "server closed", "closed connection",
-            "recv failure", "send failure", "broken pipe" };
+            "recv failure", "send failure", "broken pipe", "control-channel tls" };
         return marks.Any(m => reason.Contains(m, StringComparison.OrdinalIgnoreCase));
     }
 
-    public static void MarkCongested(string host)
+    public static TimeSpan MarkCongested(string host)
     {
-        var until = DateTime.UtcNow + CongestionDrain;
+        var level = CongestionLevel.AddOrUpdate(host, 1, (_, old) => Math.Min(old + 1, 4));
+        var drain = CongestionDrainForLevel(level);
+        var until = DateTime.UtcNow + drain;
         DrainUntil.AddOrUpdate(host, until, (_, old) => old > until ? old : until);
-        Program.Log($"[FtpsPool] {host}: congestion (too-many/EOF) — draining {CongestionDrain.TotalSeconds:F0}s before next FTPS session");
+        Program.Log($"[FtpsPool] {host}: congestion level {level} — draining {drain.TotalMinutes:F0} min; list/cache/status FTPS suppressed, single send probe after drain");
+        return drain;
     }
 
     // POOL WAIT BOUND (2026.1212.1006): the queue wait itself
@@ -5546,6 +5557,9 @@ internal static class FtpsPool
     public static async Task<IDisposable> AcquireAsync(string host, string op, CancellationToken ct)
     {
         if (Held.Value?.Contains(host) == true) return new Lease(null, host, false, Held.Value);
+        if (!IsSendOp(op) && op.Contains("list", StringComparison.OrdinalIgnoreCase)
+            && CongestionActive(host, out var suppressFor))
+            throw new FtpsSuppressedException($"FTPS {op} to {host} suppressed during congestion drain ({suppressFor.TotalSeconds:F0}s left); only the send probe runs after drain");
         var gate = Gates.GetOrAdd(host, _ => new SemaphoreSlim(1, 1));
         if (!await gate.WaitAsync(0, ct))
         {
@@ -5580,6 +5594,8 @@ internal static class FtpsPool
         return new Lease(gate, host, true, prevHeld);
     }
 
+    public sealed class LeaseHandle : IDisposable { private readonly IDisposable _inner; internal LeaseHandle(IDisposable inner)=>_inner=inner; public void Dispose()=>_inner.Dispose(); }
+    public static async Task<LeaseHandle> AcquireHandleAsync(string host,string op,CancellationToken ct)=>new((Lease)await AcquireAsync(host,op,ct));
     private sealed class Lease : IDisposable
     {
         private SemaphoreSlim? _gate; private readonly string _host; private readonly bool _owned;
@@ -5683,7 +5699,7 @@ internal static class ImplicitFtps
     {
         using var lease = await FtpsPool.AcquireAsync(host, "built-in upload", ct);
         var r = await UploadCoreAsync(host, port, user, password, localPath, remotePath, ct, totalBudgetOverride);
-        if (!r.Ok && FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
+        if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
         return r;
     }
     private static async Task<(bool Ok, string Reason)> UploadCoreAsync(
@@ -5851,9 +5867,12 @@ internal static class ImplicitFtps
         string host, int port, string user, string password, string path, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
-        using var lease = await FtpsPool.AcquireAsync(host, "built-in list", ct);
+        FtpsPool.LeaseHandle lease;
+        try { lease = await FtpsPool.AcquireHandleAsync(host, "built-in list", ct); }
+        catch (FtpsPool.FtpsSuppressedException ex) { return (false, new List<CurlFtps.FtpEntry>(), ex.Message); }
+        using var _lease = lease;
         var r = await ListCoreAsync(host, port, user, password, path, ct, totalBudgetOverride);
-        if (!r.Ok && FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
+        if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
         return r;
     }
     private static async Task<(bool Ok, List<CurlFtps.FtpEntry> Entries, string Reason)> ListCoreAsync(
@@ -6118,7 +6137,7 @@ internal static class ImplicitFtps
     // then TLS. A timeout here costs the pure-implicit path
     // 1 s per control connection and changes nothing else
     // about it.
-    private const int GreetingProbeTimeoutSeconds = 1;
+    private const int GreetingProbeTimeoutSeconds = 3;
     private const int GreetingByteTimeoutSeconds = 5;
     private const int PostTlsGreetingDrainMilliseconds = 500;
 
@@ -6159,6 +6178,8 @@ internal static class ImplicitFtps
         // legacy spelling refuses AUTH TLS and accepts
         // AUTH SSL — the second attempt covers it.
         string note;
+        if (greeting.StartsWith("421", StringComparison.Ordinal))
+            throw new IOException($"FTPS greeting refused (421 congestion): {greeting}");
         try
         {
             var authReply = await SendAuthAsync(raw, prefix, "AUTH TLS", ct);
@@ -6166,17 +6187,20 @@ internal static class ImplicitFtps
             {
                 note = $"plaintext greeting consumed ('{greeting}'), AUTH TLS accepted ('{authReply.Trim()}')";
             }
-            else
+            else if (authReply is not null && authReply.StartsWith("500"))
             {
                 var sslReply = await SendAuthAsync(raw, prefix, "AUTH SSL", ct);
-                note = sslReply is not null && sslReply.StartsWith("234")
-                    ? $"plaintext greeting consumed ('{greeting}'), AUTH TLS refused ('{(authReply ?? "(no reply)").Trim()}'), AUTH SSL accepted ('{sslReply.Trim()}')"
-                    : $"plaintext greeting consumed ('{greeting}'), AUTH TLS refused ('{(authReply ?? "(no reply)").Trim()}'), AUTH SSL refused ('{(sslReply ?? "(no reply)").Trim()}'), trying raw TLS";
+                if (sslReply is null || !sslReply.StartsWith("234"))
+                    throw new IOException($"FTPS AUTH refused: AUTH TLS '{authReply.Trim()}', AUTH SSL '{(sslReply ?? "(no reply)").Trim()}'");
+                note = $"plaintext greeting consumed ('{greeting}'), AUTH TLS unknown-command, AUTH SSL accepted ('{sslReply.Trim()}')";
             }
+            else
+                throw new IOException($"FTPS AUTH TLS refused ('{(authReply ?? "(no reply)").Trim()}') after greeting '{greeting}'");
         }
+        catch (IOException) { throw; }
         catch (Exception ex)
         {
-            note = $"plaintext greeting consumed ('{greeting}'), AUTH TLS send/read failed ({ex.GetType().Name}: {ex.Message}), trying raw TLS";
+            throw new IOException($"FTPS AUTH TLS send/read failed after greeting '{greeting}' ({ex.GetType().Name}: {ex.Message})", ex);
         }
         Program.Log($"[ImplicitFtps] {note}");
         return (raw, true, note);
@@ -6560,7 +6584,7 @@ internal static class CurlFtps
     {
         using var lease = await FtpsPool.AcquireAsync(host, "upload", ct);
         var r = await UploadCoreAsync(host, user, password, localPath, remotePath, ct, totalBudgetOverride);
-        if (!r.Ok && FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
+        if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
         return r;
     }
     private static async Task<(bool Ok, string Reason, bool CurlMissing)> UploadCoreAsync(
@@ -6687,7 +6711,7 @@ internal static class CurlFtps
     {
         using var lease = await FtpsPool.AcquireAsync(host, "download", ct);
         var r = await DownloadCoreAsync(host, user, password, remotePath, localPath, ct, totalBudgetOverride);
-        if (!r.Ok && FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
+        if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
         return r;
     }
     private static async Task<(bool Ok, string Reason, bool CurlMissing)> DownloadCoreAsync(
@@ -6783,7 +6807,7 @@ internal static class CurlFtps
     {
         using var lease = await FtpsPool.AcquireAsync(host, "delete", ct);
         var r = await DeleteCoreAsync(host, user, password, remotePath, ct, totalBudgetOverride);
-        if (!r.Ok && FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
+        if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
         return r;
     }
     private static async Task<(bool Ok, string Reason, bool CurlMissing)> DeleteCoreAsync(
@@ -7062,9 +7086,12 @@ internal static class CurlFtps
         string host, string user, string password, CancellationToken ct, string path = "/", bool verbose = false, int port = 990,
         TimeSpan? totalBudgetOverride = null)
     {
-        using var lease = await FtpsPool.AcquireAsync(host, "list", ct);
+        FtpsPool.LeaseHandle lease;
+        try { lease = await FtpsPool.AcquireHandleAsync(host, "list", ct); }
+        catch (FtpsPool.FtpsSuppressedException ex) { return (false, new List<FtpEntry>(), ex.Message); }
+        using var _lease = lease;
         var r = await ListCoreAsync(host, user, password, ct, path, verbose, port, totalBudgetOverride);
-        if (!r.Ok && FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
+        if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host);
         return r;
     }
     private static async Task<(bool Ok, List<FtpEntry> Entries, string Reason)> ListCoreAsync(

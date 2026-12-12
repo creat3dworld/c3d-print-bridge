@@ -734,7 +734,7 @@ public sealed class Worker
                     var ok = await Sec("heartbeat",
                         token => _dashboard.HeartbeatAsync(token, SliceStatus()),
                         10, 12, ct, false);
-                    if (ok) { _health.LastHeartbeatUtc = DateTime.UtcNow; _heartbeatPostPending = true; }
+                    if (ok) { _health.LastHeartbeatUtc = DateTime.UtcNow; _heartbeatPostPending = true; try { BridgeHealth.Write(_health); } catch { } } // health file must not wait for tick end (tick can exceed 6min)
                     else _heartbeatFailed = true;
                 }
             }
