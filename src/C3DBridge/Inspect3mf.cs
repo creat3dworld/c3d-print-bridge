@@ -686,7 +686,7 @@ public static class Inspect3mf
         if (b.MinX < area.Value.MinX - tol || b.MaxX > area.Value.MaxX + tol
             || b.MinY < area.Value.MinY - tol || b.MaxY > area.Value.MaxY + tol)
             return (false, SliceEngine.CodeEmptyPlate,
-                $"Plate {plate} of {fileName} has no object fully inside the {F(bedW)}×{F(bedD)} mm bed (placed bounds {F(b.MinX)}–{F(b.MaxX)} × {F(b.MinY)}–{F(b.MaxY)}). Open it in Bambu Studio, move the object fully onto plate {plate}, and re-queue.");
+                $"Plate {plate} of {fileName} has no object fully inside the {F(bedW)}×{F(bedD)} mm bed (placed bounds {F(b.MinX)}–{F(b.MaxX)} × {F(b.MinY)}–{F(b.MaxY)}); the software auto-arranges it onto the plate before slicing.");
         return (true, null, null);
     }
 

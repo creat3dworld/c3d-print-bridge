@@ -650,7 +650,17 @@ public sealed class SlicePoller
                 string? presetJson = null;
                 try { presetJson = File.Exists(printerJson) ? File.ReadAllText(printerJson) : null; } catch { /* fail-open */ }
                 var (boundsOk, boundsCode, boundsReason) = Inspect3mf.CheckPlacedBounds(inspection, presetJson, job.TargetModel ?? Path.GetFileName(inputPath));
-                if (!boundsOk)
+                if (!boundsOk && boundsCode == SliceEngine.CodeEmptyPlate)
+                {
+                    // AUTO-ARRANGE (2026.1211.2016): off-plate
+                    // but bed-sized is no longer a refusal —
+                    // SliceEngine.Start translates the plate
+                    // onto the bed itself (centred-at-0,0
+                    // models included). Only a plate larger
+                    // than the bed still refuses here.
+                    Program.Log($"[slice] Job {job.SliceJobId}: plate sits off the bed ({boundsReason}) — software will auto-arrange it onto the plate.");
+                }
+                else if (!boundsOk)
                 {
                     Program.Log($"[slice] Job {job.SliceJobId}: plate pre-check refused the slice ({boundsCode}): {boundsReason}");
                     await ReportSliceFailedAsync(job, boundsReason!, ct, boundsCode);

@@ -504,6 +504,23 @@ public static class SliceEngine
         // the slice honestly here, before the slicer ever
         // runs — never silently unshifted.
         var effectiveReq = req;
+        // AUTO-ARRANGE (2026.1211.2016-auto-arrange-plate):
+        // a single-plate slice whose objects sit off the bed
+        // (centred at 0,0 is the common case) is translated
+        // onto the bed by the software before the slicer
+        // runs — the CLI never arranges a placed project
+        // itself, which is why these plates read empty.
+        // Multi-copy jobs skip this: the assemble-list
+        // arranger already places their copies.
+        if (arrange <= 1)
+        {
+            var (arrangedPath, arrangeNote) = AutoArrange.TryArrange(
+                req.InputPath, req.WorkDir, req.Plate, req.PrinterPresetPath, req.ArrangeMinXMm);
+            if (arrangeNote is not null)
+                Program.Log($"[slice] Job {req.JobLabel}: {arrangeNote}.");
+            if (!string.Equals(arrangedPath, req.InputPath, StringComparison.Ordinal))
+                effectiveReq = effectiveReq with { InputPath = arrangedPath };
+        }
         var arrangeMinX = AuxReach.EffectiveArrangeMinX(req.ArrangeMinXMm);
         if (arrangeMinX.HasValue)
         {
@@ -512,7 +529,7 @@ public static class SliceEngine
             var (shiftedPath, shiftError) = ShiftPrinterPreset(req, arrangeMinX.Value);
             if (shiftError is not null || shiftedPath is null)
                 return (null, shiftError ?? "Could not shift the printer preset into the aux-reachable area.");
-            effectiveReq = req with { PrinterPresetPath = shiftedPath };
+            effectiveReq = effectiveReq with { PrinterPresetPath = shiftedPath };
             Program.Log($"[slice] Job {req.JobLabel}: aux-reach constraint — arrange min X {arrangeMinX.Value} mm (printer preset shifted to the aux-reachable area).");
         }
         var args = BuildArguments(effectiveReq, copyPath, assembleListPath);
@@ -1119,7 +1136,7 @@ public static class SliceEngine
         if (lower.Contains("plate is empty") || lower.Contains("no object fully inside"))
         {
             if (arrangeMinX.HasValue)
-                return ("bed", $"The slicer reports the plate is empty: the placed model is not fully inside the aux-reachable area (X >= {AuxReach.FormatCoord(arrangeMinX.Value)} mm). A placed project keeps its positions and is not shifted into the area — move the model into the reachable area in Bambu Studio and retry, or re-slice for the main nozzle.");
+                return ("bed", $"The slicer reports the plate is empty: the placed model is not fully inside the aux-reachable area (X >= {AuxReach.FormatCoord(arrangeMinX.Value)} mm), even after the software auto-arranged it onto the bed. Re-slice for the main nozzle.");
             return ("bed", "The slicer reports the plate is empty (no object fully inside the printable area).");
         }
         if (lower.Contains("partially outside the printable area") || lower.Contains("prime tower is partially outside")
