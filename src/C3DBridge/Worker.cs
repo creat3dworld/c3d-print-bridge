@@ -394,6 +394,7 @@ public sealed class Worker
     private readonly Dictionary<string, string> _lastAmsSummary = new(StringComparer.OrdinalIgnoreCase);
     private bool _firstHeartbeatDone;
     private bool _heartbeatFailed;
+    private bool _heartbeatPostPending;
     // BRIDGE PRIORITY (2026.1111.2142): ownership re-check
     // timer + last applied owned-IP snapshot. The dashboard
     // reassigns ownership when the primary bridge goes
@@ -1325,7 +1326,26 @@ public sealed class Worker
         var tasks = _printers.All.Select(async a =>
         {
             lock (_pollAttemptGate) { _lastPollAttemptUtc[a.Name] = attemptUtc; }
-            try { return await a.GetStatusAsync(ct); }
+            // HARD TIMEOUT (2026.1211.2205): one printer (e.g. Moonraker
+            // 7125 accepting TCP but never answering, sequential
+            // auth/status/filament calls x fallback addresses) must
+            // never hang the tick/heartbeat. Cancel at 8s, abandon
+            // at 10s even if adapter ignores cancellation.
+            using var pollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            pollCts.CancelAfter(TimeSpan.FromSeconds(8));
+            var poll = a.GetStatusAsync(pollCts.Token);
+            try { return await poll.WaitAsync(TimeSpan.FromSeconds(10), ct); }
+            catch (TimeoutException)
+            {
+                _ = poll.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                Program.Log($"[poll] '{a.Name}' status timed out after 10s (hard cap); reporting offline this tick.");
+                return new PrinterStatus { Name = a.Name, Type = a.Type, Ip = a.Ip, Serial = a.SerialKey, State = "offline", Detail = "Printer status poll timed out after 10s (hard cap)." };
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                Program.Log($"[poll] '{a.Name}' status timed out after 8s; reporting offline this tick.");
+                return new PrinterStatus { Name = a.Name, Type = a.Type, Ip = a.Ip, Serial = a.SerialKey, State = "offline", Detail = "Printer status poll timed out after 8s." };
+            }
             catch (Exception ex) { return new PrinterStatus { Name = a.Name, Type = a.Type, Ip = a.Ip, Serial = a.SerialKey, State = "offline", Detail = ex.Message }; }
         });
         var statuses = new Dictionary<string, PrinterStatus>(StringComparer.OrdinalIgnoreCase);
@@ -1640,6 +1660,19 @@ public sealed class Worker
         // on its first run. It never runs on every status tick,
         // never overwrites a set URL, and never sends config or
         // credentials anywhere — see DiscoverCameraUrlsAsync.
+        var lastHeartbeat = DateTime.MinValue;
+        // HEARTBEAT FIRST (2026.1211.2205): prove bridge alive to
+        // dashboard before any printer/camera/access-code work.
+        if (_dashboard.HasKey)
+        {
+            lastHeartbeat = DateTime.UtcNow;
+            try {
+                using var hbCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                hbCts.CancelAfter(TimeSpan.FromSeconds(10));
+                if (await _dashboard.HeartbeatAsync(hbCts.Token, SliceStatus())) { _health.LastHeartbeatUtc = DateTime.UtcNow; _heartbeatPostPending = true; }
+                else _heartbeatFailed = true;
+            } catch (Exception ex) { _heartbeatFailed = true; Program.Log($"[heartbeat] first heartbeat failed ({ex.Message}); loop retries."); }
+        }
         await DiscoverCameraUrlsAsync(ct);
         // 2026.1112.2143-printer-access-codes — fetch the
         // dashboard-stored LAN code for each Bambu printer at
@@ -1655,7 +1688,6 @@ public sealed class Worker
             Program.Log("WARNING: no bridge API key stored. Dashboard reporting is disabled until setup stores a key (see SETUP.md). Local printer polling continues.");
 
         var lastStatus = DateTime.MinValue;
-        var lastHeartbeat = DateTime.MinValue;
         var lastPoll = DateTime.MinValue;
 
         while (!ct.IsCancellationRequested)
@@ -1674,6 +1706,19 @@ public sealed class Worker
             try
             {
                 var now = DateTime.UtcNow;
+                // HEARTBEAT FIRST each tick (2026.1211.2205): due
+                // heartbeat goes out before printer polls; post
+                // steps (config/self-test) run later in tick.
+                if (_dashboard.HasKey && !_heartbeatPostPending && now - lastHeartbeat >= TimeSpan.FromSeconds(_cfg.HeartbeatIntervalSeconds))
+                {
+                    lastHeartbeat = now;
+                    try {
+                        using var hbCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        hbCts.CancelAfter(TimeSpan.FromSeconds(10));
+                        if (await _dashboard.HeartbeatAsync(hbCts.Token, SliceStatus())) { _health.LastHeartbeatUtc = DateTime.UtcNow; _heartbeatPostPending = true; }
+                        else _heartbeatFailed = true;
+                    } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { _heartbeatFailed = true; Program.Log("[heartbeat] timed out after 10s; tick continues."); }
+                }
 
                 // SPEED FIX (2026.1103): while a farm job
                 // this bridge started has not yet been seen
@@ -2648,10 +2693,11 @@ public sealed class Worker
                 RefreshTransferState();
 
                 // 2. Heartbeat (dashboard treats >10 min old as stale).
-                if (_dashboard.HasKey && now - lastHeartbeat >= TimeSpan.FromSeconds(_cfg.HeartbeatIntervalSeconds))
+                if (_dashboard.HasKey && (_heartbeatPostPending || now - lastHeartbeat >= TimeSpan.FromSeconds(_cfg.HeartbeatIntervalSeconds)))
                 {
-                    lastHeartbeat = now;
-                    var heartbeatOk = await _dashboard.HeartbeatAsync(ct, SliceStatus());
+                    var heartbeatOk = _heartbeatPostPending;
+                    _heartbeatPostPending = false;
+                    if (!heartbeatOk) { lastHeartbeat = now; heartbeatOk = await _dashboard.HeartbeatAsync(ct, SliceStatus()); }
                     if (heartbeatOk)
                     {
                         // 2026.1204.1795-watchdog — the

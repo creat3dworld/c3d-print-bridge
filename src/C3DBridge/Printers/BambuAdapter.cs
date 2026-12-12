@@ -516,7 +516,19 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         Program.Log($"[Bambu] Push {Name} ({Ip}): {summary}");
     }
 
+    // HARD TIMEOUT (2026.1211.2205): every status poll, any
+    // caller, capped 8s cancel / 10s abandon.
     public async Task<PrinterStatus> GetStatusAsync(CancellationToken ct)
+    {
+        using var pollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        pollCts.CancelAfter(TimeSpan.FromSeconds(8));
+        var poll = GetStatusInnerAsync(pollCts.Token);
+        try { return await poll.WaitAsync(TimeSpan.FromSeconds(10), ct); }
+        catch (TimeoutException) { _ = poll.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted); return Offline($"Printer '{Name}' status poll timed out after 10s (hard cap)."); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Offline($"Printer '{Name}' status poll timed out after 8s."); }
+    }
+
+    private async Task<PrinterStatus> GetStatusInnerAsync(CancellationToken ct)
     {
         // BRIDGE PRIORITY (2026.1111.2142): deferred — do
         // not connect. A Bambu MQTT broker allows one

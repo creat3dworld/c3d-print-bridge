@@ -293,7 +293,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
         // followed.
         _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
-            Timeout = TimeSpan.FromSeconds(15),
+            Timeout = TimeSpan.FromSeconds(5), // 2026.1211.2205: Moonraker poll hard cap; sequential calls must not stack to minutes
         };
     }
 
@@ -668,7 +668,19 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
         return cleaned;
     }
 
+    // HARD TIMEOUT (2026.1211.2205): every status poll, any
+    // caller, capped 8s cancel / 10s abandon.
     public async Task<PrinterStatus> GetStatusAsync(CancellationToken ct)
+    {
+        using var pollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        pollCts.CancelAfter(TimeSpan.FromSeconds(8));
+        var poll = GetStatusInnerAsync(pollCts.Token);
+        try { return await poll.WaitAsync(TimeSpan.FromSeconds(10), ct); }
+        catch (TimeoutException) { _ = poll.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted); return Offline($"Printer '{Name}' status poll timed out after 10s (hard cap)."); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Offline($"Printer '{Name}' status poll timed out after 8s."); }
+    }
+
+    private async Task<PrinterStatus> GetStatusInnerAsync(CancellationToken ct)
     {
         try
         {

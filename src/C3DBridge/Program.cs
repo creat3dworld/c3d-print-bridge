@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1211.2153-update-timeout-rollback";
+    public const string Version = "2026.1211.2205-poll-hard-timeout-heartbeat-first";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
