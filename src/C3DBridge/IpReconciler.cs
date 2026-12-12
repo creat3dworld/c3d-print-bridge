@@ -541,8 +541,7 @@ public sealed class IpReconciler
         Func<IPrinterAdapter, PrinterConfig, string, CancellationToken, Task<bool>>? verifyAtAddress = null)
     {
         if (!force && DateTime.UtcNow - _lastRescanUtc < TimeSpan.FromMinutes(10)) return;
-        if (recordedBySerial.Count == 0) return;
-        _lastRescanUtc = DateTime.UtcNow;
+        _lastRescanUtc = DateTime.UtcNow; // 2026.1211.1929: run even with no dashboard record — serial-verified live vs stored still promotes
 
         var (loaded, loadError) = Config.Load();
         if (loaded is null)
@@ -561,13 +560,20 @@ public sealed class IpReconciler
             if (!statuses.TryGetValue(adapter.Name, out var live) ||
                 string.Equals(live.State, "offline", StringComparison.OrdinalIgnoreCase))
                 continue;
-            var idx = printers.FindIndex(p => string.Equals(p.Name, adapter.Name, StringComparison.OrdinalIgnoreCase));
-            if (idx < 0) continue;
-            var cfg = printers[idx];
             var identity = adapter.SerialKey;
             if (string.IsNullOrWhiteSpace(identity)) continue;
-            if (!recordedBySerial.TryGetValue(identity, out var recorded)) continue;
-            var recordedIp = recorded.PrinterIp;
+            // STORED-CONFIG IP RECONCILE (2026.1211.1929):
+            // match the stored config row by SERIAL first (name
+            // is display text and can drift/duplicate), name only
+            // as fallback for rows with no serial stored.
+            var idx = printers.FindIndex(p => !string.IsNullOrWhiteSpace(p.Serial) &&
+                string.Equals(p.Serial!.Trim(), identity.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+                idx = printers.FindIndex(p => string.Equals(p.Name, adapter.Name, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0) continue;
+            var cfg = printers[idx];
+            recordedBySerial.TryGetValue(identity, out var recorded);
+            var recordedIp = recorded?.PrinterIp;
             // IP AUTO-FIX (2026.1130.1780, §F.17): the "live
             // address" is where the printer's reports actually
             // come from (adapter.LiveIp — serial-verified), NOT
@@ -585,7 +591,8 @@ public sealed class IpReconciler
             // a move.
             var liveIp = adapter.LiveIp ?? adapter.Ip;
             var hasLiveReport = adapter.LiveIp is not null;
-            if (string.IsNullOrWhiteSpace(recordedIp))
+            if (string.IsNullOrWhiteSpace(recordedIp) &&
+                (!hasLiveReport || string.Equals(liveIp.Trim(), cfg.Ip.Trim(), StringComparison.OrdinalIgnoreCase)))
                 continue;
             // Skip only when everything agrees, or when the
             // record and the (fallback) live address agree with
@@ -601,7 +608,8 @@ public sealed class IpReconciler
             // (recorded .127, live .127, config .125), the scan
             // must still run: the local config is the stale
             // side, and the promotion below fixes it.
-            if (string.Equals(recordedIp.Trim(), liveIp.Trim(), StringComparison.OrdinalIgnoreCase) &&
+            if (!string.IsNullOrWhiteSpace(recordedIp) &&
+                string.Equals(recordedIp.Trim(), liveIp.Trim(), StringComparison.OrdinalIgnoreCase) &&
                 (!hasLiveReport || string.Equals(liveIp.Trim(), cfg.Ip.Trim(), StringComparison.OrdinalIgnoreCase)))
                 continue;
             // BRIDGE PRIORITY (2026.1111.2142): same rule as
@@ -641,7 +649,8 @@ public sealed class IpReconciler
                 recordedIp, liveIp, ReportSerial(cfg), verified, evidence);
             if (move is null && verified && hasLiveReport &&
                 !string.Equals(liveIp.Trim(), cfg.Ip.Trim(), StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(recordedIp.Trim(), liveIp.Trim(), StringComparison.OrdinalIgnoreCase))
+                (string.IsNullOrWhiteSpace(recordedIp) ||
+                 string.Equals(recordedIp.Trim(), liveIp.Trim(), StringComparison.OrdinalIgnoreCase)))
             {
                 // IP AUTO-FIX (2026.1130.1780, §F.17): the
                 // dashboard record already converged on the

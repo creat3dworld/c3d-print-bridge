@@ -2605,11 +2605,21 @@ public sealed class Worker
                 // verification keeps failing. Guarded like
                 // the offline rescan: a fault here must not
                 // abort the tick.
+                // STORED-CONFIG IP RECONCILE (2026.1211.1929):
+                // refresh every Bambu adapter's dashboard-recorded
+                // address (serial-matched) EVERY tick, not only at
+                // snapshot time. Clear-error/FTPS/status ladders
+                // read RecordedIp; when it was snapshot-only, a
+                // printer live at .127 with stored config .125 got
+                // clear-error sent to dead .125 (Dec 11 collar).
+                foreach (var a in _printers.All) SetRecordedIp(a);
                 try
                 {
                     if (_dashboard.HasKey && now - _lastPromptRescanUtc >= TimeSpan.FromMinutes(2) &&
-                        _printers.All.Any(a => a.LiveIp is not null &&
-                            !string.Equals(a.LiveIp, a.Ip, StringComparison.OrdinalIgnoreCase)))
+                        _printers.All.Any(a => (a.LiveIp is not null &&
+                            !string.Equals(a.LiveIp, a.Ip, StringComparison.OrdinalIgnoreCase)) ||
+                            (a is C3DBridge.Printers.BambuAdapter ba && !string.IsNullOrWhiteSpace(ba.RecordedIp) &&
+                            !string.Equals(ba.RecordedIp, a.Ip, StringComparison.OrdinalIgnoreCase))))
                     {
                         _lastPromptRescanUtc = now;
                         await _ipReconciler.RescanOnlineAsync(statuses, _machineConfigSync.RecordedPrinters, ct, force: true);

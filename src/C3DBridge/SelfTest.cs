@@ -494,7 +494,7 @@ public sealed class SelfTestRunner
     private static async Task<SelfTestCheck> CheckFtpCacheAsync(BambuAdapter bambu, CancellationToken ct)
     {
         var (exists, detail) = await bambu.FtpCacheExistsAsync(ct);
-        return new SelfTestCheck("ftp_cache", bambu.Ip, bambu.Name,
+        return new SelfTestCheck("ftp_cache", bambu.LiveIp ?? bambu.RecordedIp ?? bambu.Ip, bambu.Name,
             exists ? "pass" : "fail", detail);
     }
 

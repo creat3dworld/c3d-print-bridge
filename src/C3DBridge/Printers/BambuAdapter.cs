@@ -2106,14 +2106,22 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         // the dashboard-recorded address), not the
         // configured address only — a moved printer's /cache is
         // at the live address.
-        var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp)[0].Host;
-        var (ok, entries, reason) = await CurlFtps.ListAsync(host, "bblp", _cfg.AccessCode, ct);
-        if (!ok)
-            return (false, $"Printer '{Name}': FTP root listing failed ({reason}).");
-        var found = entries.Any(e => string.Equals(e.Name.Trim(), "cache", StringComparison.OrdinalIgnoreCase));
-        return found
-            ? (true, $"Printer '{Name}': FTP /cache exists.")
-            : (false, $"Printer '{Name}': FTP root lists {entries.Count} entr(ies) but no 'cache' directory — uploads to /cache will fail until it is restored.");
+        // STORED-CONFIG IP RECONCILE (2026.1211.1929): try
+        // EVERY upload address (live, recorded, stored,
+        // second), not only [0] — X2D at .214 / P2S live .127
+        // vs stored .125 must not fail ftp_cache on a dead
+        // first rung. First host that answers decides.
+        string? lastReason = null;
+        foreach (var attempt in PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp))
+        {
+            var (ok, entries, reason) = await CurlFtps.ListAsync(attempt.Host, "bblp", _cfg.AccessCode, ct);
+            if (!ok) { lastReason = $"{attempt.Host}: {reason}"; continue; }
+            var found = entries.Any(e => string.Equals(e.Name.Trim(), "cache", StringComparison.OrdinalIgnoreCase));
+            return found
+                ? (true, $"Printer '{Name}': FTP /cache exists at {attempt.Host}.")
+                : (false, $"Printer '{Name}': FTP root at {attempt.Host} lists {entries.Count} entr(ies) but no 'cache' directory — uploads to /cache will fail until it is restored.");
+        }
+        return (false, $"Printer '{Name}': FTP root listing failed on every address ({lastReason}).");
     }
 
     // 2026.1202.1785-fleet-hub-parity (G8): the /cache
@@ -2377,8 +2385,8 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
             var (attemptOk, attemptReason) = await PublishCommandToAsync(command, attempt.Host, attempt.Port, ct);
             if (attemptOk)
             {
-                if (attempt.IsSecond)
-                    Program.Log($"[Bambu] Command to '{Name}' went via second address {attempt.Host}:{attempt.Port} (primary {_cfg.Ip}:{_mqttPort} did not answer).");
+                if (!string.Equals(attempt.Host, _cfg.Ip, StringComparison.OrdinalIgnoreCase))
+                    Program.Log($"[Bambu] Command to '{Name}' went via live/recorded address {attempt.Host}:{attempt.Port} (stored primary {_cfg.Ip} is stale).");
                 return (true, "");
             }
             firstReason ??= attemptReason;
