@@ -2598,6 +2598,14 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 // for the data channel, which Bambu printers on current
                 // firmware require (proven live Nov 3, 2026: 90MB via curl
                 // succeeded where the built-in uploader failed).
+                if (FtpsPool.CurlBroken(attempt.Host))
+                {
+                    var direct = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
+                    if (direct.Ok) { LogUploadTarget(attempt.Host); RecordCacheUpload(uploadFileName, localPath); return (true, ""); }
+                    firstReason ??= "built-in uploader (curl rung skipped, TLS broken): " + CurlFtps.OneLine(direct.Reason);
+                    Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 via built-in only failed ({CurlFtps.OneLine(direct.Reason)})");
+                    continue;
+                }
                 var curl = await CurlFtps.UploadAsync(attempt.Host, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
                 if (curl.Ok)
                 {
@@ -5430,6 +5438,19 @@ internal static class FtpsPool
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> DrainUntil = new(StringComparer.OrdinalIgnoreCase);
     private static readonly AsyncLocal<HashSet<string>?> Held = new();
     public static readonly TimeSpan Drain = TimeSpan.FromSeconds(3);
+    // 2026.1211.2125-dispatch-unblock: curl TLS to Bambu is
+    // deterministically broken on this firmware (exit 35
+    // SEC_E_INVALID_TOKEN since Dec 4). Retrying it 3x + explicit
+    // per dispatch burned the printer's single FTPS slot (421)
+    // before the built-in uploader ever ran. Remember per host
+    // for 1h and skip the curl rung entirely.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> CurlBrokenUntil = new(StringComparer.OrdinalIgnoreCase);
+    public static bool CurlBroken(string host) => CurlBrokenUntil.TryGetValue(host, out var u) && u > DateTime.UtcNow;
+    public static void MarkCurlBroken(string host)
+    {
+        CurlBrokenUntil[host] = DateTime.UtcNow.AddHours(1);
+        Program.Log($"[FtpsPool] {host}: curl FTPS TLS deterministically broken (exit 35) — skipping curl rung for 1h, built-in uploader only");
+    }
     public static readonly TimeSpan CongestionDrain = TimeSpan.FromSeconds(20);
 
     public static bool IsCongestion(string? reason, int exitCode = 0)
@@ -6443,6 +6464,12 @@ internal static class CurlFtps
             lastReason = reason;
             lastExitCode = exitCode;
             Program.Log($"[CurlFtps] Upload attempt {attempt} of {MaxUploadAttempts} failed after {elapsed.TotalSeconds:F1}s: {reason}");
+            // 2026.1211.2125: exit 35 is deterministic — retrying
+            // identical implicit TLS only exhausts the single
+            // FTPS slot. Congestion likewise: stop, drain, let
+            // built-in/backoff handle it. One explicit retry below.
+            if (exitCode == 35) { FtpsPool.MarkCurlBroken(host); break; }
+            if (FtpsPool.IsCongestion(reason, exitCode)) break;
             if (attempt < MaxUploadAttempts && RemainingBudget() > TimeSpan.Zero)
             {
                 // Congestion (too-many/EOF): drain the printer's
@@ -6468,7 +6495,7 @@ internal static class CurlFtps
         // built-in uploader as before. Only while budget
         // remains — a budget-exhausted ladder does not
         // spend another attempt.
-        if ((lastExitCode == 35 || lastExitCode == 56 || lastExitCode == 60) && RemainingBudget() > TimeSpan.Zero)
+        if ((lastExitCode == 35 || lastExitCode == 56 || lastExitCode == 60) && !FtpsPool.IsCongestion(lastReason) && RemainingBudget() > TimeSpan.Zero)
         {
             if (FtpsPool.IsCongestion(lastReason, lastExitCode))
                 await Task.Delay(TimeSpan.FromSeconds(Math.Min(15, RemainingBudget().TotalSeconds)), ct);
@@ -6889,6 +6916,8 @@ internal static class CurlFtps
         var budgetStarted = DateTime.UtcNow;
         TimeSpan RemainingBudget() => budget - (DateTime.UtcNow - budgetStarted);
         TimeSpan AttemptTimeout() => TimeSpan.FromSeconds(Math.Min(ListAttemptTimeoutSeconds, Math.Max(1, RemainingBudget().TotalSeconds)));
+        if (FtpsPool.CurlBroken(host))
+            return await ImplicitFtps.ListAsync(host, port, user, password, path, ct, totalBudgetOverride: budget);
         var selection = await SelectCurlExeAsync(ct);
         if (selection is null)
         {
@@ -6908,9 +6937,9 @@ internal static class CurlFtps
         // list already cost its timeout once). Then ONE
         // explicit FTPS retry: the server sends a plaintext
         // greeting first, which implicit TLS cannot read.
-        if ((exitCode == 35 || exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
+        if (exitCode == 35) FtpsPool.MarkCurlBroken(host);
+        if ((exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
         {
-            try { await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: false, port, AttemptTimeout(), ct); } catch { /* best effort */ }
             var (expOk, expEntries, expReason, _) = await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: true, port, AttemptTimeout(), ct);
             if (expOk) return (true, expEntries, "");
             reason = $"{reason}; {expReason}";
