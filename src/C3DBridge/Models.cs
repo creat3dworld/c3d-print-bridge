@@ -1142,6 +1142,20 @@ public sealed record AiChatRequest
     [JsonPropertyName("request_id")] public string RequestId { get; init; } = "";
     [JsonPropertyName("model")] public string Model { get; init; } = "";
     [JsonPropertyName("messages")] public List<AiChatMessage> Messages { get; init; } = new();
+    /// <summary>2026.1212.1756-qwen-local-agent-tools: dashboard-owned
+    /// contract fields. tools_enabled turns on the bridge agent tool
+    /// loop (QwenAgentTools); suggest_only keeps write/approval tools
+    /// as proposals. Defaults are the safe side: tools off, and
+    /// suggest-only on if the dashboard ever omits the field.</summary>
+    [JsonPropertyName("tools_enabled")] public bool ToolsEnabled { get; init; }
+    [JsonPropertyName("suggest_only")] public bool SuggestOnly { get; init; } = true;
+    /// <summary>2026.1212.1803-shared-log-handoff-gate: the other
+    /// two gate legs. Tool execution needs tools_enabled +
+    /// developer_mode + hardware_capable + the bridge's local
+    /// hardware recheck (QwenHardwareGate); anything else forces
+    /// suggest-only with the exact reason. Defaults off.</summary>
+    [JsonPropertyName("developer_mode")] public bool DeveloperMode { get; init; }
+    [JsonPropertyName("hardware_capable")] public bool HardwareCapable { get; init; }
 }
 
 /// <summary>One bridge helper script from GET

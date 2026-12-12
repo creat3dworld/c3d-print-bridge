@@ -95,12 +95,20 @@
    "bridge_reads": [
     "request_id",
     "model",
-    "messages"
+    "messages",
+    "tools_enabled",
+    "suggest_only",
+    "developer_mode",
+    "hardware_capable"
    ],
    "dashboard_serves": [
     "request_id",
     "model",
-    "messages"
+    "messages",
+    "tools_enabled",
+    "suggest_only",
+    "developer_mode",
+    "hardware_capable"
    ],
    "envelope_serves": [
     "ai_chat_requests"
@@ -1088,7 +1096,8 @@
     "system_serial",
     "ip_address",
     "ollama_online",
-    "ollama_models"
+    "ollama_models",
+    "qwen_hardware"
    ],
    "dashboard_reads": [
     "bridge_name",
@@ -1098,7 +1107,8 @@
     "system_serial",
     "ip_address",
     "ollama_online",
-    "ollama_models"
+    "ollama_models",
+    "qwen_hardware"
    ],
    "notes": "bridge is a legacy alias for bridge_name. timestamp is sent but not read. new_key is returned only when the caller authenticated with the previous key. The heartbeat/status response carries machine_config_version (0164): the bridge re-fetches machine-config when it is higher than the version it last applied. The response also carries scripts_version (0211, contract \u00a7T.3): the bridge syncs its helper scripts when it passes the version last applied. authorization_status / authorization_message (2026.1203.1790, dashboard 0326): the bridge's approval state ('approved' / 'pending' / 'revoked') + the dashboard's plain-language message when not approved \u2014 the bridge reads them on every heartbeat/status body, logs a change once, keeps polling normally while pending (no work, no error spam), and never treats a revoked 401 as a rejected key (polling resumes the moment it is re-approved). system_serial / ip_address (2026.1203.1790): this PC's system serial + primary local IPv4, sent on every heartbeat/status so the dashboard can dedupe a re-register on the serial and update the IP when it changes (DHCP). Dashboard 0326 reads them (dedupes a re-register on the serial; updates the stored IP). 2026.1206.0375-update-notify: the response also carries bridge_version_latest (the newest published bridge version string, \"\" when unknown \u2014 the dashboard refreshes it from the public GitHub Program.cs at most once per 10 minutes and otherwise serves the stored option) and bridge_update_available (true when that version is strictly newer than the reporting bridge\u2019s version; false when the reporting version is \"\"/unknown, but bridge_version_latest is still served so the bridge can compare itself). The bridge verifies against GitHub before acting and never installs while printing. ollama_online / ollama_models (2026.1210-ai-chat-bridge-relay, contract Z.4): the bridge reports Ollama presence in the heartbeat body too (same fields as the status push), from a short GET http://127.0.0.1:11434/api/tags (5 s timeout; failure = offline, never an error). The dashboard reads both and stores them with the push time; the AI Chat tab's model picker lists exactly these models. 2026.1211.1540-bridge-updates-dashboard (\u00a7Y): the response also carries bridge_auto_update (boolean, default true) and bridge_update_command (queued {id, action: update_now, target_version, channel, queued_at} for this machine, or null).",
    "response_serves": [
@@ -1318,7 +1328,8 @@
     "wifi_signal_dbm",
     "wifi_signal_observed_unix",
     "ollama_online",
-    "ollama_models"
+    "ollama_models",
+    "qwen_hardware"
    ],
    "cache_file_fields": [
     "file_name",
@@ -1335,7 +1346,8 @@
     "system_serial",
     "version",
     "ollama_online",
-    "ollama_models"
+    "ollama_models",
+    "qwen_hardware"
    ],
    "dry_unit_fields": [
     "ams_id",
@@ -2777,6 +2789,111 @@
     "slicer_default_locations"
    ],
    "notes": "Written by the dashboard installer into the install zip; read once by the bridge on first start, then deleted. All optional except bridge_key. slicer_default_locations (0164, optional) is the dashboard's slicer default install locations setting, so the installer puts the slicers where the dashboard says; absent means the C:\\Program Files fallback. It also carries a 'fallback' key (0173) with the fallback install directory. dashboard_url is REQUIRED since bridge 2026.1207.1648-farm-discovery-offline: the bridge refuses to provision a package without a usable dashboard_url (and stores no key either) \u2014 there is no hardcoded fallback anywhere."
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/ai-tool-approval": {
+   "bridge_reads": [
+    "approval_id",
+    "status"
+   ],
+   "dashboard_serves": [
+    "request_id",
+    "tool",
+    "summary",
+    "args_json"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "GET /wp-json/c3d-shipping/v1/bridge/ai-tool-approval": {
+   "bridge_reads": [
+    "approval_id",
+    "status"
+   ],
+   "dashboard_serves": [
+    "approval_id",
+    "status"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/ai-tool-audit": {
+   "bridge_reads": [
+    "ok"
+   ],
+   "dashboard_serves": [
+    "request_id",
+    "entries"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "GET /wp-json/c3d-shipping/v1/bridge/agent-log": {
+   "bridge_reads": [
+    "entries",
+    "marker_qwen"
+   ],
+   "dashboard_serves": [
+    "entries",
+    "marker_qwen"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/agent-log": {
+   "bridge_reads": [
+    "entry"
+   ],
+   "dashboard_serves": [
+    "author",
+    "kind",
+    "text",
+    "status",
+    "refs"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/agent-log-marker": {
+   "bridge_reads": [
+    "ok"
+   ],
+   "dashboard_serves": [
+    "agent",
+    "entry_id"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "GET /wp-json/c3d-shipping/v1/bridge/agent-commands": {
+   "bridge_reads": [
+    "commands",
+    "tools_enabled",
+    "suggest_only",
+    "developer_mode",
+    "hardware_capable"
+   ],
+   "dashboard_serves": [
+    "commands"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/agent-command-report": {
+   "bridge_reads": [
+    "ok"
+   ],
+   "dashboard_serves": [
+    "command_id",
+    "status",
+    "result"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/agent-fix-vote": {
+   "bridge_reads": [
+    "ok",
+    "status"
+   ],
+   "dashboard_serves": [
+    "entry_id",
+    "agent",
+    "vote",
+    "reason"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
   }
  },
  "etsy_sync_off": {

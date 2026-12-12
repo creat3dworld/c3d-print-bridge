@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1212.1714-p2s-cancelled-terminal";
+    public const string Version = "2026.1212.1803-shared-log-handoff-gate";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

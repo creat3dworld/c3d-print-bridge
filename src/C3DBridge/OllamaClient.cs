@@ -147,7 +147,8 @@ public static class OllamaClient
     /// everything else is mapped, never thrown.</summary>
     public static async Task<(bool Ok, string Reply, string Error)> ChatAsync(
         string model, IReadOnlyList<AiChatMessage> messages, CancellationToken ct,
-        string? baseUrl = null, TimeSpan? timeoutOverride = null)
+        string? baseUrl = null, TimeSpan? timeoutOverride = null,
+        int numCtx = 8192, int numPredict = 1024)
     {
         if (messages is null || messages.Count == 0)
             return (false, "", "bridge_error");
@@ -171,8 +172,8 @@ public static class OllamaClient
                 ["options"] = new Dictionary<string, object?>
                 {
                     ["temperature"] = 0.7,
-                    ["num_ctx"] = 8192,
-                    ["num_predict"] = 1024,
+                    ["num_ctx"] = numCtx,
+                    ["num_predict"] = numPredict,
                 },
                 ["keep_alive"] = "5m",
             };

@@ -1,0 +1,2 @@
+# 2026.1212.1803-shared-log-handoff-gate
+Local Qwen agent: tool execution (file/shell/memory/web/dashboard), approval gates buys/publish/delete/send/print/deploy, audit log, suggest-only toggle default ON. Shared Muse+Qwen log with per-agent last-read markers, autonomous handoff command queue, fix agreement votes, full memory export indexing, versioned logic + feedback. Developer-mode only (default OFF) + hardware capability gate (RAM>=16GB, VRAM>=8GB or RAM>=32GB, Ollama online, Qwen present); incapable = disabled, no model install/download.

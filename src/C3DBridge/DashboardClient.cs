@@ -886,6 +886,12 @@ public sealed class DashboardClient : IDisposable
         var (ollamaOnline, ollamaModels) = await OllamaPresenceAsync();
         payload["ollama_online"] = ollamaOnline;
         payload["ollama_models"] = ollamaModels;
+        // SHARED LOG / HANDOFF GATE (2026.1212.1803): this PC's
+        // Qwen hardware report rides the heartbeat too — the
+        // dashboard's hardware_capable leg is judged from it.
+        // Probe is cached (GPU 10 min, Ollama presence ~60 s) and
+        // never throws or downloads a model.
+        payload["qwen_hardware"] = await QwenHardwareGate.ProbeAsync();
         var (ok, _, body) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/bridge/heartbeat", payload, ct);
         if (ok)
         {
@@ -1058,6 +1064,9 @@ public sealed class DashboardClient : IDisposable
             // lists exactly these models.
             ["ollama_online"] = ollamaOnline,
             ["ollama_models"] = ollamaModels,
+            // SHARED LOG / HANDOFF GATE (2026.1212.1803): same
+            // qwen_hardware block as the heartbeat.
+            ["qwen_hardware"] = await QwenHardwareGate.ProbeAsync(),
             ["printers"] = printers.Select(p => new
             {
                     name = p.Name,
@@ -1711,6 +1720,269 @@ public sealed class DashboardClient : IDisposable
                 error,
             }, ct);
         return sent;
+    }
+
+
+    /// <summary>QWEN LOCAL AGENT TOOLS (2026.1212.1756): create a
+    /// human-approval request for one approval-class tool call —
+    /// POST bridge/ai-tool-approval {request_id, tool, summary,
+    /// args_json} -> {approval_id, status}. Returns approval_id
+    /// null (with the plain problem) on any failure; the caller
+    /// fails closed and skips the action.</summary>
+    public async Task<(string? ApprovalId, string Status, string? Problem)> CreateAiToolApprovalAsync(
+        string requestId, string tool, string summary, string argsJson, CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Post,
+            "/wp-json/c3d-shipping/v1/bridge/ai-tool-approval",
+            new
+            {
+                request_id = requestId,
+                tool,
+                summary,
+                args_json = argsJson,
+            }, ct);
+        if (!ok)
+            return (null, "", status == HttpStatusCode.NotFound
+                ? NotInstalledProblem(body, "AI tool approval")
+                : $"approval create answered {(int)status}");
+        return ParseAiToolApproval(body);
+    }
+
+    /// <summary>QWEN LOCAL AGENT TOOLS (2026.1212.1756): poll one
+    /// approval — GET bridge/ai-tool-approval?approval_id= ->
+    /// {approval_id, status pending/approved/denied/expired}.
+    /// Status is "" with a problem on any failure; the caller
+    /// keeps waiting until its deadline and never executes on
+    /// uncertainty.</summary>
+    public async Task<(string Status, string? Problem)> GetAiToolApprovalAsync(
+        string approvalId, CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Get,
+            "/wp-json/c3d-shipping/v1/bridge/ai-tool-approval?approval_id=" +
+            Uri.EscapeDataString(approvalId), null, ct);
+        if (!ok) return ("", $"approval poll answered {(int)status}");
+        var (_, parsedStatus, problem) = ParseAiToolApproval(body);
+        return (parsedStatus, problem);
+    }
+
+    private static (string? ApprovalId, string Status, string? Problem) ParseAiToolApproval(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            string? approvalId = null;
+            if (doc.RootElement.TryGetProperty("approval_id", out var idEl))
+            {
+                approvalId = idEl.ValueKind switch
+                {
+                    JsonValueKind.String => idEl.GetString(),
+                    JsonValueKind.Number => idEl.GetRawText(),
+                    _ => null,
+                };
+            }
+            var status = doc.RootElement.TryGetProperty("status", out var statusEl) &&
+                         statusEl.ValueKind == JsonValueKind.String
+                ? statusEl.GetString() ?? ""
+                : "";
+            return (approvalId, status, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, "", "approval reply could not be read: " + ex.Message);
+        }
+    }
+
+    /// <summary>QWEN LOCAL AGENT TOOLS (2026.1212.1756): POST the
+    /// turn's tool audit — bridge/ai-tool-audit {request_id,
+    /// entries:[{at, tool, action_class, outcome, summary}]}.
+    /// Best effort; the local JSONL is the fallback record.</summary>
+    public async Task<bool> PostAiToolAuditAsync(
+        string requestId, IReadOnlyList<AiToolAuditEntry> entries, CancellationToken ct)
+    {
+        var (sent, _, _) = await SendAsync(HttpMethod.Post,
+            "/wp-json/c3d-shipping/v1/bridge/ai-tool-audit",
+            new
+            {
+                request_id = requestId,
+                entries,
+            }, ct);
+        return sent;
+    }
+
+    /// <summary>QWEN LOCAL AGENT TOOLS (2026.1212.1756): generic
+    /// dashboard call for the dashboard_api tool, riding the same
+    /// Bearer key / base URL / SendAsync as every bridge route.
+    /// bodyJson is passed through as parsed JSON (never a raw
+    /// string body). Returns (ok, HTTP status, response body).</summary>
+    public async Task<(bool Ok, int Status, string Body)> DashboardApiAsync(
+        string method, string path, string? bodyJson, CancellationToken ct)
+    {
+        var httpMethod = method.Trim().ToUpperInvariant() switch
+        {
+            "GET" => HttpMethod.Get,
+            "POST" => HttpMethod.Post,
+            "PUT" => HttpMethod.Put,
+            "PATCH" => HttpMethod.Patch,
+            "DELETE" => HttpMethod.Delete,
+            _ => null,
+        };
+        if (httpMethod is null) return (false, 0, "Unsupported method: " + method);
+        object? body = null;
+        if (!string.IsNullOrWhiteSpace(bodyJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(bodyJson);
+                body = doc.RootElement.Clone();
+            }
+            catch (JsonException ex)
+            {
+                return (false, 0, "body_json is not valid JSON: " + ex.Message);
+            }
+        }
+        var (ok, status, text) = await SendAsync(httpMethod, path, body, ct);
+        return (ok, (int)status, text);
+    }
+
+    /// <summary>SHARED LOG (2026.1212.1803): fetch shared-log
+    /// entries after since_id — GET bridge/agent-log?since_id=
+    /// &amp;limit= -> {entries, marker_qwen}. Entries null with a
+    /// plain problem on any failure (404 = routes not installed
+    /// yet); the caller treats the log as best-effort context and
+    /// never fails a chat turn on it.</summary>
+    public async Task<(List<AgentLogEntry>? Entries, long MarkerQwen, string? Problem)> GetAgentLogAsync(
+        long sinceId, int limit, CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Get,
+            "/wp-json/c3d-shipping/v1/bridge/agent-log?since_id=" + sinceId +
+            "&limit=" + Math.Clamp(limit, 1, 200), null, ct);
+        if (!ok)
+        {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new List<AgentLogEntry>(), 0, AuthorizationGateProblem(gate));
+            return (null, 0, status == HttpStatusCode.NotFound
+                ? NotInstalledProblem(body, "agent shared-log")
+                : $"agent-log fetch answered {(int)status}");
+        }
+        try
+        {
+            var (entries, marker) = AgentSharedLogStore.ParseLogResponse(body);
+            return (entries, marker, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, 0, "agent-log reply could not be read: " + ex.Message);
+        }
+    }
+
+    /// <summary>SHARED LOG (2026.1212.1803): append one entry as
+    /// Qwen — POST bridge/agent-log {author:"qwen", kind, text,
+    /// status, refs} -> {entry}. Entry null with the plain
+    /// problem on failure; callers log ids/outcomes only, never
+    /// the text.</summary>
+    public async Task<(AgentLogEntry? Entry, string? Problem)> PostAgentLogAsync(
+        string kind, string text, string status, object? refs, CancellationToken ct)
+    {
+        var (ok, httpStatus, body) = await SendAsync(HttpMethod.Post,
+            "/wp-json/c3d-shipping/v1/bridge/agent-log",
+            new
+            {
+                author = "qwen",
+                kind,
+                text,
+                status,
+                refs,
+            }, ct);
+        if (!ok)
+            return (null, httpStatus == HttpStatusCode.NotFound
+                ? NotInstalledProblem(body, "agent shared-log")
+                : $"agent-log post answered {(int)httpStatus}");
+        return (AgentSharedLogStore.ParseEntryResponse(body), null);
+    }
+
+    /// <summary>SHARED LOG (2026.1212.1803): advance Qwen's read
+    /// marker — POST bridge/agent-log-marker {agent:"qwen",
+    /// entry_id}. Best effort; the local markers file is written
+    /// regardless (Qwen did read the entries).</summary>
+    public async Task<bool> PostAgentLogMarkerAsync(long entryId, CancellationToken ct)
+    {
+        var (sent, _, _) = await SendAsync(HttpMethod.Post,
+            "/wp-json/c3d-shipping/v1/bridge/agent-log-marker",
+            new
+            {
+                agent = "qwen",
+                entry_id = entryId,
+            }, ct);
+        return sent;
+    }
+
+    /// <summary>HANDOFF (2026.1212.1803): queued commands targeted
+    /// at Qwen plus the gate fields — GET bridge/agent-commands
+    /// -> {commands, tools_enabled, suggest_only, developer_mode,
+    /// hardware_capable}. Null with a plain problem on failure; an
+    /// authorization gate reads as no commands.</summary>
+    public async Task<(AgentCommandsResult? Result, string? Problem)> GetAgentCommandsAsync(CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Get,
+            "/wp-json/c3d-shipping/v1/bridge/agent-commands", null, ct);
+        if (!ok)
+        {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new AgentCommandsResult(), AuthorizationGateProblem(gate));
+            return (null, status == HttpStatusCode.NotFound
+                ? NotInstalledProblem(body, "agent handoff")
+                : $"agent-commands poll answered {(int)status}");
+        }
+        try
+        {
+            return (AgentSharedLogStore.ParseCommandsResponse(body), null);
+        }
+        catch (Exception ex)
+        {
+            return (null, "agent-commands reply could not be read: " + ex.Message);
+        }
+    }
+
+    /// <summary>HANDOFF (2026.1212.1803): report one command —
+    /// POST bridge/agent-command-report {command_id, status
+    /// claimed|done|failed, result}. commandId echoes the id in
+    /// the shape the dashboard served it (number or string). A
+    /// failed "claimed" report means the command is NOT run: an
+    /// unclaimed command could be taken by another bridge.</summary>
+    public async Task<bool> ReportAgentCommandAsync(
+        JsonElement commandId, string status, string result, CancellationToken ct)
+    {
+        var (sent, _, _) = await SendAsync(HttpMethod.Post,
+            "/wp-json/c3d-shipping/v1/bridge/agent-command-report",
+            new
+            {
+                command_id = commandId,
+                status,
+                result,
+            }, ct);
+        return sent;
+    }
+
+    /// <summary>AGREEMENT (2026.1212.1803): Qwen's vote on a
+    /// shared-log fix proposal — POST bridge/agent-fix-vote
+    /// {entry_id, agent:"qwen", vote agree|disagree, reason}.</summary>
+    public async Task<(bool Ok, string? Problem)> PostAgentFixVoteAsync(
+        long entryId, string vote, string reason, CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Post,
+            "/wp-json/c3d-shipping/v1/bridge/agent-fix-vote",
+            new
+            {
+                entry_id = entryId,
+                agent = "qwen",
+                vote,
+                reason,
+            }, ct);
+        return ok
+            ? (true, null)
+            : (false, status == HttpStatusCode.NotFound
+                ? NotInstalledProblem(body, "agent fix-vote")
+                : $"agent-fix-vote answered {(int)status}");
     }
 
     /// <summary>SHOP AI CHAT RELAY (2026.1210-ai-chat-bridge-relay,

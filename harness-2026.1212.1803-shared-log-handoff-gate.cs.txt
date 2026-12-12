@@ -1,0 +1,344 @@
+Harness for 2026.1212.1803-shared-log-handoff-gate (bridge half)
+Extends harness-2026.1212.1756-qwen-local-agent-tools.cs.txt: standalone
+net8.0 console including the REAL src/C3DBridge/QwenAgentTools.cs +
+src/C3DBridge/AgentSharedLog.cs with stubs for Config/Program/
+DashboardClient/OllamaClient (same method signatures).
+Run: ~/.dotnet/dotnet run  (in a dir with harness.csproj + Stubs.cs + Tests.cs)
+
+===== harness.csproj =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="/home/hatch/workspace/bridge-machine-update/src/C3DBridge/QwenAgentTools.cs" Link="QwenAgentTools.cs" />
+    <Compile Include="/home/hatch/workspace/bridge-machine-update/src/C3DBridge/AgentSharedLog.cs" Link="AgentSharedLog.cs" />
+  </ItemGroup>
+</Project>
+
+===== Stubs.cs =====
+using System.Text.Json;
+namespace C3DBridge
+{
+    public static class Config
+    {
+        public static readonly string AppDir =
+            Path.Combine(Path.GetTempPath(), "qwen-harness-root", "app");
+    }
+    public static class Program
+    {
+        public static List<string> Logs = new();
+        public static void Log(string message) => Logs.Add(message);
+    }
+    public static class OllamaClient
+    {
+        public static Task<(bool Online, List<string> Models)> GetPresenceAsync(
+            bool forceRefresh = false, string? baseUrl = null, CancellationToken ct = default)
+            => Task.FromResult((true, new List<string> { "qwen3:32b" }));
+    }
+    public sealed class DashboardClient
+    {
+        public string NextApprovalStatus = "approved";
+        public bool FailCreate;
+        public List<AiToolAuditEntry> PostedAudit = new();
+        public List<(string Kind, string Text, string Status)> PostedLog = new();
+        public List<(long EntryId, string Vote, string Reason)> PostedVotes = new();
+        public long NextEntryId = 100;
+        public Task<(string? ApprovalId, string Status, string? Problem)> CreateAiToolApprovalAsync(
+            string requestId, string tool, string summary, string argsJson, CancellationToken ct)
+            => Task.FromResult(FailCreate
+                ? ((string?)null, "", (string?)"route missing")
+                : ((string?)"appr-1", "pending", (string?)null));
+        public Task<(string Status, string? Problem)> GetAiToolApprovalAsync(string approvalId, CancellationToken ct)
+            => Task.FromResult((NextApprovalStatus, (string?)null));
+        public Task<bool> PostAiToolAuditAsync(string requestId, IReadOnlyList<AiToolAuditEntry> entries, CancellationToken ct)
+        { PostedAudit.AddRange(entries); return Task.FromResult(true); }
+        public Task<(bool Ok, int Status, string Body)> DashboardApiAsync(string method, string path, string? bodyJson, CancellationToken ct)
+            => Task.FromResult((true, 200, "{\"stub\":true}"));
+        public Task<(List<AgentLogEntry>? Entries, long MarkerQwen, string? Problem)> GetAgentLogAsync(
+            long sinceId, int limit, CancellationToken ct)
+            => Task.FromResult(((List<AgentLogEntry>?)new List<AgentLogEntry>
+            {
+                new() { Id = 41, Author = "claude", Kind = "fix_proposal", Text = "Fix the thing", Status = "proposed" },
+                new() { Id = 42, Author = "claude", Kind = "handoff", Text = "Check the collar job", Status = "queued" },
+            }.Where(e => e.Id > sinceId).ToList(), 40L, (string?)null));
+        public Task<(AgentLogEntry? Entry, string? Problem)> PostAgentLogAsync(
+            string kind, string text, string status, object? refs, CancellationToken ct)
+        {
+            PostedLog.Add((kind, text, status));
+            return Task.FromResult(((AgentLogEntry?)new AgentLogEntry
+            {
+                Id = NextEntryId++, Author = "qwen", Kind = kind, Text = text, Status = status,
+            }, (string?)null));
+        }
+        public Task<(bool Ok, string? Problem)> PostAgentFixVoteAsync(
+            long entryId, string vote, string reason, CancellationToken ct)
+        {
+            PostedVotes.Add((entryId, vote, reason));
+            return Task.FromResult((true, (string?)null));
+        }
+    }
+}
+
+===== Tests.cs =====
+using System.Net;
+using System.Text.Json;
+using C3DBridge;
+
+int passed = 0, failed = 0;
+void Check(string name, bool cond)
+{
+    if (cond) { passed++; Console.WriteLine("PASS " + name); }
+    else { failed++; Console.WriteLine("FAIL " + name); }
+}
+JsonElement Args(string json) => JsonDocument.Parse(json).RootElement.Clone();
+
+// --- tool-block parse ---
+Check("parse: valid block", QwenAgentTools.TryParseToolBlock(
+    "```tool {\"tool\":\"file_read\",\"args\":{\"path\":\"a.txt\"}}```", out var c1, out _)
+    && c1!.Tool == "file_read" && c1.Args.GetProperty("path").GetString() == "a.txt");
+Check("parse: no block = final answer", !QwenAgentTools.TryParseToolBlock(
+    "Here is the answer.", out var c2, out _) && c2 is null);
+Check("parse: malformed block flagged", QwenAgentTools.TryParseToolBlock(
+    "```tool {not json}```", out var c3, out var e3) && c3 is null && e3.Length > 0);
+Check("parse: missing args defaults {}", QwenAgentTools.TryParseToolBlock(
+    "```tool {\"tool\":\"file_list\"}```", out var c4, out _) && c4!.Args.ValueKind == JsonValueKind.Object);
+
+// --- classification ---
+Check("class: file_read read", QwenAgentTools.Classify("file_read", Args("{}")) == "read");
+Check("class: file_write write", QwenAgentTools.Classify("file_write", Args("{}")) == "write");
+Check("class: web_fetch read", QwenAgentTools.Classify("web_fetch", Args("{}")) == "read");
+Check("class: unknown approval", QwenAgentTools.Classify("nope", Args("{}")) == "approval");
+Check("shell: Get-ChildItem read", QwenAgentTools.ClassifyShell("Get-ChildItem C:\\C3D-Tools") == "read");
+Check("shell: pipeline read", QwenAgentTools.ClassifyShell("Get-Content a.log | Select-String error") == "read");
+Check("shell: rm approval", QwenAgentTools.ClassifyShell("rm -rf foo") == "approval");
+Check("shell: Remove-Item approval", QwenAgentTools.ClassifyShell("Remove-Item foo.txt") == "approval");
+Check("shell: shutdown approval", QwenAgentTools.ClassifyShell("shutdown /r /t 0") == "approval");
+Check("shell: regedit approval", QwenAgentTools.ClassifyShell("regedit") == "approval");
+Check("shell: send email approval", QwenAgentTools.ClassifyShell("Send-MailMessage -To a@b.c") == "approval");
+Check("shell: Set-Content write", QwenAgentTools.ClassifyShell("Set-Content a.txt 'x'") == "write");
+Check("shell: redirect write", QwenAgentTools.ClassifyShell("echo hi > a.txt") == "write");
+Check("shell: unknown exe write", QwenAgentTools.ClassifyShell("python script.py") == "write");
+Check("shell: curl POST approval/write", QwenAgentTools.ClassifyShell("curl -X POST https://x.example/publish") == "approval");
+Check("dash: GET read", QwenAgentTools.ClassifyDashboardApi("GET", "/wp-json/c3d-shipping/v1/farm/jobs", "") == "read");
+Check("dash: POST publish approval", QwenAgentTools.ClassifyDashboardApi("POST", "/wp-json/c3d-shipping/v1/listings/publish", "{}") == "approval");
+Check("dash: POST search read-ish", QwenAgentTools.ClassifyDashboardApi("POST", "/wp-json/c3d-shipping/v1/inventory/search", "{}") == "read");
+Check("dash: DELETE approval", QwenAgentTools.ClassifyDashboardApi("DELETE", "/wp-json/c3d-shipping/v1/items/3", "") == "approval");
+
+// --- sandbox ---
+var root = Path.Combine(Path.GetTempPath(), "qwen-harness-root");
+Directory.CreateDirectory(Path.Combine(root, "app"));
+Directory.CreateDirectory(Path.Combine(root, "memory"));
+var roots = new List<string> { root };
+Check("sandbox: inside ok", QwenAgentTools.ResolveSandboxPath(Path.Combine(root, "a.txt"), roots, out _) is not null);
+Check("sandbox: relative ok", QwenAgentTools.ResolveSandboxPath("sub/a.txt", roots, out _) == Path.Combine(root, "sub", "a.txt"));
+Check("sandbox: .. escape blocked", QwenAgentTools.ResolveSandboxPath(Path.Combine(root, "..", "evil.txt"), roots, out _) is null);
+Check("sandbox: outside blocked", QwenAgentTools.ResolveSandboxPath("/etc/passwd", roots, out _) is null);
+Check("sandbox: .env denied", QwenAgentTools.ResolveSandboxPath(Path.Combine(root, ".env"), roots, out _) is null);
+Check("sandbox: .env.local denied", QwenAgentTools.ResolveSandboxPath(Path.Combine(root, ".env.local"), roots, out _) is null);
+Check("sandbox: key denied", QwenAgentTools.ResolveSandboxPath(Path.Combine(root, "x.key"), roots, out _) is null);
+Check("sandbox: pem denied", QwenAgentTools.ResolveSandboxPath(Path.Combine(root, "x.pem"), roots, out _) is null);
+Check("sandbox: credential denied", QwenAgentTools.ResolveSandboxPath(Path.Combine(root, "my-credentials.json"), roots, out _) is null);
+Check("sandbox: secret denied", QwenAgentTools.ResolveSandboxPath(Path.Combine(root, "app-secret.txt"), roots, out _) is null);
+Check("sandbox: bridge-config denied", QwenAgentTools.ResolveSandboxPath(Path.Combine(root, "app", "bridge-config.json"), roots, out _) is null);
+Check("sandbox: bridge-key denied", QwenAgentTools.ResolveSandboxPath(Path.Combine(root, "app", "bridge-key.txt"), roots, out _) is null);
+Check("sandbox: .ssh denied", QwenAgentTools.ResolveSandboxPath(Path.Combine(root, ".ssh", "id_rsa"), roots, out _) is null);
+Check("sandbox: prefix-sibling blocked", !QwenAgentTools.IsUnderRoots(root + "-evil/a.txt", roots));
+
+// --- redact / truncate / ip / html ---
+var red = QwenAgentTools.Redact("Authorization: Bearer abcdefghijklmnop api_key=supersecretvalue sk-1234567890abcdefghij");
+Check("redact: bearer+key+sk gone", !red.Contains("abcdefghijklmnop") && !red.Contains("supersecretvalue") && !red.Contains("sk-1234"));
+Check("truncate: caps", QwenAgentTools.Truncate(new string('x', 20000)).Length < 12100);
+Check("ip: 127.0.0.1 private", !QwenAgentTools.IsPublicAddress(IPAddress.Parse("127.0.0.1")));
+Check("ip: 192.168.1.5 private", !QwenAgentTools.IsPublicAddress(IPAddress.Parse("192.168.1.5")));
+Check("ip: 10.0.0.127 private", !QwenAgentTools.IsPublicAddress(IPAddress.Parse("10.0.0.127")));
+Check("ip: 8.8.8.8 public", QwenAgentTools.IsPublicAddress(IPAddress.Parse("8.8.8.8")));
+Check("ip: ::1 private", !QwenAgentTools.IsPublicAddress(IPAddress.Parse("::1")));
+Check("html: strips tags/script", QwenAgentTools.StripHtml("<p>Hello <b>world</b></p><script>alert(1)</script>") == "Hello world");
+
+// --- execution gates (stub dashboard) ---
+var ct = CancellationToken.None;
+var dash = new DashboardClient();
+var suggest = new QwenAgentTools(dash, "req-1", suggestOnly: true);
+var target = Path.Combine(root, "note.txt");
+if (File.Exists(target)) File.Delete(target);
+var r1 = await suggest.ExecuteAsync(new QwenToolCall("file_write",
+    Args(JsonSerializer.Serialize(new { path = target, content = "hello" }))), ct);
+Check("suggest: file_write proposed, not executed", r1.Contains("PROPOSED") && !File.Exists(target));
+Check("suggest: proposal recorded", suggest.Proposals.Count == 1);
+Check("suggest: audit outcome proposed", suggest.Audit[^1].Outcome == "proposed" && suggest.Audit[^1].ActionClass == "write");
+
+var exec = new QwenAgentTools(dash, "req-2", suggestOnly: false);
+var r2 = await exec.ExecuteAsync(new QwenToolCall("file_write",
+    Args(JsonSerializer.Serialize(new { path = target, content = "hello world" }))), ct);
+Check("exec: file_write executed", File.Exists(target) && File.ReadAllText(target) == "hello world");
+var r3 = await exec.ExecuteAsync(new QwenToolCall("file_edit",
+    Args(JsonSerializer.Serialize(new { path = target, old_text = "world", new_text = "qwen" }))), ct);
+Check("exec: file_edit exact-one + backup", File.ReadAllText(target) == "hello qwen"
+    && Directory.GetFiles(root, "note.txt.bak-qwen-*").Length >= 1);
+var r4 = await exec.ExecuteAsync(new QwenToolCall("file_edit",
+    Args(JsonSerializer.Serialize(new { path = target, old_text = "missing", new_text = "x" }))), ct);
+Check("exec: file_edit no-match error, unchanged", r4.Contains("ERROR") && File.ReadAllText(target) == "hello qwen");
+var r5 = await exec.ExecuteAsync(new QwenToolCall("file_read",
+    Args(JsonSerializer.Serialize(new { path = target }))), ct);
+Check("exec: file_read returns content", r5.Contains("hello qwen"));
+var r6 = await exec.ExecuteAsync(new QwenToolCall("file_read",
+    Args(JsonSerializer.Serialize(new { path = "/etc/passwd" }))), ct);
+Check("exec: outside read blocked", r6.Contains("BLOCKED"));
+
+// memory search/read
+File.WriteAllText(Path.Combine(root, "memory", "notes.md"), "the collar prints on the P2S\n");
+var r7 = await exec.ExecuteAsync(new QwenToolCall("memory_search", Args("{\"query\":\"collar\"}")), ct);
+Check("memory_search finds hit", r7.Contains("notes.md") && r7.Contains("collar"));
+var r8 = await exec.ExecuteAsync(new QwenToolCall("memory_read",
+    Args(JsonSerializer.Serialize(new { path = Path.Combine(root, "memory", "notes.md") }))), ct);
+Check("memory_read reads", r8.Contains("P2S"));
+
+// approval: denied -> skipped with exact reason, never executed
+dash.NextApprovalStatus = "denied";
+var r9 = await exec.ExecuteAsync(new QwenToolCall("dashboard_api",
+    Args("{\"method\":\"POST\",\"path\":\"/wp-json/c3d-shipping/v1/listings/publish\",\"body_json\":\"{}\"}")), ct);
+Check("approval: denied skipped", r9.Contains("NOT EXECUTED") && r9.Contains("denied by a human"));
+Check("approval: denied audit", exec.Audit[^1].Outcome == "denied" && exec.Audit[^1].ActionClass == "approval");
+
+// approval: approved -> executes once via stub
+dash.NextApprovalStatus = "approved";
+var r10 = await exec.ExecuteAsync(new QwenToolCall("dashboard_api",
+    Args("{\"method\":\"POST\",\"path\":\"/wp-json/c3d-shipping/v1/listings/publish\",\"body_json\":\"{}\"}")), ct);
+Check("approval: approved executes", r10.Contains("APPROVED") && r10.Contains("HTTP 200"));
+Check("approval: approved audit", exec.Audit[^1].Outcome == "approved-executed");
+
+// approval: create fails -> fail closed
+dash.FailCreate = true;
+var r11 = await exec.ExecuteAsync(new QwenToolCall("shell_run", Args("{\"command\":\"Remove-Item x.txt\"}")), ct);
+Check("approval: create failure fail-closed", r11.Contains("NOT EXECUTED") && r11.Contains("fail closed"));
+dash.FailCreate = false;
+
+// audit JSONL + dashboard post + tools-used + log hygiene
+await exec.PostAuditAsync(ct);
+Check("audit: posted to dashboard", dash.PostedAudit.Count == exec.Audit.Count && dash.PostedAudit.Count > 0);
+var jsonl = Path.Combine(Config.AppDir, "qwen-tool-audit.jsonl");
+Check("audit: JSONL written", File.Exists(jsonl) && File.ReadAllText(jsonl).Contains("\"action_class\""));
+Check("tools-used summary", exec.ToolsUsedSummary.StartsWith("Tools used: file_write:executed"));
+Check("log: ids/outcomes only, no contents", C3DBridge.Program.Logs.All(l => !l.Contains("hello qwen") && !l.Contains("note.txt")));
+
+// system prompt carries protocol + mode
+var prompt = QwenAgentTools.BuildSystemPrompt(true, roots);
+Check("prompt: protocol+tools+suggest", prompt.Contains("```tool") && prompt.Contains("dashboard_api") && prompt.Contains("SUGGEST-ONLY"));
+
+// ===== 2026.1212.1803-shared-log-handoff-gate =====
+var models = new List<string> { "qwen3:32b" };
+// hardware evaluate
+Check("hw: 32GB+16GB VRAM capable", QwenHardwareGate.Evaluate(32, "RTX 5080", 16, true, models, "qwen3:32b").Capable);
+Check("hw: 15.7GB RAM (16 class) capable", QwenHardwareGate.Evaluate(15.7, "RTX 4070", 12, true, models, null).Capable);
+Check("hw: 8GB RAM incapable", !QwenHardwareGate.Evaluate(8, "RTX 5080", 16, true, models, null).Capable);
+Check("hw: ollama down incapable+reason", QwenHardwareGate.Evaluate(32, "RTX 5080", 16, false, models, null) is var h1
+    && !h1.Capable && h1.Reason.Contains("Ollama is not answering"));
+Check("hw: model missing incapable+reason", QwenHardwareGate.Evaluate(32, "RTX 5080", 16, true, models, "qwen3:8b") is var h2
+    && !h2.Capable && h2.Reason.Contains("not installed"));
+Check("hw: model :latest-insensitive", QwenHardwareGate.ModelPresent(new List<string> { "qwen3:latest" }, "qwen3"));
+Check("hw: no GPU + 32GB CPU capable", QwenHardwareGate.Evaluate(32, "", null, true, models, null).Capable);
+Check("hw: no GPU + 16GB incapable", !QwenHardwareGate.Evaluate(16, "", null, true, models, null).Capable);
+Check("hw: 4GB VRAM + 16GB incapable", !QwenHardwareGate.Evaluate(16, "GTX 1650", 4, true, models, null).Capable);
+Check("hw: 4GB VRAM + 64GB CPU capable", QwenHardwareGate.Evaluate(64, "GTX 1650", 4, true, models, null).Capable);
+Check("hw: no models incapable", !QwenHardwareGate.Evaluate(32, "RTX 5080", 16, true, new List<string>(), null).Capable);
+Check("nvidia-smi parse largest", QwenHardwareGate.ParseNvidiaSmi("RTX 5080, 16303\nGTX 1650, 4096\n") is var g1
+    && g1.Name == "RTX 5080" && g1.VramGb > 15.9 && g1.VramGb < 16.0);
+Check("nvidia-smi parse empty", QwenHardwareGate.ParseNvidiaSmi("") is var g2 && g2.VramGb is null);
+
+// combined gate
+var capableHw = new QwenHardware { Capable = true, Reason = "capable" };
+var incapableHw = new QwenHardware { Capable = false, Reason = "RAM 8.0 GB is under the 16 GB minimum" };
+Check("gate: all pass executes", QwenHardwareGate.EvaluateGate(true, false, true, true, capableHw) is var gt1
+    && gt1.ExecuteAllowed && !gt1.EffectiveSuggestOnly && gt1.ForcedReason == "");
+Check("gate: suggest_only by choice", QwenHardwareGate.EvaluateGate(true, true, true, true, capableHw) is var gt2
+    && gt2.ExecuteAllowed && gt2.EffectiveSuggestOnly && gt2.ForcedReason == "");
+Check("gate: developer_mode off forces suggest", QwenHardwareGate.EvaluateGate(true, false, false, true, capableHw) is var gt3
+    && !gt3.ExecuteAllowed && gt3.EffectiveSuggestOnly && gt3.ForcedReason.Contains("developer_mode is off"));
+Check("gate: hardware_capable false forces suggest", QwenHardwareGate.EvaluateGate(true, false, true, false, capableHw) is var gt4
+    && !gt4.ExecuteAllowed && gt4.ForcedReason.Contains("hardware_capable is false"));
+Check("gate: local recheck fail forces suggest", QwenHardwareGate.EvaluateGate(true, false, true, true, incapableHw) is var gt5
+    && !gt5.ExecuteAllowed && gt5.ForcedReason.Contains("local hardware recheck failed"));
+Check("gate: tools off named", QwenHardwareGate.EvaluateGate(false, false, true, true, capableHw).ForcedReason.Contains("tools_enabled is off"));
+
+// parsing
+var (logEntries, logMarker) = AgentSharedLogStore.ParseLogResponse(
+    "{\"entries\":[{\"id\":42,\"author\":\"claude\",\"kind\":\"handoff\",\"text\":\"b\",\"status\":\"queued\",\"refs\":[\"x\"]},{\"id\":\"41\",\"author\":\"qwen\",\"kind\":\"result\",\"text\":\"a\",\"status\":\"done\"}],\"marker_qwen\":40}");
+Check("parse log: sorted+string id+marker", logEntries.Count == 2 && logEntries[0].Id == 41 && logEntries[1].Id == 42 && logMarker == 40);
+Check("parse log: marker object shape", AgentSharedLogStore.ParseLogResponse(
+    "{\"entries\":[],\"marker_qwen\":{\"entry_id\":7}}").MarkerQwen == 7);
+Check("parse entry response wrapped", AgentSharedLogStore.ParseEntryResponse(
+    "{\"entry\":{\"id\":9,\"author\":\"qwen\",\"kind\":\"result\",\"text\":\"ok\",\"status\":\"done\"}}")?.Id == 9);
+var cmds = AgentSharedLogStore.ParseCommandsResponse(
+    "{\"commands\":[{\"id\":5,\"target\":\"qwen\",\"text\":\"do it\",\"status\":\"queued\"},{\"command_id\":\"c-2\",\"task\":\"other\"}],\"tools_enabled\":true,\"suggest_only\":false,\"developer_mode\":true,\"hardware_capable\":true,\"model\":\"qwen3:32b\"}");
+Check("parse commands: ids/text/gate fields", cmds.Commands.Count == 2 && cmds.Commands[0].Id == "5"
+    && cmds.Commands[0].IdRaw.GetRawText() == "5" && cmds.Commands[1].Id == "c-2" && cmds.Commands[1].Text == "other"
+    && cmds.ToolsEnabled && !cmds.SuggestOnly && cmds.DeveloperMode && cmds.HardwareCapable && cmds.Model == "qwen3:32b");
+Check("parse commands: safe defaults", AgentSharedLogStore.ParseCommandsResponse("{\"commands\":[]}") is var dc
+    && !dc.ToolsEnabled && dc.SuggestOnly && !dc.DeveloperMode && !dc.HardwareCapable);
+Check("format entries", AgentSharedLogStore.FormatEntries(logEntries).Contains("#41 [qwen/result/done]"));
+
+// mirror + markers (fresh files; static dedupe set not yet loaded for these ids)
+Directory.CreateDirectory(Config.AppDir);
+if (File.Exists(AgentSharedLogStore.MirrorPath)) File.Delete(AgentSharedLogStore.MirrorPath);
+if (File.Exists(AgentSharedLogStore.MarkersPath)) File.Delete(AgentSharedLogStore.MarkersPath);
+Check("mirror: appends new", AgentSharedLogStore.AppendMirror(logEntries) == 2);
+Check("mirror: dedupes by id", AgentSharedLogStore.AppendMirror(logEntries) == 0);
+Check("mirror: file has both", File.ReadAllLines(AgentSharedLogStore.MirrorPath).Length == 2);
+Check("marker: starts 0", AgentSharedLogStore.ReadMarker() == 0);
+AgentSharedLogStore.WriteMarker(42);
+Check("marker: advances", AgentSharedLogStore.ReadMarker() == 42);
+AgentSharedLogStore.WriteMarker(10);
+Check("marker: never backwards", AgentSharedLogStore.ReadMarker() == 42);
+Check("secret: mirror denied to file tools", QwenAgentTools.IsSecretPath(AgentSharedLogStore.MirrorPath)
+    && QwenAgentTools.IsSecretPath(AgentSharedLogStore.MarkersPath));
+
+// new tool classes
+Check("class: agent_log_read read", QwenAgentTools.Classify("agent_log_read", Args("{}")) == "read");
+Check("class: agent_log_write write", QwenAgentTools.Classify("agent_log_write", Args("{}")) == "write");
+Check("class: fix_propose write", QwenAgentTools.Classify("fix_propose", Args("{}")) == "write");
+Check("class: fix_vote write", QwenAgentTools.Classify("fix_vote", Args("{}")) == "write");
+Check("class: dashboard agent-log POST approval (no bypass)",
+    QwenAgentTools.ClassifyDashboardApi("POST", "/wp-json/c3d-shipping/v1/bridge/agent-log", "{}") == "approval");
+Check("prompt: shared-log tools + gate reason", QwenAgentTools.BuildSystemPrompt(true, roots, "developer_mode is off") is var p2
+    && p2.Contains("agent_log_read") && p2.Contains("fix_vote") && p2.Contains("AGENT GATE") && p2.Contains("developer_mode is off"));
+
+// execution: suggest-only proposes writes, read executes
+var dash2 = new DashboardClient();
+var suggest2 = new QwenAgentTools(dash2, "req-3", suggestOnly: true);
+var sv = await suggest2.ExecuteAsync(new QwenToolCall("fix_vote",
+    Args("{\"entry_id\":41,\"vote\":\"agree\",\"reason\":\"evidence\"}")), ct);
+Check("suggest: fix_vote proposed, not posted", sv.Contains("PROPOSED") && dash2.PostedVotes.Count == 0);
+var sr = await suggest2.ExecuteAsync(new QwenToolCall("agent_log_read", Args("{\"since_id\":40}")), ct);
+Check("suggest: agent_log_read executes", sr.Contains("#41") && sr.Contains("Fix the thing"));
+
+// execution: execute mode posts log/proposal/vote
+var exec2 = new QwenAgentTools(dash2, "req-4", suggestOnly: false);
+var ew = await exec2.ExecuteAsync(new QwenToolCall("agent_log_write",
+    Args("{\"kind\":\"note\",\"text\":\"collar done, verified on P2S\"}")), ct);
+Check("exec: agent_log_write posts", ew.Contains("Posted shared-log entry") && dash2.PostedLog[^1].Kind == "note");
+var ep = await exec2.ExecuteAsync(new QwenToolCall("fix_propose",
+    Args("{\"text\":\"raise slice timeout\",\"reason\":\"evidence: 3 stalls\"}")), ct);
+Check("exec: fix_propose posts fix_proposal/proposed", ep.Contains("fix_proposal/proposed")
+    && dash2.PostedLog[^1].Kind == "fix_proposal" && dash2.PostedLog[^1].Status == "proposed"
+    && dash2.PostedLog[^1].Text.Contains("Reason/evidence"));
+var ev = await exec2.ExecuteAsync(new QwenToolCall("fix_vote",
+    Args("{\"entry_id\":41,\"vote\":\"disagree\",\"reason\":\"mechanism cannot change\"}")), ct);
+Check("exec: fix_vote posts", ev.Contains("Voted disagree") && dash2.PostedVotes.Count == 1 && dash2.PostedVotes[0].EntryId == 41);
+var evBad = await exec2.ExecuteAsync(new QwenToolCall("fix_vote",
+    Args("{\"entry_id\":41,\"vote\":\"maybe\",\"reason\":\"x\"}")), ct);
+Check("exec: fix_vote bad vote error, not posted", evBad.Contains("ERROR") && dash2.PostedVotes.Count == 1);
+var evNoReason = await exec2.ExecuteAsync(new QwenToolCall("fix_vote",
+    Args("{\"entry_id\":41,\"vote\":\"agree\"}")), ct);
+Check("exec: fix_vote reason required", evNoReason.Contains("ERROR") && dash2.PostedVotes.Count == 1);
+Check("exec: used count", exec2.UsedCount == 5);
+Check("log: no entry text in bridge log", C3DBridge.Program.Logs.All(l => !l.Contains("collar done") && !l.Contains("Fix the thing")));
+
+Console.WriteLine($"RESULT {passed} passed, {failed} failed");
+return failed == 0 ? 0 : 1;
+
+RESULT 112 passed, 0 failed
+--- (full run: 65 prior checks + 47 new gate/parse/mirror/tool checks; approval denied/approved cases each waited one real 15s poll)
