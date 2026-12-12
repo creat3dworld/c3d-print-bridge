@@ -82,17 +82,27 @@ public sealed class DashboardClient : IDisposable
     /// job/control/alert reports enter the outbox:
     /// heartbeats and status pushes are live-only and
     /// re-sending a stale one would lie.</summary>
-    private void MaybeOutbox(string endpoint, object payload, HttpStatusCode status)
+    /// <returns>True when the report was actually queued
+    /// in the outbox (it will be re-sent); false when it
+    /// was NOT (no outbox, a 4xx refusal, or an
+    /// unserializable payload) — that report is lost
+    /// unless the caller retries it itself. PAUSE AUDIT
+    /// (2026.1212.1649-pause-audit-fixes): the pause
+    /// episode gate releases on a non-outboxed failure so
+    /// the paused report is retried, never silently lost
+    /// behind a standing claim.</returns>
+    private bool MaybeOutbox(string endpoint, object payload, HttpStatusCode status)
     {
-        if (Outbox is null) return;
+        if (Outbox is null) return false;
         var code = (int)status;
-        if (code != 0 && code < 500) return;
+        if (code != 0 && code < 500) return false;
         try
         {
             var json = JsonSerializer.Serialize(payload, JsonOptions);
             Outbox.EnqueueOutbox(endpoint, json, DateTime.UtcNow);
+            return true;
         }
-        catch { /* an unserializable payload is dropped, never a crash */ }
+        catch { /* an unserializable payload is dropped, never a crash */ return false; }
     }
 
     /// <summary>OFFLINE-FIRST QUEUE (V2a): POST one
@@ -1959,6 +1969,22 @@ public sealed class DashboardClient : IDisposable
     /// its own receipt time for the latency audit.</summary>
     public async Task<bool> ReportFarmJobAsync(string jobId, string status, string reason, double? filamentUsedG, CancellationToken ct,
         IReadOnlyList<string>? hmsFullCodes = null, uint? printError = null, string? filamentUsedGBasis = null, long? finishedUnix = null,
+        bool? printedFromCache = null, string? pauseSource = null) =>
+        (await ReportFarmJobDeliveredAsync(jobId, status, reason, filamentUsedG, ct,
+            hmsFullCodes, printError, filamentUsedGBasis, finishedUnix,
+            printedFromCache, pauseSource)).Ok;
+
+    /// <summary>PAUSE AUDIT (2026.1212.1649-pause-audit-
+    /// fixes): the same farm job-report, but the caller
+    /// learns whether a failed send was queued in the
+    /// outbox (Outboxed — it will land) or lost outright
+    /// (!Ok &amp;&amp; !Outboxed — a 4xx refusal or no
+    /// outbox). The pause episode gate and the
+    /// resume-at-printer 'started' report key their
+    /// claim/clear decisions on exactly this: a claim
+    /// stands only when the report landed or will land.</summary>
+    public async Task<(bool Ok, bool Outboxed)> ReportFarmJobDeliveredAsync(string jobId, string status, string reason, double? filamentUsedG, CancellationToken ct,
+        IReadOnlyList<string>? hmsFullCodes = null, uint? printError = null, string? filamentUsedGBasis = null, long? finishedUnix = null,
         bool? printedFromCache = null, string? pauseSource = null)
     {
         var terminalUnix = finishedUnix ?? ((status is "finished" or "failed")
@@ -1991,8 +2017,8 @@ public sealed class DashboardClient : IDisposable
         // OFFLINE-FIRST QUEUE (V2a, §F.27): a report the
         // dashboard never received is queued, not lost —
         // the outbox flushes it when the site returns.
-        if (!ok) MaybeOutbox("/wp-json/c3d-shipping/v1/farm/job-report", payload, sendStatus);
-        return ok;
+        var outboxed = !ok && MaybeOutbox("/wp-json/c3d-shipping/v1/farm/job-report", payload, sendStatus);
+        return (ok, outboxed);
     }
 
     /// <summary>FARM REWRITE (2026.1117.2136, B3 follow-up):

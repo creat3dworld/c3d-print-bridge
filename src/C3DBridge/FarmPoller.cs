@@ -183,6 +183,16 @@ public sealed class FarmPoller
     /// or the monitor observing a printer-initiated
     /// pause). Cleared when the print runs again or ends.</summary>
     private readonly PauseEpisodeGate _pauseEpisodes = new();
+    /// <summary>PAUSE AUDIT (2026.1212.1649-pause-audit-
+    /// fixes): a paused report that failed WITHOUT being
+    /// queued in the outbox (4xx refusal / no outbox) is
+    /// kept here with its original source + reason, and
+    /// the episode gate is RELEASED — the monitor's next
+    /// paused tick re-reports it verbatim instead of the
+    /// claim standing over a report that never landed.
+    /// Cleared when a paused report lands (or is outboxed)
+    /// and when the episode ends.</summary>
+    private readonly Dictionary<string, (string Source, string Reason)> _pauseReportRetry = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>BATCH MODE (V2a, §F.33): parent job ids
     /// whose batch plan was already attempted this run
     /// (a 404 / failed plan request is not retried every
@@ -1250,7 +1260,13 @@ public sealed class FarmPoller
     /// live status is handed in (failure detection), the
     /// active adapter's status is read for the fault
     /// fields — a failed read reports without them,
-    /// never blocks the paused report.</summary>
+    /// never blocks the paused report. PAUSE AUDIT
+    /// (2026.1212.1649-pause-audit-fixes): the claim
+    /// stands only when the report landed or was queued
+    /// in the outbox; a non-outboxed failure RELEASES
+    /// the gate and keeps the source + reason for the
+    /// monitor's retry, so the episode is never claimed
+    /// by a report the dashboard never saw.</summary>
     public async Task<bool> ReportPausedOnceAsync(string jobId, string pauseSource, string reason,
         PrinterStatus? live, CancellationToken ct)
     {
@@ -1269,15 +1285,41 @@ public sealed class FarmPoller
         var (codes, error) = live is null ? (null, null) : FaultFields(live);
         var text = PauseReason.WithFault(reason, live?.FaultSummary);
         Program.Log($"[farm] Job {jobId} paused ({pauseSource}): {text}");
-        await _dashboard.ReportFarmJobAsync(jobId, "paused", text, null, ct, codes, error,
+        var (ok, outboxed) = await _dashboard.ReportFarmJobDeliveredAsync(jobId, "paused", text, null, ct, codes, error,
             pauseSource: pauseSource);
+        if (!ok && !outboxed)
+        {
+            // PAUSE AUDIT: the report neither landed nor
+            // queued — release the gate and keep the exact
+            // source + reason so the next paused tick (or
+            // another pause path) re-reports this episode
+            // instead of it staying claimed and silent.
+            _pauseEpisodes.Clear(jobId);
+            _pauseReportRetry[jobId] = (pauseSource, text);
+            Program.Log($"[farm] Job {jobId} paused report ({pauseSource}) did not reach the dashboard and was not outboxed — episode gate released, will re-report while still paused.");
+            return false;
+        }
+        _pauseReportRetry.Remove(jobId);
         return true;
     }
 
     /// <summary>PAUSE SOURCE: the pause episode is over
     /// (printing again, resumed, stopped, cancelled, or
-    /// a fresh start) — the next pause reports again.</summary>
-    internal void ClearPauseEpisode(string jobId) => _pauseEpisodes.Clear(jobId);
+    /// a fresh start) — the next pause reports again.
+    /// Any kept retry report for the episode goes too.</summary>
+    internal void ClearPauseEpisode(string jobId)
+    {
+        _pauseEpisodes.Clear(jobId);
+        if (!string.IsNullOrWhiteSpace(jobId)) _pauseReportRetry.Remove(jobId.Trim());
+    }
+
+    /// <summary>PAUSE AUDIT: is a paused report standing
+    /// for this job's current episode (claimed and
+    /// landed/outboxed)? The monitor reads this to tell
+    /// a resume-at-the-printer (claimed, now printing —
+    /// report 'started' so the dashboard clears the
+    /// pause) from an ordinary printing tick.</summary>
+    internal bool PauseEpisodeClaimed(string jobId) => _pauseEpisodes.IsClaimed(jobId);
 
     /// <summary>RUNOUT SWITCH (V2a, §F.29): one decision
     /// per pause episode for a confirmed print that is
@@ -4898,22 +4940,11 @@ public sealed class FarmPoller
                 // inspection code appears is recorded; the
                 // report itself goes at the terminal state.
                 FirstLayer?.Note(active.Job.JobId, live.HmsFullCodes, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                // TEMPERATURE WATCH (Bridge V2b, §F.41): live
-                // temps against their live targets. A sustained
-                // breach pauses the print + alerts, once per
-                // episode — the helper owns the episode gate
-                // (cleared when every channel reads back in
-                // band), so a print running again after a pause
-                // is a new episode.
-                await CheckTemperatureWatchAsync(updated, live, ct);
                 // RUNOUT SWITCH (V2a, §F.29): the print runs
                 // again — a later pause is a new episode,
                 // with a fresh resume-attempt budget.
                 _runoutDecided.Remove(active.Job.JobId);
                 _runoutResumeAttempts.Remove(active.Job.JobId);
-                // PAUSE SOURCE: printing again ends the
-                // pause episode — the next pause reports.
-                ClearPauseEpisode(active.Job.JobId);
                 // 2026.1202.1785-fleet-hub-parity (G11): the
                 // print confirmed started — the printer's own
                 // start-time foreign-object check passed, so
@@ -4924,7 +4955,32 @@ public sealed class FarmPoller
                     bambuStart.MarkPrintStarted();
                 else if (active.Adapter is SnapmakerAdapter snapStart)
                     snapStart.MarkPrintStarted();
-                if (wasBedWatch)
+                // PAUSE AUDIT (2026.1212.1649-pause-audit-
+                // fixes): ORDER. The 'started' report and the
+                // pause-episode clear run BEFORE the
+                // temperature watch. Before this build the
+                // clear ran after the watch, so a temperature
+                // pause claimed the episode and the same tick
+                // cleared it — the next paused tick then
+                // re-reported the episode as printer-initiated
+                // / runout. And a bed-watch 'started' sent
+                // after a temperature pause flipped the
+                // dashboard back to printing over a standing
+                // pause. Started first, clear, THEN the watch
+                // may pause and claim the new episode.
+                //
+                // RESUME AT THE PRINTER: a claimed pause
+                // episode + printing again, with no dashboard
+                // / tray resume (those clear the gate before
+                // their own 'started'), means the print was
+                // resumed at the printer itself (or by the
+                // printer). Report 'started' so the dashboard
+                // leaves paused and clears pause_source /
+                // pause_reason — before this build only the
+                // bridge gate cleared and the dashboard job
+                // stayed paused with its old reason forever.
+                var pauseClaimed = PauseEpisodeClaimed(active.Job.JobId);
+                if (wasBedWatch || pauseClaimed)
                 {
                     // The print confirmed started with no
                     // 0300-8017: the printer's bed check
@@ -4943,14 +4999,54 @@ public sealed class FarmPoller
                     // with no remap note, so a bed-delegated
                     // Bambu job's resolution never reached the
                     // dashboard.
-                    var monitorStartedReason = (string.IsNullOrWhiteSpace(active.StartedNote) ? "" : active.StartedNote.TrimEnd() + " ")
-                        + $"Printing confirmed on '{printerName}' — the printer's start-time bed check passed (no foreign objects reported).";
-                    var started = await _dashboard.ReportFarmJobAsync(active.Job.JobId, "started",
-                        monitorStartedReason, null, ct, printedFromCache: active.PrintedFromCache ? true : null);
-                    Program.Log(started
-                        ? $"[farm] Job {active.Job.JobId} ('{active.Job.Title}') printing confirmed on '{printerName}' (bed check delegated to printer; passed)."
-                        : $"[farm] Job {active.Job.JobId} ('{active.Job.Title}') printing confirmed on '{printerName}', but the 'started' report did not reach the dashboard — the job is monitored here and its finish will still be reported.");
+                    var monitorStartedReason = wasBedWatch
+                        ? (string.IsNullOrWhiteSpace(active.StartedNote) ? "" : active.StartedNote.TrimEnd() + " ")
+                            + $"Printing confirmed on '{printerName}' — the printer's start-time bed check passed (no foreign objects reported)."
+                        : $"Printing again on '{printerName}' — the print was resumed at the printer. Bridge confirmed the printer resumed.";
+                    var (startedOk, startedOutboxed) = await _dashboard.ReportFarmJobDeliveredAsync(active.Job.JobId, "started",
+                        monitorStartedReason, null, ct, printedFromCache: wasBedWatch && active.PrintedFromCache ? true : null);
+                    if (startedOk || startedOutboxed)
+                    {
+                        // The dashboard leaves paused (or the
+                        // outbox will take it there): the pause
+                        // episode is over, next pause reports.
+                        ClearPauseEpisode(active.Job.JobId);
+                        Program.Log(wasBedWatch
+                            ? $"[farm] Job {active.Job.JobId} ('{active.Job.Title}') printing confirmed on '{printerName}' (bed check delegated to printer; passed)."
+                            : $"[farm] Job {active.Job.JobId} ('{active.Job.Title}') resumed at '{printerName}' — 'started' reported, dashboard pause cleared.");
+                    }
+                    else
+                    {
+                        // Non-outboxed failure: keep (or arm)
+                        // the claim so the next printing tick
+                        // retries the 'started' report instead
+                        // of the dashboard staying paused. A
+                        // kept paused-report retry is obsolete
+                        // now the print runs again.
+                        _pauseReportRetry.Remove(active.Job.JobId);
+                        _pauseEpisodes.TryClaim(active.Job.JobId);
+                        Program.Log($"[farm] Job {active.Job.JobId} ('{active.Job.Title}') printing on '{printerName}', but the 'started' report did not reach the dashboard and was not outboxed — will retry while printing; the job is monitored here and its finish will still be reported.");
+                    }
                 }
+                else
+                {
+                    // Ordinary printing tick: no standing
+                    // pause episode. Clear any stale retry
+                    // BEFORE the temperature watch, so a
+                    // temperature pause this tick claims the
+                    // new episode and keeps it.
+                    ClearPauseEpisode(active.Job.JobId);
+                }
+                // TEMPERATURE WATCH (Bridge V2b, §F.41): live
+                // temps against their live targets. A sustained
+                // breach pauses the print + alerts, once per
+                // episode — the helper owns the episode gate
+                // (cleared when every channel reads back in
+                // band), so a print running again after a pause
+                // is a new episode. Runs LAST in the tick
+                // (PAUSE AUDIT order above): its pause claim
+                // is never cleared by the tick that made it.
+                await CheckTemperatureWatchAsync(updated, live, ct);
                 continue;
             }
             if (live.State == "paused")
@@ -4987,6 +5083,26 @@ public sealed class FarmPoller
                 else if (pauseOutcome is "not_runout" or "no_action")
                     await ReportPausedOnceAsync(active.Job.JobId, PauseSource.PrinterInitiated,
                         PauseReason.PrinterInitiated(printerName, live.Detail, live.FaultSummary), live, ct);
+                else if (pauseOutcome is "already_decided" && !PauseEpisodeClaimed(active.Job.JobId))
+                {
+                    // PAUSE AUDIT: still paused, runout already
+                    // decided, but NO paused report is standing
+                    // — the first report failed without being
+                    // outboxed and the gate was released (or a
+                    // dashboard/tray resume cleared the gate
+                    // and the printer is paused again). Re-report
+                    // the kept source + reason verbatim when
+                    // there is one; otherwise this standing
+                    // pause is printer-initiated as far as any
+                    // landed report knows. Without this the
+                    // released gate had no path back and the
+                    // dashboard never saw the pause at all.
+                    if (_pauseReportRetry.TryGetValue(active.Job.JobId, out var retry))
+                        await ReportPausedOnceAsync(active.Job.JobId, retry.Source, retry.Reason, live, ct);
+                    else
+                        await ReportPausedOnceAsync(active.Job.JobId, PauseSource.PrinterInitiated,
+                            PauseReason.PrinterInitiated(printerName, live.Detail, live.FaultSummary), live, ct);
+                }
                 continue;
             }
             if (live.State == "idle" && active.PrintConfirmed)
