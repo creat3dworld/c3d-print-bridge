@@ -116,6 +116,11 @@ public sealed class BridgeHealthSnapshot
     public string? LastLoopError { get; set; }
     public DateTime? LastLoopErrorUtc { get; set; }
     public List<BridgeHealthPrinter> Printers { get; set; } = new();
+    // 2026.1211.2208-supervisor-core (Phase 1): per-dependency
+    // circuit-breaker states, local-only like the rest of this
+    // file. An open circuit names the wedged dependency and its
+    // backoff, so the watchdog/dashboard see why, not just down.
+    public List<SupervisorCircuitSnapshot> Circuits { get; set; } = new();
 }
 
 public static class BridgeHealth
@@ -186,6 +191,14 @@ public static class BridgeHealth
             ["last_loop_error"] = s.LastLoopError,
             ["last_loop_error_utc"] = Iso(s.LastLoopErrorUtc),
             ["printers"] = printers,
+            ["circuits"] = s.Circuits.Select(c => new Dictionary<string, object?>
+            {
+                ["key"] = c.Key,
+                ["state"] = c.State,
+                ["consecutive_failures"] = c.ConsecutiveFailures,
+                ["open_until_utc"] = Iso(c.OpenUntilUtc),
+                ["last_error"] = c.LastError,
+            }).ToList(),
         };
     }
 

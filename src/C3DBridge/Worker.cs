@@ -1326,27 +1326,35 @@ public sealed class Worker
         var tasks = _printers.All.Select(async a =>
         {
             lock (_pollAttemptGate) { _lastPollAttemptUtc[a.Name] = attemptUtc; }
-            // HARD TIMEOUT (2026.1211.2205): one printer (e.g. Moonraker
-            // 7125 accepting TCP but never answering, sequential
-            // auth/status/filament calls x fallback addresses) must
-            // never hang the tick/heartbeat. Cancel at 8s, abandon
-            // at 10s even if adapter ignores cancellation.
-            using var pollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            pollCts.CancelAfter(TimeSpan.FromSeconds(8));
-            var poll = a.GetStatusAsync(pollCts.Token);
-            try { return await poll.WaitAsync(TimeSpan.FromSeconds(10), ct); }
-            catch (TimeoutException)
+            PrinterStatus Offline(string detail) => new()
+            { Name = a.Name, Type = a.Type, Ip = a.Ip, Serial = a.SerialKey, State = "offline", Detail = detail };
+            // SUPERVISOR (2026.1211.2208, Phase 1): per-printer
+            // circuit breaker + bounded execution. A wedged
+            // printer (Moonraker 7125 accepting TCP, never
+            // answering) is backed off after 3 failures and
+            // probed once per cooldown instead of eating a full
+            // 10s poll timeout every tick; other printers and the
+            // heartbeat are never held by it. Cancel 8s, abandon
+            // 10s even if the adapter ignores cancellation.
+            var circuit = Supervisor.For($"printer:{a.Name}");
+            if (!circuit.TryAcquire())
             {
-                _ = poll.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
-                Program.Log($"[poll] '{a.Name}' status timed out after 10s (hard cap); reporting offline this tick.");
-                return new PrinterStatus { Name = a.Name, Type = a.Type, Ip = a.Ip, Serial = a.SerialKey, State = "offline", Detail = "Printer status poll timed out after 10s (hard cap)." };
+                var retryIn = Math.Max(0, (circuit.OpenUntilUtc - DateTime.UtcNow).TotalSeconds);
+                return Offline($"Printer poll backed off (circuit open after {circuit.ConsecutiveFailures} failures: {circuit.LastError}); probe in {retryIn:F0}s.");
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            var result = await Bounded.RunAsync($"poll:{a.Name}",
+                token => a.GetStatusAsync(token),
+                TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(10), ct);
+            if (result.Ok && result.Value is not null)
             {
-                Program.Log($"[poll] '{a.Name}' status timed out after 8s; reporting offline this tick.");
-                return new PrinterStatus { Name = a.Name, Type = a.Type, Ip = a.Ip, Serial = a.SerialKey, State = "offline", Detail = "Printer status poll timed out after 8s." };
+                // A returned status (even offline-by-report) proves
+                // the dependency answered; only timeouts/exceptions
+                // count toward opening the circuit.
+                circuit.RecordSuccess();
+                return result.Value;
             }
-            catch (Exception ex) { return new PrinterStatus { Name = a.Name, Type = a.Type, Ip = a.Ip, Serial = a.SerialKey, State = "offline", Detail = ex.Message }; }
+            circuit.RecordFailure(result.Error);
+            return Offline($"Printer status poll failed: {result.Error}");
         });
         var statuses = new Dictionary<string, PrinterStatus>(StringComparer.OrdinalIgnoreCase);
         foreach (var st in await Task.WhenAll(tasks))
@@ -1673,7 +1681,12 @@ public sealed class Worker
                 else _heartbeatFailed = true;
             } catch (Exception ex) { _heartbeatFailed = true; Program.Log($"[heartbeat] first heartbeat failed ({ex.Message}); loop retries."); }
         }
-        await DiscoverCameraUrlsAsync(ct);
+        // SUPERVISOR: startup sections are bounded — neither may
+        // delay the loop/heartbeat (a hung camera probe at startup
+        // is the same shape as tonight's Moonraker wedge).
+        await Bounded.RunAsync("startup:camera-discovery",
+            token => DiscoverCameraUrlsAsync(token),
+            TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(25), ct);
         // 2026.1112.2143-printer-access-codes — fetch the
         // dashboard-stored LAN code for each Bambu printer at
         // startup, so a fresh bridge with no code in its local
@@ -1683,7 +1696,9 @@ public sealed class Worker
         // a local one). A failed fetch is silent here; the
         // per-tick pass retries.
         if (_dashboard.HasKey)
-            await SyncAccessCodesFromDashboardAsync(ct);
+            await Bounded.RunAsync("startup:access-code-sync",
+                token => SyncAccessCodesFromDashboardAsync(token),
+                TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(35), ct);
         if (!_dashboard.HasKey)
             Program.Log("WARNING: no bridge API key stored. Dashboard reporting is disabled until setup stores a key (see SETUP.md). Local printer polling continues.");
 
@@ -2947,6 +2962,7 @@ public sealed class Worker
                 _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
                 _health.PendingUpdateVersion = BridgeUpdateNotifier.PendingVersion;
                 _health.Printers = BuildHealthPrinters(statuses);
+                _health.Circuits = Supervisor.Snapshot();
                 BridgeHealth.Write(_health);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -2970,6 +2986,7 @@ public sealed class Worker
                 _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
                 _health.PendingUpdateVersion = BridgeUpdateNotifier.PendingVersion;
                 _health.Printers = BuildHealthPrinters(_lastStatuses);
+                _health.Circuits = Supervisor.Snapshot();
                 BridgeHealth.Write(_health);
             }
 
