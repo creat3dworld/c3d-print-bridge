@@ -69,7 +69,13 @@ internal static class ResetLadderState
         new(StringComparer.OrdinalIgnoreCase);
     // Escalation bookkeeping: when the current ladder started
     // and which step runs next if the fault has not cleared.
-    private static readonly ConcurrentDictionary<string, (int NextStep, DateTime DueUtc, string Reason)> Pending =
+    // 2026.1212.1243: explicit record — ValueTuple JSON
+    // serialization silently dropped pending escalation on
+    // restart (step 3 restart killed step 4). StartedUtc is
+    // the outcome baseline: ladder clears ONLY on FTPS
+    // success / printing after StartedUtc, never on ack.
+    internal sealed record PendingEntry(string Printer, int NextStep, DateTime DueUtc, string Reason, DateTime StartedUtc);
+    private static readonly ConcurrentDictionary<string, PendingEntry> Pending =
         new(StringComparer.OrdinalIgnoreCase);
 
     internal static readonly TimeSpan EscalateAfter = TimeSpan.FromMinutes(3);
@@ -84,8 +90,7 @@ internal static class ResetLadderState
     private static string StateFile => Path.Combine(Config.AppDir, "reset-ladder-state.json");
     private static bool _loaded;
     private static readonly object PersistGate = new();
-    private sealed record Persisted(List<ResetState> States,
-        List<(string Printer, int NextStep, DateTime DueUtc, string Reason)> Pending);
+    private sealed record Persisted(List<ResetState> States, List<PendingEntry> Pending);
     private static void EnsureLoaded()
     {
         lock (PersistGate)
@@ -98,7 +103,8 @@ internal static class ResetLadderState
                 if (doc is null) return;
                 foreach (var st in doc.States) States[st.Printer] = st;
                 foreach (var pe in doc.Pending)
-                    if (pe.NextStep <= 4) Pending[pe.Printer] = (pe.NextStep, pe.DueUtc, pe.Reason);
+                    if (pe.NextStep is >= 2 and <= 4 && !string.IsNullOrWhiteSpace(pe.Printer))
+                        Pending[pe.Printer] = pe with { StartedUtc = pe.StartedUtc == default ? DateTime.UtcNow : pe.StartedUtc };
             }
             catch { /* corrupt state never blocks the ladder */ }
         }
@@ -110,8 +116,7 @@ internal static class ResetLadderState
             try
             {
                 Directory.CreateDirectory(Config.AppDir);
-                var doc = new Persisted(States.Values.ToList(),
-                    Pending.Select(kv => (kv.Key, kv.Value.NextStep, kv.Value.DueUtc, kv.Value.Reason)).ToList());
+                var doc = new Persisted(States.Values.ToList(), Pending.Values.ToList());
                 File.WriteAllText(StateFile, JsonSerializer.Serialize(doc));
             }
             catch { }
@@ -130,21 +135,37 @@ internal static class ResetLadderState
 
     internal static IReadOnlyCollection<ResetState> All => States.Values.ToList();
 
-    internal static void ScheduleEscalation(string printer, int nextStep, string reason)
-    { EnsureLoaded(); Pending[printer] = (nextStep, DateTime.UtcNow + EscalateAfter, reason); Persist(); }
+    internal static PendingEntry? PendingFor(string printer)
+    { EnsureLoaded(); return Pending.TryGetValue(printer, out var e) ? e : null; }
+    // Never downgrade: a re-triggered step-1 reset (auto-reset
+    // every ~5 min Dec 12) overwrote pending step 3/4 with
+    // step 2, so the ladder never escalated. Scheduling a
+    // step <= the pending step is a no-op keeping StartedUtc.
+    internal static PendingEntry ScheduleEscalation(string printer, int nextStep, string reason, DateTime? dueUtc = null)
+    {
+        EnsureLoaded();
+        if (Pending.TryGetValue(printer, out var cur) && cur.NextStep >= nextStep) return cur;
+        var started = cur?.StartedUtc ?? DateTime.UtcNow;
+        var entry = new PendingEntry(printer, nextStep, dueUtc ?? DateTime.UtcNow + EscalateAfter, reason, started);
+        Pending[printer] = entry; Persist(); return entry;
+    }
+    internal static bool OutcomeCleared(string host, DateTime startedUtc, string? state)
+    {
+        var st = (state ?? "").ToLowerInvariant();
+        if (st.Contains("print")) return true;
+        var ok = FtpsHealth.LastSuccessUtc(host);
+        return ok is not null && ok > startedUtc;
+    }
     internal static void ClearEscalation(string printer)
     { EnsureLoaded(); Pending.TryRemove(printer, out _); Persist(); }
 
     /// <summary>Escalations due now (removed as returned).</summary>
-    internal static List<(string Printer, int Step, string Reason)> DueEscalations()
+    internal static List<PendingEntry> DueEscalations()
     {
         EnsureLoaded();
-        var due = new List<(string, int, string)>();
+        var due = new List<PendingEntry>();
         foreach (var (printer, p) in Pending.ToList())
-        {
-            if (p.DueUtc <= DateTime.UtcNow && Pending.TryRemove(printer, out _))
-                due.Add((printer, p.NextStep, p.Reason));
-        }
+            if (p.DueUtc <= DateTime.UtcNow && Pending.TryRemove(printer, out _)) due.Add(p);
         if (due.Count > 0) Persist();
         return due;
     }
@@ -202,6 +223,10 @@ internal static class FtpsHealth
     private static void Prune(List<DateTime> list) =>
         list.RemoveAll(t => t < DateTime.UtcNow.AddHours(-1));
 
+    private static readonly ConcurrentDictionary<string, DateTime> Successes = new(StringComparer.OrdinalIgnoreCase);
+    internal static void NoteSuccess(string host) => Successes[host] = DateTime.UtcNow;
+    internal static DateTime? LastSuccessUtc(string host) =>
+        Successes.TryGetValue(host, out var s) ? s : null;
     internal static void NoteFailure(string host) => Add(Failures, host);
     internal static DateTime? LastFailureUtc(string host)
     {

@@ -2123,8 +2123,14 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         // second), not only [0] — X2D at .214 / P2S live .127
         // vs stored .125 must not fail ftp_cache on a dead
         // first rung. First host that answers decides.
+        // 1243: self-test is an FTPS op — during 421 silence
+        // it must not connect at all, and never walk stale
+        // addresses (.125) multiplying connects. Live host only.
+        var liveHost = LiveIp ?? RecordedIp ?? _cfg.Ip;
+        if (FtpsPool.SilenceUntilUtc(liveHost) is { } silUntil)
+            return (false, $"Printer '{Name}': FTP /cache check skipped — FTPS 421 silence until {silUntil:HH:mm:ss} UTC, no FTPS connect at all.");
         string? lastReason = null;
-        foreach (var attempt in PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp))
+        foreach (var attempt in new[] { new AttemptAddress(liveHost, 990, false) })
         {
             var (ok, entries, reason) = await CurlFtps.ListAsync(attempt.Host, "bblp", _cfg.AccessCode, ct);
             if (!ok) { lastReason = $"{attempt.Host}: {reason}"; continue; }
@@ -5496,7 +5502,6 @@ internal static class FtpsPool
         }
         catch { }
     }
-    static FtpsPool() { LoadCurlBroken(); }
     public static bool CurlBroken(string host) => CurlBrokenUntil.TryGetValue(host, out var u) && u > DateTime.UtcNow;
     public static bool IsCurlTlsBroken(string? reason, int exitCode = 0) =>
         exitCode == 35 || (reason?.Contains("SEC_E_INVALID_TOKEN", StringComparison.OrdinalIgnoreCase) ?? false)
@@ -5521,7 +5526,7 @@ internal static class FtpsPool
     public sealed class FtpsSuppressedException(string m):Exception(m){}
     public static bool IsSendOp(string op)=>op.Contains("upload",StringComparison.OrdinalIgnoreCase);
     public static bool CongestionActive(string host,out TimeSpan remaining){remaining=TimeSpan.Zero; if(CongestionLevel.TryGetValue(host,out var l)&&l>0&&DrainUntil.TryGetValue(host,out var u)&&u>DateTime.UtcNow){remaining=u-DateTime.UtcNow;return true;} return false;}
-    public static void MarkSuccess(string host){CongestionLevel.TryRemove(host,out _);}
+    public static void MarkSuccess(string host){CongestionLevel.TryRemove(host,out _); FtpsHealth.NoteSuccess(host); SilenceUntil.TryRemove(host,out _); PersistSilence();}
 
     public static bool IsCongestion(string? reason, int exitCode = 0)
     {
@@ -5551,6 +5556,24 @@ internal static class FtpsPool
         new(StringComparer.OrdinalIgnoreCase);
     public static bool Is421(string? reason) => reason is not null &&
         (reason.Contains("421") || reason.Contains("too many", StringComparison.OrdinalIgnoreCase));
+    // Silence persisted: step-3 bridge restart must not
+    // forget silence and probe immediately (1243).
+    private static string SilenceFile => Path.Combine(AppContext.BaseDirectory, "ftps-silence.json");
+    private static void PersistSilence()
+    {
+        try { File.WriteAllText(SilenceFile, System.Text.Json.JsonSerializer.Serialize(
+            SilenceUntil.Where(kv => kv.Value > DateTime.UtcNow).ToDictionary(kv => kv.Key, kv => kv.Value))); } catch { }
+    }
+    private static void LoadSilence()
+    {
+        try {
+            if (!File.Exists(SilenceFile)) return;
+            var map = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, DateTime>>(File.ReadAllText(SilenceFile));
+            if (map is null) return;
+            foreach (var kv in map) if (kv.Value > DateTime.UtcNow) SilenceUntil[kv.Key] = kv.Value;
+        } catch { }
+    }
+    static FtpsPool() { LoadCurlBroken(); LoadSilence(); }
     public static DateTime? SilenceUntilUtc(string host) =>
         SilenceUntil.TryGetValue(host, out var u) && u > DateTime.UtcNow ? u : null;
     public static TimeSpan MarkCongested(string host) => MarkCongested(host, null);
@@ -5563,7 +5586,7 @@ internal static class FtpsPool
         {
             drain = Silence421;
             var suntil = DateTime.UtcNow + Silence421;
-            SilenceUntil.AddOrUpdate(host, suntil, (_, old) => old > suntil ? old : suntil);
+            SilenceUntil.AddOrUpdate(host, suntil, (_, old) => old > suntil ? old : suntil); PersistSilence();
             Program.Log($"[FtpsPool] {host}: FTPS 421 too-many-connections — FULL SILENCE {Silence421.TotalMinutes:F0} min (no FTPS connect at all) until {SilenceUntil[host]:HH:mm:ss} UTC, then a single probe");
         }
         var until = DateTime.UtcNow + drain;
@@ -5585,13 +5608,13 @@ internal static class FtpsPool
 
     public static async Task<IDisposable> AcquireAsync(string host, string op, CancellationToken ct)
     {
-        if (Held.Value?.Contains(host) == true) return new Lease(null, host, false, Held.Value);
+        // Silence BEFORE held re-entrancy: nested ops during
+        // silence must not connect (2026.1212.1243 audit).
         if (SilenceUntilUtc(host) is { } sil)
             throw new FtpsSuppressedException(
                 $"FTPS {op} to {host} suppressed: 421 silence window, {(sil - DateTime.UtcNow).TotalSeconds:F0}s left — no FTPS connect at all so the printer can reap its single session; single probe after");
-        // Silence just expired: clear marker so exactly the
-        // gate winner probes; losers queue on the gate.
-        SilenceUntil.TryRemove(host, out _);
+        if (Held.Value?.Contains(host) == true) return new Lease(null, host, false, Held.Value);
+        SilenceUntil.TryRemove(host, out _); PersistSilence();
         if (!IsSendOp(op) && op.Contains("list", StringComparison.OrdinalIgnoreCase)
             && CongestionActive(host, out var suppressFor))
             throw new FtpsSuppressedException($"FTPS {op} to {host} suppressed during congestion drain ({suppressFor.TotalSeconds:F0}s left); only the send probe runs after drain");

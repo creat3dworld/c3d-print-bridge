@@ -7050,6 +7050,20 @@ public sealed class FarmPoller
                 Program.Log($"[reset] {skip}");
                 continue;
             }
+            // 2026.1212.1243 OUTCOME ladder: if a ladder is
+            // already pending for this printer, a re-trigger
+            // must NOT repeat step 1 or reset escalation —
+            // ack success is not outcome. Ladder continues
+            // to its next step until FTPS success/printing.
+            if (ResetLadderState.PendingFor(adapter.Name) is { } active)
+            {
+                var cont = $"{adapter.Name}: reset ladder already active — next step {active.NextStep} due {active.DueUtc:HH:mm:ss} UTC; step 1 not repeated, escalation by outcome (421 persisting advances to reconnect, bridge restart, printer reboot idle-only)";
+                results.Add(cont);
+                Program.Log($"[reset] {cont}");
+                await _dashboard.ReportControlAsync(adapter.LiveIp ?? adapter.Ip, "drop_all_reset", true,
+                    $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {cont}", ct);
+                continue;
+            }
             var step1 = await ResetStep1Async(adapter, reason, ct);
             results.Add(step1);
             ResetLadderState.ScheduleEscalation(adapter.Name, 2, reason);
@@ -7061,7 +7075,12 @@ public sealed class FarmPoller
         }
         var detail = $"Drop all & reset ack {DateTime.UtcNow:HH:mm:ss} UTC: " + string.Join("; ", results)
             + ". Jobs return to queued (dropped by dashboard reset — will retry automatically); software redispatches after drain. Ladder auto-escalates in 3 min if not cleared (MQTT reconnect, bridge restart, printer reboot only if idle).";
-        await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, true, detail, ct);
+        // Per-printer acks above carry live IPs; a final ack
+        // at control.PrinterIp re-keyed P2S ack to stale
+        // 10.0.0.125 Dec 12 — only ack scope=all summary to
+        // first target live IP.
+        var summaryIp = targets.FirstOrDefault()?.LiveIp ?? targets.FirstOrDefault()?.Ip ?? control.PrinterIp;
+        await _dashboard.ReportControlAsync(summaryIp, control.Command, true, detail, ct);
     }
 
     private async Task<string> ResetStep1Async(IPrinterAdapter adapter, string reason, CancellationToken ct)
@@ -7082,8 +7101,9 @@ public sealed class FarmPoller
 
     private async Task ResetEscalationTickAsync(CancellationToken ct)
     {
-        foreach (var (printer, step, reason) in ResetLadderState.DueEscalations())
+        foreach (var entry in ResetLadderState.DueEscalations())
         {
+            var (printer, step, reason) = (entry.Printer, entry.NextStep, entry.Reason);
             var adapter = _printers.All.FirstOrDefault(a =>
                 string.Equals(a.Name, printer, StringComparison.OrdinalIgnoreCase));
             if (adapter is null) continue;
@@ -7100,15 +7120,13 @@ public sealed class FarmPoller
             var (fails, _) = FtpsHealth.Counts(host);
             var lastReset = ResetLadderState.For(printer);
             var lastFail = FtpsHealth.LastFailureUtc(host);
-            var cleared = SendRegistry.InFlight(printer) == 0
-                && live.State == "idle"
-                && lastReset is not null
-                && (lastFail is null || lastFail <= lastReset.AtUtc)
-                && C3DBridge.Printers.FtpsPool.SilenceUntilUtc(host) is null;
+            // OUTCOME only: idle + no-new-failure during
+            // silence is NOT cleared (probe hasn't run).
+            var cleared = ResetLadderState.OutcomeCleared(host, entry.StartedUtc, live.State);
             if (cleared && step > 1)
             {
                 ResetLadderState.Record(printer, step - 1, reason,
-                    $"{printer}: reset cleared at step {step - 1} — printer {live.State}, no in-flight send, no new FTPS failure", TimeSpan.Zero);
+                    $"{printer}: reset cleared at step {step - 1} — outcome proven (FTPS success or printing after ladder start), printer {live.State}", TimeSpan.Zero);
                 Program.Log($"[reset] {printer}: ladder cleared before step {step}.");
                 continue;
             }
@@ -7121,7 +7139,11 @@ public sealed class FarmPoller
                     + (sil is { } su ? $"; FTPS 421 silence until {su:HH:mm:ss} UTC (no FTPS connect), ladder continues to bridge restart then printer reboot if 421 persists" : "");
                 ResetLadderState.Record(printer, 2, reason, result,
                     sil is { } su2 ? su2 - DateTime.UtcNow : TimeSpan.Zero);
-                ResetLadderState.ScheduleEscalation(printer, 3, reason);
+                // Step 3 due after silence ends + 2-min probe
+                // window: if probe still 421, outcome advances.
+                var due3 = sil is { } su3 && su3 + TimeSpan.FromMinutes(2) > DateTime.UtcNow + ResetLadderState.EscalateAfter
+                    ? su3 + TimeSpan.FromMinutes(2) : (DateTime?)null;
+                ResetLadderState.ScheduleEscalation(printer, 3, reason, due3);
             }
             else if (step == 3)
             {
