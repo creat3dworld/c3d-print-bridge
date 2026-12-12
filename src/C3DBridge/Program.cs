@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1211.2227-tick-isolation";
+    public const string Version = "2026.1211.2249-backup-nonblocking";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -217,8 +217,10 @@ public static class Program
         // remove the failed-slices folders without a verified
         // backup first. A short command like --version: no
         // config, no single-instance check, no dashboard, no
-        // printer. Exit 0 = backup verified, 1 = backup failed
-        // (the installer then fails loudly and replaces nothing).
+        // printer. Exit 0 = backup verified, 1 = backup failed.
+        // 2026.1211.2249-backup-nonblocking: callers (updater +
+        // installer) warn-and-continue on 1 - a failed evidence
+        // copy must never abort/loop an update again.
         if (args.Contains("--backup-log"))
             return RunBackupLogCommand(args);
 
@@ -554,7 +556,9 @@ public static class Program
             return 1;
         }
         BridgeLogBackup.PruneOldBackups(root);
-        Console.WriteLine($"Bridge log backup OK: {dir}");
+        Console.WriteLine(string.IsNullOrEmpty(error)
+            ? $"Bridge log backup OK: {dir}"
+            : $"Bridge log backup OK (partial): {dir} - {error}");
         return 0;
     }
 

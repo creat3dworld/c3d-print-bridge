@@ -131,8 +131,11 @@ New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 # copying the evidence off the PC first was a MANUAL step - the
 # step that gets skipped under pressure. The backup is now part of
 # the install, BEFORE the bridge is stopped or any file is
-# replaced, and a failed backup FAILS THE INSTALL LOUDLY: nothing
-# is replaced without a verified backup. Runs AFTER the project
+# replaced. NON-BLOCKING (2026.1211.2249-backup-nonblocking):
+# a failed backup WARNS and the install CONTINUES - aborting
+# here looped updates forever when the backup failure was
+# deterministic (exact-size verify vs the live appending log).
+# Runs AFTER the project
 # check above (a failed check leaves the install intact and needs
 # no backup) and BEFORE the stop/clear below. Backup root is the
 # "Bridge-Backup" sibling of the install dir (D:\C3D-Tools\
@@ -142,7 +145,8 @@ New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 # command - the same verified C# code the harness tests, and it
 # copies a locked log with ReadWrite sharing while the bridge
 # still runs; (2) a PowerShell copy+verify fallback, for an old
-# bridge too broken to run --backup-log. If BOTH fail, throw.
+# bridge too broken to run --backup-log. If BOTH fail, warn
+# loudly and continue anyway (backup is non-blocking).
 function Backup-BridgeEvidencePs {
     param([string]$AppDir, [string]$BackupRoot, [string]$Version)
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -150,22 +154,37 @@ function Backup-BridgeEvidencePs {
     try {
         New-Item -ItemType Directory -Force -Path $dest | Out-Null
         $copied = @()
+        # Shared-read copy: bridge.log is LIVE (append-only) while
+        # the old bridge runs - Copy-Item can fail on the lock and
+        # exact-size verify vs the growing source always fails.
+        # Copy a snapshot via ReadWrite sharing and verify the
+        # backup holds at least the snapshot bytes copied.
+        function Copy-Snapshot($src, $dst) {
+            $parent = Split-Path $dst -Parent
+            if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+            $in = New-Object System.IO.FileStream($src, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+            try {
+                $out = New-Object System.IO.FileStream($dst, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                try { $in.CopyTo($out); $out.Flush(); return $out.Length } finally { $out.Dispose() }
+            } finally { $in.Dispose() }
+        }
         $log = Join-Path $AppDir 'bridge.log'
         if (Test-Path $log) {
-            Copy-Item $log (Join-Path $dest 'bridge.log') -Force
-            $copied += @{ Src = $log; Dst = (Join-Path $dest 'bridge.log') }
+            $dst = Join-Path $dest 'bridge.log'
+            $copied += @{ Src = $log; Dst = $dst; Bytes = (Copy-Snapshot $log $dst) }
         }
         $failed = Join-Path $AppDir 'failed-slices'
         if (Test-Path $failed) {
-            Copy-Item $failed (Join-Path $dest 'failed-slices') -Recurse -Force
-            foreach ($f in Get-ChildItem $failed -Recurse -File) {
+            foreach ($f in Get-ChildItem $failed -Recurse -File -ErrorAction SilentlyContinue) {
                 $rel = [System.IO.Path]::GetRelativePath($failed, $f.FullName)
-                $copied += @{ Src = $f.FullName; Dst = (Join-Path (Join-Path $dest 'failed-slices') $rel) }
+                $dst = Join-Path (Join-Path $dest 'failed-slices') $rel
+                try { $copied += @{ Src = $f.FullName; Dst = $dst; Bytes = (Copy-Snapshot $f.FullName $dst) } }
+                catch { Write-Host "Backup skipped $($f.FullName) ($($_.Exception.Message)) - continuing." -ForegroundColor Yellow }
             }
         }
         foreach ($c in $copied) {
             if (-not (Test-Path $c.Dst)) { throw "backup is missing $($c.Dst)" }
-            if ((Get-Item $c.Src).Length -ne (Get-Item $c.Dst).Length) { throw "backup size mismatch for $($c.Dst)" }
+            if ((Get-Item $c.Dst).Length -lt $c.Bytes) { throw "backup truncated for $($c.Dst)" }
         }
         return $dest
     } catch {
@@ -205,7 +224,10 @@ if (Test-Path $oldExe) {
             $fallbackDir = Backup-BridgeEvidencePs -AppDir $appDir -BackupRoot $backupRoot -Version $fallbackVersion
             $backedUp = "PowerShell fallback ($fallbackDir)"
         } catch {
-            throw "BRIDGE LOG BACKUP FAILED ($($_.Exception.Message)). Install aborted - NOTHING was replaced, the old bridge is untouched. Copy bridge.log and failed-slices out of $appDir by hand, then re-run this installer."
+            # NON-BLOCKING: never abort an install/update over the
+            # diagnostic-evidence copy again.
+            Write-Host "WARNING: BRIDGE LOG BACKUP FAILED ($($_.Exception.Message)). Continuing the install anyway - backup is non-blocking (2026.1211.2249-backup-nonblocking)." -ForegroundColor Yellow
+            $backedUp = 'FAILED - continued without backup (non-blocking)'
         }
     }
     Write-Host "Bridge log + failed-slices backed up ($backedUp)." -ForegroundColor Green

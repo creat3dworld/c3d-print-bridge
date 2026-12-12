@@ -7,8 +7,11 @@
 //   - DEPLOY: the installer runs the OLD bridge's own
 //     `--backup-log` command (Program.RunBackupLogCommand, below)
 //     BEFORE stopping the bridge or replacing any file, with a
-//     PowerShell copy+verify fallback; either way a failed backup
-//     FAILS THE INSTALL LOUDLY and nothing is replaced.
+//     PowerShell copy+verify fallback. 2026.1211.2249-backup-
+//     nonblocking: a failed backup NEVER aborts the update any
+//     more - it warned-and-continued after the exact-size verify
+//     kept failing on the live, still-appending bridge.log and
+//     every update retry aborted at the same step forever.
 //   - RESTART: the bridge never truncates its own log (the only
 //     log writes in this codebase are File.AppendAllText), so a
 //     plain schtasks /End + /Run restart loses nothing — and on
@@ -69,15 +72,24 @@ public static class BridgeLogBackup
     /// <summary>Copy one file so a lock held by a running bridge
     /// does not fail the backup: the reader opens with
     /// ReadWrite sharing (the bridge only ever appends).</summary>
-    private static void CopyTolerant(string source, string dest)
+    /// Returns the number of bytes actually copied - the snapshot
+    /// length. The source (bridge.log above all) is LIVE and keeps
+    /// growing while we copy, so verification must compare the
+    /// backup against this snapshot, never against the source's
+    /// current length: exact-size-vs-live-source failed on every
+    /// append during the copy and looped updates forever
+    /// (2026.1211.2249-backup-nonblocking).
+    private static long CopyTolerant(string source, string dest)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
         using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         using var output = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None);
         input.CopyTo(output);
+        output.Flush();
+        return output.Length;
     }
 
-    private static bool VerifyFile(string source, string dest, out string error)
+    private static bool VerifyFile(string source, string dest, long copiedBytes, out string error)
     {
         error = "";
         if (!File.Exists(dest))
@@ -85,9 +97,13 @@ public static class BridgeLogBackup
             error = $"backup is missing {dest}";
             return false;
         }
-        if (new FileInfo(source).Length != new FileInfo(dest).Length)
+        // Snapshot verify: backup must hold every byte we copied.
+        // The live source may since have grown (append-only log) -
+        // that is success, not mismatch. Only a backup SHORTER
+        // than the snapshot is a real failure.
+        if (new FileInfo(dest).Length < copiedBytes)
         {
-            error = $"backup size mismatch for {dest} (source {new FileInfo(source).Length} bytes, backup {new FileInfo(dest).Length} bytes)";
+            error = $"backup truncated for {dest} (copied {copiedBytes} bytes, backup {new FileInfo(dest).Length} bytes)";
             return false;
         }
         return true;
@@ -107,7 +123,8 @@ public static class BridgeLogBackup
     {
         backupDir = UniqueDir(backupRoot, $"pre-{version}-{Stamp()}");
         error = "";
-        var copied = new List<(string Source, string Dest)>();
+        var copied = new List<(string Source, string Dest, long Bytes)>();
+        var skipped = new List<string>();
         try
         {
             Directory.CreateDirectory(backupDir);
@@ -115,8 +132,8 @@ public static class BridgeLogBackup
             if (File.Exists(log))
             {
                 var dest = Path.Combine(backupDir, "bridge.log");
-                CopyTolerant(log, dest);
-                copied.Add((log, dest));
+                try { copied.Add((log, dest, CopyTolerant(log, dest))); }
+                catch (Exception ex) { skipped.Add($"bridge.log ({ex.Message})"); }
             }
             var failedSlices = Path.Combine(appDir, "failed-slices");
             if (Directory.Exists(failedSlices))
@@ -126,18 +143,24 @@ public static class BridgeLogBackup
                 {
                     var rel = Path.GetRelativePath(failedSlices, file);
                     var dest = Path.Combine(destRoot, rel);
-                    CopyTolerant(file, dest);
-                    copied.Add((file, dest));
+                    // One locked/vanishing failed-slice file must
+                    // not fail the whole backup (non-blocking).
+                    try { copied.Add((file, dest, CopyTolerant(file, dest))); }
+                    catch (Exception ex) { skipped.Add($"{rel} ({ex.Message})"); }
                 }
             }
-            foreach (var (source, dest) in copied)
+            foreach (var (source, dest, bytes) in copied)
             {
-                if (!VerifyFile(source, dest, out error))
+                if (!VerifyFile(source, dest, bytes, out error))
                 {
                     RemovePartial(backupDir);
                     return false;
                 }
             }
+            if (skipped.Count > 0)
+                error = $"backed up {copied.Count} file(s); skipped {skipped.Count}: {string.Join(", ", skipped.Take(5))}";
+            // Partial is still a usable backup: succeed. Callers
+            // treat even a total failure as warn-and-continue.
             return true;
         }
         catch (Exception ex)
@@ -169,8 +192,8 @@ public static class BridgeLogBackup
             var dir = UniqueDir(backupRoot, $"startup-{version}-{Stamp()}");
             Directory.CreateDirectory(dir);
             var dest = Path.Combine(dir, "bridge.log");
-            CopyTolerant(log, dest);
-            if (!VerifyFile(log, dest, out var error))
+            var copiedBytes = CopyTolerant(log, dest);
+            if (!VerifyFile(log, dest, copiedBytes, out var error))
             {
                 RemovePartial(dir);
                 return (true, $"log rotation skipped: {error}; appending to the existing log instead");

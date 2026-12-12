@@ -890,13 +890,22 @@ try {{
     # 08:01 Dec 6 update wiped bridge.log and the failed-slices
     # folders, destroying the only record of two 04:01 Bambu
     # Studio access-violation crashes. The backup runs while the
-    # bridge is still alive (its own --backup-log), and a backup
-    # failure ABORTS the update: a failed evidence copy is a
-    # reason not to update, never a reason to update blind.
+    # bridge is still alive (its own --backup-log).
+    # NON-BLOCKING (2026.1211.2249-backup-nonblocking): a backup
+    # failure used to ABORT the update - and since the failure
+    # (exact-size verify vs the live appending log) was
+    # deterministic, every retry aborted at the same step and
+    # the bridge could never update again. Evidence is worth
+    # copying, never worth stranding the farm on an old build:
+    # warn loudly, note it in the marker detail, and CONTINUE.
+    # Cap is 60s (was 120s) so a hung backup cannot stall the
+    # update either; the installer re-attempts best-effort.
     Write-Host 'Backing up bridge.log and failed slices before the update...'
-    $backupExit = Invoke-Bounded '{Ps(appDir)}\C3DBridge.exe' @('--backup-log') 120
+    $backupNote = ''
+    $backupExit = Invoke-Bounded '{Ps(appDir)}\C3DBridge.exe' @('--backup-log') 60
     if ($backupExit -ne 0) {{
-        throw ('the pre-update backup failed or timed out (exit code ' + $backupExit + ') - the diagnostic evidence could not be copied first')
+        $backupNote = ' Pre-update log backup failed/timed out (exit code ' + $backupExit + ') - update continued anyway (backup is non-blocking).'
+        Show-UpdateMessage ('WARNING:' + $backupNote)
     }}
     # DOWNLOAD + VERIFY BEFORE STOPPING THE BRIDGE
     # (2026.1211.1540): the dashboard zip is downloaded and
@@ -946,7 +955,7 @@ Write-Host 'Running the installer in place ({Ps(installRoot)}) - your config and
 $installerExit = Invoke-Bounded 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '{Ps(installer)}', '-InstallDir', '{Ps(installRoot)}', '-SourceDir', '{Ps(sourceDir)}', '-FromUpdate') 480
 $ver = Get-BoundedVersion '{Ps(installRoot)}\app\C3DBridge.exe'
 if ($installerExit -eq 0 -and $ver -match '{versionMatch}') {{
-    Write-UpdateMarker 'succeeded' ('Bridge updated to ' + $ver + '.')
+    Write-UpdateMarker 'succeeded' ('Bridge updated to ' + $ver + '.' + $backupNote)
     Remove-Item $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
     Restart-BridgeTask
