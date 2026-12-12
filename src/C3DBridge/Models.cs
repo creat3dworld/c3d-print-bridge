@@ -1618,6 +1618,11 @@ public sealed record PrinterStatus
     /// NEW BRIDGE FIELD — needs a contract entry (dashboard
     /// side); see the 2136 changes file.</summary>
     [JsonPropertyName("print_error")] public uint PrintError { get; init; }
+    /// <summary>2026.1212.1714-p2s-cancelled-terminal: raw
+    /// fail_reason (internal; not projected to dashboard).
+    /// FAILED + print_error + fail_reason all 0x0300400C =
+    /// task cancelled, terminal/ready.</summary>
+    [JsonIgnore] public uint FailReason { get; init; }
     /// <summary>FARM REWRITE (2026.1117.2136, B3): one-line
     /// fault summary built from print_error + the full HMS
     /// codes, e.g. "print_error=0x0502402D; HMS

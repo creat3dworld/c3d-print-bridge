@@ -1902,6 +1902,17 @@ public sealed class FarmPoller
                 else
                     Program.Log($"[farm] Job {job.JobId} on '{name}': finish report failed; will retry on the next poll.");
             }
+            else if (native == "FAILED" && BambuAdapter.IsTerminalCancelled(live))
+            {
+                var (cCodes, cError) = FaultFields(live);
+                var (cGrams, cBasis) = MeasuredGrams(live, job, true);
+                var ok = await _dashboard.ReportFarmJobAsync(job.JobId, "cancelled",
+                    "Task cancelled on the printer (FAILED, 0x0300400C in print_error and fail_reason) — terminal; printer ready for the next job.",
+                    cGrams, ct, cCodes, cError, filamentUsedGBasis: cBasis);
+                Program.Log(ok
+                    ? $"[farm] Job {job.JobId} on '{name}': cancelled — terminal 0x0300400C (reconciled unstarted job); no clear/reboot."
+                    : $"[farm] Job {job.JobId} on '{name}': cancelled report failed; will retry on the next poll.");
+            }
             else if (native == "FAILED")
             {
                 // FARM REWRITE (2026.1117.2136, B3) — same
@@ -5105,6 +5116,26 @@ public sealed class FarmPoller
                 }
                 continue;
             }
+            if (live.State == "idle" && BambuAdapter.IsTerminalCancelled(live))
+            {
+                _activeFarm.TryRemove(printerName, out _);
+                _startedFarm.TryRemove(active.Job.JobId, out _);
+                ClearPauseEpisode(active.Job.JobId);
+                Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': cancelled — terminal 0x0300400C; printer ready, no clear/reboot.");
+                var (canGrams, canBasis) = MeasuredGrams(live, active.Job, active.PrintConfirmed);
+                var (canCodes, canError) = FaultFields(live);
+                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "cancelled",
+                    "Task cancelled on the printer (FAILED, 0x0300400C in print_error and fail_reason) — terminal; printer ready for the next job.",
+                    canGrams, ct, canCodes, canError, filamentUsedGBasis: canBasis);
+                await NoteTerminalUse(active, live, canGrams ?? active.FileTotalGrams,
+                    canGrams is not null ? (canBasis ?? "measured") : "file_estimate", ct);
+                await ReportFirstLayerAsync(active, live, ct);
+                await AttachJobPhotoAsync(active, live, "cancelled", ct);
+                TempWatch?.Forget(active.Job.JobId);
+                if (active.Adapter is BambuAdapter bambuCan)
+                    NoteBedFinished(bambuCan);
+                continue;
+            }
             if (live.State == "idle" && active.PrintConfirmed)
             {
                 _activeFarm.TryRemove(printerName, out _);
@@ -7061,6 +7092,14 @@ public sealed class FarmPoller
 
     private static async Task<(bool Ok, string Reason, string Detail)> ExecBambuClearErrorAsync(BambuAdapter bambu, CancellationToken ct)
     {
+        // 2026.1212.1714: terminal cancel needs no clear/reboot.
+        try
+        {
+            var pre = await bambu.GetStatusAsync(ct);
+            if (BambuAdapter.IsTerminalCancelled(pre))
+                return (true, "", $"No clear needed on {bambu.Name}: previous task cancelled (0x0300400C in print_error and fail_reason) — terminal, printer ready for the next job. No reboot.");
+        }
+        catch { /* fall through to gated clear */ }
         var (allowed, _, refusal) = await RequireStateAsync(bambu, "Clear error", new[] { "error" }, ct);
         if (!allowed) return (false, refusal, "");
         var (ok, reason) = await bambu.ClearPrintErrorAsync(ct);

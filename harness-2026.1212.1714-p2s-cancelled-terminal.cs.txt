@@ -1,0 +1,26 @@
+using System.Reflection;
+var asm=Assembly.LoadFrom("/home/hatch/workspace/bridge-machine-update/src/C3DBridge/bin/Release/net8.0-windows/C3DBridge.dll");
+int pass=0,fail=0; void Ok(bool c,string m){if(c){pass++;Console.WriteLine("PASS "+m);}else{fail++;Console.WriteLine("FAIL "+m);}}
+var ba=asm.GetType("C3DBridge.Printers.BambuAdapter")!;
+object? Call(string n,params object?[] a)=>ba.GetMethods(BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static).First(x=>x.Name==n&&x.GetParameters().Length==a.Length).Invoke(null,a);
+uint C=0x0300400C;
+Ok((bool)Call("IsTerminalCancelled","FAILED",C,C)!,"both fields cancelled");
+Ok(!(bool)Call("IsTerminalCancelled","FAILED",C,0u)!,"print_error only not terminal");
+Ok(!(bool)Call("IsTerminalCancelled","FAILED",0u,C)!,"fail_reason only not terminal");
+Ok(!(bool)Call("IsTerminalCancelled","FAILED",C,0x0300400Du)!,"other fail_reason not terminal");
+Ok(!(bool)Call("IsTerminalCancelled","RUNNING",C,C)!,"running not terminal");
+Ok(((string)Call("MapBambuState","FAILED",C,C)!)=="idle","both fields maps idle ready");
+Ok(((string)Call("MapBambuState","FAILED",C,0u)!)=="error","one field maps error");
+Ok(((string)Call("MapBambuState","FAILED",0u,0u)!)=="idle","fault-free FAILED idle unchanged");
+// PrinterStatus + PrinterWake.IsIdleClear with persistent HMS notices
+var psT=asm.GetType("C3DBridge.PrinterStatus")!; var ps=Activator.CreateInstance(psT)!;
+void Set(string n,object v)=>psT.GetProperty(n)!.SetValue(ps,v);
+Set("State","idle");Set("NativeState","FAILED");Set("PrintError",C);Set("FailReason",C);
+Set("HmsFullCodes",new List<string>{"0C00-0100-0002-001B","0500-0300-0002-0013"});
+var pw=asm.GetType("C3DBridge.PrinterWake")!;
+bool idleClear=(bool)pw.GetMethods(BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static).First(x=>x.Name=="IsIdleClear").Invoke(null,new[]{ps})!;
+Ok(idleClear,"terminal cancelled idle-clear despite HMS notices (next job dispatch)");
+Set("FailReason",0u);
+idleClear=(bool)pw.GetMethods(BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static).First(x=>x.Name=="IsIdleClear").Invoke(null,new[]{ps})!;
+Ok(!idleClear,"one-field fault not idle-clear");
+Console.WriteLine($"{pass}/{pass+fail}"); return fail;

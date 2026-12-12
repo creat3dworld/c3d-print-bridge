@@ -586,6 +586,12 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 if (pe.ValueKind == JsonValueKind.Number && pe.TryGetUInt32(out var peNum)) printError = peNum;
                 else if (pe.ValueKind == JsonValueKind.String) TryParsePrintError(pe.GetString(), out printError);
             }
+        var failReason = 0u;
+        if (print.TryGetProperty("fail_reason", out var fr))
+            {
+                if (fr.ValueKind == JsonValueKind.Number && fr.TryGetUInt32(out var frNum)) failReason = frNum;
+                else if (fr.ValueKind == JsonValueKind.String) TryParsePrintError(fr.GetString(), out failReason);
+            }
         var hmsText = "";
         // FARM REWRITE (2026.1117.2136, B3): the full 16-digit
         // HMS code is attr (8 hex) + code (8 hex). The old
@@ -662,9 +668,11 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
             // 2026.1202.1785-fleet-hub-parity (G5): upgrade
             // state, verbatim, from the same report.
             var upgrade = ParseUpgradeState(print);
-            var state = MapBambuState(gcodeState, printError);
+            var state = MapBambuState(gcodeState, printError, failReason);
             var faultSummary = BuildFaultSummary(printError, hmsFullCodes);
-            var detail = state == "printing" && (gcodeState == "PREPARE" || gcodeState == "PREPARING")
+            var detail = IsTerminalCancelled(gcodeState, printError, failReason)
+                ? "Previous task cancelled (0x0300400C in print_error and fail_reason) — terminal, printer ready for the next job."
+                : state == "printing" && (gcodeState == "PREPARE" || gcodeState == "PREPARING")
                 ? "Preparing to print (heating / levelling)."
                 : state == "error" && gcodeState != "FAILED"
                 ? $"Unrecognized printer state '{gcodeState}'."
@@ -710,6 +718,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 // "Printer reports a failed print."
                 HmsFullCodes = hmsFullCodes,
                 PrintError = printError,
+                FailReason = failReason,
                 FaultSummary = faultSummary,
                 // FLEET-HUB PARITY GAP G4 (2026.1202.1785):
                 // plain-language descriptions for the fault
@@ -4491,8 +4500,21 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// so a fault-free FAILED reads idle and queued jobs
     /// can dispatch again. The raw word still survives in
     /// NativeState. INTERNAL for the replica tests.</summary>
-    internal static string MapBambuState(string gcodeState, uint printError)
+    /// <summary>2026.1212.1714-p2s-cancelled-terminal:
+    /// FAILED with 0x0300400C ("task cancelled") in BOTH
+    /// print_error and fail_reason is a terminal cancel,
+    /// not a latched fault. Either field alone, or any
+    /// other code, stays error.</summary>
+    public const uint TaskCancelledCode = 0x0300400C;
+    internal static bool IsTerminalCancelled(string? gcodeState, uint printError, uint failReason) =>
+        string.Equals((gcodeState ?? "").Trim(), "FAILED", StringComparison.OrdinalIgnoreCase)
+        && printError == TaskCancelledCode && failReason == TaskCancelledCode;
+    internal static bool IsTerminalCancelled(PrinterStatus? s) =>
+        s is not null && IsTerminalCancelled(s.NativeState, s.PrintError, s.FailReason);
+
+    internal static string MapBambuState(string gcodeState, uint printError, uint failReason = 0)
     {
+        if (IsTerminalCancelled(gcodeState, printError, failReason)) return "idle";
         return (gcodeState ?? "").Trim().ToUpperInvariant() switch
         {
             // 2026.1211.1646: PREPARE/PREPARING is the

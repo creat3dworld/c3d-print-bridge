@@ -267,7 +267,7 @@ public sealed class PrinterWake
     internal static bool IsIdleClear(PrinterStatus? s) =>
         s is not null &&
         string.Equals(s.State, "idle", StringComparison.OrdinalIgnoreCase) &&
-        !HasFault(s);
+        (!HasFault(s) || C3DBridge.Printers.BambuAdapter.IsTerminalCancelled(s));
 
     /// <summary>A fresh report arrived (any state except
     /// offline). Offline means the adapter could not reach
