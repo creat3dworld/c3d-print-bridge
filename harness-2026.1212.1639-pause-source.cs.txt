@@ -1,0 +1,132 @@
+using System.Collections;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+var asm = Assembly.LoadFrom("/home/hatch/workspace/bridge-machine-update/src/C3DBridge/bin/Release/net8.0-windows/C3DBridge.dll");
+int pass=0, fail=0;
+void Ok(bool c,string m){ if(c){pass++;Console.WriteLine("PASS "+m);} else {fail++;Console.WriteLine("FAIL "+m);} }
+Type T(string n)=> asm.GetType("C3DBridge."+n) ?? asm.GetType("C3DBridge.Printers."+n) ?? throw new Exception("type "+n);
+object? CallS(Type t,string name,params object?[] args)=>
+  t.GetMethods(BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static)
+   .First(x=>x.Name==name && x.GetParameters().Length==args.Length).Invoke(null,args);
+object? CallI(object o,string name,params object?[] args)=>
+  o.GetType().GetMethods(BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Instance)
+   .First(x=>x.Name==name && x.GetParameters().Length==args.Length).Invoke(o,args);
+
+// 1. Contract enum: exactly the six dashboard-owned values
+var ps=T("PauseSource");
+var all=((IEnumerable)ps.GetField("All")!.GetValue(null)!).Cast<string>().OrderBy(x=>x).ToArray();
+Ok(all.SequenceEqual(new[]{"dashboard_control","failure_detection","printer_initiated","runout","temperature_watch","tray"}),
+   "pause_source enum is exactly the six contract values");
+foreach(var v in all) Ok((bool)CallS(ps,"IsValid",v)!,"IsValid accepts "+v);
+Ok(!(bool)CallS(ps,"IsValid","bogus")!,"IsValid rejects bogus source");
+Ok(!(bool)CallS(ps,"IsValid",(string?)null)!,"IsValid rejects null");
+
+// 2. Episode gate: once per episode, clear re-arms, per-job isolation
+var gate=Activator.CreateInstance(T("PauseEpisodeGate"))!;
+Ok((bool)CallI(gate,"TryClaim","job1")!,"first path claims episode");
+Ok(!(bool)CallI(gate,"TryClaim","job1")!,"second path in same episode refused");
+Ok((bool)CallI(gate,"TryClaim","job2")!,"other job claims independently");
+CallI(gate,"Clear","job1");
+Ok((bool)CallI(gate,"TryClaim","job1")!,"clear (printing again) re-arms next episode");
+Ok(!(bool)CallI(gate,"TryClaim","")!,"empty job id never claims");
+
+// 3. Reason builders: fault appended once, printer-initiated names detail/no-reason
+var pr=T("PauseReason");
+var withFault=(string)CallS(pr,"WithFault","Paused from the tray by the operator.","print_error=0x0300400C; HMS 0300-400C-0001-0001")!;
+Ok(withFault.Contains("Fault: print_error=0x0300400C"),"WithFault appends fault summary: "+withFault);
+Ok((string)CallS(pr,"WithFault",withFault,"print_error=0x0300400C; HMS 0300-400C-0001-0001")! == withFault,
+   "WithFault never duplicates the fault");
+Ok((string)CallS(pr,"WithFault","Paused.","")! == "Paused.","WithFault with no fault leaves reason");
+var noReason=(string)CallS(pr,"PrinterInitiated","P2S","","print_error=0x0300400C; HMS 0300-400C-0001-0001")!;
+Ok(noReason.Contains("'P2S' paused the print itself and reported no reason") && noReason.Contains("HMS 0300-400C"),
+   "printer-initiated no-reason text carries HMS: "+noReason);
+var withDetail=(string)CallS(pr,"PrinterInitiated","X2D","Filament runout detected.","")!;
+Ok(withDetail.Contains("paused the print itself: Filament runout detected."),"printer-initiated carries printer detail");
+
+// 4. FarmPoller.ReportPausedOnceAsync over a real HTTP stub:
+//    first path reports with source+reason+HMS+print_error,
+//    second path same episode sends nothing, clear re-reports,
+//    invalid source sends nothing and does not claim.
+var bodies=new List<string>();
+var listener=new TcpListener(IPAddress.IPv6Any,18099);
+listener.Server.DualMode=true;
+listener.Start();
+using var cts=new CancellationTokenSource();
+var server=Task.Run(async()=>{
+  while(!cts.IsCancellationRequested){
+    TcpClient client;
+    try{ client=await listener.AcceptTcpClientAsync(cts.Token); }catch{ break; }
+    _=Task.Run(async()=>{
+      using var stream=client.GetStream();
+      var buf=new byte[65536]; var data=new List<byte>();
+      int headerEnd=-1, contentLength=0;
+      while(true){
+        int n=await stream.ReadAsync(buf,0,buf.Length);
+        if(n==0) break;
+        data.AddRange(buf.Take(n));
+        var text=Encoding.UTF8.GetString(data.ToArray());
+        if(headerEnd<0){
+          headerEnd=text.IndexOf("\r\n\r\n",StringComparison.Ordinal);
+          if(headerEnd>=0){
+            foreach(var line in text[..headerEnd].Split("\r\n"))
+              if(line.StartsWith("Content-Length:",StringComparison.OrdinalIgnoreCase))
+                contentLength=int.Parse(line.Split(':')[1].Trim());
+          }
+        }
+        if(headerEnd>=0 && data.Count>=headerEnd+4+contentLength) break;
+      }
+      var full=Encoding.UTF8.GetString(data.ToArray());
+      var body=full[(full.IndexOf("\r\n\r\n",StringComparison.Ordinal)+4)..];
+      lock(bodies) bodies.Add(body);
+      var resp=Encoding.UTF8.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}");
+      await stream.WriteAsync(resp,0,resp.Length);
+      client.Close();
+    });
+  }
+});
+object New(string type,params object?[] args)=>Activator.CreateInstance(T(type),args)!;
+var dashboard=New("DashboardClient","http://localhost:18099","harness",null,null);
+var registry=New("PrinterRegistry",Array.CreateInstance(T("PrinterConfig"),0));
+var config=Activator.CreateInstance(T("BridgeConfig"))!;
+var errors=New("ErrorReporter",dashboard);
+var poller=New("FarmPoller",dashboard,registry,config,errors);
+var live=Activator.CreateInstance(T("PrinterStatus"))!;
+void SetInit(object o,string name,object v)=>o.GetType().GetProperty(name)!.SetValue(o,v);
+SetInit(live,"State","paused");
+SetInit(live,"HmsFullCodes",new List<string>{"0300-400C-0001-0001"});
+SetInit(live,"PrintError",(uint)0x0300400C);
+SetInit(live,"FaultSummary","print_error=0x0300400C; HMS 0300-400C-0001-0001");
+async Task<bool> ReportPaused(string job,string source,string reason)=>
+  await (Task<bool>)CallI(poller,"ReportPausedOnceAsync",job,source,reason,live,CancellationToken.None)!;
+
+Ok(await ReportPaused("jobA","failure_detection","Failure detection paused the print: spaghetti detected (confidence 90%, 40% through the print)."),
+   "failure-detection pause reports the job paused");
+Ok(!await ReportPaused("jobA","printer_initiated","Printer 'P2S' paused the print itself and reported no reason."),
+   "monitor printer-initiated in same episode does not re-report");
+await Task.Delay(300);
+Ok(bodies.Count==1,"exactly one paused job-report sent for the episode");
+using(var doc=JsonDocument.Parse(bodies[0])){
+  var r=doc.RootElement;
+  Ok(r.GetProperty("status").GetString()=="paused","wire status paused");
+  Ok(r.GetProperty("pause_source").GetString()=="failure_detection","wire pause_source failure_detection");
+  Ok(r.GetProperty("reason").GetString()!.Contains("spaghetti")&&r.GetProperty("reason").GetString()!.Contains("HMS 0300-400C"),
+     "wire reason carries detection + fault");
+  Ok(r.GetProperty("hms_full_codes")[0].GetString()=="0300-400C-0001-0001","wire hms_full_codes attached");
+  Ok(r.GetProperty("print_error").GetString()=="0x0300400C","wire print_error attached as hex");
+}
+CallI(poller,"ClearPauseEpisode","jobA");
+Ok(await ReportPaused("jobA","runout","Filament ran out mid-print on tray 2 (PETG Black)."),
+   "after clear, next episode (runout) reports again");
+Ok(!await ReportPaused("jobB","bogus_source","Paused somehow."),"invalid source refused");
+Ok(await ReportPaused("jobB","tray","Paused from the tray by the operator."),"invalid source did not claim the episode");
+await Task.Delay(300);
+Ok(bodies.Count==3,"three episodes = three reports, no duplicates");
+using(var doc=JsonDocument.Parse(bodies[1]))
+  Ok(doc.RootElement.GetProperty("pause_source").GetString()=="runout","second episode wire source runout");
+cts.Cancel(); listener.Stop();
+
+Console.WriteLine($"\n{pass} passed, {fail} failed");
+return fail==0?0:1;

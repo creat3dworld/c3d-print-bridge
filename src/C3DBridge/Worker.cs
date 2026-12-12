@@ -603,7 +603,13 @@ public sealed class Worker
                 }
                 return (ok, status);
             },
-            async (adapter, ct2) => await FailureWatch.PauseAdapterAsync(adapter, ct2));
+            async (adapter, ct2) => await FailureWatch.PauseAdapterAsync(adapter, ct2),
+            // PAUSE SOURCE (2026.1212.1639-pause-source):
+            // the landed auto-pause also reports the job
+            // paused, once per episode, with the live
+            // HMS / print_error attached by the poller.
+            async (jobId, reason, ct2) => await _farmPoller.ReportPausedOnceAsync(
+                jobId, PauseSource.FailureDetection, reason, null, ct2));
         _machineConfigSync = new MachineConfigSync(dashboard);
         _deviceConfigSync = new DeviceConfigSync(dashboard, printers);
         _selfTest = new SelfTestRunner(dashboard, _errorReporter);

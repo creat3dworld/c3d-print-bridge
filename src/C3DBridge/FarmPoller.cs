@@ -176,6 +176,13 @@ public sealed class FarmPoller
     /// that fails is retried at most 3 times, then the
     /// bridge stops deciding until the state changes).</summary>
     private readonly Dictionary<string, int> _runoutResumeAttempts = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>PAUSE SOURCE (2026.1212.1639-pause-source):
+    /// one paused job-report per pause episode, whichever
+    /// path pauses first (dashboard control, tray,
+    /// temperature watch, failure detection, runout hold,
+    /// or the monitor observing a printer-initiated
+    /// pause). Cleared when the print runs again or ends.</summary>
+    private readonly PauseEpisodeGate _pauseEpisodes = new();
     /// <summary>BATCH MODE (V2a, §F.33): parent job ids
     /// whose batch plan was already attempted this run
     /// (a 404 / failed plan request is not retried every
@@ -1229,6 +1236,49 @@ public sealed class FarmPoller
         }
     }
 
+    /// <summary>PAUSE SOURCE (2026.1212.1639-pause-source):
+    /// report a job paused ONCE per pause episode, from
+    /// any pause path, with the contract pause_source,
+    /// the plain reason, and the printer's structured
+    /// hms_full_codes / print_error attached (the fault
+    /// summary also rides in the reason text). Returns
+    /// true when this call claimed the episode and sent
+    /// the report; false when the episode was already
+    /// reported by another path. A report the dashboard
+    /// does not receive is queued by the job-report
+    /// outbox, so the claim stands either way. When no
+    /// live status is handed in (failure detection), the
+    /// active adapter's status is read for the fault
+    /// fields — a failed read reports without them,
+    /// never blocks the paused report.</summary>
+    public async Task<bool> ReportPausedOnceAsync(string jobId, string pauseSource, string reason,
+        PrinterStatus? live, CancellationToken ct)
+    {
+        if (!PauseSource.IsValid(pauseSource)) return false;
+        if (!_pauseEpisodes.TryClaim(jobId)) return false;
+        if (live is null)
+        {
+            var active = _activeFarm.Values.FirstOrDefault(a =>
+                string.Equals(a.Job.JobId, jobId, StringComparison.OrdinalIgnoreCase));
+            if (active is not null)
+            {
+                try { live = await active.Adapter.GetStatusAsync(ct); }
+                catch { live = null; }
+            }
+        }
+        var (codes, error) = live is null ? (null, null) : FaultFields(live);
+        var text = PauseReason.WithFault(reason, live?.FaultSummary);
+        Program.Log($"[farm] Job {jobId} paused ({pauseSource}): {text}");
+        await _dashboard.ReportFarmJobAsync(jobId, "paused", text, null, ct, codes, error,
+            pauseSource: pauseSource);
+        return true;
+    }
+
+    /// <summary>PAUSE SOURCE: the pause episode is over
+    /// (printing again, resumed, stopped, cancelled, or
+    /// a fresh start) — the next pause reports again.</summary>
+    internal void ClearPauseEpisode(string jobId) => _pauseEpisodes.Clear(jobId);
+
     /// <summary>RUNOUT SWITCH (V2a, §F.29): one decision
     /// per pause episode for a confirmed print that is
     /// paused. The source tray is the first feeding tray
@@ -1239,11 +1289,17 @@ public sealed class FarmPoller
     /// A failed resume is retried at most 3 times per
     /// episode, then the bridge stops deciding until the
     /// state changes.</summary>
-    private async Task HandlePausedRunoutAsync(FarmActive active, PrinterStatus live, CancellationToken ct)
+    /// <returns>The episode outcome for the pause
+    /// report: "already_decided", "not_runout",
+    /// "no_action", "resumed", "resume_retry",
+    /// "resume_failed" (attempts exhausted — still
+    /// paused), or "hold". The decision reason rides
+    /// out for the runout pause report.</returns>
+    private async Task<(string Outcome, string Reason)> HandlePausedRunoutAsync(FarmActive active, PrinterStatus live, CancellationToken ct)
     {
         // The decision needs no tracker — it reads the
         // printer's live trays.
-        if (!_runoutDecided.Add(active.Job.JobId)) return;
+        if (!_runoutDecided.Add(active.Job.JobId)) return ("already_decided", "");
         var slots = active.FeedingSlots ?? new List<string>();
         if (slots.Count == 0 && !string.IsNullOrWhiteSpace(active.Job.AmsSlot))
         {
@@ -1261,14 +1317,14 @@ public sealed class FarmPoller
             // not re-decide every tick; a new pause episode
             // (print -> pause again) clears it.
             Program.Log($"[farm] Job {active.Job.JobId} is paused on '{active.Adapter.Name}' but no feeding tray reports empty — not a runout; leaving it paused.");
-            return;
+            return ("not_runout", "");
         }
         var decision = RunoutSwitch.Decide(active.PrintConfirmed, sourceSlot,
             active.Job.Material ?? "", active.Job.Color ?? "", liveTrays);
         if (string.Equals(decision.Action, "no_action", StringComparison.OrdinalIgnoreCase))
         {
             Program.Log($"[farm] Runout check for job {active.Job.JobId}: {decision.Reason}");
-            return;
+            return ("no_action", decision.Reason);
         }
         if (string.Equals(decision.Action, "resume", StringComparison.OrdinalIgnoreCase))
         {
@@ -1281,18 +1337,18 @@ public sealed class FarmPoller
                 Program.Log($"[farm] RUNOUT job {active.Job.JobId}: {decision.Reason}");
                 _runoutDecided.Remove(active.Job.JobId); // the print runs again — a later pause is a new episode
                 _runoutResumeAttempts.Remove(active.Job.JobId);
-                return;
+                return ("resumed", decision.Reason);
             }
             attempts++;
             _runoutResumeAttempts[active.Job.JobId] = attempts;
             if (attempts >= 3)
             {
                 Program.Log($"[farm] RUNOUT job {active.Job.JobId}: the resume to {decision.ToLabel} failed {attempts} times ({reason}) — stopping runout decisions for this pause; resume by hand.");
-                return;
+                return ("resume_failed", decision.Reason + $" The automatic resume failed {attempts} times ({reason}); resume by hand.");
             }
             _runoutDecided.Remove(active.Job.JobId); // retry on the next tick
             Program.Log($"[farm] RUNOUT job {active.Job.JobId}: resume to {decision.ToLabel} failed ({reason}) — retrying (attempt {attempts}/3).");
-            return;
+            return ("resume_retry", decision.Reason);
         }
         // "hold": no matching tray — report the hold and
         // the runout decision, and leave the print paused.
@@ -1300,6 +1356,7 @@ public sealed class FarmPoller
         await _dashboard.ReportRunoutSwitchAsync(active.Job.JobId, active.Adapter.Name, "hold",
             sourceSlot, null, decision.Reason, ct);
         Program.Log($"[farm] RUNOUT job {active.Job.JobId}: {decision.Reason}");
+        return ("hold", decision.Reason);
     }
 
     /// <summary>Resume on the concrete adapter (the
@@ -4018,6 +4075,7 @@ public sealed class FarmPoller
                 + $"Start command forwarded to '{adapter.Name}'. Printing is confirmed by later status polls.";
             // 2026.1202.1785-fleet-hub-parity (G1): say when
             // the start skipped the upload (printed_from_cache).
+            ClearPauseEpisode(job.JobId); // a fresh start is a new attempt — no stale pause claim
             var reported = await _dashboard.ReportFarmJobAsync(job.JobId, "started",
                 startedReason, null, ct, printedFromCache: printedFromCache ? true : null);
             Program.Log(reported
@@ -4087,7 +4145,8 @@ public sealed class FarmPoller
         if (ok)
         {
             Program.Log($"[farm] Job {job.JobId} paused on '{adapter.Name}'.");
-            await _dashboard.ReportFarmJobAsync(job.JobId, "paused", "Bridge confirmed the printer paused.", null, ct);
+            await ReportPausedOnceAsync(job.JobId, PauseSource.DashboardControl,
+                "Paused from the dashboard by the operator. Bridge confirmed the printer paused.", live, ct);
         }
         else
         {
@@ -4130,6 +4189,7 @@ public sealed class FarmPoller
         if (ok)
         {
             Program.Log($"[farm] Job {job.JobId} resumed on '{adapter.Name}'.");
+            ClearPauseEpisode(job.JobId);
             await _dashboard.ReportFarmJobAsync(job.JobId, "started", "Bridge confirmed the printer resumed.", null, ct);
         }
         else
@@ -4175,6 +4235,7 @@ public sealed class FarmPoller
             // blocks any start while the job reads printing).
             _activeFarm.TryRemove(adapter.Name, out _);
             _startedFarm.TryRemove(job.JobId, out _);
+            ClearPauseEpisode(job.JobId);
             Program.Log($"[farm] Job {job.JobId} stopped on '{adapter.Name}'.");
             // 2026.1202.1785-fleet-hub-parity (G11): the print
             // was stopped by bridge command — the bed may hold
@@ -4249,8 +4310,8 @@ public sealed class FarmPoller
             await _dashboard.ReportTemperatureAlertAsync(active.Job.JobId, active.Adapter.Name, breached,
                 liveTemps, targetTemps, bands, TemperatureWatch.SustainSeconds, action, ct);
             if (ok)
-                await _dashboard.ReportFarmJobAsync(active.Job.JobId, "paused",
-                    $"Temperature watch paused the print: {detail} (held 2 min). Check the heater / thermistor before resuming.", null, ct);
+                await ReportPausedOnceAsync(active.Job.JobId, PauseSource.TemperatureWatch,
+                    $"Temperature watch paused the print: {detail} (held 2 min). Check the heater / thermistor before resuming.", live, ct);
         }
         catch (Exception ex)
         {
@@ -4567,7 +4628,8 @@ public sealed class FarmPoller
             };
             if (!ok) return (false, reason);
             Program.Log($"[farm] Job {active.Job.JobId} paused on '{printerName}' from the tray.");
-            await _dashboard.ReportFarmJobAsync(active.Job.JobId, "paused", "Paused from the tray by the operator.", null, ct);
+            await ReportPausedOnceAsync(active.Job.JobId, PauseSource.Tray,
+                "Paused from the tray by the operator.", live, ct);
             return (true, $"Print '{active.Job.Title}' paused on '{printerName}'.");
         }
         catch (Exception ex)
@@ -4600,6 +4662,7 @@ public sealed class FarmPoller
             };
             if (!ok) return (false, reason);
             Program.Log($"[farm] Job {active.Job.JobId} resumed on '{printerName}' from the tray.");
+            ClearPauseEpisode(active.Job.JobId);
             await _dashboard.ReportFarmJobAsync(active.Job.JobId, "started", "Resumed from the tray by the operator.", null, ct);
             return (true, $"Print '{active.Job.Title}' resumed on '{printerName}'.");
         }
@@ -4640,6 +4703,7 @@ public sealed class FarmPoller
             if (!ok) return (false, cancelReason);
             _activeFarm.TryRemove(printerName, out _);
             _startedFarm.TryRemove(active.Job.JobId, out _);
+            ClearPauseEpisode(active.Job.JobId);
             FirstLayer?.Forget(active.Job.JobId);
             TempWatch?.Forget(active.Job.JobId);
             if (active.Adapter is BambuAdapter bambuStop)
@@ -4723,6 +4787,7 @@ public sealed class FarmPoller
         if (DateTime.UtcNow - active.LastSeenOnline < TimeSpan.FromMinutes(10)) return false;
         _activeFarm.TryRemove(printerName, out _);
         _startedFarm.TryRemove(active.Job.JobId, out _);
+        ClearPauseEpisode(active.Job.JobId);
         // FAILOVER FOR COPIES (V2a, §F.34): before the
         // interrupted report goes out, move the unfinished
         // copies on the dead printer to other eligible
@@ -4774,6 +4839,7 @@ public sealed class FarmPoller
             {
                 _activeFarm.TryRemove(printerName, out _);
                 _startedFarm.TryRemove(active.Job.JobId, out _);
+                ClearPauseEpisode(active.Job.JobId);
                 var bedReason = $"Printer '{printerName}' reports foreign objects on the build plate (HMS 0300-8017) — the printer's own start-time bed check found the bed occupied. Job failed; the bed was never confirmed empty.";
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': failed — {bedReason}");
                 var (bedCodes, bedError) = FaultFields(live);
@@ -4845,6 +4911,9 @@ public sealed class FarmPoller
                 // with a fresh resume-attempt budget.
                 _runoutDecided.Remove(active.Job.JobId);
                 _runoutResumeAttempts.Remove(active.Job.JobId);
+                // PAUSE SOURCE: printing again ends the
+                // pause episode — the next pause reports.
+                ClearPauseEpisode(active.Job.JobId);
                 // 2026.1202.1785-fleet-hub-parity (G11): the
                 // print confirmed started — the printer's own
                 // start-time foreign-object check passed, so
@@ -4897,13 +4966,34 @@ public sealed class FarmPoller
                 // reported interrupted while it still talks
                 // to the bridge.
                 _activeFarm[printerName] = active with { LastSeenOnline = DateTime.UtcNow };
-                await HandlePausedRunoutAsync(active, live, ct);
+                var (pauseOutcome, pauseReason) = await HandlePausedRunoutAsync(active, live, ct);
+                // PAUSE SOURCE (2026.1212.1639-pause-source):
+                // every observed pause reports the job
+                // paused once per episode. Before this
+                // build a non-runout pause was dropped
+                // here with no report and no HMS — the
+                // Dec 12 P2S/X2D pauses showed no reason.
+                // A runout hold / exhausted resume reports
+                // as runout; anything else the printer did
+                // on its own is printer_initiated with its
+                // detail + HMS / print_error attached. A
+                // pause another path already reported
+                // (dashboard/tray/temperature/failure) is
+                // claimed in the gate and not re-reported;
+                // a resumed/retrying runout is not a
+                // standing pause yet.
+                if (pauseOutcome is "hold" or "resume_failed")
+                    await ReportPausedOnceAsync(active.Job.JobId, PauseSource.Runout, pauseReason, live, ct);
+                else if (pauseOutcome is "not_runout" or "no_action")
+                    await ReportPausedOnceAsync(active.Job.JobId, PauseSource.PrinterInitiated,
+                        PauseReason.PrinterInitiated(printerName, live.Detail, live.FaultSummary), live, ct);
                 continue;
             }
             if (live.State == "idle" && active.PrintConfirmed)
             {
                 _activeFarm.TryRemove(printerName, out _);
                 _startedFarm.TryRemove(active.Job.JobId, out _);
+                ClearPauseEpisode(active.Job.JobId);
                 Program.Log($"[farm] Job {active.Job.JobId} on '{printerName}': finished — printer idle after printing.");
                 var (finGrams, finBasis) = MeasuredGrams(live, active.Job, active.PrintConfirmed);
                 var finishedOk = await _dashboard.ReportFarmJobAsync(active.Job.JobId, "finished", "Print finished (printer idle after printing).", finGrams, ct, filamentUsedGBasis: finBasis);
@@ -4948,6 +5038,7 @@ public sealed class FarmPoller
             {
                 _activeFarm.TryRemove(printerName, out _);
                 _startedFarm.TryRemove(active.Job.JobId, out _);
+                ClearPauseEpisode(active.Job.JobId);
                 // FARM REWRITE (2026.1117.2136, B3): the monitor
                 // reports the full fault detail — print_error +
                 // full 16-digit HMS codes — never the bare

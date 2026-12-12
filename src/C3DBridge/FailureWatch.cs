@@ -59,6 +59,14 @@ public sealed class FailureWatch
     private readonly Func<byte[], LuminanceFrame?> _decode;
     private readonly Func<FailureDetectionEvent, CancellationToken, Task<(bool Ok, HttpStatusCode Status)>> _report;
     private readonly Func<IPrinterAdapter, CancellationToken, Task<(bool Ok, string Reason)>> _pause;
+    // PAUSE SOURCE (2026.1212.1639-pause-source): when the
+    // auto-pause lands, the job itself is also reported
+    // paused (pause_source=failure_detection) through
+    // this delegate — before this build only the failure
+    // event went out, so the dashboard job never showed
+    // paused or why. Null = no paused report (harness
+    // fakes that do not care).
+    private readonly Func<string, string, CancellationToken, Task<bool>>? _reportPaused;
 
     private readonly Dictionary<string, IFailureDetector> _detectors = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _lastReported = new(StringComparer.OrdinalIgnoreCase);
@@ -67,11 +75,13 @@ public sealed class FailureWatch
     public FailureWatch(
         Func<byte[], LuminanceFrame?> decode,
         Func<FailureDetectionEvent, CancellationToken, Task<(bool Ok, HttpStatusCode Status)>> report,
-        Func<IPrinterAdapter, CancellationToken, Task<(bool Ok, string Reason)>> pause)
+        Func<IPrinterAdapter, CancellationToken, Task<(bool Ok, string Reason)>> pause,
+        Func<string, string, CancellationToken, Task<bool>>? reportPaused = null)
     {
         _decode = decode;
         _report = report;
         _pause = pause;
+        _reportPaused = reportPaused;
     }
 
     /// <summary>Pause one printer through its adapter's
@@ -158,6 +168,26 @@ public sealed class FailureWatch
             else
             {
                 Program.Log($"[failure-detection] Auto-pause for job {job.JobId} ({detection.FailureType}) failed: {pauseResult.reason} — reporting the alert anyway, auto_paused=false.");
+            }
+        }
+
+        // PAUSE SOURCE (2026.1212.1639-pause-source): a
+        // landed auto-pause reports the JOB paused first
+        // (once per episode — the FarmPoller gate owns
+        // that), then the failure event below. A failed
+        // paused report never loses the alert: the
+        // job-report outbox queues it dashboard-side.
+        if (autoPaused && _reportPaused is not null)
+        {
+            try
+            {
+                await _reportPaused(job.JobId,
+                    $"Failure detection paused the print: {detection.FailureType} detected (confidence {detection.Confidence}%, {detection.ProgressPercent}% through the print). Check the print before resuming.",
+                    ct);
+            }
+            catch (Exception ex)
+            {
+                Program.Log($"[failure-detection] Paused report for job {job.JobId} failed ({ex.Message}); the failure event still reports auto_paused=true.");
             }
         }
 

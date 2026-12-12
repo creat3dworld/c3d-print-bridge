@@ -1959,7 +1959,7 @@ public sealed class DashboardClient : IDisposable
     /// its own receipt time for the latency audit.</summary>
     public async Task<bool> ReportFarmJobAsync(string jobId, string status, string reason, double? filamentUsedG, CancellationToken ct,
         IReadOnlyList<string>? hmsFullCodes = null, uint? printError = null, string? filamentUsedGBasis = null, long? finishedUnix = null,
-        bool? printedFromCache = null)
+        bool? printedFromCache = null, string? pauseSource = null)
     {
         var terminalUnix = finishedUnix ?? ((status is "finished" or "failed")
             ? DateTimeOffset.UtcNow.ToUnixTimeSeconds()
@@ -1978,7 +1978,15 @@ public sealed class DashboardClient : IDisposable
                 // Both are null on non-failed reports, like
                 // the code fields themselves.
                 hms_descriptions = hmsFullCodes is { Count: > 0 } ? ErrorDescriptions.DescribeHmsFullCodes(hmsFullCodes) : null,
-                print_error_description = ErrorDescriptions.DescribePrintErrorOrNull(printError), printed_from_cache = printedFromCache };
+                print_error_description = ErrorDescriptions.DescribePrintErrorOrNull(printError), printed_from_cache = printedFromCache,
+                // PAUSE SOURCE (2026.1212.1639-pause-source,
+                // CONTRACT.md §C): which path paused the
+                // print — dashboard_control / tray /
+                // temperature_watch / failure_detection /
+                // printer_initiated / runout. Sent only
+                // with "paused" (null otherwise); an
+                // invalid value is never sent.
+                pause_source = status == "paused" && PauseSource.IsValid(pauseSource) ? pauseSource : null };
         var (ok, sendStatus, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report", payload, ct);
         // OFFLINE-FIRST QUEUE (V2a, §F.27): a report the
         // dashboard never received is queued, not lost —
