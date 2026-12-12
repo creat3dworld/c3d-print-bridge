@@ -204,18 +204,36 @@ public static class UpdateSupervisor
     /// a running slice section hold the switch; the download
     /// + slot build happen regardless (only the switch
     /// waits), and the wait is reported pending.</summary>
-    public static string? BusyReason(string? healthJson)
+    /// <summary>2026.1212.1030-update-preempts-busy: drain
+    /// bound matching Worker.UpdateDrainBound. Past it the
+    /// switch proceeds even if slicing/sending/queue busy.</summary>
+    internal static readonly TimeSpan DrainBound = TimeSpan.FromMinutes(5);
+
+    public static string? BusyReason(string? healthJson) => BusyReason(healthJson, DateTime.UtcNow);
+
+    public static string? BusyReason(string? healthJson, DateTime nowUtc)
     {
         if (string.IsNullOrWhiteSpace(healthJson)) return null;
         try
         {
             using var doc = JsonDocument.Parse(healthJson);
             var r = doc.RootElement;
+            // Drain expired: install preempts busy work.
+            if (r.TryGetProperty("pending_update_since_utc", out var ps)
+                && ps.ValueKind == JsonValueKind.String
+                && DateTime.TryParse(ps.GetString(), System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var since)
+                && nowUtc - since >= DrainBound)
+                return null;
             if (r.TryGetProperty("printers", out var printers) && printers.ValueKind == JsonValueKind.Array)
                 foreach (var p in printers.EnumerateArray())
                 {
                     var state = p.TryGetProperty("state", out var s) ? s.GetString() : null;
-                    if (state is "printing" or "paused" or "preparing")
+                    // Printing/paused never block: printer is
+                    // autonomous once file uploaded. Only
+                    // preparing (send/start in flight) waits,
+                    // and only inside the drain bound above.
+                    if (state is "preparing")
                     {
                         var name = p.TryGetProperty("name", out var n) ? n.GetString() : "printer";
                         return $"{name} is {state}";
@@ -627,6 +645,7 @@ public static class UpdateSupervisor
         public string PreviousSlot { get; set; } = "";
         public string PreviousVersion { get; set; } = "";
         public string ManifestEtag { get; set; } = "";
+        public string DesiredVersion { get; set; } = "";
         public string LastResult { get; set; } = "";
         public string LastReason { get; set; } = "";
         public string UpdatedUtc { get; set; } = "";
@@ -843,7 +862,12 @@ public static class UpdateSupervisor
             using var http = Client(cfg, 15);
             using var req = new HttpRequestMessage(HttpMethod.Get,
                 $"{cfg.DashboardBaseUrl}/wp-json/c3d-shipping/v1/bridge/update/manifest?channel={cfg.Channel}");
-            if (!string.IsNullOrWhiteSpace(state.ManifestEtag))
+            // Never 304-skip while a desired != active is
+            // pending (busy-wait built slot): full manifest
+            // every pass until the switch lands.
+            if (!string.IsNullOrWhiteSpace(state.ManifestEtag)
+                && (string.IsNullOrWhiteSpace(state.DesiredVersion)
+                    || Updater.IsSameVersion(state.DesiredVersion, state.ActiveVersion)))
                 req.Headers.TryAddWithoutValidation("If-None-Match", state.ManifestEtag);
             using var resp = await http.SendAsync(req);
             if (resp.StatusCode == System.Net.HttpStatusCode.NotModified)
@@ -899,6 +923,7 @@ public static class UpdateSupervisor
             Log(installRoot, "signing key pinned on first sight (TOFU)");
         }
         if (!string.IsNullOrWhiteSpace(newEtag)) state.ManifestEtag = newEtag;
+        state.DesiredVersion = manifest.DesiredVersion;
 
         // 3. Desired-state decision.
         var healthPath = Path.Combine(activeDir, "bridge-health.json");
@@ -917,13 +942,16 @@ public static class UpdateSupervisor
                 manifest.DesiredVersion, decision.Reason);
             return 0;
         }
-        if (decision.Kind == UpdateDecisionKind.Pending)
+        if (decision.Kind == UpdateDecisionKind.Pending
+            && !(manifest.AutoUpdate && cfg.AutoUpdate))
         {
             await EnsureBridgeAliveAsync(installRoot, state, "pending");
             await ReportAsync(installRoot, cfg, state, "pending",
                 manifest.DesiredVersion, decision.Reason);
             return 0;
         }
+        if (decision.Kind == UpdateDecisionKind.Pending)
+            Log(installRoot, $"busy ({busy}) — downloading/building slot anyway; switch waits at most the {DrainBound.TotalMinutes:0}-min drain bound, then preempts");
 
         // 4. Download to staging, verify size + SHA-256.
         var inactiveSlot = InactiveSlot(state.ActiveSlot == "app" ? "app-a" : state.ActiveSlot);
@@ -1007,7 +1035,7 @@ public static class UpdateSupervisor
         {
             await EnsureBridgeAliveAsync(installRoot, state, "switch waits busy");
             await ReportAsync(installRoot, cfg, state, "pending", manifest.DesiredVersion,
-                $"slot {inactiveSlot} built and verified; switch waits: {busy}");
+                $"slot {inactiveSlot} built and verified; switch waits: {busy} (drain bound {DrainBound.TotalMinutes:0} min from pending, then installs even if slice queue non-empty)");
             return 0;
         }
 

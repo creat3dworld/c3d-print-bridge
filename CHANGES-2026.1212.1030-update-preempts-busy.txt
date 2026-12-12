@@ -1,0 +1,5 @@
+# 2026.1212.1030-update-preempts-busy
+Update-install deadlock fix (Dec 12 2026: bridge 0900 update pending forever behind hung upload + always-busy slice queue).
+Bridge: verified pending update (auto/command) preempts — no new slice claims, no new sends (farm hold update-preempting), in-flight drains max 5 min, then install proceeds even if slice queue non-empty/hung upload (FTPS stall-abort frees gate; queue resumes after switch). Startup heartbeat+update check before first dispatch/slice. Health carries pending_update_since_utc/update_preempting.
+Supervisor: busy no longer blocks download/slot-build, only switch; printing/paused never block; drain expiry (5 min from pending) preempts busy slice/dispatch/preparing; no 304-skip while desired != active (DesiredVersion stored).
+Dashboard: version bump only.

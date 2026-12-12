@@ -98,6 +98,13 @@ public static class BridgeUpdateNotifier
 
     public static DateTime? PendingSinceUtc { get; private set; }
 
+    /// <summary>2026.1212.1030-update-preempts-busy: true
+    /// when the pending verified update will actually
+    /// install (auto-update on or explicit update_now) —
+    /// only then does it preempt new slice claims/sends.
+    /// Auto-update off = notify only, work never pauses.</summary>
+    public static bool InstallWanted { get; private set; }
+
     /// <summary>Last version the balloon was shown for (null =
     /// none yet). One balloon per version, never one per poll.</summary>
     public static string? LastNotifiedVersion { get; private set; }
@@ -306,6 +313,7 @@ public static class BridgeUpdateNotifier
                 PendingSize = null;
                 PendingCommandId = null;
                 PendingSinceUtc = null;
+                InstallWanted = false;
                 _pendingDashboardAutoUpdate = null;
                 _commandInstallRequested = false;
             }
@@ -428,6 +436,7 @@ public static class BridgeUpdateNotifier
             }
             _lastFailedVerifyUtc = null;
             var confirmed = result.LatestVersion!.Trim();
+            var previousPending = PendingVersion;
             PendingVersion = confirmed;
             // 2026.1207.1648 (§Y): remember how the update
             // was verified — the install path downloads from
@@ -449,7 +458,9 @@ public static class BridgeUpdateNotifier
                 // dedupe is what prevents a retry loop.
                 _installReadyFiredVersion = null;
             }
-            PendingSinceUtc ??= DateTime.UtcNow;
+            if (!Updater.IsSameVersion(previousPending, confirmed) || PendingSinceUtc is null)
+                PendingSinceUtc = DateTime.UtcNow;
+            InstallWanted = _commandInstallRequested || AutoUpdateEnabled(dashboard);
             if (!string.Equals(LastNotifiedVersion, confirmed, StringComparison.Ordinal))
             {
                 LastNotifiedVersion = confirmed;
@@ -479,7 +490,7 @@ public static class BridgeUpdateNotifier
     {
         if (PendingVersion is null) return;
         if (!Worker.UpdateInstallBlocked(out var reason)) return;
-        var detail = $"Update {PendingVersion} verified; install waits: {reason}. It installs automatically when idle.";
+        var detail = $"Update {PendingVersion} verified and preempting: new slice claims and sends are paused, in-flight work drains for at most {Worker.UpdateDrainBound.TotalMinutes:0} minutes, then it installs even if the slice queue is non-empty. Waiting on: {reason}.";
         if (string.Equals(detail, _lastPendingReportDetail, StringComparison.Ordinal)
             && _lastPendingReportUtc is { } last
             && DateTime.UtcNow - last < TimeSpan.FromMinutes(5))
@@ -494,6 +505,7 @@ public static class BridgeUpdateNotifier
     private static bool MaybeFireInstallReady(DashboardClient dashboard)
     {
         if (PendingVersion is null) return false;
+        InstallWanted = _commandInstallRequested || AutoUpdateEnabled(dashboard);
         if (string.Equals(_installReadyFiredVersion, PendingVersion, StringComparison.Ordinal)) return false;
         // UPDATE-WHILE-PRINTING (2026.1206.1806): the install
         // waits ONLY for a file transfer or a slice — never
@@ -557,6 +569,7 @@ public static class BridgeUpdateNotifier
         PendingSize = null;
         PendingCommandId = null;
         PendingSinceUtc = null;
+        InstallWanted = false;
         LastNotifiedVersion = null;
         LastVerifyUtc = null;
         LastVerifiedVersion = null;

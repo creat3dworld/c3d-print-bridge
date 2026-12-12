@@ -113,6 +113,8 @@ public sealed class BridgeHealthSnapshot
     // this file (never sent to the dashboard), so it
     // needs no CONTRACT.md entry.
     public string? PendingUpdateVersion { get; set; }
+    public DateTime? PendingUpdateSinceUtc { get; set; }
+    public bool UpdatePreempting { get; set; }
     public string? LastLoopError { get; set; }
     public DateTime? LastLoopErrorUtc { get; set; }
     public List<BridgeHealthPrinter> Printers { get; set; } = new();
@@ -192,6 +194,8 @@ public static class BridgeHealth
             ["has_api_key"] = s.HasApiKey,
             ["last_key_rejected_utc"] = Iso(s.LastKeyRejectedUtc),
             ["pending_update_version"] = s.PendingUpdateVersion,
+            ["pending_update_since_utc"] = Iso(s.PendingUpdateSinceUtc),
+            ["update_preempting"] = s.UpdatePreempting,
             ["last_loop_error"] = s.LastLoopError,
             ["last_loop_error_utc"] = Iso(s.LastLoopErrorUtc),
             ["printers"] = printers,

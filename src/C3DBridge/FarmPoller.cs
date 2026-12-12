@@ -1818,6 +1818,16 @@ public sealed class FarmPoller
         var status = (job.Status ?? "").Trim().ToLowerInvariant();
         if (status != "queued" && status != "pending_bridge_confirmation")
             return;
+        // 2026.1212.1030-update-preempts-busy: no NEW sends
+        // while a verified update drains (in-flight sends
+        // above finish; install then proceeds bounded).
+        if (Worker.UpdatePreempting)
+        {
+            await ReportHoldAsync(job.JobId, "update-preempting",
+                $"[farm] Job {job.JobId}: held — verified bridge update {BridgeUpdateNotifier.PendingVersion} is preempting; new sends pause, in-flight work drains (max {Worker.UpdateDrainBound.TotalMinutes:0} min), then it installs and dispatch resumes.", ct);
+            return;
+        }
+        ClearHold(job.JobId, "update-preempting");
         // GATE TOGGLE (2026.1126.1770-gate-toggles): with the
         // job's `ams` toggle OFF the bridge reports no AMS
         // verdict for this job — the dashboard's flag stands

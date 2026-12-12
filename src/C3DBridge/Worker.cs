@@ -98,12 +98,39 @@ public sealed class Worker
     /// mid-transfer for any real transfer.</summary>
     internal static readonly TimeSpan StaleTransferAfter = TimeSpan.FromMinutes(20);
 
+    /// <summary>2026.1212.1030-update-preempts-busy
+    /// (deadlock Dec 12 2026: bridge 0900 update pending
+    /// forever behind a hung upload + an always-busy slice
+    /// queue — every finished slice/send was replaced by a
+    /// new one, so the install gate never opened). A
+    /// verified pending update that will install PREEMPTS:
+    /// no new slice claims, no new sends; in-flight work
+    /// drains for at most this bound; then the install
+    /// proceeds even if the slice queue is non-empty
+    /// (slicing resumes after the switch; queued slices
+    /// are dashboard-held, nothing is lost). A hung upload
+    /// is stall-aborted by the FTPS layer (2026.1212.1006)
+    /// and in any case cannot hold the gate past this
+    /// bound. Printing never blocks (autonomous).</summary>
+    internal static readonly TimeSpan UpdateDrainBound = TimeSpan.FromMinutes(5);
+
+    public static bool UpdatePreempting =>
+        BridgeUpdateNotifier.PendingVersion is not null && BridgeUpdateNotifier.InstallWanted;
+
+    /// <summary>Pure drain verdict, harness-tested: install
+    /// may proceed when nothing is in flight, or when the
+    /// pending update has waited the full drain bound —
+    /// busy slice queue / hung upload notwithstanding.</summary>
+    internal static bool DrainExpired(DateTime? pendingSinceUtc, DateTime nowUtc)
+        => pendingSinceUtc is { } since && nowUtc - since >= UpdateDrainBound;
+
     private static int _sendActiveCount;
     private static DateTime _sendActiveSinceUtc = DateTime.MinValue;
     private static string? _sendDetail;
     private static bool _slicingSnapshot;
     private static DateTime _slicingSinceUtc = DateTime.MinValue;
     private static DateTime? _staleTransferWarnedForSince;
+    private static string? _drainExpiredWarnedFor;
 
     /// <summary>Mark the start of a send (upload + start) to
     /// a printer. Called synchronously by both send paths
@@ -155,6 +182,15 @@ public sealed class Worker
     {
         reason = null;
         if (!AnyTransferring) return false;
+        if (UpdatePreempting && DrainExpired(BridgeUpdateNotifier.PendingSinceUtc, DateTime.UtcNow))
+        {
+            if (_drainExpiredWarnedFor != BridgeUpdateNotifier.PendingVersion)
+            {
+                _drainExpiredWarnedFor = BridgeUpdateNotifier.PendingVersion;
+                Program.Log($"[update] Drain bound ({UpdateDrainBound.TotalMinutes:0} min) reached with {TransferDetail ?? "work"} still in flight — installing anyway; slice queue resumes after the switch.");
+            }
+            return false;
+        }
         if (TransferBlocksInstall(_sendActiveCount > 0, _slicingSnapshot, TransferSinceUtc, DateTime.UtcNow, out reason))
             return true;
         // Not blocked only because the transfer is stale —
@@ -1721,6 +1757,22 @@ public sealed class Worker
         // immediate, before any printer/camera/access-code work;
         // no tick section can ever block it again.
         _ = Task.Run(() => HeartbeatLoopAsync(ct), CancellationToken.None);
+        // 2026.1212.1030-update-preempts-busy: check for a
+        // pending verified update at STARTUP, before the
+        // first dispatch/slice tick — a bridge restarted
+        // into a busy queue must preempt from tick one, not
+        // discover the update after claiming new work.
+        // Bounded; failure just defers to the per-cycle check.
+        if (_dashboard.HasKey)
+            await Bounded.RunAsync("startup:update-check",
+                async token =>
+                {
+                    await _dashboard.HeartbeatAsync(token, SliceStatus());
+                    await BridgeUpdateNotifier.CheckAsync(_dashboard);
+                    if (UpdatePreempting)
+                        Program.Log($"[update] Pending verified update {BridgeUpdateNotifier.PendingVersion} found at startup — new slice claims/sends paused, drain bound {UpdateDrainBound.TotalMinutes:0} min, then install.");
+                },
+                TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(70), ct);
         // SUPERVISOR: startup sections are bounded — neither may
         // delay the loop/heartbeat (a hung camera probe at startup
         // is the same shape as tonight's Moonraker wedge).
@@ -2985,6 +3037,8 @@ public sealed class Worker
                 _health.HasApiKey = _dashboard.HasKey;
                 _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
                 _health.PendingUpdateVersion = BridgeUpdateNotifier.PendingVersion;
+                _health.PendingUpdateSinceUtc = BridgeUpdateNotifier.PendingSinceUtc;
+                _health.UpdatePreempting = UpdatePreempting;
                 _health.Printers = BuildHealthPrinters(statuses);
                 _health.Circuits = Supervisor.Snapshot();
                 _health.Sections = Sections.Snapshot();
@@ -3010,6 +3064,8 @@ public sealed class Worker
                 _health.HasApiKey = _dashboard.HasKey;
                 _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
                 _health.PendingUpdateVersion = BridgeUpdateNotifier.PendingVersion;
+                _health.PendingUpdateSinceUtc = BridgeUpdateNotifier.PendingSinceUtc;
+                _health.UpdatePreempting = UpdatePreempting;
                 _health.Printers = BuildHealthPrinters(_lastStatuses);
                 _health.Circuits = Supervisor.Snapshot();
                 _health.Sections = Sections.Snapshot();
@@ -3093,6 +3149,7 @@ public sealed class Worker
     private async Task ExecuteReadyJobsAsync(
         IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
+        if (UpdatePreempting) return; // no new sends while a verified update drains
         foreach (var job in _lastPollJobs)
         {
             if (!string.Equals(job.SafetyVerdict, "ready", StringComparison.OrdinalIgnoreCase)) continue;

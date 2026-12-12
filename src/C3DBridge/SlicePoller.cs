@@ -376,6 +376,12 @@ public sealed class SlicePoller
         // slicers run as background processes).
         foreach (var active in _running.ToList())
             await CheckRunningAsync(active, ct);
+        // 2026.1212.1030-update-preempts-busy: a verified
+        // pending update pauses NEW slice claims so the
+        // in-flight slices drain and the install gate opens
+        // (queue resumes after the switch). Running slices
+        // above are still checked/reported.
+        if (Worker.UpdatePreempting) return;
         if (_running.Count >= MaxConcurrentSlices)
             return;
         var (jobs, problem) = await _dashboard.PollSliceJobsAsync(ct);

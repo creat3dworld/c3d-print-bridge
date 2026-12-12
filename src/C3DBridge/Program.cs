@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1212.1006-x2d-send-serialize-ftps-stall";
+    public const string Version = "2026.1212.1030-update-preempts-busy";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

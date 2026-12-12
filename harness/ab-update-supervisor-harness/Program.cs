@@ -84,8 +84,21 @@ Check("inactive slot flips", UpdateSupervisor.InactiveSlot("app-a") == "app-b"
     && UpdateSupervisor.InactiveSlot("app-b") == "app-a");
 
 // Busy detection from health file.
-Check("printing printer is busy", UpdateSupervisor.BusyReason(
-    """{"printers":[{"name":"X2D","state":"printing"}],"sections":[]}""") == "X2D is printing");
+Check("printing printer does NOT block (autonomous)", UpdateSupervisor.BusyReason(
+    """{"printers":[{"name":"X2D","state":"printing"}],"sections":[]}""") is null);
+Check("preparing printer is busy inside drain", UpdateSupervisor.BusyReason(
+    """{"printers":[{"name":"X2D","state":"preparing"}],"sections":[]}""") == "X2D is preparing");
+// 2026.1212.1030-update-preempts-busy: drain bound preempts
+// busy slice/send; inside bound busy still waits.
+var pendNow = new DateTime(2026,12,12,15,0,0,DateTimeKind.Utc);
+string BusyHealth(string since) =>
+    $$"""{"pending_update_version":"2026.1212.1030-update-preempts-busy","pending_update_since_utc":"{{since}}","update_preempting":true,"printers":[{"name":"X2D","state":"preparing"}],"sections":[{"name":"poll:slice","running":true},{"name":"dispatch","running":true}]}""";
+Check("busy slice+send waits inside drain bound",
+    UpdateSupervisor.BusyReason(BusyHealth("2026-12-12T14:58:00Z"), pendNow) is not null);
+Check("drain expired preempts busy slice+send (install proceeds, queue resumes after)",
+    UpdateSupervisor.BusyReason(BusyHealth("2026-12-12T14:54:00Z"), pendNow) is null);
+Check("drain exactly at bound preempts",
+    UpdateSupervisor.BusyReason(BusyHealth("2026-12-12T14:55:00Z"), pendNow) is null);
 Check("slicing section is busy", UpdateSupervisor.BusyReason(
     """{"printers":[],"sections":[{"name":"poll:slice","running":true}]}""") is not null);
 Check("idle is not busy", UpdateSupervisor.BusyReason(
