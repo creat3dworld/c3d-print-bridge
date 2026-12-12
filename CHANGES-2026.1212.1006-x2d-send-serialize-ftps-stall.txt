@@ -1,0 +1,7 @@
+2026.1212.1006-x2d-send-serialize-ftps-stall
+Dec 12 X2D send hang: two sends same printer raced single FTPS pool, flat 15m cancel, no progress/start.
+- PrinterSendGate: one in-flight send per printer, second waits queued exact hold, stale steal 25m.
+- Cache check journal-first + 20s bound; FtpsPool wait bound 6m naming holder.
+- Built-in FTPS STOR reply, progress log 5s, 60s stall abort + one retry after drain.
+- File-sized upload/send budgets; bounded TLS teardown 2s; install-gate stale 20m.
+Harness send-serialize 17/17. Package only, not deployed.

@@ -96,7 +96,7 @@ public sealed class Worker
     /// exact failure 1806 fixes. The gate opens past this
     /// bound and logs a loud warning instead of installing
     /// mid-transfer for any real transfer.</summary>
-    internal static readonly TimeSpan StaleTransferAfter = TimeSpan.FromMinutes(60);
+    internal static readonly TimeSpan StaleTransferAfter = TimeSpan.FromMinutes(20);
 
     private static int _sendActiveCount;
     private static DateTime _sendActiveSinceUtc = DateTime.MinValue;
@@ -3165,6 +3165,16 @@ public sealed class Worker
             // restart mid-download is harmless (SHA-verified
             // re-download), and only the printer-bound half
             // may block an install.
+            // SEND SERIALIZE (2026.1212.1006): one in-flight
+            // send per printer across BOTH send paths. Held by
+            // another job = stays queued for a later poll,
+            // never a second concurrent send to one printer.
+            if (!C3DBridge.Printers.PrinterSendGate.TryClaim(job.PrinterName, job.JobKey, out var sendHolder))
+            {
+                Program.Log($"Job {job.JobKey}: printer '{job.PrinterName}' already has a send in flight (job {sendHolder}); waiting queued.");
+                Cleanup(tempPath);
+                continue;
+            }
             BeginSend($"upload of job {job.JobKey} to '{job.PrinterName}'");
             try
             {
@@ -3222,7 +3232,11 @@ public sealed class Worker
                 continue;
             }
             }
-            finally { EndSend(); }
+            finally
+            {
+                EndSend();
+                C3DBridge.Printers.PrinterSendGate.Release(job.PrinterName, job.JobKey);
+            }
 
             _active[job.PrinterName] = new ActiveJob(job, adapter, tempPath,
                 DateTime.UtcNow, false, -1, DateTime.MinValue, DateTime.UtcNow);

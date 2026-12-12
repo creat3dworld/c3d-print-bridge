@@ -47,6 +47,8 @@ namespace C3DBridge.Printers;
 /// returns "upload", never "skip". Never throws.</summary>
 internal static class CachedFileReprint
 {
+    internal static readonly TimeSpan CacheCheckTimeout = TimeSpan.FromSeconds(20);
+
     /// <summary>MD5 (lowercase hex) of a local file, streamed
     /// so a ~90 MB plate is never loaded whole. Null when the
     /// file cannot be read. Never throws.</summary>
@@ -176,25 +178,42 @@ internal static class CachedFileReprint
             if (string.IsNullOrEmpty(localMd5))
                 return (false, "cache reprint: local file MD5 unreadable — uploading as today.");
 
-            List<CacheFile> inventory;
-            string repairedName;
+            // CACHE BOUND (2026.1212.1006-x2d-send-serialize-
+            // ftps-stall): the journal is checked FIRST. No
+            // journal entry for this printer+name means no
+            // skip is possible, so NO FTPS listing is spent at
+            // all — Dec 12 both X2D sends burned the single
+            // FTPS pool on cache lists that could never hit.
+            // When a listing IS needed it is bounded at 20 s
+            // end to end (pool queue wait included): a cache
+            // check must never block an upload for minutes.
+            // Timeout = upload as today, exact reason logged.
             string serialKey = adapter.SerialKey;
+            string repairedName = adapter is BambuAdapter
+                ? BambuAdapter.RepairPlateFileName(fileName)
+                : BambuAdapter.SanitizePrinterFileName(fileName);
+            var journalFirst = UploadCacheJournal.Find(serialKey, repairedName);
+            if (journalFirst is null)
+                return (false, $"cache reprint: no upload-journal entry for '{repairedName}' on '{adapter.Name}' — no listing spent, uploading as today.");
+            List<CacheFile> inventory;
+            using var cacheCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cacheCts.CancelAfter(CacheCheckTimeout);
+            try
+            {
             if (adapter is BambuAdapter bambu)
             {
-                repairedName = BambuAdapter.RepairPlateFileName(fileName);
-                var files = await bambu.ListCacheFilesAsync(ct, forceRefresh: true);
+                var files = await bambu.ListCacheFilesAsync(cacheCts.Token, forceRefresh: true);
                 if (files is null)
                     return (false, "cache reprint: /cache listing unavailable — uploading as today.");
                 inventory = files;
             }
             else if (adapter is SnapmakerAdapter snap)
             {
-                repairedName = BambuAdapter.SanitizePrinterFileName(fileName);
                 // Force a FRESH list: the 5-minute files cache
                 // could still show a file deleted since, and a
                 // skip on a stale list would start a missing
                 // file instead of uploading it.
-                var files = await snap.QueryPrinterFilesAsync(ct, forceRefresh: true);
+                var files = await snap.QueryPrinterFilesAsync(cacheCts.Token, forceRefresh: true);
                 if (files is null)
                     return (false, "cache reprint: Moonraker file list unavailable — uploading as today.");
                 inventory = FromPrinterFiles(files);
@@ -203,9 +222,13 @@ internal static class CachedFileReprint
             {
                 return (false, $"cache reprint: no cache inventory for adapter type '{adapter.GetType().Name}' — uploading as today.");
             }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return (false, $"cache reprint: check timed out after {CacheCheckTimeout.TotalSeconds:F0}s (listing/pool wait) — uploading as today.");
+            }
 
-            var journalEntry = UploadCacheJournal.Find(serialKey, repairedName);
-            var hit = FindCacheHit(inventory, repairedName, localSize, localMd5, journalEntry);
+            var hit = FindCacheHit(inventory, repairedName, localSize, localMd5, journalFirst);
             if (hit is null)
                 return (false, $"cache reprint: no exact cache hit for '{repairedName}' ({localSize} bytes, md5 {localMd5[..8]}…) on '{adapter.Name}' — uploading as today.");
             return (true, $"cache reprint: '{repairedName}' ({localSize} bytes, md5 {localMd5[..8]}…) already on '{adapter.Name}' — upload skipped, starting the cached file.");

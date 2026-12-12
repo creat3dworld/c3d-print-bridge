@@ -2496,7 +2496,7 @@ public sealed class FarmPoller
         // an upload is in flight.
         if (_sendingFarm.TryGetValue(job.JobId, out var sendStartedUtc))
         {
-            if (DateTime.UtcNow - sendStartedUtc < TimeSpan.FromMinutes(16))
+            if (DateTime.UtcNow - sendStartedUtc < TimeSpan.FromMinutes(17))
             {
                 await ReportHoldAsync(job.JobId, "send-in-flight",
                     $"[farm] Job {job.JobId}: send already in flight since {sendStartedUtc:HH:mm:ss} UTC; waiting for it to finish or expire.", ct);
@@ -2546,6 +2546,22 @@ public sealed class FarmPoller
             return;
         }
         ClearHold(job.JobId, "no-printer");
+        // SEND SERIALIZE (2026.1212.1006-x2d-send-serialize-
+        // ftps-stall): one in-flight send per PRINTER. Dec 12
+        // collar+Revolution both launched to the same X2D and
+        // raced its single FTPS pool to a flat 15-min cancel.
+        // A second job for a busy-sending printer waits QUEUED
+        // with this exact hold; it is never launched. The
+        // atomic claim happens at launch below (prep between
+        // here and there can take minutes).
+        var sendHolder = C3DBridge.Printers.PrinterSendGate.Holder(adapter.Name);
+        if (sendHolder is not null && !string.Equals(sendHolder, job.JobId, StringComparison.OrdinalIgnoreCase))
+        {
+            await ReportHoldAsync(job.JobId, "printer-send-busy",
+                $"[farm] Job {job.JobId}: printer '{adapter.Name}' already has a send in flight (job {sendHolder}); this job waits queued — one send per printer, dispatch resumes automatically when it finishes.", ct);
+            return;
+        }
+        ClearHold(job.JobId, "printer-send-busy");
         // GATE TOGGLES (2026.1126.1770-gate-toggles): this
         // job's toggles, read once here and used by every gate
         // below. All true when the dashboard serves no
@@ -3643,6 +3659,18 @@ public sealed class FarmPoller
             await _dashboard.ReportChamberWarningAsync(job.JobId, adapter.Name, trickyMaterial,
                 live.ChamberTemp!.Value, decl.ChamberTemp!.Value, chamberReason, ct);
         }
+        // SEND SERIALIZE: atomic per-printer claim at launch.
+        // Losing the race here (another job claimed during
+        // prep) leaves this job queued with the exact hold —
+        // never a second concurrent send to one printer.
+        if (!C3DBridge.Printers.PrinterSendGate.TryClaim(adapter.Name, job.JobId, out var claimHolder))
+        {
+            CleanupStartFiles();
+            await ReportHoldAsync(job.JobId, "printer-send-busy",
+                $"[farm] Job {job.JobId}: printer '{adapter.Name}' already has a send in flight (job {claimHolder}); this job waits queued — one send per printer, dispatch resumes automatically when it finishes.", ct);
+            return;
+        }
+        ClearHold(job.JobId, "printer-send-busy");
         _sendingFarm.TryAdd(job.JobId, DateTime.UtcNow);
         Program.Log($"[farm] Job {job.JobId} ('{job.Title}') send launched in the background to '{adapter.Name}' (poll loop continues).");
         // SEND-TOKEN FIX (2026.1212): the background send must NOT
@@ -3652,10 +3680,14 @@ public sealed class FarmPoller
         // "shutdown", no retry scheduled, and re-launched from
         // zero every poll — the Revolution ornament shape: start
         // sent, waiting bridge pickup, never printing. The send
-        // gets its own 15-minute token; every step inside stays
+        // gets its own file-sized token (upload budget +
+        // 4 min, never a flat 15); every step inside stays
         // individually bounded, and _sendingFarm still prevents
         // a duplicate send for the same job.
-        var sendCts = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+        long sendBytes = 0;
+        try { sendBytes = new FileInfo(startPath).Length; } catch { /* budget floor applies */ }
+        var sendCts = new CancellationTokenSource(
+            C3DBridge.Printers.UploadBudget.SendTokenForBytes(sendBytes));
         _ = Task.Run(async () =>
         {
             try
@@ -3789,6 +3821,7 @@ public sealed class FarmPoller
         {
             Worker.EndSend();
             _sendingFarm.TryRemove(job.JobId, out _);
+            C3DBridge.Printers.PrinterSendGate.Release(adapter.Name, job.JobId);
         }
         cleanupStartFiles();
         _startedFarm.TryAdd(job.JobId, 0);

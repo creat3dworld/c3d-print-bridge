@@ -2594,14 +2594,20 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         // the job fails with the first host's reason and
         // can be re-dispatched on the next poll.
         var uploadStarted = DateTime.UtcNow;
+        long uploadBytes = 0;
+        try { uploadBytes = new FileInfo(localPath).Length; } catch { /* floor */ }
+        // FILE-SIZED overall bound (2026.1212.1006): upload
+        // budget + 2 min for host ladder/drains, replacing
+        // the flat 9-min stop.
+        var overallBudget = UploadBudget.ForBytes(uploadBytes) + TimeSpan.FromMinutes(2);
         try
         {
             var targets = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp);
             for (var i = 0; i < targets.Count; i++)
             {
-                if (DateTime.UtcNow - uploadStarted >= TimeSpan.FromMinutes(9))
+                if (DateTime.UtcNow - uploadStarted >= overallBudget)
                 {
-                    Program.Log($"[Bambu] FTPS upload to printer '{Name}' stopped: overall 10 min budget reached after {i} host(s); job fails instead of spiralling.");
+                    Program.Log($"[Bambu] FTPS upload to printer '{Name}' stopped: overall {overallBudget.TotalSeconds:F0}s budget reached after {i} host(s); job fails instead of spiralling.");
                     break;
                 }
                 var attempt = targets[i];
@@ -2613,6 +2619,17 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 if (FtpsPool.CurlBroken(attempt.Host))
                 {
                     var direct = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
+                    // STALL RETRY (2026.1212.1006): a stall abort
+                    // freed the session; drain, then ONE built-in
+                    // retry on a fresh session before failing.
+                    if (!direct.Ok && direct.Reason.Contains("stalled", StringComparison.OrdinalIgnoreCase)
+                        && DateTime.UtcNow - uploadStarted < overallBudget)
+                    {
+                        Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host} stalled ({CurlFtps.OneLine(direct.Reason)}); draining {FtpsPool.CongestionDrain.TotalSeconds:F0}s and retrying built-in once.");
+                        FtpsPool.MarkCongested(attempt.Host);
+                        await Task.Delay(FtpsPool.CongestionDrain, ct);
+                        direct = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
+                    }
                     if (direct.Ok) { LogUploadTarget(attempt.Host); RecordCacheUpload(uploadFileName, localPath); return (true, ""); }
                     firstReason ??= "built-in uploader (curl rung skipped, TLS broken): " + CurlFtps.OneLine(direct.Reason);
                     Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 via built-in only failed ({CurlFtps.OneLine(direct.Reason)})");
@@ -5515,15 +5532,36 @@ internal static class FtpsPool
         Program.Log($"[FtpsPool] {host}: congestion (too-many/EOF) — draining {CongestionDrain.TotalSeconds:F0}s before next FTPS session");
     }
 
+    // POOL WAIT BOUND (2026.1212.1006): the queue wait itself
+    // was unbounded — ops stacked behind a wedged session
+    // until the caller's flat 15-min send token cancelled
+    // them with no exact reason. Every acquire now waits at
+    // most MaxWait (callers with a shorter token, e.g. the
+    // 20 s cache check, still cancel sooner) and then fails
+    // naming the holder op and how long it has held.
+    public static readonly TimeSpan MaxWait = TimeSpan.FromMinutes(6);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Op, DateTime SinceUtc)> Holders =
+        new(StringComparer.OrdinalIgnoreCase);
+
     public static async Task<IDisposable> AcquireAsync(string host, string op, CancellationToken ct)
     {
         if (Held.Value?.Contains(host) == true) return new Lease(null, host, false, Held.Value);
         var gate = Gates.GetOrAdd(host, _ => new SemaphoreSlim(1, 1));
         if (!await gate.WaitAsync(0, ct))
         {
-            Program.Log($"[FtpsPool] {host}: {op} queued behind active FTPS session (single-connection pool)");
-            await gate.WaitAsync(ct);
+            var holderNote = Holders.TryGetValue(host, out var h)
+                ? $"held by '{h.Op}' since {h.SinceUtc:HH:mm:ss} UTC" : "holder unknown";
+            Program.Log($"[FtpsPool] {host}: {op} queued behind active FTPS session (single-connection pool, {holderNote})");
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            waitCts.CancelAfter(MaxWait);
+            try { await gate.WaitAsync(waitCts.Token); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"FTPS pool wait timed out after {MaxWait.TotalMinutes:F0} min: '{op}' to {host} queued behind active session ({holderNote})");
+            }
         }
+        Holders[host] = (op, DateTime.UtcNow);
         var prevHeld = Held.Value;
         Held.Value = prevHeld is null
             ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { host }
@@ -5536,7 +5574,7 @@ internal static class FtpsPool
             {
                 Program.Log($"[FtpsPool] {host}: {op} draining {wait.TotalSeconds:F1}s for prior session to clear");
                 try { await Task.Delay(wait, ct); }
-                catch { Held.Value = prevHeld; gate.Release(); throw; }
+                catch { Holders.TryRemove(host, out _); Held.Value = prevHeld; gate.Release(); throw; }
             }
         }
         return new Lease(gate, host, true, prevHeld);
@@ -5551,6 +5589,7 @@ internal static class FtpsPool
         public void Dispose()
         {
             if (!_owned || _gate is null) return;
+            Holders.TryRemove(_host, out _);
             var until = DateTime.UtcNow + Drain;
             DrainUntil.AddOrUpdate(_host, until, (_, old) => old > until ? old : until);
             Held.Value = _prevHeld;
@@ -5662,7 +5701,12 @@ internal static class ImplicitFtps
         // budget expiry returns a timeout reason naming the
         // stage; a shutdown still propagates.
         var callerCt = ct;
-        var budget = totalBudgetOverride ?? TimeSpan.FromSeconds(UploadTotalBudgetSeconds);
+        long fileBytes = 0;
+        try { fileBytes = new FileInfo(localPath).Length; } catch { /* floor budget */ }
+        // FILE-SIZED BUDGET (2026.1212.1006): flat 240 s
+        // cancelled large plates mid-transfer and let small
+        // stalled files burn the whole send token silently.
+        var budget = totalBudgetOverride ?? UploadBudget.ForBytes(fileBytes);
         using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budgetCts.CancelAfter(budget);
         ct = budgetCts.Token;
@@ -5723,16 +5767,55 @@ internal static class ImplicitFtps
             await AuthenticateAsClientWithTimeoutAsync(dataStream, host, ct);
             stage = "STOR";
             await SendAsync(controlStream, $"STOR {remotePath}", ct);
-            // Stream in 64 KiB chunks — the old code loaded the
-            // whole file and wrote it in one call.
+            // STOR REPLY (2026.1212.1006): read the preliminary
+            // reply before streaming. A refusal (4xx/5xx) used
+            // to surface only as a blocked write minutes later;
+            // now it fails exact and immediate. No reply in
+            // 5 s = stream anyway (some firmware sends 150
+            // only once data flows; the completion reader
+            // skips a late 1xx).
+            var storPrelim = await ReadReplyAvailableAsync(controlStream, TimeSpan.FromSeconds(5), ct);
+            if (storPrelim is not null && storPrelim.Length > 0 && (storPrelim[0] == '4' || storPrelim[0] == '5'))
+                return (false, $"FTPS STOR refused by the printer: {storPrelim.Trim()}");
+            // Stream in 64 KiB chunks with PROGRESS + STALL
+            // ABORT (2026.1212.1006): log bytes/rate every 5 s;
+            // a chunk write that does not complete within
+            // StallAfter (60 s, no bytes moving) aborts the
+            // session — sockets disposed, pool lease freed by
+            // the caller — with the exact byte count, instead
+            // of hanging to the send token with no signal.
             stage = "data transfer";
             await using var file = File.OpenRead(localPath);
             var buf = new byte[ChunkBytes];
+            long sent = 0;
+            var transferStarted = DateTime.UtcNow;
+            var lastProgressLog = DateTime.UtcNow;
+            Program.Log($"[ImplicitFtps] {host}: uploading {fileBytes} bytes to {remotePath} (budget {budget.TotalSeconds:F0}s, stall abort {UploadBudget.StallAfter.TotalSeconds:F0}s)");
             int n;
             while ((n = await file.ReadAsync(buf, ct)) > 0)
-                await dataStream.WriteAsync(buf.AsMemory(0, n), ct);
+            {
+                var writeTask = dataStream.WriteAsync(buf.AsMemory(0, n), ct).AsTask();
+                var winner = await Task.WhenAny(writeTask, Task.Delay(UploadBudget.StallAfter, ct));
+                if (winner != writeTask)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    writeTask.ContinueWith(t => { var ignored = t.Exception; },
+                        TaskContinuationOptions.OnlyOnFaulted);
+                    try { data.Dispose(); } catch { /* aborting */ }
+                    return (false, $"FTPS upload stalled: no bytes moved for {UploadBudget.StallAfter.TotalSeconds:F0}s at {sent}/{fileBytes} bytes to {host} — session aborted, drain and retry");
+                }
+                await writeTask;
+                sent += n;
+                if (DateTime.UtcNow - lastProgressLog >= TimeSpan.FromSeconds(5))
+                {
+                    lastProgressLog = DateTime.UtcNow;
+                    var secs = Math.Max(0.1, (DateTime.UtcNow - transferStarted).TotalSeconds);
+                    Program.Log($"[ImplicitFtps] {host}: upload progress {sent}/{fileBytes} bytes ({(fileBytes > 0 ? sent * 100 / fileBytes : 100)}%, {sent / secs / 1024:F0} KiB/s)");
+                }
+            }
             await dataStream.FlushAsync(ct);
-            dataStream.Dispose();
+            Program.Log($"[ImplicitFtps] {host}: upload sent {sent}/{fileBytes} bytes in {(DateTime.UtcNow - transferStarted).TotalSeconds:F1}s, awaiting completion reply");
+            await CloseDataStreamBoundedAsync(dataStream);
             data.Dispose();
             stage = "upload completion reply";
             var (storOk, storReply) = await ReadCompletionAsync(controlStream, ct);
@@ -5827,9 +5910,24 @@ internal static class ImplicitFtps
             using var ms = new MemoryStream();
             var buf = new byte[8192];
             int n;
-            while ((n = await dataStream.ReadAsync(buf, ct)) > 0)
+            while (true)
+            {
+                var readTask = dataStream.ReadAsync(buf, ct).AsTask();
+                var winner = await Task.WhenAny(readTask, Task.Delay(UploadBudget.StallAfter, ct));
+                if (winner != readTask)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    readTask.ContinueWith(t => { var ignored = t.Exception; },
+                        TaskContinuationOptions.OnlyOnFaulted);
+                    try { data.Dispose(); } catch { /* aborting */ }
+                    return (false, new List<CurlFtps.FtpEntry>(),
+                        $"FTPS listing stalled: no bytes for {UploadBudget.StallAfter.TotalSeconds:F0}s from {host} — session aborted");
+                }
+                n = await readTask;
+                if (n == 0) break;
                 await ms.WriteAsync(buf.AsMemory(0, n), ct);
-            dataStream.Dispose();
+            }
+            await CloseDataStreamBoundedAsync(dataStream);
             data.Dispose();
             stage = "listing completion reply";
             var (listOk, listReply) = await ReadCompletionAsync(controlStream, ct);
@@ -5873,6 +5971,12 @@ internal static class ImplicitFtps
     }
 
 
+    private static async Task CloseDataStreamBoundedAsync(SslStream stream)
+    {
+        try { await stream.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(2)); } catch { /* best effort */ }
+        try { stream.Dispose(); } catch { /* best effort */ }
+    }
+
     // Graceful session teardown: QUIT + TLS close_notify so the
     // printer frees its single FTPS slot immediately instead of
     // holding it until timeout (too-many-connections source).
@@ -5884,7 +5988,13 @@ internal static class ImplicitFtps
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             await SendAsync(stream, "QUIT", cts.Token);
             try { await ReadReplyAsync(stream, cts.Token); } catch { /* closing anyway */ }
-            try { await stream.ShutdownAsync(); } catch { /* best effort */ }
+            // BOUNDED TEARDOWN (2026.1212.1006): ShutdownAsync
+            // with no timeout can hang forever waiting for the
+            // peer's close_notify — holding the FtpsPool lease
+            // and queueing every later op behind a dead
+            // session (Dec 12 second relaunch shape). 2 s max,
+            // then dispose closes the socket regardless.
+            try { await stream.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(2)); } catch { /* best effort */ }
         }
         catch { /* best effort — dispose closes socket */ }
     }
