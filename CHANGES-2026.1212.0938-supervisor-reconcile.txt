@@ -1,0 +1,17 @@
+2026.1212.0938-supervisor-reconcile (Dec 12, 2026)
+Supervisor loop: stale update-state (0758) vs actual running
+app (0900, self-updated in place) looped download/build/
+failed-switch/kill every 5 min; pinned supervisor never
+refreshed (copy only when absent) so restart-on-failure code
+never reached it; 9 stale C3DBridge-update.ps1 from Dec 11.
+- Supervisor reconciles state from actual running app before
+  deciding; running == desired => no switch, ensure alive.
+- Bridge startup reconcile + supervisor self-refresh + stale
+  update-script cleanup (>30 min powershell).
+- Every supervisor failure path ends ensure-alive; switch
+  restore only what changed; rollback restore retry.
+- Installer always refreshes supervisor, reconciles state.
+- Version validation first 3 number sets only everywhere
+  (Marlena): same core diff slug equal, older core update,
+  newer core no downgrade, explicit older desired = rollback.
+Harness ab ALL PASS incl. exact live loop case. dotnet 0 errors.

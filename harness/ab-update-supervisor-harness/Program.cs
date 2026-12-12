@@ -160,5 +160,120 @@ if (File.Exists("/tmp/php-manifest.json"))
     }
 }
 
+
+// ---- 2026.1212.0938-supervisor-reconcile exact live cases ----
+// Live loop: state active=0758, app actually runs 0900
+// (self-updated in place), desired=0900. Reconcile must
+// correct state and Decide must be UpToDate (no switch).
+var live = UpdateSupervisor.Reconcile("app",
+    "2026.1212.0758-ab-update-supervisor", "app",
+    "2026.1212.0900-orders-priority-shipped-replenish",
+    "2026.1212.0900-orders-priority-shipped-replenish", healthFresh: true);
+Check("reconcile: stale state corrected to actual 0900",
+    live.Changed && live.ActiveVersion == "2026.1212.0900-orders-priority-shipped-replenish", live.Reason);
+Check("reconcile: running==desired => UpToDate, no switch",
+    UpdateSupervisor.Decide("2026.1212.0900-orders-priority-shipped-replenish",
+        live.ActiveVersion, true, null).Kind == UpdateDecisionKind.UpToDate);
+Check("reconcile: without reconcile it would wrongly Install (the loop)",
+    UpdateSupervisor.Decide("2026.1212.0900-orders-priority-shipped-replenish",
+        "2026.1212.0758-ab-update-supervisor", true, null).Kind == UpdateDecisionKind.Install);
+// Fresh health outranks exe; stale health does not.
+Check("reconcile: fresh health wins over exe",
+    UpdateSupervisor.Reconcile("app-a", "2026.1212.0758-ab-update-supervisor",
+        "app-a", "2026.1212.0830-canonical-version-verify",
+        "2026.1212.0900-orders-priority-shipped-replenish", true)
+        .ActiveVersion == "2026.1212.0900-orders-priority-shipped-replenish");
+Check("reconcile: stale health ignored, exe wins",
+    UpdateSupervisor.Reconcile("app-a", "2026.1212.0758-ab-update-supervisor",
+        "app-a", "2026.1212.0830-canonical-version-verify",
+        "2026.1212.0900-orders-priority-shipped-replenish", false)
+        .ActiveVersion == "2026.1212.0830-canonical-version-verify");
+Check("reconcile: matching state unchanged",
+    !UpdateSupervisor.Reconcile("app-b", "2026.1212.0900-orders-priority-shipped-replenish",
+        "app-b", "2026.1212.0900-orders-priority-shipped-replenish", null, false).Changed);
+Check("reconcile: no evidence keeps stored",
+    !UpdateSupervisor.Reconcile("app", "2026.1212.0758-ab-update-supervisor",
+        null, null, null, false).Changed);
+Check("reconcile: slot corrected from process path",
+    UpdateSupervisor.Reconcile("app-a", "2026.1212.0900-orders-priority-shipped-replenish",
+        "app", "2026.1212.0900-orders-priority-shipped-replenish", null, false)
+        is { Changed: true, ActiveSlot: "app" });
+// Slot derivation
+Check("slot: slots/app-b path", UpdateSupervisor.SlotFromExePath(
+    @"D:\C3D-Tools\Bridge", @"D:\C3D-Tools\Bridge\slots\app-b\C3DBridge.exe") == "app-b");
+Check("slot: app path", UpdateSupervisor.SlotFromExePath(
+    @"D:\C3D-Tools\Bridge", @"D:\C3D-Tools\Bridge\app\C3DBridge.exe") == "app");
+Check("slot: supervisor path", UpdateSupervisor.SlotFromExePath(
+    @"D:\C3D-Tools\Bridge", @"D:\C3D-Tools\Bridge\supervisor\C3DBridge.exe") == "supervisor");
+Check("slot: outside root null", UpdateSupervisor.SlotFromExePath(
+    @"D:\C3D-Tools\Bridge", @"C:\elsewhere\C3DBridge.exe") is null);
+// Stale update scripts: 9 from Dec 11 still present Dec 12.
+var nowUtc = new DateTime(2026, 12, 12, 14, 37, 0, DateTimeKind.Utc);
+Check("stale script: Dec 11 powershell update script is stale",
+    UpdateSupervisor.IsStaleUpdateScript("powershell",
+        @"powershell -File C:\Users\Admin\AppData\Local\Temp\C3DBridge-update.ps1",
+        nowUtc.AddDays(-1), nowUtc));
+Check("stale script: young update script kept",
+    !UpdateSupervisor.IsStaleUpdateScript("powershell.exe",
+        @"-File C:\Temp\C3DBridge-update.ps1", nowUtc.AddMinutes(-5), nowUtc));
+Check("stale script: other powershell kept",
+    !UpdateSupervisor.IsStaleUpdateScript("powershell",
+        @"-File D:\C3D-Tools\Bridge\Install-C3DBridge.ps1", nowUtc.AddDays(-1), nowUtc));
+Check("stale script: non-powershell kept",
+    !UpdateSupervisor.IsStaleUpdateScript("C3DBridge",
+        "C3DBridge-update.ps1", nowUtc.AddDays(-1), nowUtc));
+// Supervisor self-refresh judge
+Check("refresh: pinned older than active => refresh",
+    UpdateSupervisor.SupervisorRefreshNeeded(
+        "2026.1212.0758-ab-update-supervisor", "2026.1212.0938-supervisor-reconcile"));
+Check("refresh: unmarked pinned => refresh",
+    UpdateSupervisor.SupervisorRefreshNeeded(null, "2026.1212.0938-supervisor-reconcile"));
+Check("refresh: same core => no refresh",
+    !UpdateSupervisor.SupervisorRefreshNeeded(
+        "2026.1212.0938-main", "2026.1212.0938-supervisor-reconcile"));
+// Failure plan: no stage leaves bridge down
+foreach (var stage in new[] { "switch", "health-gate", "rollback", "download",
+             "slot-build", "manifest", "verify", "config", "pass" })
+    Check($"failure plan {stage}: bridge ends running",
+        UpdateSupervisor.FailurePlan(stage).Contains("restart")
+        || UpdateSupervisor.FailurePlan(stage).Contains("ensure alive"),
+        UpdateSupervisor.FailurePlan(stage));
+
+
+// ---- core-only version validation (Marlena Dec 12 2026) ----
+// First 3 number sets, ignore after.
+Check("core: same core diff slug equal",
+    Updater.CompareVersionCores("2026.1212.0938-supervisor-reconcile",
+        "2026.1212.0938-main") == 0
+    && Updater.IsSameVersion("2026.1212.0938-a", "2026.1212.0938-b"));
+Check("core: 4th numeric set ignored",
+    Updater.CompareVersionCores("2026.1212.0938.9-x", "2026.1212.0938.1-y") == 0
+    && Updater.VersionCore("2026.1212.0938.9-x") == "2026.1212.0938");
+Check("core: older core is older",
+    Updater.CompareVersionCores("2026.1212.0900-orders-priority-shipped-replenish",
+        "2026.1212.0938-supervisor-reconcile") < 0);
+Check("core: newer core is newer",
+    Updater.CompareVersionCores("2026.1212.0938-supervisor-reconcile",
+        "2026.1212.0900-orders-priority-shipped-replenish") > 0);
+Check("core: desired same core diff slug => UpToDate no switch",
+    UpdateSupervisor.Decide("2026.1212.0938-main",
+        "2026.1212.0938-supervisor-reconcile", true, null).Kind
+        == UpdateDecisionKind.UpToDate);
+Check("core: desired newer core => Install (update)",
+    UpdateSupervisor.Decide("2026.1212.0938-supervisor-reconcile",
+        "2026.1212.0900-orders-priority-shipped-replenish", true, null).Kind
+        == UpdateDecisionKind.Install);
+Check("core: desired explicitly older core => Install (rollback)",
+    UpdateSupervisor.Decide("2026.1212.0900-orders-priority-shipped-replenish",
+        "2026.1212.0938-supervisor-reconcile", true, null).Kind
+        == UpdateDecisionKind.Install);
+Check("core: self-update same/older core never downgrades",
+    !Updater.IsUpdateAvailable("2026.1212.0938-other-slug")
+    && !Updater.IsUpdateAvailable("2026.1212.0900-orders-priority-shipped-replenish"));
+Check("core: verify regex accepts 4th set + slug",
+    System.Text.RegularExpressions.Regex.IsMatch(
+        "C3D Print Bridge 2026.1212.0938.2-supervisor-reconcile",
+        Updater.CanonicalVersionRegex("2026.1212.0938-main")));
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;

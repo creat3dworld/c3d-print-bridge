@@ -318,8 +318,13 @@ public static class Updater
     /// seconds forever — the 1790 auto-update loop.)</summary>
     public static string VersionCore(string version)
     {
-        var m = Regex.Match(version.Trim(), @"^(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[A-Za-z0-9._-]*)?$");
-        if (m.Success) return m.Groups[1].Value;
+        // Marlena Dec 12 2026: validation on the FIRST 3
+        // sets of numbers (YYYY.MMDD.HHMM), ignore everything
+        // after — slug and any 4th numeric set never affect
+        // newer/equal/desired/switch decisions. Full slug is
+        // still displayed and stored.
+        var m = Regex.Match(version.Trim(), @"^(\d+)\.(\d+)\.(\d+)(?:\.\d+)?(?:-[A-Za-z0-9._-]*)?$");
+        if (m.Success) return $"{m.Groups[1].Value}.{m.Groups[2].Value}.{m.Groups[3].Value}";
         var stamp = Regex.Match(version.Trim(), @"^(\d{12})(?:-[A-Za-z0-9._-]*)?$");
         if (stamp.Success) return stamp.Groups[1].Value;
         return version.Trim();
@@ -339,31 +344,33 @@ public static class Updater
     /// a longer core never prefix-matches.</summary>
     public static string CanonicalVersionRegex(string version)
         => @"(?<![0-9.])" + Regex.Escape(VersionCore(version))
-           + @"(?:-[A-Za-z0-9._-]*)?(?![0-9])";
+           + @"(?:\.\d+)?(?:-[A-Za-z0-9._-]*)?(?![0-9])";
 
-    private static int CompareVersions(string a, string b)
+    /// <summary>THE version compare (Marlena Dec 12 2026):
+    /// first 3 number sets only, slug ignored. -1/0/1.
+    /// Same core different slug = 0 (equal, no switch, no
+    /// update). Older core = -1. A 12-digit stamp core is
+    /// read as its 3 sets so it compares against dotted.</summary>
+    public static int CompareVersionCores(string a, string b)
     {
-        // Compare cores only: a suffix difference alone
-        // (e.g. -install-slicers vs plain) is never an
-        // update. Equal cores mean up to date; only a
-        // strictly greater GitHub core is an update.
-        a = VersionCore(a);
-        b = VersionCore(b);
-        var aStamp = a.Length == 12 && a.All(char.IsDigit);
-        var bStamp = b.Length == 12 && b.All(char.IsDigit);
-        if (aStamp && bStamp) return string.CompareOrdinal(a, b);
-        if (aStamp) return 1;
-        if (bStamp) return -1;
-        var pa = a.Split('.').Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
-        var pb = b.Split('.').Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
-        for (var i = 0; i < Math.Max(pa.Length, pb.Length); i++)
+        static int[] Sets(string v)
         {
-            var x = i < pa.Length ? pa[i] : 0;
-            var y = i < pb.Length ? pb[i] : 0;
-            if (x != y) return x.CompareTo(y);
+            var core = VersionCore(v);
+            if (core.Length == 12 && core.All(char.IsDigit))
+                return new[] { int.Parse(core[..4]), int.Parse(core[4..8]), int.Parse(core[8..12]) };
+            var parts = core.Split('.')
+                .Select(s => int.TryParse(s, out var n) ? n : 0).ToArray();
+            return parts.Concat(new[] { 0, 0, 0 }).Take(3).ToArray();
         }
+        var pa = Sets(a);
+        var pb = Sets(b);
+        for (var i = 0; i < 3; i++)
+            if (pa[i] != pb[i]) return pa[i].CompareTo(pb[i]);
         return 0;
     }
+
+    private static int CompareVersions(string a, string b)
+        => CompareVersionCores(a, b);
 
     /// <summary>UPDATE-NOTIFY (2026.1206.1805): whether a
     /// dashboard-advertised latest version is strictly newer

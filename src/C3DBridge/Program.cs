@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1212.0927-bridge-never-down";
+    public const string Version = "2026.1212.0938-supervisor-reconcile";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -84,9 +84,11 @@ public static class Program
         // the old one ran exited as "already running"
         // instead of taking over). The deploy procedure
         // (stop the old process first) masked it.
+        // First 3 number sets only (Marlena Dec 12 2026):
+        // slug and any 4th set never order versions.
         var numeric = v.Split('-')[0];
-        var parts = numeric.Split('.');
-        if ((parts.Length == 3 || parts.Length == 4) && parts.All(x => x.All(char.IsDigit)))
+        var parts = numeric.Split('.').Take(3).ToArray();
+        if (parts.Length == 3 && parts.All(x => x.Length > 0 && x.All(char.IsDigit)))
             return string.Join(".", parts.Select(x => x.PadLeft(4, '0')));
         return "0000";
     }
@@ -361,6 +363,7 @@ public static class Program
             {
                 if (!TryTakeSingleInstance()) return 0;
                 try { FreeConsole(); } catch { }
+                UpdateSupervisor.BridgeStartupReconcile();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new TrayApplicationContext());
@@ -382,6 +385,7 @@ public static class Program
         {
             if (!TryTakeSingleInstance()) return 0;
             try { FreeConsole(); } catch { }
+            UpdateSupervisor.BridgeStartupReconcile();
             // DEBUG MODE (2026.1119.1756): a configured capture
             // window starts at bridge start, AFTER the
             // single-instance check AND after FreeConsole.
@@ -423,6 +427,7 @@ public static class Program
         // single-instance check runs here, so start the window
         // before the Worker.
         if (cfg.DebugCaptureMinutes > 0) DebugCapture.Start(cfg.DebugCaptureMinutes);
+        UpdateSupervisor.BridgeStartupReconcile();
         Log("C3D Print Bridge starting. Press Ctrl+C to stop.");
         // PROMPT-FREE UPDATES (2026.1206.1806): one line per
         // start, so a non-elevated bridge is visible in the

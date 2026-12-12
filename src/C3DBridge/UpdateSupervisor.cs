@@ -259,6 +259,109 @@ public static class UpdateSupervisor
         catch (Exception ex) { return $"health file unreadable: {ex.Message}"; }
     }
 
+    // ---- pure: state reconciliation (2026.1212.0938-supervisor-reconcile) ----
+    //
+    // Live Dec 12 2026 loop: update-state.json said
+    // active_version=2026.1212.0758-ab-update-supervisor while
+    // app actually ran 2026.1212.0900-orders-priority-shipped-
+    // replenish (bridge self-updated IN PLACE via the legacy
+    // updater; supervisor state was never reconciled). The
+    // supervisor trusted the stale state, so every 5 minutes
+    // it downloaded the desired build, built app-b, failed the
+    // switch file-in-use, killed the bridge and left it down.
+    // Rule from here: update-state.json is a cache, never the
+    // truth. The truth is the actually-running app (fresh
+    // health file first, then the app exe's own --version,
+    // then the running process path). Reconcile BEFORE any
+    // decision; running == desired means update the state,
+    // no switch, ensure alive.
+
+    public sealed record ReconciledState(string ActiveSlot, string ActiveVersion,
+        bool Changed, string Reason);
+
+    /// <summary>Pure reconciliation: actual (health/exe/process)
+    /// wins over stored state. A fresh health version outranks
+    /// the exe version (it is the running process reporting
+    /// itself); a stale health file does not. Empty actual =
+    /// keep stored (nothing better to trust).</summary>
+    public static ReconciledState Reconcile(string storedSlot, string storedVersion,
+        string? actualSlot, string? exeVersion, string? healthVersion, bool healthFresh)
+    {
+        var actualVersion = healthFresh && !string.IsNullOrWhiteSpace(healthVersion)
+            ? healthVersion.Trim()
+            : (!string.IsNullOrWhiteSpace(exeVersion) ? exeVersion.Trim() : null);
+        var slot = !string.IsNullOrWhiteSpace(actualSlot) ? actualSlot.Trim() : storedSlot;
+        if (actualVersion is null)
+            return new(storedSlot, storedVersion, slot != storedSlot,
+                slot != storedSlot
+                    ? $"active slot corrected {storedSlot} -> {slot} from running process path; version unverified, kept {storedVersion}"
+                    : "no actual version evidence; stored state kept");
+        var changed = slot != storedSlot || !Updater.IsSameVersion(actualVersion, storedVersion);
+        return new(slot, actualVersion, changed, changed
+            ? $"state reconciled from actual running app: {storedSlot} ({storedVersion}) -> {slot} ({actualVersion})"
+            : $"state already matches actual running app {slot} ({actualVersion})");
+    }
+
+    /// <summary>Slot name from an exe path under the install
+    /// root: slots\app-a|app-b, app, supervisor, else null.</summary>
+    public static string? SlotFromExePath(string installRoot, string? exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath)) return null;
+        var root = Path.GetFullPath(installRoot).TrimEnd('\\', '/');
+        var full = Path.GetFullPath(exePath);
+        if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return null;
+        var rel = full[root.Length..].TrimStart('\\', '/');
+        var parts = rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 2 && parts[0].Equals("slots", StringComparison.OrdinalIgnoreCase)
+            && parts[1] is "app-a" or "app-b")
+            return parts[1].ToLowerInvariant();
+        if (parts.Length >= 1 && parts[0].Equals("app", StringComparison.OrdinalIgnoreCase))
+            return "app";
+        if (parts.Length >= 1 && parts[0].Equals("supervisor", StringComparison.OrdinalIgnoreCase))
+            return "supervisor";
+        return null;
+    }
+
+    /// <summary>Pure stale-update-script judge: a powershell /
+    /// pwsh process whose command line runs the legacy
+    /// C3DBridge-update.ps1 and which has been alive longer
+    /// than the threshold (30 min; a real update script is
+    /// bounded well under that) is stale and safe to kill.
+    /// 9 such processes from Dec 11 were still present Dec 12.</summary>
+    public static bool IsStaleUpdateScript(string? processName, string? commandLine,
+        DateTime startUtc, DateTime nowUtc, TimeSpan? threshold = null)
+    {
+        var name = (processName ?? "").Trim().ToLowerInvariant();
+        if (name.EndsWith(".exe")) name = name[..^4];
+        if (name is not ("powershell" or "pwsh")) return false;
+        if (string.IsNullOrWhiteSpace(commandLine)
+            || !commandLine.Contains("C3DBridge-update.ps1", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return nowUtc - startUtc > (threshold ?? TimeSpan.FromMinutes(30));
+    }
+
+    /// <summary>Pure supervisor-refresh judge: the pinned
+    /// supervisor copy must be refreshed whenever its version
+    /// marker differs from the active app version. Before
+    /// this, the installer copied it only when absent, so the
+    /// pinned supervisor never received new code — including
+    /// the 2026.1212.0927 restart-on-switch-failure fix, which
+    /// is why the live loop still left the bridge down.</summary>
+    public static bool SupervisorRefreshNeeded(string? pinnedVersion, string? activeVersion)
+        => !string.IsNullOrWhiteSpace(activeVersion)
+           && !Updater.IsSameVersion(pinnedVersion, activeVersion);
+
+    /// <summary>Pure failure plan: EVERY supervisor failure
+    /// stage ends with the bridge running on the previous /
+    /// active slot. There is no stage whose correct outcome
+    /// is "bridge down".</summary>
+    public static string FailurePlan(string stage) => stage switch
+    {
+        "switch" or "health-gate" or "rollback" =>
+            "restore junction to previous slot, restore state, restart bridge, verify alive",
+        _ => "bridge untouched on active slot; ensure alive before reporting",
+    };
+
     private static bool BridgeProcessRunning() =>
         Process.GetProcessesByName("C3DBridge").Any(p => p.Id != Environment.ProcessId);
 
@@ -272,8 +375,11 @@ public static class UpdateSupervisor
     {
         try
         {
-            var activeDir = SlotDir(installRoot, state.ActiveSlot);
-            var healthPath = Path.Combine(activeDir, "bridge-health.json");
+            // Health lives where the running bridge writes
+            // it: app\ first (task path), then the slot dir.
+            var healthPath = Path.Combine(installRoot, "app", "bridge-health.json");
+            if (!File.Exists(healthPath))
+                healthPath = Path.Combine(SlotDir(installRoot, state.ActiveSlot), "bridge-health.json");
             var reason = BridgeDownReason(
                 File.Exists(healthPath) ? File.ReadAllText(healthPath) : null,
                 BridgeProcessRunning(), DateTime.UtcNow);
@@ -287,6 +393,229 @@ public static class UpdateSupervisor
             Log(installRoot, "watchdog: bridge restart issued");
         }
         catch (Exception ex) { Log(installRoot, $"watchdog restart failed ({context}): {ex.Message}"); }
+    }
+
+    // ---- actual evidence + reconciliation (2026.1212.0938) ----
+
+    private static (string? Version, bool Fresh) HealthEvidence(string dir)
+    {
+        try
+        {
+            var path = Path.Combine(dir, "bridge-health.json");
+            if (!File.Exists(path)) return (null, false);
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            var r = doc.RootElement;
+            string? Str(string n) => r.TryGetProperty(n, out var e)
+                && e.ValueKind == JsonValueKind.String ? e.GetString() : null;
+            var fresh = DateTime.TryParse(Str("last_heartbeat_utc"),
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal
+                    | System.Globalization.DateTimeStyles.AssumeUniversal, out var hb)
+                && DateTime.UtcNow - hb < TimeSpan.FromMinutes(3);
+            return (Str("version"), fresh);
+        }
+        catch { return (null, false); }
+    }
+
+    /// <summary>Reconcile stored state from the actual running
+    /// app BEFORE any decision. Evidence order: fresh health
+    /// in app\ (the scheduled-task path), then active slot,
+    /// then app exe --version, then running process path for
+    /// the slot. Changed state is written back and the ETag
+    /// cleared so the next manifest read is fresh. Returns
+    /// the reconcile verdict for logging/reporting.</summary>
+    internal static ReconciledState ReconcileStateInPlace(string installRoot, SlotState state)
+    {
+        var appDir = Path.Combine(installRoot, "app");
+        var (healthVersion, healthFresh) = HealthEvidence(appDir);
+        if (healthVersion is null || !healthFresh)
+        {
+            var (slotHealth, slotFresh) = HealthEvidence(SlotDir(installRoot, state.ActiveSlot));
+            if (slotFresh) { healthVersion = slotHealth; healthFresh = true; }
+            else healthVersion ??= slotHealth;
+        }
+        var exeVersion = ReadExeVersion(Path.Combine(appDir, "C3DBridge.exe"));
+        string? actualSlot = null;
+        // Junction target is the strongest slot evidence.
+        try
+        {
+            var link = new DirectoryInfo(appDir).LinkTarget;
+            if (link is not null)
+                actualSlot = SlotFromExePath(installRoot,
+                    Path.Combine(Path.GetFullPath(link), "C3DBridge.exe"));
+        }
+        catch { }
+        if (actualSlot is null)
+        {
+            foreach (var proc in Process.GetProcessesByName("C3DBridge"))
+            {
+                if (proc.Id == Environment.ProcessId) continue;
+                try
+                {
+                    var slot = SlotFromExePath(installRoot, proc.MainModule?.FileName);
+                    if (slot is not null && slot != "supervisor") { actualSlot = slot; break; }
+                }
+                catch { }
+            }
+        }
+        // A real app directory (no junction) IS slot "app",
+        // whatever stale state claims.
+        if (actualSlot is null && Directory.Exists(appDir)
+            && new DirectoryInfo(appDir).LinkTarget is null)
+            actualSlot = "app";
+        var verdict = Reconcile(state.ActiveSlot, state.ActiveVersion,
+            actualSlot, exeVersion, healthVersion, healthFresh);
+        if (verdict.Changed)
+        {
+            state.ActiveSlot = verdict.ActiveSlot;
+            state.ActiveVersion = verdict.ActiveVersion;
+            state.ManifestEtag = "";
+            state.LastResult = "reconciled";
+            state.LastReason = verdict.Reason;
+            try { WriteState(installRoot, state); } catch { }
+            Log(installRoot, verdict.Reason);
+        }
+        return verdict;
+    }
+
+    public const string SupervisorVersionFileName = "supervisor-version.txt";
+
+    /// <summary>Refresh the pinned supervisor copy from the
+    /// active app when versions differ (self-refresh). The
+    /// running supervisor exe is renamed aside (allowed for a
+    /// running exe) rather than overwritten in place; pin,
+    /// log, lock and staging in supervisor\ are preserved.
+    /// Never throws; returns a plain reason.</summary>
+    internal static string RefreshSupervisorExe(string installRoot, string sourceDir, string sourceVersion)
+    {
+        try
+        {
+            var supDir = Path.Combine(installRoot, SupervisorDirName);
+            Directory.CreateDirectory(supDir);
+            var markerPath = Path.Combine(supDir, SupervisorVersionFileName);
+            var pinned = File.Exists(markerPath) ? File.ReadAllText(markerPath).Trim() : null;
+            if (!SupervisorRefreshNeeded(pinned, sourceVersion)
+                && File.Exists(Path.Combine(supDir, "C3DBridge.exe")))
+                return $"supervisor already at {sourceVersion}";
+            if (!File.Exists(Path.Combine(sourceDir, "C3DBridge.exe")))
+                return $"supervisor refresh skipped: no C3DBridge.exe in {sourceDir}";
+            var stamp = DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+            foreach (var file in Directory.GetFiles(sourceDir))
+            {
+                var name = Path.GetFileName(file);
+                if (name is "bridge-config.json" or "bridge-key.txt" or "bridge.log"
+                    or "bridge-health.json") continue;
+                var dest = Path.Combine(supDir, name);
+                try { File.Copy(file, dest, overwrite: true); }
+                catch (IOException)
+                {
+                    // Locked (running supervisor): rename aside, copy fresh.
+                    try { File.Move(dest, dest + ".aside-" + stamp); } catch { }
+                    File.Copy(file, dest, overwrite: true);
+                }
+            }
+            File.WriteAllText(markerPath, sourceVersion + Environment.NewLine);
+            Log(installRoot, $"supervisor refreshed {pinned ?? "unmarked"} -> {sourceVersion}");
+            return $"supervisor refreshed to {sourceVersion}";
+        }
+        catch (Exception ex)
+        {
+            Log(installRoot, $"supervisor refresh failed: {ex.Message}");
+            return $"supervisor refresh failed: {ex.Message}";
+        }
+    }
+
+    /// <summary>Kill stale legacy update-script processes
+    /// (powershell running C3DBridge-update.ps1 for >30 min).
+    /// Bounded CIM query; never throws; returns kill count.
+    /// The query process itself is young, so the age judge
+    /// excludes it even though its command line names the
+    /// script.</summary>
+    internal static async Task<int> CleanupStaleUpdateScriptsAsync(string installRoot)
+    {
+        try
+        {
+            if (!OperatingSystem.IsWindows()) return 0;
+            var (exit, output) = await RunBoundedAsync("powershell.exe",
+                "-NoProfile -ExecutionPolicy Bypass -Command \""
+                + "Get-CimInstance Win32_Process -Filter \\\"Name='powershell.exe' OR Name='pwsh.exe'\\\" | "
+                + "ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.ProcessId, $_.Name, "
+                + "$_.CreationDate.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'), $_.CommandLine }\"",
+                TimeSpan.FromSeconds(20));
+            if (exit != 0) return 0;
+            var killed = 0;
+            foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var parts = line.Trim().Split('|', 4);
+                if (parts.Length < 4 || !int.TryParse(parts[0], out var pid)) continue;
+                if (pid == Environment.ProcessId) continue;
+                if (!DateTime.TryParse(parts[2], System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AdjustToUniversal
+                            | System.Globalization.DateTimeStyles.AssumeUniversal, out var start))
+                    continue;
+                if (!IsStaleUpdateScript(parts[1], parts[3], start, DateTime.UtcNow)) continue;
+                try
+                {
+                    Process.GetProcessById(pid).Kill(entireProcessTree: true);
+                    killed++;
+                    Log(installRoot, $"killed stale update-script process {pid} (started {parts[2]})");
+                }
+                catch (Exception ex) { Log(installRoot, $"stale update-script {pid} kill failed: {ex.Message}"); }
+            }
+            return killed;
+        }
+        catch (Exception ex)
+        {
+            Log(installRoot, $"stale update-script cleanup failed: {ex.Message}");
+            return 0;
+        }
+    }
+
+    /// <summary>Bridge-startup reconcile (2026.1212.0938):
+    /// the running bridge is the truth. On every start it
+    /// (1) reconciles update-state.json to its own version /
+    /// slot, (2) refreshes the pinned supervisor copy to its
+    /// own build, (3) kills stale legacy update scripts.
+    /// This is what breaks the Dec 12 loop even when the
+    /// pinned supervisor is still old code: the first start
+    /// of a self-updated bridge fixes state + supervisor
+    /// before the next 5-minute supervisor pass. Bounded,
+    /// never throws, never blocks startup on failure.</summary>
+    public static void BridgeStartupReconcile()
+    {
+        try
+        {
+            var appDir = Config.AppDir;
+            var slot = SlotFromExePath(
+                Directory.GetParent(appDir)?.FullName ?? appDir,
+                Path.Combine(appDir, "C3DBridge.exe"));
+            // Install root: parent of app\, or two up from slots\app-x.
+            var installRoot = slot is "app-a" or "app-b"
+                ? Directory.GetParent(Directory.GetParent(appDir)!.FullName)!.FullName
+                : Directory.GetParent(appDir)?.FullName;
+            if (installRoot is null) return;
+            var state = ReadState(installRoot);
+            if (state is null) return; // not migrated yet; installer owns that
+            var verdict = Reconcile(state.ActiveSlot, state.ActiveVersion,
+                slot, Program.Version, Program.Version, healthFresh: true);
+            if (verdict.Changed)
+            {
+                state.ActiveSlot = verdict.ActiveSlot;
+                state.ActiveVersion = verdict.ActiveVersion;
+                state.ManifestEtag = "";
+                state.LastResult = "reconciled";
+                state.LastReason = verdict.Reason + " (bridge startup)";
+                WriteState(installRoot, state);
+                Program.Log($"[update-supervisor] {verdict.Reason}");
+            }
+            var refresh = RefreshSupervisorExe(installRoot, appDir, Program.Version);
+            if (refresh.Contains("refreshed")) Program.Log($"[update-supervisor] {refresh}");
+            _ = Task.Run(() => CleanupStaleUpdateScriptsAsync(installRoot));
+        }
+        catch (Exception ex)
+        {
+            try { Program.Log($"[update-supervisor] startup reconcile failed: {ex.Message}"); } catch { }
+        }
     }
 
     // ---- state file ----
@@ -388,6 +717,8 @@ public static class UpdateSupervisor
         catch (Exception ex)
         {
             Log(installRoot, $"pass failed: {ex.Message}");
+            try { ReconcileStateInPlace(installRoot, state); } catch { }
+            await EnsureBridgeAliveAsync(installRoot, state, "pass failure");
             state.LastResult = "failed";
             state.LastReason = ex.Message;
             try { WriteState(installRoot, state); } catch { }
@@ -476,21 +807,32 @@ public static class UpdateSupervisor
 
     private static async Task<int> RunPassAsync(string installRoot, SlotState state)
     {
+        // 0. RECONCILE FIRST (2026.1212.0938-supervisor-reconcile):
+        // stored state is a cache; the actual running app is
+        // the truth. A bridge that self-updated in place must
+        // never look like the old version to this pass — that
+        // mismatch looped download/build/failed-switch/kill
+        // every 5 minutes on Dec 12 2026.
+        ReconcileStateInPlace(installRoot, state);
+        await CleanupStaleUpdateScriptsAsync(installRoot);
         var activeDir = SlotDir(installRoot, state.ActiveSlot);
-        var cfg = ReadLocalConfig(activeDir);
+        // Config lives in app\ (junction / real dir) even if
+        // the slot dir copy is stale; fall back to slot dir.
+        var cfg = ReadLocalConfig(Path.Combine(installRoot, "app"))
+                  ?? ReadLocalConfig(activeDir);
         if (cfg is null)
         {
             Log(installRoot, "cannot read bridge-config.json / dashboard URL from active slot");
+            await EnsureBridgeAliveAsync(installRoot, state, "config unreadable");
             return 2;
         }
         if (cfg.ApiKey is null)
         {
+            await EnsureBridgeAliveAsync(installRoot, state, "no API key");
             await ReportAsync(installRoot, cfg, state, "failed", "",
                 "no bridge API key stored; manifest cannot be read");
             return 1;
         }
-        if (string.IsNullOrWhiteSpace(state.ActiveVersion))
-            state.ActiveVersion = ReadExeVersion(Path.Combine(activeDir, "C3DBridge.exe")) ?? "";
 
         await EnsureBridgeAliveAsync(installRoot, state, "pass start");
         // 1. Pull the manifest (read-only, ETag cheap poll).
@@ -507,6 +849,8 @@ public static class UpdateSupervisor
             if (resp.StatusCode == System.Net.HttpStatusCode.NotModified)
             {
                 Log(installRoot, "manifest unchanged (304)");
+                RefreshSupervisorExe(installRoot,
+                    Path.Combine(installRoot, "app"), state.ActiveVersion);
                 await EnsureBridgeAliveAsync(installRoot, state, "manifest 304");
                 return 0;
             }
@@ -531,6 +875,7 @@ public static class UpdateSupervisor
         }
         if (manifest is null)
         {
+            await EnsureBridgeAliveAsync(installRoot, state, "manifest parse failure");
             await ReportAsync(installRoot, cfg, state, "failed", "",
                 "manifest did not parse");
             return 1;
@@ -542,6 +887,7 @@ public static class UpdateSupervisor
         var (verified, verifyReason, pinToStore) = VerifyManifest(manifest, pinned);
         if (!verified)
         {
+            await EnsureBridgeAliveAsync(installRoot, state, "manifest verify failure");
             await ReportAsync(installRoot, cfg, state, "failed",
                 manifest.DesiredVersion, verifyReason);
             return 1;
@@ -561,12 +907,19 @@ public static class UpdateSupervisor
             manifest.AutoUpdate && cfg.AutoUpdate, busy);
         if (decision.Kind == UpdateDecisionKind.UpToDate)
         {
+            // Running == desired (after reconcile): update
+            // state only, NO switch, ensure alive, and refresh
+            // the pinned supervisor to this build.
+            RefreshSupervisorExe(installRoot,
+                Path.Combine(installRoot, "app"), state.ActiveVersion);
+            await EnsureBridgeAliveAsync(installRoot, state, "up to date");
             await ReportAsync(installRoot, cfg, state, "up_to_date",
                 manifest.DesiredVersion, decision.Reason);
             return 0;
         }
         if (decision.Kind == UpdateDecisionKind.Pending)
         {
+            await EnsureBridgeAliveAsync(installRoot, state, "pending");
             await ReportAsync(installRoot, cfg, state, "pending",
                 manifest.DesiredVersion, decision.Reason);
             return 0;
@@ -594,6 +947,7 @@ public static class UpdateSupervisor
         }
         catch (Exception ex)
         {
+            await EnsureBridgeAliveAsync(installRoot, state, "download failure");
             await ReportAsync(installRoot, cfg, state, "failed",
                 manifest.DesiredVersion, $"download failed: {ex.Message}");
             return 1;
@@ -604,6 +958,7 @@ public static class UpdateSupervisor
             actualSha = Convert.ToHexString(await SHA256.HashDataAsync(fs)).ToLowerInvariant();
         if (zipInfo.Length != manifest.Size || actualSha != manifest.Sha256)
         {
+            await EnsureBridgeAliveAsync(installRoot, state, "package verify failure");
             await ReportAsync(installRoot, cfg, state, "failed", manifest.DesiredVersion,
                 $"package verify failed: size {zipInfo.Length} (want {manifest.Size}), sha256 {(actualSha == manifest.Sha256 ? "ok" : "MISMATCH")}");
             return 1;
@@ -631,6 +986,7 @@ public static class UpdateSupervisor
         }
         catch (Exception ex)
         {
+            await EnsureBridgeAliveAsync(installRoot, state, "slot build failure");
             await ReportAsync(installRoot, cfg, state, "failed",
                 manifest.DesiredVersion, $"slot build failed: {ex.Message}");
             return 1;
@@ -639,6 +995,7 @@ public static class UpdateSupervisor
         var builtVersion = ReadExeVersion(Path.Combine(inactiveDir, "C3DBridge.exe"));
         if (!Updater.IsSameVersion(builtVersion, manifest.DesiredVersion))
         {
+            await EnsureBridgeAliveAsync(installRoot, state, "built version mismatch");
             await ReportAsync(installRoot, cfg, state, "failed", manifest.DesiredVersion,
                 $"built slot reports {builtVersion ?? "unknown"}, want {manifest.DesiredVersion}; not switching");
             return 1;
@@ -648,6 +1005,7 @@ public static class UpdateSupervisor
         busy = BusyReason(File.Exists(healthPath) ? File.ReadAllText(healthPath) : null);
         if (busy is not null)
         {
+            await EnsureBridgeAliveAsync(installRoot, state, "switch waits busy");
             await ReportAsync(installRoot, cfg, state, "pending", manifest.DesiredVersion,
                 $"slot {inactiveSlot} built and verified; switch waits: {busy}");
             return 0;
@@ -684,21 +1042,44 @@ public static class UpdateSupervisor
             try
             {
                 try { await StopBridgeAsync(); } catch { }
-                var restoreSlot = previousSlot == "app" ? "app-a" : previousSlot;
-                if (Directory.Exists(SlotDir(installRoot, restoreSlot)))
-                    PointAppJunction(installRoot, restoreSlot, inactiveSlot);
+                // Restore only what actually changed: if app\
+                // is still the real previous directory (stop
+                // failed before the junction step), leave it
+                // and keep slot "app" — pointing state at a
+                // nonexistent app-a was a 0927 gap. If app\
+                // became a junction or vanished, point it back
+                // at the previous slot (app-a after first move).
+                var appPath = Path.Combine(installRoot, "app");
+                var appInfo = new DirectoryInfo(appPath);
+                string restoreSlot;
+                if (appInfo.Exists && appInfo.LinkTarget is null)
+                {
+                    restoreSlot = "app";
+                }
+                else
+                {
+                    restoreSlot = previousSlot == "app" ? "app-a" : previousSlot;
+                    if (Directory.Exists(SlotDir(installRoot, restoreSlot)))
+                        PointAppJunction(installRoot, restoreSlot, inactiveSlot);
+                    else if (Directory.Exists(SlotDir(installRoot, inactiveSlot)))
+                        // Previous slot gone: keep bridge up on
+                        // the built slot rather than down.
+                        restoreSlot = inactiveSlot;
+                }
                 state.ActiveSlot = restoreSlot;
-                state.ActiveVersion = previousVersion;
+                state.ActiveVersion = restoreSlot == inactiveSlot
+                    ? (builtVersion ?? manifest.DesiredVersion) : previousVersion;
                 state.ManifestEtag = "";
                 WriteState(installRoot, state);
                 await StartBridgeAsync();
-                restartNote = "; junction restored and bridge restarted on the previous slot";
+                restartNote = $"; junction restored and bridge restarted on {restoreSlot}";
             }
             catch (Exception rex)
             {
                 restartNote = $"; restore/restart also failed: {rex.Message}";
-                await EnsureBridgeAliveAsync(installRoot, state, "switch failure");
             }
+            // EVERY switch-failure path ends ensure-alive.
+            await EnsureBridgeAliveAsync(installRoot, state, "switch failure");
             await ReportAsync(installRoot, cfg, state, "failed", manifest.DesiredVersion,
                 $"switch failed: {ex.Message}{restartNote}");
             return 1;
@@ -714,6 +1095,10 @@ public static class UpdateSupervisor
                 manifest.DesiredVersion, switchedUtc, DateTime.UtcNow, deadline);
             if (verdict.Kind == HealthVerdictKind.Healthy)
             {
+                // Self-refresh: pinned supervisor takes the
+                // new build's code for the next pass.
+                RefreshSupervisorExe(installRoot, inactiveDir,
+                    builtVersion ?? manifest.DesiredVersion);
                 await ReportAsync(installRoot, cfg, state, "succeeded",
                     manifest.DesiredVersion, verdict.Reason);
                 return 0;
@@ -737,12 +1122,31 @@ public static class UpdateSupervisor
                 }
                 catch (Exception ex)
                 {
+                    // One bounded restore retry, then ensure
+                    // alive on whatever app\ points at: up on
+                    // the new slot beats down (next pass
+                    // reconciles state from actual).
+                    try
+                    {
+                        try { await StopBridgeAsync(); } catch { }
+                        if (Directory.Exists(SlotDir(installRoot, state.PreviousSlot)))
+                            PointAppJunction(installRoot, state.PreviousSlot, inactiveSlot);
+                        state.ActiveSlot = state.PreviousSlot;
+                        state.ActiveVersion = previousVersion;
+                        state.ManifestEtag = "";
+                        WriteState(installRoot, state);
+                        await StartBridgeAsync();
+                    }
+                    catch { }
                     await EnsureBridgeAliveAsync(installRoot, state, "rollback failure");
                     await ReportAsync(installRoot, cfg, state, "failed",
                         manifest.DesiredVersion,
-                        $"health gate failed ({verdict.Reason}) and rollback failed: {ex.Message}; watchdog restart attempted");
+                        $"health gate failed ({verdict.Reason}) and rollback failed: {ex.Message}; restore retried, watchdog restart attempted");
                     return 1;
                 }
+                RefreshSupervisorExe(installRoot,
+                    SlotDir(installRoot, state.ActiveSlot), state.ActiveVersion);
+                await EnsureBridgeAliveAsync(installRoot, state, "rolled back");
                 await ReportAsync(installRoot, cfg, state, "rolled_back",
                     manifest.DesiredVersion,
                     $"health gate failed: {verdict.Reason}; back on {previousVersion}");

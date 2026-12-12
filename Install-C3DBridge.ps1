@@ -773,24 +773,53 @@ if (-not $SlotDir) {
         }
         $supervisorDir = Join-Path $InstallDir 'supervisor'
         New-Item -ItemType Directory -Force -Path $supervisorDir | Out-Null
-        if (-not (Test-Path (Join-Path $supervisorDir 'C3DBridge.exe'))) {
-            Copy-Item (Join-Path $appDir '*') $supervisorDir -Recurse -Force -Exclude @('bridge-config.json','bridge-key.txt','bridge.log','bridge-health.json','failed-slices','tools','temp','Outdated or Unknown Files')
-            Write-Host 'Update supervisor pinned under supervisor\.' -ForegroundColor Green
-        }
-        $stateFile = Join-Path $InstallDir 'update-state.json'
-        if (-not (Test-Path $stateFile)) {
-            $verOut = & (Join-Path $appDir 'C3DBridge.exe') --version 2>$null
-            $ver = ''
-            if ($verOut -match '(\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]*)?)') { $ver = $Matches[1] }
-            $slotState = [ordered]@{
-                active_slot = 'app'; active_version = $ver
-                previous_slot = ''; previous_version = ''
-                manifest_etag = ''; last_result = 'migrated'
-                last_reason = 'A/B supervisor migration'; updated_utc = ''
+        # 2026.1212.0938-supervisor-reconcile: ALWAYS refresh
+        # the pinned supervisor from the just-installed app.
+        # Copy-only-when-absent meant the pinned supervisor
+        # never received new code (incl. restart-on-switch-
+        # failure), and stale update-state looped it every
+        # 5 minutes Dec 12 2026. Locked files rename aside.
+        $verOut = & (Join-Path $appDir 'C3DBridge.exe') --version 2>$null
+        $ver = ''
+        if ($verOut -match '(\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]*)?)') { $ver = $Matches[1] }
+        foreach ($srcFile in (Get-ChildItem $appDir -File -Force -ErrorAction SilentlyContinue)) {
+            if ($srcFile.Name -in @('bridge-config.json','bridge-key.txt','bridge.log','bridge-health.json')) { continue }
+            $destFile = Join-Path $supervisorDir $srcFile.Name
+            try { Copy-Item $srcFile.FullName $destFile -Force -ErrorAction Stop }
+            catch {
+                try { Move-Item $destFile ($destFile + '.aside-' + (Get-Date -Format 'yyyyMMddHHmmss')) -Force -ErrorAction Stop } catch { }
+                Copy-Item $srcFile.FullName $destFile -Force
             }
-            $slotState | ConvertTo-Json | Set-Content $stateFile -Encoding UTF8
-            Write-Host "A/B update state created (active slot app, $ver)." -ForegroundColor Green
         }
+        if ($ver) { Set-Content (Join-Path $supervisorDir 'supervisor-version.txt') $ver -Encoding UTF8 }
+        Write-Host "Update supervisor refreshed under supervisor\ ($ver)." -ForegroundColor Green
+        # Reconcile update-state.json to the installed app on
+        # EVERY normal install (in-place self-update is the
+        # divergence source). Preserve previous slot/version;
+        # clear the manifest ETag when the version changed.
+        $stateFile = Join-Path $InstallDir 'update-state.json'
+        $prevSlot = ''; $prevVer = ''
+        if (Test-Path $stateFile) {
+            try {
+                $oldState = Get-Content $stateFile -Raw | ConvertFrom-Json
+                $prevSlot = [string]$oldState.previous_slot
+                $prevVer = [string]$oldState.previous_version
+            } catch { }
+        }
+        $appItem = Get-Item $appDir -Force -ErrorAction SilentlyContinue
+        $activeSlot = 'app'
+        if ($appItem -and $appItem.LinkType -and $appItem.Target) {
+            $targetName = Split-Path ([string]$appItem.Target) -Leaf
+            if ($targetName -in @('app-a','app-b')) { $activeSlot = $targetName }
+        }
+        $slotState = [ordered]@{
+            active_slot = $activeSlot; active_version = $ver
+            previous_slot = $prevSlot; previous_version = $prevVer
+            manifest_etag = ''; last_result = 'reconciled'
+            last_reason = 'installer reconciled state to installed app'; updated_utc = ''
+        }
+        $slotState | ConvertTo-Json | Set-Content $stateFile -Encoding UTF8
+        Write-Host "A/B update state reconciled (active slot $activeSlot, $ver)." -ForegroundColor Green
         $supAction = New-ScheduledTaskAction -Execute (Join-Path $supervisorDir 'C3DBridge.exe') -Argument "--update-supervisor --install-dir `"$InstallDir`"" -WorkingDirectory $supervisorDir
         $supTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 5)
         $supSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
