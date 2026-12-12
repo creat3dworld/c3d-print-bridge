@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- 2026.1212.1412-ftps-explicit-curl-shift harness. Direct DLL
+         reference to the Release bridge build, like ftps-retry-harness.
+         Build bridge Release FIRST, then run this. Fake curl.exe on
+         PATH (scheme-recording) + greeting-first FTPS stub whose
+         PROT P data handshake stalls and whose PROT C plain data
+         works. No printer, no dashboard. -->
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="C3DBridge">
+      <HintPath>../../src/C3DBridge/bin/Release/net8.0-windows/C3DBridge.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>

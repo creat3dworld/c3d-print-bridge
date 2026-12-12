@@ -6718,7 +6718,7 @@ internal static class CurlFtps
     // duration and reason, so the next failure is diagnosable from the
     // log alone. curl-missing is NOT retried: it returns immediately
     // and the caller falls back to ImplicitFtps once, as before.
-    private const int MaxUploadAttempts = 3;
+    private const int MaxUploadAttempts = 1; // 2026.1212.1432: one attempt, no 3x timeout hammering
     private const int RetryDelaySeconds = 5;
     // WEDGE (2026.1207.0137-ftps-upload-nonblocking):
     // per-attempt wall-clock timeout for one curl run
@@ -6855,41 +6855,41 @@ internal static class CurlFtps
             var attemptTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
             var started = DateTime.UtcNow;
             var verbose = attempt == 1 || attempt == maxExplicitAttempts;
-            var (ok, reason, exitCode) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, attempt == 1, explicitFtps: true, attemptTimeout, ct);
+            var (ok, reason, exitCode) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, attempt == 1, explicitFtps: false, attemptTimeout, ct);
             var elapsed = DateTime.UtcNow - started;
             if (ok)
             {
                 FtpsPool.ClearCurlBroken(host);
                 if (attempt > 1 || curlBroken)
-                    Program.Log($"[CurlFtps] Upload succeeded via explicit FTPS on attempt {attempt} of {maxExplicitAttempts} after {elapsed.TotalSeconds:F1}s");
+                    Program.Log($"[CurlFtps] Upload succeeded via implicit FTPS (ftps://:990) on attempt {attempt} of {maxExplicitAttempts} after {elapsed.TotalSeconds:F1}s");
                 return (true, "", false);
             }
             lastReason = reason;
             lastExitCode = exitCode;
-            Program.Log($"[CurlFtps] Explicit FTPS upload attempt {attempt} of {maxExplicitAttempts} failed after {elapsed.TotalSeconds:F1}s: {reason}");
+            Program.Log($"[CurlFtps] Implicit FTPS upload attempt {attempt} of {maxExplicitAttempts} failed after {elapsed.TotalSeconds:F1}s: {reason}");
             if (exitCode == 35) break;
             if (FtpsPool.IsCongestion(reason, exitCode)) break;
             if (attempt < maxExplicitAttempts && RemainingBudget() > TimeSpan.Zero)
                 await Task.Delay(TimeSpan.FromSeconds(Math.Min(RetryDelaySeconds, RemainingBudget().TotalSeconds)), ct);
         }
-        // Implicit fallback: one attempt, only on a handshake-
+        // Explicit :21 probe fallback: one attempt, only on a handshake-
         // shape explicit failure, never when CurlBroken already
         // proved implicit exit-35s on this host, never into
         // congestion (protect the single slot).
         if ((lastExitCode == 35 || lastExitCode == 56 || lastExitCode == 60)
-            && !curlBroken && !FtpsPool.IsCongestion(lastReason) && RemainingBudget() > TimeSpan.Zero)
+            && !FtpsPool.IsCongestion(lastReason) && RemainingBudget() > TimeSpan.Zero)
         {
             var started = DateTime.UtcNow;
             var implicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
-            var (impOk, impReason, impExit) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose: true, logArgs: true, explicitFtps: false, implicitTimeout, ct);
+            var (impOk, impReason, impExit) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose: true, logArgs: true, explicitFtps: true, implicitTimeout, ct);
             var elapsed = DateTime.UtcNow - started;
             if (impOk)
             {
                 FtpsPool.ClearCurlBroken(host);
-                Program.Log($"[CurlFtps] Upload succeeded via implicit FTPS fallback after explicit exit {lastExitCode}, in {elapsed.TotalSeconds:F1}s");
+                Program.Log($"[CurlFtps] Upload succeeded via explicit FTPS :21 probe fallback after implicit exit {lastExitCode}, in {elapsed.TotalSeconds:F1}s");
                 return (true, "", false);
             }
-            Program.Log($"[CurlFtps] Implicit FTPS fallback failed after {elapsed.TotalSeconds:F1}s: {impReason}");
+            Program.Log($"[CurlFtps] Explicit FTPS :21 probe fallback failed after {elapsed.TotalSeconds:F1}s: {impReason}");
             if (lastExitCode == 35 && impExit == 35) FtpsPool.MarkCurlBroken(host);
             lastReason = $"{lastReason}; {impReason}";
         }
@@ -6948,13 +6948,14 @@ internal static class CurlFtps
                 var config = string.Join("\n",
                     "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                     "insecure",
-                    "ssl-reqd",
+                    explicitFtps ? "ssl-reqd" : "ftp-skip-pasv-ip",
+                    "disable-epsv",
                     "tlsv1.2",
                     "tls-max = 1.2",
-                    "connect-timeout = 30",
+                    "connect-timeout = 10",
                     "max-time = 300",
                     "output = \"" + Esc(localPath) + "\"",
-                    "url = \"" + scheme + "://" + host + ":990" + urlPath + "\"",
+                    "url = \"" + scheme + "://" + host + ":" + (explicitFtps ? 21 : 990) + urlPath + "\"",
                     "silent",
                     "show-error");
                 await File.WriteAllTextAsync(configPath, config, ct);
@@ -6985,13 +6986,13 @@ internal static class CurlFtps
         if (RemainingBudget() <= TimeSpan.Zero)
             return (false, $"curl FTPS download timed out after {budget.TotalSeconds:F0}s (total budget)", false);
         var attemptTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
-        var (ok, reason, exitCode) = await OnceAsync(explicitFtps: true, attemptTimeout);
+        var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
         if (ok) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
         if ((exitCode == 35 || exitCode == 56 || exitCode == 60)
-            && !FtpsPool.CurlBroken(host) && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
+            && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
         {
             var implicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
-            var (impOk, impReason, impExit) = await OnceAsync(explicitFtps: false, implicitTimeout);
+            var (impOk, impReason, impExit) = await OnceAsync(explicitFtps: true, implicitTimeout);
             if (impOk) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
             if (exitCode == 35 && impExit == 35) FtpsPool.MarkCurlBroken(host);
             reason = $"{reason}; {impReason}";
@@ -7042,10 +7043,11 @@ internal static class CurlFtps
                 var config = string.Join("\n",
                     "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                     "insecure",
-                    "ssl-reqd",
+                    explicitFtps ? "ssl-reqd" : "ftp-skip-pasv-ip",
+                    "disable-epsv",
                     "tlsv1.2",
                     "tls-max = 1.2",
-                    "connect-timeout = 30",
+                    "connect-timeout = 10",
                     "max-time = 60",
                     "quote = \"DELE " + delePath + "\"",
                     "url = \"" + scheme + "://" + host + ":990/\"",
@@ -7075,13 +7077,13 @@ internal static class CurlFtps
         if (RemainingBudget() <= TimeSpan.Zero)
             return (false, $"curl FTPS delete timed out after {budget.TotalSeconds:F0}s (total budget)", false);
         var attemptTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
-        var (ok, reason, exitCode) = await OnceAsync(explicitFtps: true, attemptTimeout);
+        var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
         if (ok) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
         if ((exitCode == 35 || exitCode == 56 || exitCode == 60)
-            && !FtpsPool.CurlBroken(host) && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
+            && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
         {
             var implicitTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
-            var (impOk, impReason, impExit) = await OnceAsync(explicitFtps: false, implicitTimeout);
+            var (impOk, impReason, impExit) = await OnceAsync(explicitFtps: true, implicitTimeout);
             if (impOk) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
             if (exitCode == 35 && impExit == 35) FtpsPool.MarkCurlBroken(host);
             reason = $"{reason}; {impReason}";
@@ -7125,7 +7127,8 @@ internal static class CurlFtps
             var config = string.Join("\n",
                 "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                 "insecure",
-                "ssl-reqd",
+                explicitFtps ? "ssl-reqd" : "ftp-skip-pasv-ip",
+                    "disable-epsv",
                 // FTPS TLS PIN (2026.1204.1799-ftps-fix): curl on
                 // Windows negotiates TLS 1.3 by default through
                 // schannel. The pin was built on the theory that
@@ -7142,11 +7145,11 @@ internal static class CurlFtps
                 // it is not the fix; the explicit retry is.
                 "tlsv1.2",
                 "tls-max = 1.2",
-                "connect-timeout = 30",
+                "connect-timeout = 10",
                 "max-time = 300",
                 "ftp-create-dirs",
                 "upload-file = \"" + Esc(localPath) + "\"",
-                "url = \"" + scheme + "://" + host + ":990" + urlPath + "\"",
+                "url = \"" + scheme + "://" + host + ":" + (explicitFtps ? 21 : 990) + urlPath + "\"",
                 "silent",
                 "show-error",
                 "write-out = \"%{size_upload}\"");
@@ -7325,7 +7328,7 @@ internal static class CurlFtps
         }
         var curlExe = selection.Path;
         LogCurlVersionOnce(selection);
-        var (ok, entries, reason, exitCode) = await ListOnceAsync(curlExe, host, user, password, path, verbose, explicitFtps: true, port, AttemptTimeout(), ct);
+        var (ok, entries, reason, exitCode) = await ListOnceAsync(curlExe, host, user, password, path, verbose, explicitFtps: false, port, AttemptTimeout(), ct);
         if (ok) { FtpsPool.ClearCurlBroken(host); return (true, entries, ""); }
         if (verbose) return (false, new List<FtpEntry>(), reason);
         // FTPS HANDSHAKE (2026.1206.2307-ftps-handshake):
@@ -7336,9 +7339,9 @@ internal static class CurlFtps
         // explicit FTPS retry: the server sends a plaintext
         // greeting first, which implicit TLS cannot read.
         if ((exitCode == 35 || exitCode == 56 || exitCode == 60)
-            && !FtpsPool.CurlBroken(host) && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
+            && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
         {
-            var (impOk2, impEntries2, impReason2, impExit) = await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: false, port, AttemptTimeout(), ct);
+            var (impOk2, impEntries2, impReason2, impExit) = await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: true, port, AttemptTimeout(), ct);
             if (impOk2) { FtpsPool.ClearCurlBroken(host); return (true, impEntries2, ""); }
             if (exitCode == 35 && impExit == 35) FtpsPool.MarkCurlBroken(host);
             reason = $"{reason}; {impReason2}";
@@ -7392,12 +7395,13 @@ internal static class CurlFtps
                 // ssl-reqd instead of ftp-ssl, explicit timeouts.
                 // Same TLS 1.2 pin as UploadOnceAsync
                 // (2026.1204.1799-ftps-fix): see the comment there.
-                "ssl-reqd",
+                explicitFtps ? "ssl-reqd" : "ftp-skip-pasv-ip",
+                    "disable-epsv",
                 "tlsv1.2",
                 "tls-max = 1.2",
-                "connect-timeout = 30",
+                "connect-timeout = 10",
                 "max-time = 300",
-                "url = \"" + scheme + "://" + host + ":990" + urlPath + "\"",
+                "url = \"" + scheme + "://" + host + ":" + (explicitFtps ? 21 : 990) + urlPath + "\"",
                 "silent",
                 "show-error");
             if (verbose) config += "\nverbose";
