@@ -1109,7 +1109,8 @@ public sealed class DashboardClient : IDisposable
                     reset_drain_until_unix = ResetLadderState.For(p.Name) is { } rd && rd.DrainUntilUtc > DateTime.UtcNow ? new DateTimeOffset(rd.DrainUntilUtc).ToUnixTimeSeconds() : 0,
                     ftps_failures_hour = FtpsHealth.Counts(p.Ip).Failures,
                     ftps_stalls_hour = FtpsHealth.Counts(p.Ip).Stalls,
-                    health_score = ResetLadderState.HealthScore(FtpsHealth.Counts(p.Ip).Failures, FtpsHealth.Counts(p.Ip).Stalls, 0),
+                    ftps_silence_until_unix = C3DBridge.Printers.FtpsPool.SilenceUntilUtc(p.Ip) is { } fsu ? new DateTimeOffset(fsu).ToUnixTimeSeconds() : 0,
+                    health_score = ResetLadderState.HealthScoreForState(p.State, FtpsHealth.Counts(p.Ip).Failures, FtpsHealth.Counts(p.Ip).Stalls, 0),
                     detail = p.Detail,
                     // FLEET-HUB PARITY GAP G4 (2026.1202.1785):
                     // the fault codes the printer currently

@@ -7050,8 +7050,14 @@ public sealed class FarmPoller
                 Program.Log($"[reset] {skip}");
                 continue;
             }
-            results.Add(await ResetStep1Async(adapter, reason, ct));
+            var step1 = await ResetStep1Async(adapter, reason, ct);
+            results.Add(step1);
             ResetLadderState.ScheduleEscalation(adapter.Name, 2, reason);
+            // 2026.1212.1151: ack PER PRINTER at its LIVE ip —
+            // the single ack at control.PrinterIp (stale/empty
+            // for scope=all) was invisible on the card Dec 12.
+            await _dashboard.ReportControlAsync(adapter.LiveIp ?? adapter.Ip, "drop_all_reset", true,
+                $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {step1}", ct);
         }
         var detail = $"Drop all & reset ack {DateTime.UtcNow:HH:mm:ss} UTC: " + string.Join("; ", results)
             + ". Jobs return to queued (dropped by dashboard reset — will retry automatically); software redispatches after drain. Ladder auto-escalates in 3 min if not cleared (MQTT reconnect, bridge restart, printer reboot only if idle).";
@@ -7093,9 +7099,12 @@ public sealed class FarmPoller
             var host = adapter.LiveIp ?? adapter.Ip;
             var (fails, _) = FtpsHealth.Counts(host);
             var lastReset = ResetLadderState.For(printer);
+            var lastFail = FtpsHealth.LastFailureUtc(host);
             var cleared = SendRegistry.InFlight(printer) == 0
-                && (live.State == "idle" || live.State == "error")
-                && lastReset is not null && fails == 0;
+                && live.State == "idle"
+                && lastReset is not null
+                && (lastFail is null || lastFail <= lastReset.AtUtc)
+                && C3DBridge.Printers.FtpsPool.SilenceUntilUtc(host) is null;
             if (cleared && step > 1)
             {
                 ResetLadderState.Record(printer, step - 1, reason,
@@ -7106,11 +7115,12 @@ public sealed class FarmPoller
             string result;
             if (step == 2)
             {
-                // MQTT/connection reconnect: fresh live fetch
-                // (per-call MQTT client / Moonraker) proves it.
                 var fresh = await adapter.GetStatusAsync(ct);
-                result = $"{printer}: step 2 connection reconnect — live state {fresh.State}";
-                ResetLadderState.Record(printer, 2, reason, result, TimeSpan.Zero);
+                var sil = C3DBridge.Printers.FtpsPool.SilenceUntilUtc(host);
+                result = $"{printer}: step 2 connection reconnect — live state {fresh.State}"
+                    + (sil is { } su ? $"; FTPS 421 silence until {su:HH:mm:ss} UTC (no FTPS connect), ladder continues to bridge restart then printer reboot if 421 persists" : "");
+                ResetLadderState.Record(printer, 2, reason, result,
+                    sil is { } su2 ? su2 - DateTime.UtcNow : TimeSpan.Zero);
                 ResetLadderState.ScheduleEscalation(printer, 3, reason);
             }
             else if (step == 3)
@@ -7118,7 +7128,7 @@ public sealed class FarmPoller
                 result = $"{printer}: step 3 bridge restart — restarting bridge process via its scheduled task";
                 ResetLadderState.Record(printer, 3, reason, result, TimeSpan.Zero);
                 ResetLadderState.ScheduleEscalation(printer, 4, reason);
-                await _dashboard.ReportControlAsync(adapter.Ip, "drop_all_reset", true,
+                await _dashboard.ReportControlAsync(adapter.LiveIp ?? adapter.Ip, "drop_all_reset", true,
                     $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct);
                 RestartBridgeProcess();
                 return; // process is going away
@@ -7139,12 +7149,13 @@ public sealed class FarmPoller
                         SnapmakerAdapter sn => await ExecSnapmakerRebootAsync(sn, ct),
                         _ => (false, $"Reboot not supported for '{adapter.Type}'.", ""),
                     };
-                    result = $"{printer}: step 4 printer reboot {(ok ? "sent" : "failed")}: {(ok ? det : why)}";
+                    result = $"{printer}: step 4 printer reboot {(ok ? "sent" : "failed")}: {(ok ? det : why)}"
+                        + (ok ? "" : " Bambu MQTT system/reboot is unproven on X2D/P2S; FTPS 421 silence window (10 min, no connect) remains the fallback — single probe after, countdown on card.");
                     ResetLadderState.Record(printer, 4, reason, result, TimeSpan.Zero);
                 }
             }
             Program.Log($"[reset] {result} (reason: {reason})");
-            await _dashboard.ReportControlAsync(adapter.Ip, "drop_all_reset", true,
+            await _dashboard.ReportControlAsync(adapter.LiveIp ?? adapter.Ip, "drop_all_reset", true,
                 $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct);
         }
     }

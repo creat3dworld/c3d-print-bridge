@@ -17,6 +17,7 @@
 // exact reason and software redispatches after drain.
 
 using System.Collections.Concurrent;
+using System.Text.Json;
 
 namespace C3DBridge;
 
@@ -74,31 +75,77 @@ internal static class ResetLadderState
     internal static readonly TimeSpan EscalateAfter = TimeSpan.FromMinutes(3);
     internal static readonly TimeSpan DrainAfterReset = TimeSpan.FromSeconds(60);
 
+    // 2026.1212.1151: ladder state + pending escalation are
+    // PERSISTED. Step 3 restarts the bridge; in-memory Pending
+    // died with the process, so step 4 (printer reboot) could
+    // never fire and the ack vanished (Dec 12 11:39 reset, no
+    // ack visible, X2D 421 persisted). File in AppDir beside
+    // bridge-health.json; loaded once at first use.
+    private static string StateFile => Path.Combine(Config.AppDir, "reset-ladder-state.json");
+    private static bool _loaded;
+    private static readonly object PersistGate = new();
+    private sealed record Persisted(List<ResetState> States,
+        List<(string Printer, int NextStep, DateTime DueUtc, string Reason)> Pending);
+    private static void EnsureLoaded()
+    {
+        lock (PersistGate)
+        {
+            if (_loaded) return; _loaded = true;
+            try
+            {
+                if (!File.Exists(StateFile)) return;
+                var doc = JsonSerializer.Deserialize<Persisted>(File.ReadAllText(StateFile));
+                if (doc is null) return;
+                foreach (var st in doc.States) States[st.Printer] = st;
+                foreach (var pe in doc.Pending)
+                    if (pe.NextStep <= 4) Pending[pe.Printer] = (pe.NextStep, pe.DueUtc, pe.Reason);
+            }
+            catch { /* corrupt state never blocks the ladder */ }
+        }
+    }
+    private static void Persist()
+    {
+        lock (PersistGate)
+        {
+            try
+            {
+                Directory.CreateDirectory(Config.AppDir);
+                var doc = new Persisted(States.Values.ToList(),
+                    Pending.Select(kv => (kv.Key, kv.Value.NextStep, kv.Value.DueUtc, kv.Value.Reason)).ToList());
+                File.WriteAllText(StateFile, JsonSerializer.Serialize(doc));
+            }
+            catch { }
+        }
+    }
     internal static void Record(string printer, int step, string reason, string result, TimeSpan drain)
     {
+        EnsureLoaded();
         var now = DateTime.UtcNow;
         States[printer] = new ResetState(printer, step, reason, result, now, now + drain);
+        Persist();
     }
 
-    internal static ResetState? For(string printer) =>
-        States.TryGetValue(printer, out var s) ? s : null;
+    internal static ResetState? For(string printer)
+    { EnsureLoaded(); return States.TryGetValue(printer, out var s) ? s : null; }
 
     internal static IReadOnlyCollection<ResetState> All => States.Values.ToList();
 
-    internal static void ScheduleEscalation(string printer, int nextStep, string reason) =>
-        Pending[printer] = (nextStep, DateTime.UtcNow + EscalateAfter, reason);
-
-    internal static void ClearEscalation(string printer) => Pending.TryRemove(printer, out _);
+    internal static void ScheduleEscalation(string printer, int nextStep, string reason)
+    { EnsureLoaded(); Pending[printer] = (nextStep, DateTime.UtcNow + EscalateAfter, reason); Persist(); }
+    internal static void ClearEscalation(string printer)
+    { EnsureLoaded(); Pending.TryRemove(printer, out _); Persist(); }
 
     /// <summary>Escalations due now (removed as returned).</summary>
     internal static List<(string Printer, int Step, string Reason)> DueEscalations()
     {
+        EnsureLoaded();
         var due = new List<(string, int, string)>();
         foreach (var (printer, p) in Pending.ToList())
         {
             if (p.DueUtc <= DateTime.UtcNow && Pending.TryRemove(printer, out _))
                 due.Add((printer, p.NextStep, p.Reason));
         }
+        if (due.Count > 0) Persist();
         return due;
     }
 
@@ -115,6 +162,21 @@ internal static class ResetLadderState
     }
 
     internal static bool SuggestReset(int score) => score < 60;
+    /// <summary>2026.1212.1151: health must reflect printer
+    /// state + upload failures — never 100 in error (P2S/X2D
+    /// showed 100/100 Dec 12 with error + 421 upload failures,
+    /// because counts were keyed by stale IP and state ignored).
+    /// Error caps at 40, offline 20, any FTPS failure caps 85.</summary>
+    internal static int HealthScoreForState(string? state, int failures, int stalls, double hbAge)
+    {
+        var score = HealthScore(failures, stalls, hbAge);
+        var st = (state ?? "").Trim().ToLowerInvariant();
+        if (st == "error" || st == "failed") score = Math.Min(score, 40);
+        else if (st == "offline" || st == "unknown" || st == "") score = Math.Min(score, 20);
+        if (failures > 0) score = Math.Min(score, 85 - Math.Min(45, (failures - 1) * 10));
+        if (stalls > 0) score = Math.Min(score, 80);
+        return Math.Clamp(score, 0, 100);
+    }
 }
 
 /// <summary>FTPS failure/stall counters per host (rolling
@@ -141,6 +203,13 @@ internal static class FtpsHealth
         list.RemoveAll(t => t < DateTime.UtcNow.AddHours(-1));
 
     internal static void NoteFailure(string host) => Add(Failures, host);
+    internal static DateTime? LastFailureUtc(string host)
+    {
+        lock (Gate)
+        {
+            return Failures.TryGetValue(host, out var l) && l.Count > 0 ? l.Max() : null;
+        }
+    }
     internal static void NoteStall(string host) => Add(Stalls, host);
 
     internal static (int Failures, int Stalls) Counts(string host)

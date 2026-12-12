@@ -1466,7 +1466,8 @@
     "reset_drain_until_unix",
     "ftps_failures_hour",
     "ftps_stalls_hour",
-    "health_score"
+    "health_score",
+    "ftps_silence_until_unix"
    ],
    "printer_fields_sent": [
     "access_code_status",
@@ -1558,7 +1559,8 @@
     "reset_drain_until_unix",
     "ftps_failures_hour",
     "ftps_stalls_hour",
-    "health_score"
+    "health_score",
+    "ftps_silence_until_unix"
    ],
    "printer_file_fields": [
     "filename",
