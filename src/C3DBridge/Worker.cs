@@ -700,17 +700,27 @@ public sealed class Worker
 
     // Phase 2 tick isolation helpers: every tick section goes
     // through Sections (single-flight, cancel+abandon budget).
-    private static Task<bool> Sec(string name, Func<CancellationToken, Task> work,
-        int cancelSec, int abandonSec, CancellationToken ct) =>
-        Sections.RunAsync(name, work, TimeSpan.FromSeconds(cancelSec),
-            TimeSpan.FromSeconds(abandonSec), ct);
+    // 2026.1212.1536: stamp LastTickUtc per section (start
+    // and finish) so a long status block never reads as a
+    // dead tick / stale watchdog stamp.
+    private async Task<bool> Sec(string name, Func<CancellationToken, Task> work,
+        int cancelSec, int abandonSec, CancellationToken ct)
+    {
+        _health.LastTickUtc = DateTime.UtcNow;
+        try { return await Sections.RunAsync(name, work, TimeSpan.FromSeconds(cancelSec),
+            TimeSpan.FromSeconds(abandonSec), ct); }
+        finally { _health.LastTickUtc = DateTime.UtcNow; }
+    }
 
-    private static async Task<T> Sec<T>(string name, Func<CancellationToken, Task<T>> work,
+    private async Task<T> Sec<T>(string name, Func<CancellationToken, Task<T>> work,
         int cancelSec, int abandonSec, CancellationToken ct, T fallback)
     {
-        var r = await Sections.RunAsync(name, work, TimeSpan.FromSeconds(cancelSec),
-            TimeSpan.FromSeconds(abandonSec), ct, fallback);
-        return r.Value ?? fallback;
+        _health.LastTickUtc = DateTime.UtcNow;
+        try {
+            var r = await Sections.RunAsync(name, work, TimeSpan.FromSeconds(cancelSec),
+                TimeSpan.FromSeconds(abandonSec), ct, fallback);
+            return r.Value ?? fallback;
+        } finally { _health.LastTickUtc = DateTime.UtcNow; }
     }
 
     /// <summary>Heartbeat on its own loop (Phase 2): a wedged
@@ -1814,6 +1824,21 @@ public sealed class Worker
             {
                 var now = DateTime.UtcNow;
                 // Heartbeat: own loop (Phase 2), never in the tick.
+                // 2026.1212.1536 DISPATCH INDEPENDENT: farm
+                // dispatch runs at tick TOP, before the status
+                // block, on the last known statuses — a slow/
+                // wedged status overlay (cache FTPS list etc.)
+                // can never again starve the collar dispatch
+                // for a whole tick. Fresh statuses land in
+                // _lastStatuses at tick end and dispatch uses
+                // them next tick (~5s).
+                if (_dashboard.HasKey && !_dashboard.KeyRejected)
+                {
+                    await Sec("dispatch:farm", token => _farmPoller.PollAsync(
+                        new Dictionary<string, PrinterStatus>(_lastStatuses, StringComparer.OrdinalIgnoreCase), token), 120, 135, ct);
+                    _health.LastFarmPollUtc = DateTime.UtcNow;
+                    _health.LastTickUtc = DateTime.UtcNow;
+                }
 
                 // SPEED FIX (2026.1103): while a farm job
                 // this bridge started has not yet been seen
@@ -2715,11 +2740,10 @@ public sealed class Worker
                 // a reset ladder restarting the bridge every
                 // ~2 min starved the collar because dispatch
                 // sat at the END of a long tick (Dec 12).
-                if (_dashboard.HasKey && !_dashboard.KeyRejected)
-                {
-                    await Sec("dispatch", token => _farmPoller.PollAsync(statuses, token), 120, 135, ct);
-                    _health.LastFarmPollUtc = DateTime.UtcNow;
-                }
+                // Farm dispatch already ran at tick top
+                // (dispatch:farm, last statuses) — not repeated
+                // here, so it is independent of this status
+                // block's duration.
 
                 // AUTO-RESCAN ON OFFLINE (2026.1130.1782,
                 // CONTRACT.md §F.4 — Marlena, Nov 30, 2026:
@@ -2884,7 +2908,7 @@ public sealed class Worker
                             _lastPollProblem = "";
                             Program.Log("Dashboard job poll recovered.");
                         }
-                        await Sec("dispatch", token => ExecuteReadyJobsAsync(statuses, token), 120, 135, ct);
+                        await Sec("dispatch:ready", token => ExecuteReadyJobsAsync(statuses, token), 120, 135, ct);
                         // AUTO-START BUILD: FarmPoller is still
                         // the SINGLE starter for farm jobs
                         // (same gates as before: dispatch=

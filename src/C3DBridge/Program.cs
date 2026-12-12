@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1212.1527-off-blocks-resets-jobs-first";
+    public const string Version = "2026.1212.1536-collar-cancel-ack-dispatch";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

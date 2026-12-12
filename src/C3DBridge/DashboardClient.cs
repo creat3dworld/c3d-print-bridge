@@ -2984,11 +2984,22 @@ public sealed class DashboardClient : IDisposable
             // 2026.1212.1527: dashboard auto-reset state rides
             // every controls poll so OFF/ON is known bridge-side
             // even if the cancel control was missed.
-            if (doc.RootElement.TryGetProperty("auto_reset_enabled", out var are)
-                && (are.ValueKind == JsonValueKind.True || are.ValueKind == JsonValueKind.False))
+            if (doc.RootElement.TryGetProperty("auto_reset_enabled", out var are))
             {
-                if (are.GetBoolean()) ResetLadderState.NoteAutoResetOn();
-                else if (!ResetLadderState.AutoResetOff) ResetLadderState.ClearAll();
+                // bool, number (1/0), or string ("1"/"0"/
+                // "true"/"false") — dashboard option storage
+                // can serve any of the three shapes.
+                bool? autoReset = are.ValueKind switch
+                {
+                    JsonValueKind.True => true,
+                    JsonValueKind.False => false,
+                    JsonValueKind.Number => are.TryGetDouble(out var n) ? n != 0 : null,
+                    JsonValueKind.String => (are.GetString()?.Trim().ToLowerInvariant()) switch
+                    { "1" or "true" or "yes" or "on" => true, "0" or "false" or "no" or "off" or "" => false, _ => null },
+                    _ => null,
+                };
+                if (autoReset == true) ResetLadderState.NoteAutoResetOn();
+                else if (autoReset == false && !ResetLadderState.AutoResetOff) ResetLadderState.ClearAll();
             }
             if (doc.RootElement.TryGetProperty("controls", out var arr) && arr.ValueKind == JsonValueKind.Array)
             {

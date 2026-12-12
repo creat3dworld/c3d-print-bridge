@@ -2151,6 +2151,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     // never wipes the inventory.
     private List<CacheFile>? _cacheFiles;
     private DateTime _cacheFilesAt = DateTime.MinValue;
+    private DateTime _cacheFilesFailAt = DateTime.MinValue;
     private static readonly TimeSpan CacheFilesTtl = TimeSpan.FromMinutes(5);
 
     /// <summary>G8: list the printer's /cache over FTPS
@@ -2168,18 +2169,39 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         if (!forceRefresh && _cacheFiles is not null
             && DateTime.UtcNow - _cacheFilesAt < CacheFilesTtl)
             return _cacheFiles;
+        // 2026.1212.1536 STATUS CACHE-LIST: negative-cache a
+        // failed status list for >=5 min — a failing FTPS list
+        // must not re-connect every status tick and burn the
+        // printer's single FTPS slot ahead of a send.
+        if (!forceRefresh && DateTime.UtcNow - _cacheFilesFailAt < CacheFilesTtl)
+            return _cacheFiles;
         if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
         {
             Program.Log($"[Bambu] Printer '{Name}': no LAN access code in config — /cache cannot be listed.");
+            if (!forceRefresh) _cacheFilesFailAt = DateTime.UtcNow;
             return forceRefresh ? null : _cacheFiles;
         }
         var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp)[0].Host;
+        if (!forceRefresh)
+        {
+            // Skip the status FTPS list entirely while the
+            // host is in 421 silence / congestion drain, or a
+            // send is queued/in-flight for this printer —
+            // the send owns the single FTPS slot.
+            if (FtpsPool.SilenceUntilUtc(host) is not null
+                || FtpsPool.CongestionActive(host, out _)
+                || PrinterSendGate.Holder(Name) is not null
+                || SendRegistry.InFlight(Name) > 0)
+                return _cacheFiles;
+        }
         var (ok, entries, reason) = await CurlFtps.ListAsync(host, "bblp", _cfg.AccessCode, ct, "/cache");
         if (!ok)
         {
-            Program.Log($"[Bambu] Printer '{Name}': /cache listing failed ({reason}) — {(forceRefresh ? "forced refresh, returning null" : "keeping last good list")}.");
+            if (!forceRefresh) _cacheFilesFailAt = DateTime.UtcNow;
+            Program.Log($"[Bambu] Printer '{Name}': /cache listing failed ({reason}) — {(forceRefresh ? "forced refresh, returning null" : "keeping last good list, negative-cached 5 min")}.");
             return forceRefresh ? null : _cacheFiles;
         }
+        _cacheFilesFailAt = DateTime.MinValue;
         _cacheFiles = entries
             .Where(e => !e.IsDirectory)
             .Select(e => new CacheFile { FileName = e.Name, Md5 = null, SizeBytes = e.Size })
@@ -5629,7 +5651,7 @@ internal static class FtpsPool
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Op, DateTime SinceUtc)> Holders =
         new(StringComparer.OrdinalIgnoreCase);
 
-    public static async Task<IDisposable> AcquireAsync(string host, string op, CancellationToken ct)
+    public static async Task<IDisposable> AcquireAsync(string host, string op, CancellationToken ct, TimeSpan? budget = null)
     {
         // Silence BEFORE held re-entrancy: nested ops during
         // silence must not connect (2026.1212.1243 audit).
@@ -5642,36 +5664,54 @@ internal static class FtpsPool
             && CongestionActive(host, out var suppressFor))
             throw new FtpsSuppressedException($"FTPS {op} to {host} suppressed during congestion drain ({suppressFor.TotalSeconds:F0}s left); only the send probe runs after drain");
         var gate = Gates.GetOrAdd(host, _ => new SemaphoreSlim(1, 1));
-        if (!await gate.WaitAsync(0, ct))
+        var acquireStarted = DateTime.UtcNow;
+        while (true)
         {
-            var holderNote = Holders.TryGetValue(host, out var h)
-                ? $"held by '{h.Op}' since {h.SinceUtc:HH:mm:ss} UTC" : "holder unknown";
-            Program.Log($"[FtpsPool] {host}: {op} queued behind active FTPS session (single-connection pool, {holderNote})");
-            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            waitCts.CancelAfter(MaxWait);
-            try { await gate.WaitAsync(waitCts.Token); }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            // 2026.1212.1536: drain wait happens WITHOUT
+            // holding the gate. If the drain outlasts the
+            // caller's remaining budget, fail fast naming
+            // drain-until + retry_at_utc (drain end) so the
+            // send retry is scheduled at drain end instead
+            // of holding the gate/token through the drain.
+            if (DrainUntil.TryGetValue(host, out var drainUntil))
             {
-                throw new TimeoutException(
-                    $"FTPS pool wait timed out after {MaxWait.TotalMinutes:F0} min: '{op}' to {host} queued behind active session ({holderNote})");
+                var drainWait = drainUntil - DateTime.UtcNow;
+                if (drainWait > TimeSpan.Zero)
+                {
+                    var remaining = budget is { } bb ? bb - (DateTime.UtcNow - acquireStarted) : (TimeSpan?)null;
+                    if (remaining is { } rem && drainWait >= rem)
+                        throw new FtpsSuppressedException(
+                            $"FTPS {op} to {host} deferred: drain until {drainUntil:yyyy-MM-ddTHH:mm:ssZ} ({drainWait.TotalSeconds:F0}s) exceeds remaining budget {rem.TotalSeconds:F0}s — retry_at_utc={drainUntil:yyyy-MM-ddTHH:mm:ssZ} drain_until_utc={drainUntil:yyyy-MM-ddTHH:mm:ssZ}; gate not held while draining");
+                    Program.Log($"[FtpsPool] {host}: {op} draining {drainWait.TotalSeconds:F1}s for prior session to clear (gate not held)");
+                    await Task.Delay(drainWait, ct);
+                    continue;
+                }
             }
+            if (!await gate.WaitAsync(0, ct))
+            {
+                var holderNote = Holders.TryGetValue(host, out var h)
+                    ? $"held by '{h.Op}' since {h.SinceUtc:HH:mm:ss} UTC" : "holder unknown";
+                Program.Log($"[FtpsPool] {host}: {op} queued behind active FTPS session (single-connection pool, {holderNote})");
+                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                waitCts.CancelAfter(MaxWait);
+                try { await gate.WaitAsync(waitCts.Token); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw new TimeoutException(
+                        $"FTPS pool wait timed out after {MaxWait.TotalMinutes:F0} min: '{op}' to {host} queued behind active session ({holderNote})");
+                }
+            }
+            // A drain may have been armed while queued:
+            // release and drain without holding the gate.
+            if (DrainUntil.TryGetValue(host, out var drain2) && drain2 > DateTime.UtcNow)
+            { gate.Release(); continue; }
+            break;
         }
         Holders[host] = (op, DateTime.UtcNow);
         var prevHeld = Held.Value;
         Held.Value = prevHeld is null
             ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { host }
             : new HashSet<string>(prevHeld, StringComparer.OrdinalIgnoreCase) { host };
-        // Drain: printer reaps prior session before next connect.
-        if (DrainUntil.TryGetValue(host, out var until))
-        {
-            var wait = until - DateTime.UtcNow;
-            if (wait > TimeSpan.Zero)
-            {
-                Program.Log($"[FtpsPool] {host}: {op} draining {wait.TotalSeconds:F1}s for prior session to clear");
-                try { await Task.Delay(wait, ct); }
-                catch { Holders.TryRemove(host, out _); Held.Value = prevHeld; gate.Release(); throw; }
-            }
-        }
         return new Lease(gate, host, true, prevHeld);
     }
 
@@ -5715,7 +5755,7 @@ internal static class FtpsPool
         DrainUntil.TryGetValue(host, out var u) && u > DateTime.UtcNow ? u : null;
 
     public sealed class LeaseHandle : IDisposable { private readonly IDisposable _inner; internal LeaseHandle(IDisposable inner)=>_inner=inner; public void Dispose()=>_inner.Dispose(); }
-    public static async Task<LeaseHandle> AcquireHandleAsync(string host,string op,CancellationToken ct)=>new((Lease)await AcquireAsync(host,op,ct));
+    public static async Task<LeaseHandle> AcquireHandleAsync(string host,string op,CancellationToken ct,TimeSpan? budget=null)=>new((Lease)await AcquireAsync(host,op,ct,budget));
     private sealed class Lease : IDisposable
     {
         private SemaphoreSlim? _gate; private readonly string _host; private readonly bool _owned;
@@ -5827,7 +5867,7 @@ internal static class ImplicitFtps
         string localPath, string remotePath, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
-        using var lease = await FtpsPool.AcquireAsync(host, "built-in upload", ct);
+        using var lease = await FtpsPool.AcquireAsync(host, "built-in upload", ct, totalBudgetOverride ?? TimeSpan.FromSeconds(UploadTotalBudgetSeconds));
         var r = await UploadCoreAsync(host, port, user, password, localPath, remotePath, ct, totalBudgetOverride);
         if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host, r.Reason);
         return r;
@@ -6050,7 +6090,7 @@ internal static class ImplicitFtps
         TimeSpan? totalBudgetOverride = null)
     {
         FtpsPool.LeaseHandle lease;
-        try { lease = await FtpsPool.AcquireHandleAsync(host, "built-in list", ct); }
+        try { lease = await FtpsPool.AcquireHandleAsync(host, "built-in list", ct, totalBudgetOverride ?? TimeSpan.FromSeconds(ListTotalBudgetSeconds)); }
         catch (FtpsPool.FtpsSuppressedException ex) { return (false, new List<CurlFtps.FtpEntry>(), ex.Message); }
         using var _lease = lease;
         var r = await ListCoreAsync(host, port, user, password, path, ct, totalBudgetOverride);
@@ -6801,7 +6841,7 @@ internal static class CurlFtps
         string localPath, string remotePath, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
-        using var lease = await FtpsPool.AcquireAsync(host, "upload", ct);
+        using var lease = await FtpsPool.AcquireAsync(host, "upload", ct, totalBudgetOverride ?? TimeSpan.FromSeconds(UploadTotalBudgetSeconds));
         var r = await UploadCoreAsync(host, user, password, localPath, remotePath, ct, totalBudgetOverride);
         if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host, r.Reason);
         return r;
@@ -6916,7 +6956,7 @@ internal static class CurlFtps
         string remotePath, string localPath, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
-        using var lease = await FtpsPool.AcquireAsync(host, "download", ct);
+        using var lease = await FtpsPool.AcquireAsync(host, "download", ct, totalBudgetOverride ?? TimeSpan.FromSeconds(UploadTotalBudgetSeconds));
         var r = await DownloadCoreAsync(host, user, password, remotePath, localPath, ct, totalBudgetOverride);
         if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host, r.Reason);
         return r;
@@ -6948,7 +6988,7 @@ internal static class CurlFtps
                 var config = string.Join("\n",
                     "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                     "insecure",
-                    explicitFtps ? "ssl-reqd" : "ftp-skip-pasv-ip",
+                    explicitFtps ? "ssl-reqd\nftp-skip-pasv-ip" : "ftp-skip-pasv-ip",
                     "disable-epsv",
                     "tlsv1.2",
                     "tls-max = 1.2",
@@ -7013,7 +7053,7 @@ internal static class CurlFtps
         string remotePath, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
-        using var lease = await FtpsPool.AcquireAsync(host, "delete", ct);
+        using var lease = await FtpsPool.AcquireAsync(host, "delete", ct, totalBudgetOverride ?? TimeSpan.FromSeconds(60));
         var r = await DeleteCoreAsync(host, user, password, remotePath, ct, totalBudgetOverride);
         if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host, r.Reason);
         return r;
@@ -7043,7 +7083,7 @@ internal static class CurlFtps
                 var config = string.Join("\n",
                     "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                     "insecure",
-                    explicitFtps ? "ssl-reqd" : "ftp-skip-pasv-ip",
+                    explicitFtps ? "ssl-reqd\nftp-skip-pasv-ip" : "ftp-skip-pasv-ip",
                     "disable-epsv",
                     "tlsv1.2",
                     "tls-max = 1.2",
@@ -7127,7 +7167,7 @@ internal static class CurlFtps
             var config = string.Join("\n",
                 "user = \"" + Esc(user) + ":" + Esc(password) + "\"",
                 "insecure",
-                explicitFtps ? "ssl-reqd" : "ftp-skip-pasv-ip",
+                explicitFtps ? "ssl-reqd\nftp-skip-pasv-ip" : "ftp-skip-pasv-ip",
                     "disable-epsv",
                 // FTPS TLS PIN (2026.1204.1799-ftps-fix): curl on
                 // Windows negotiates TLS 1.3 by default through
@@ -7298,7 +7338,7 @@ internal static class CurlFtps
         TimeSpan? totalBudgetOverride = null)
     {
         FtpsPool.LeaseHandle lease;
-        try { lease = await FtpsPool.AcquireHandleAsync(host, "list", ct); }
+        try { lease = await FtpsPool.AcquireHandleAsync(host, "list", ct, totalBudgetOverride ?? TimeSpan.FromSeconds(ListTotalBudgetSeconds)); }
         catch (FtpsPool.FtpsSuppressedException ex) { return (false, new List<FtpEntry>(), ex.Message); }
         using var _lease = lease;
         var r = await ListCoreAsync(host, user, password, ct, path, verbose, port, totalBudgetOverride);
@@ -7395,7 +7435,7 @@ internal static class CurlFtps
                 // ssl-reqd instead of ftp-ssl, explicit timeouts.
                 // Same TLS 1.2 pin as UploadOnceAsync
                 // (2026.1204.1799-ftps-fix): see the comment there.
-                explicitFtps ? "ssl-reqd" : "ftp-skip-pasv-ip",
+                explicitFtps ? "ssl-reqd\nftp-skip-pasv-ip" : "ftp-skip-pasv-ip",
                     "disable-epsv",
                 "tlsv1.2",
                 "tls-max = 1.2",

@@ -253,7 +253,16 @@ public sealed class FarmPoller
     {
         var attempt = _sendRetry.TryGetValue(job.JobId, out var prev) ? prev.Attempt + 1 : 1;
         var wait = SendRetryBackoffSeconds(attempt);
-        _sendRetry[job.JobId] = (attempt, DateTime.UtcNow.AddSeconds(wait));
+        var nextUtc = DateTime.UtcNow.AddSeconds(wait);
+        // FTPS drain fail-fast carries retry_at_utc=<drain
+        // end>: schedule the retry AT drain end, never
+        // hammering inside the drain, never later than it.
+        var mRetry = System.Text.RegularExpressions.Regex.Match(reason ?? "", @"retry_at_utc=([0-9T:\-\.]+Z)");
+        if (mRetry.Success && DateTime.TryParse(mRetry.Groups[1].Value, null,
+                System.Globalization.DateTimeStyles.AdjustToUniversal, out var retryAt)
+            && retryAt > nextUtc)
+        { nextUtc = retryAt; wait = (int)Math.Ceiling((nextUtc - DateTime.UtcNow).TotalSeconds); }
+        _sendRetry[job.JobId] = (attempt, nextUtc);
         var msg = $"send-retry: {stage} to '{adapter.Name}' failed (attempt {attempt}): {reason} " +
             $"Recovery cycle: colour checklist (temp-shift to printer holding colour, reslice missing colour/type, remap tray), " +
             $"auto-fix checklist, clear latched error/IP rediscover, visual bed recheck, then dispatch. " +
@@ -638,11 +647,21 @@ public sealed class FarmPoller
         if (!_dashboard.HasKey)
             return;
         RestoreCalibrationStates();
-        // 2026.1212.1527-off-blocks-resets-jobs-first: job
-        // poll + dispatch BEFORE controls/escalation — a
-        // reset control or ladder step must never again
-        // restart the bridge before the collar dispatch
-        // gets its tick (Dec 12 15:23 loop, collar zero).
+        // 2026.1212.1536: poll controls/cancel FIRST, on its
+        // OWN bounded token, before HandleJobsAsync — a
+        // pending cancel_reset_ladder (auto-reset OFF) clears
+        // the ladder before any job handling, and a wedged
+        // control cannot eat the dispatch token. Cancel is
+        // processed first inside PollControlsAsync; while OFF
+        // auto drop/restart in the same batch are acked-
+        // ignored there and rechecked in their handlers.
+        using (var controlsCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            controlsCts.CancelAfter(TimeSpan.FromSeconds(45));
+            try { await PollControlsAsync(controlsCts.Token); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            { Program.Log("[farm] Control poll timed out after 45s (own token); dispatch continues this tick."); }
+        }
         var (jobs, problem) = await _dashboard.PollFarmJobsAsync(ct);
         if (jobs is null)
         {
@@ -670,8 +689,7 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Poll failed: {problem}");
             }
             await HandleOfflineJobsAsync(statuses, ct);
-            await PollControlsAsync(ct);
-            return;
+            return; // controls already polled first, own token
         }
         _dashboardUnreachableSinceUtc = DateTime.MinValue;
         _lastPollProblem = null;
@@ -704,8 +722,7 @@ public sealed class FarmPoller
                 Program.Log($"[offline-queue] Dashboard reachable again — flushed {flushed} queued result(s).");
         }
         await HandleJobsAsync(jobs, statuses, ct);
-        await PollControlsAsync(ct);
-        await ResetEscalationTickAsync(ct);
+        await ResetEscalationTickAsync(ct); // controls already polled first, own token
     }
 
     /// <summary>OFFLINE-FIRST QUEUE (V2a, §F.27): dispatch
@@ -7111,8 +7128,24 @@ public sealed class FarmPoller
     private static string AckIp(IPrinterAdapter? adapter, FarmControl control) =>
         adapter is null ? control.PrinterIp : LiveHost(adapter);
 
+    // Execution-time recheck: a control queued before OFF
+    // (or grouped/delayed past the cancel) must not execute
+    // while auto-reset is OFF. Only a FRESH manual_explicit
+    // tap (set after the cancel) may run while OFF.
+    private static bool ResetBlockedByOff(FarmControl control) =>
+        ResetLadderState.AutoResetOff
+        && !(string.Equals(control.ResetSource, "manual_explicit", StringComparison.OrdinalIgnoreCase)
+             && control.SetUnix >= ResetLadderState.CancelledAtUnix);
+
     private async Task HandleDropAllResetAsync(FarmControl control, IPrinterAdapter? only, CancellationToken ct)
     {
+        if (ResetBlockedByOff(control))
+        {
+            Program.Log($"[reset] drop_all_reset ignored at execution — auto-reset OFF (source '{control.ResetSource}', set_unix {control.SetUnix}).");
+            await _dashboard.ReportControlAsync(AckIp(only ?? _printers.All.FirstOrDefault(), control), control.Command, true,
+                "Ignored: auto-reset OFF — automatic resets are blocked; no ladder step will fire.", ct);
+            return;
+        }
         var reason = string.IsNullOrWhiteSpace(control.ResetReason)
             ? "dashboard drop all & reset" : control.ResetReason.Trim();
         var targets = only is not null
@@ -7185,6 +7218,7 @@ public sealed class FarmPoller
         if (ResetLadderState.AutoResetOff) return; // OFF: no ladder step fires, ever
         foreach (var entry in ResetLadderState.DueEscalations())
         {
+            if (ResetLadderState.AutoResetOff) return; // recheck at execution, per step
             var (printer, step, reason) = (entry.Printer, entry.NextStep, entry.Reason);
             var adapter = _printers.All.FirstOrDefault(a =>
                 string.Equals(a.Name, printer, StringComparison.OrdinalIgnoreCase));
@@ -7289,6 +7323,13 @@ public sealed class FarmPoller
 
     private async Task HandleRestartBridgeControlAsync(FarmControl control, CancellationToken ct)
     {
+        if (ResetBlockedByOff(control))
+        {
+            Program.Log($"[reset] restart_bridge ignored at execution — auto-reset OFF (source '{control.ResetSource}', set_unix {control.SetUnix}).");
+            await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), control), control.Command, true,
+                "Ignored: auto-reset OFF — automatic bridge restart is blocked.", ct);
+            return;
+        }
         var reason = string.IsNullOrWhiteSpace(control.ResetReason)
             ? "dashboard restart bridge" : control.ResetReason.Trim();
         foreach (var adapter in _printers.All)

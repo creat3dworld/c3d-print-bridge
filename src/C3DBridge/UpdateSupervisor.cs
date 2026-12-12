@@ -245,7 +245,7 @@ public static class UpdateSupervisor
                     var name = sec.TryGetProperty("name", out var n) ? n.GetString() : null;
                     var running = sec.TryGetProperty("running", out var run)
                         && run.ValueKind == JsonValueKind.True;
-                    if (running && name is "poll:slice" or "dispatch")
+                    if (running && name is "poll:slice" or "dispatch:farm" or "dispatch:ready")
                         return $"bridge section {name} is running";
                 }
             return null;
