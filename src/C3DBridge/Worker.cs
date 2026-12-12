@@ -393,8 +393,10 @@ public sealed class Worker
     // repeating the same line every tick.
     private readonly Dictionary<string, string> _lastAmsSummary = new(StringComparer.OrdinalIgnoreCase);
     private bool _firstHeartbeatDone;
-    private bool _heartbeatFailed;
-    private bool _heartbeatPostPending;
+    // Phase 2 tick isolation: heartbeat runs on its OWN loop,
+    // so these cross threads (heartbeat loop writes, tick reads).
+    private volatile bool _heartbeatFailed;
+    private volatile bool _heartbeatPostPending;
     // BRIDGE PRIORITY (2026.1111.2142): ownership re-check
     // timer + last applied owned-IP snapshot. The dashboard
     // reassigns ownership when the primary bridge goes
@@ -660,6 +662,53 @@ public sealed class Worker
         return null;
     }
 
+    // Phase 2 tick isolation helpers: every tick section goes
+    // through Sections (single-flight, cancel+abandon budget).
+    private static Task<bool> Sec(string name, Func<CancellationToken, Task> work,
+        int cancelSec, int abandonSec, CancellationToken ct) =>
+        Sections.RunAsync(name, work, TimeSpan.FromSeconds(cancelSec),
+            TimeSpan.FromSeconds(abandonSec), ct);
+
+    private static async Task<T> Sec<T>(string name, Func<CancellationToken, Task<T>> work,
+        int cancelSec, int abandonSec, CancellationToken ct, T fallback)
+    {
+        var r = await Sections.RunAsync(name, work, TimeSpan.FromSeconds(cancelSec),
+            TimeSpan.FromSeconds(abandonSec), ct, fallback);
+        return r.Value ?? fallback;
+    }
+
+    /// <summary>Heartbeat on its own loop (Phase 2): a wedged
+    /// tick section can never again freeze the heartbeat (the
+    /// Dec 11 shape: heartbeat succeeded once, post-steps never
+    /// ran, _heartbeatPostPending blocked every later heartbeat).
+    /// Post-steps (self-test/config) still run in the tick when
+    /// _heartbeatPostPending is set; only the heartbeat itself
+    /// is independent. Bounded 10s/12s per send.</summary>
+    private async Task HeartbeatLoopAsync(CancellationToken ct)
+    {
+        var lastSent = DateTime.MinValue;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                if (_dashboard.HasKey &&
+                    DateTime.UtcNow - lastSent >= TimeSpan.FromSeconds(Math.Max(10, _cfg.HeartbeatIntervalSeconds)))
+                {
+                    lastSent = DateTime.UtcNow;
+                    var ok = await Sec("heartbeat",
+                        token => _dashboard.HeartbeatAsync(token, SliceStatus()),
+                        10, 12, ct, false);
+                    if (ok) { _health.LastHeartbeatUtc = DateTime.UtcNow; _heartbeatPostPending = true; }
+                    else _heartbeatFailed = true;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception ex) { _heartbeatFailed = true; Program.Log($"[heartbeat] loop error ({ex.Message}); retrying."); }
+            try { await Task.Delay(TimeSpan.FromSeconds(2), ct); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
     /// <summary>BRIDGE-CONFIG HEALTH (2026.1109.2139):
     /// fetch + apply the dashboard-held machine config,
     /// auto-configure slicers from it, then self-test.
@@ -684,7 +733,7 @@ public sealed class Worker
         // also pulls the device config for second addresses —
         // a fresh second address arrives at startup instead of
         // waiting for the 30-minute timer below.
-        await _deviceConfigSync.SyncSecondAddressesAsync(ct);
+        await Sec("config:second-addresses", token => _deviceConfigSync.SyncSecondAddressesAsync(token), 20, 25, ct);
         // BRIDGE PRIORITY (2026.1111.2142): apply ownership
         // BEFORE the self-test, so a newly deferred printer
         // already reports its checks as "skip" in this run.
@@ -795,7 +844,7 @@ public sealed class Worker
         // scripts version that arrived with no heartbeat
         // to carry it — the fetch above already recorded
         // the version, so this syncs when it is newer.
-        await CheckScriptsVersionAsync(ct);
+        await Sec("config:scripts-version", token => CheckScriptsVersionAsync(token), 20, 25, ct);
     }
 
     /// <summary>BRIDGE-CONFIG HEALTH (2026.1109.2139):
@@ -857,7 +906,7 @@ public sealed class Worker
         var seen = _dashboard.MachineConfigVersionSeen;
         if (seen <= 0 || seen <= _machineConfigSync.LastAppliedVersion) return;
         Program.Log($"[machine-config] Dashboard reports machine_config_version {seen} (last applied {_machineConfigSync.LastAppliedVersion}); fetching the new config.");
-        await ApplyConfigChangeAsync(ct);
+        await Sec("config:apply-change", token => ApplyConfigChangeAsync(token), 90, 100, ct);
     }
 
     /// <summary>SCRIPT VERSIONS (2026.1116.0211, contract
@@ -1668,19 +1717,10 @@ public sealed class Worker
         // on its first run. It never runs on every status tick,
         // never overwrites a set URL, and never sends config or
         // credentials anywhere — see DiscoverCameraUrlsAsync.
-        var lastHeartbeat = DateTime.MinValue;
-        // HEARTBEAT FIRST (2026.1211.2205): prove bridge alive to
-        // dashboard before any printer/camera/access-code work.
-        if (_dashboard.HasKey)
-        {
-            lastHeartbeat = DateTime.UtcNow;
-            try {
-                using var hbCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                hbCts.CancelAfter(TimeSpan.FromSeconds(10));
-                if (await _dashboard.HeartbeatAsync(hbCts.Token, SliceStatus())) { _health.LastHeartbeatUtc = DateTime.UtcNow; _heartbeatPostPending = true; }
-                else _heartbeatFailed = true;
-            } catch (Exception ex) { _heartbeatFailed = true; Program.Log($"[heartbeat] first heartbeat failed ({ex.Message}); loop retries."); }
-        }
+        // HEARTBEAT LOOP (Phase 2): independent task, first send
+        // immediate, before any printer/camera/access-code work;
+        // no tick section can ever block it again.
+        _ = Task.Run(() => HeartbeatLoopAsync(ct), CancellationToken.None);
         // SUPERVISOR: startup sections are bounded — neither may
         // delay the loop/heartbeat (a hung camera probe at startup
         // is the same shape as tonight's Moonraker wedge).
@@ -1721,19 +1761,7 @@ public sealed class Worker
             try
             {
                 var now = DateTime.UtcNow;
-                // HEARTBEAT FIRST each tick (2026.1211.2205): due
-                // heartbeat goes out before printer polls; post
-                // steps (config/self-test) run later in tick.
-                if (_dashboard.HasKey && !_heartbeatPostPending && now - lastHeartbeat >= TimeSpan.FromSeconds(_cfg.HeartbeatIntervalSeconds))
-                {
-                    lastHeartbeat = now;
-                    try {
-                        using var hbCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        hbCts.CancelAfter(TimeSpan.FromSeconds(10));
-                        if (await _dashboard.HeartbeatAsync(hbCts.Token, SliceStatus())) { _health.LastHeartbeatUtc = DateTime.UtcNow; _heartbeatPostPending = true; }
-                        else _heartbeatFailed = true;
-                    } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { _heartbeatFailed = true; Program.Log("[heartbeat] timed out after 10s; tick continues."); }
-                }
+                // Heartbeat: own loop (Phase 2), never in the tick.
 
                 // SPEED FIX (2026.1103): while a farm job
                 // this bridge started has not yet been seen
@@ -1763,7 +1791,7 @@ public sealed class Worker
                     // block): a tick that throws mid-cycle retries
                     // on the next loop iteration (~5 s) instead of
                     // going quiet for a full interval.
-                    statuses = await PollPrinterStatusesAsync(ct);
+                    statuses = await Sec("status:poll-printers", token => PollPrinterStatusesAsync(token), 20, 25, ct, statuses);
 
                     var queueLength = _lastPollJobs.Count(j =>
                         string.Equals(j.SafetyVerdict, "ready", StringComparison.OrdinalIgnoreCase) &&
@@ -1935,7 +1963,7 @@ public sealed class Worker
                             if (!CorrectionWriteThrough.ShouldWrite(printerKey, rawSlot.Slot, rawSlot.Material, rawSlot.Color, correction)) continue;
                             try
                             {
-                                var (writeOk, writeReason) = await snap.WriteToolheadCorrectionAsync(slotIdx, correction, ct);
+                                var (writeOk, writeReason) = await Sec($"status:toolhead-correction:{snap.Name}", token => snap.WriteToolheadCorrectionAsync(slotIdx, correction, token), 8, 10, ct, (false, "section timed out"));
                                 CorrectionWriteThrough.RecordWrite(printerKey, rawSlot.Slot, rawSlot.Material, rawSlot.Color);
                                 Program.Log(writeOk
                                     ? $"[toolhead-correction] Printer '{snap.Name}': correction written to the printer record (T{slotIdx}: {correction.Material} {correction.Color}) — Moonraker accepted the write (no execution readback). The printer may re-assert its own read; the correction still wins at match/send time via the machine-config override."
@@ -1975,7 +2003,7 @@ public sealed class Worker
                                 // and off the critical path: a camera
                                 // failure never stalls this tick.
                                 snap.StartCameraKeepalive();
-                                var diameters = await snap.QueryNozzleDiametersAsync(ct);
+                                var diameters = await Sec($"status:nozzle-diameters:{adapter.Name}", token => snap.QueryNozzleDiametersAsync(token), 8, 10, ct, new Dictionary<string, double>());
                                 if (diameters.Count > 0)
                                 {
                                     // QUEUE-CLEARING
@@ -2020,9 +2048,9 @@ public sealed class Worker
                             // tick for every printer.
                             try
                             {
-                                var thermals = await snap.QueryThermalsAsync(ct);
-                                var files = await snap.QueryPrinterFilesAsync(ct);
-                                var history = await snap.QueryJobHistoryAsync(ct);
+                                var thermals = await Sec($"status:thermals:{adapter.Name}", token => snap.QueryThermalsAsync(token), 8, 10, ct, new List<ThermalReading>());
+                                var files = await Sec<List<PrinterFile>?>($"status:printer-files:{adapter.Name}", token => snap.QueryPrinterFilesAsync(token), 8, 10, ct, null);
+                                var history = await Sec<List<JobHistoryEntry>?>($"status:job-history:{adapter.Name}", token => snap.QueryJobHistoryAsync(token), 8, 10, ct, null);
                             // 2026.1122.1759-printer-controls:
                             // motion readback (gcode_move speed /
                             // extrude factors, active toolhead,
@@ -2033,7 +2061,7 @@ public sealed class Worker
                             // guessed (null when the source is
                             // absent). Bambu temps/fan ride on
                             // the adapter's own status instead.
-                                var motion = await snap.QueryMotionAsync(ct);
+                                var motion = await Sec($"status:motion:{adapter.Name}", async token => await snap.QueryMotionAsync(token), 8, 10, ct, new C3DBridge.Printers.SnapmakerAdapter.U1Motion(null, null, null, ""));
                                 statuses[adapter.Name] = st with
                                 {
                                     Thermals = thermals,
@@ -2085,7 +2113,7 @@ public sealed class Worker
                         {
                             try
                             {
-                                var cache = await bambu.ListCacheFilesAsync(ct);
+                                var cache = await Sec<List<CacheFile>?>($"status:cache-files:{adapter.Name}", token => bambu.ListCacheFilesAsync(token), 15, 18, ct, null);
                                 statuses[adapter.Name] = bst with { CacheFiles = cache };
                             }
                             catch (OperationCanceledException) { throw; }
@@ -2125,7 +2153,7 @@ public sealed class Worker
                         {
                             try
                             {
-                                var fw = await bambu.QueryFirmwareVersionAsync(ct, bst.State);
+                                var fw = await Sec($"status:firmware:{adapter.Name}", token => bambu.QueryFirmwareVersionAsync(token, bst.State), 8, 10, ct, "");
                                 if (!string.IsNullOrEmpty(fw))
                                     statuses[adapter.Name] = bst with { FirmwareVersion = fw, FirmwareModules = bambu.FirmwareModules };
                                 else if (bambu.FirmwareModules.Count > 0)
@@ -2160,7 +2188,7 @@ public sealed class Worker
                         {
                             try
                             {
-                                var (sw, host, cfg) = await snap.QueryU1FirmwareAsync(ct);
+                                var (sw, host, cfg) = await Sec($"status:u1-firmware:{adapter.Name}", token => snap.QueryU1FirmwareAsync(token), 8, 10, ct, ("", "", (IReadOnlyDictionary<string, string>)new Dictionary<string, string>()));
                                 if (!string.IsNullOrEmpty(sw) || !string.IsNullOrEmpty(host) || cfg.Count > 0)
                                     statuses[adapter.Name] = ust with { U1SoftwareVersion = sw, U1Hostname = host, U1FirmwareConfig = cfg };
                             }
@@ -2189,7 +2217,7 @@ public sealed class Worker
                         {
                             try
                             {
-                                var rep = await _farmPoller.FirmwarePushReportAsync(adapter.Name, ct);
+                                var rep = await Sec($"status:firmware-push:{adapter.Name}", async token => await _farmPoller.FirmwarePushReportAsync(adapter.Name, token), 8, 10, ct, new FirmwarePushReport(null, "", "", ""));
                                 statuses[adapter.Name] = fst with
                                 {
                                     FirmwareSshReachable = rep.SshReachable ?? false,
@@ -2218,7 +2246,7 @@ public sealed class Worker
                         {
                             try
                             {
-                                var lf = await BuildLiveFeedAsync(adapter, ct);
+                                var lf = await Sec($"status:live-feed:{adapter.Name}", async token => await BuildLiveFeedAsync(adapter, token), 8, 10, ct, new LiveFeedInfo());
                                 statuses[adapter.Name] = lfs with { LiveFeed = lf };
                             }
                             catch (OperationCanceledException) { throw; }
@@ -2334,7 +2362,7 @@ public sealed class Worker
                             statuses[adapter.Name] = wifiCur with { WifiSignalDbm = wifiDbm, WifiSignalObservedUnix = wifiUnix };
                             if (adapter is SnapmakerAdapter snap)
                             {
-                                var (free, total) = await snap.QueryDiskUsageAsync(ct);
+                                var (free, total) = await Sec<(long?, long?)>($"status:disk-usage:{adapter.Name}", token => snap.QueryDiskUsageAsync(token), 8, 10, ct, (null, null));
                                 if (free is not null || total is not null)
                                 {
                                     var diskCur = statuses[adapter.Name];
@@ -2345,7 +2373,7 @@ public sealed class Worker
                                         StorageState = PrinterStorage.Evaluate(free, total),
                                     };
                                 }
-                                var (totalSecs, totalJobs) = await snap.QueryHistoryTotalsAsync(ct);
+                                var (totalSecs, totalJobs) = await Sec<(double?, int?)>($"status:history-totals:{adapter.Name}", token => snap.QueryHistoryTotalsAsync(token), 8, 10, ct, (null, null));
                                 if (totalSecs is double secs)
                                     _printHours.SetPrinterTotal(key, secs / 3600.0, totalJobs ?? 0, DateTime.UtcNow);
                             }
@@ -2386,7 +2414,7 @@ public sealed class Worker
                         var decision = _targetedRecovery.Decide(adapter.Name, true, offlineReason, DateTime.UtcNow);
                         if (!string.Equals(decision.Action, "recover", StringComparison.OrdinalIgnoreCase)) continue;
                         Program.Log($"[recovery] {decision.Reason}");
-                        var (ok, recReason) = await adapter.RecoverConnectionAsync(ct);
+                        var (ok, recReason) = await Sec($"status:recover-connection:{adapter.Name}", token => adapter.RecoverConnectionAsync(token), 15, 18, ct, (false, "section timed out"));
                         _targetedRecovery.NoteAttempt(adapter.Name, DateTime.UtcNow);
                         Program.Log(ok
                             ? $"[recovery] '{adapter.Name}' connection restarted ({recReason})."
@@ -2430,7 +2458,7 @@ public sealed class Worker
                                 if (shouldReport)
                                 {
                                     _lastDiskReportUtc = DateTime.UtcNow;
-                                    await _dashboard.ReportDiskWatchAsync(snap, cleaned, ct);
+                                    await Sec("status:disk-watch-report", token => _dashboard.ReportDiskWatchAsync(snap, cleaned, token), 15, 18, ct);
                                 }
                             }
                         }
@@ -2442,17 +2470,17 @@ public sealed class Worker
                     if (!_startupScanDone)
                     {
                         _startupScanDone = true;
-                        _ = _networkDiscovery.ScanAsync("startup", CancellationToken.None);
+                        Sections.StartDetached("discovery:startup-scan", token => _networkDiscovery.ScanAsync("startup", token), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(70));
                     }
                     if (DateTime.UtcNow - _lastListenerTickUtc >= TimeSpan.FromMinutes(5))
                     {
                         _lastListenerTickUtc = DateTime.UtcNow;
-                        _ = _networkDiscovery.ListenerTickAsync(CancellationToken.None);
+                        Sections.StartDetached("discovery:listener", token => _networkDiscovery.ListenerTickAsync(token), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(35));
                     }
                     if (DateTime.UtcNow - _lastReasonTickUtc >= TimeSpan.FromMinutes(5))
                     {
                         _lastReasonTickUtc = DateTime.UtcNow;
-                        _ = ClassifyOfflineReasonsAsync(statuses, CancellationToken.None);
+                        Sections.StartDetached("discovery:offline-reasons", token => ClassifyOfflineReasonsAsync(statuses, token), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(35));
                     }
                     try { _dailySummary.Tick(statuses, DateTime.UtcNow); }
                     catch (Exception ex)
@@ -2470,7 +2498,7 @@ public sealed class Worker
                         (printing.ProgressPercent is double p ? $"{p:0}%" : "?");
                     if (_dashboard.HasKey)
                     {
-                        await _dashboard.PushStatusAsync(statuses.Values.ToList(), queueLength, ct, SliceStatus(), disk: _lastDiskSnapshot);
+                        await Sec("status:push", token => _dashboard.PushStatusAsync(statuses.Values.ToList(), queueLength, token, SliceStatus(), disk: _lastDiskSnapshot), 15, 18, ct);
                         // NETWORK DISCOVERY (2026.1207.1648,
                         // §F.19): report this tick's offline
                         // alerts; a successful delivery is
@@ -2482,7 +2510,7 @@ public sealed class Worker
                         {
                             foreach (var alert in _offlineAlertTracker.Tick(statuses, DateTime.UtcNow))
                             {
-                                if (await _dashboard.ReportPrinterAlertAsync(alert, ct))
+                                if (await Sec("status:offline-alert", token => _dashboard.ReportPrinterAlertAsync(alert, token), 10, 12, ct, false))
                                     _offlineAlertTracker.Confirm(alert);
                                 else
                                     Program.Log($"[status] Offline alert '{alert.Event}' for '{alert.PrinterName}' could not be delivered (dashboard endpoint not implemented yet, or unreachable); it will be retried within 10 minutes.");
@@ -2500,7 +2528,7 @@ public sealed class Worker
                         try
                         {
                             if (_dailySummary.DueForReport(DateTime.Now) &&
-                                await _dashboard.ReportDailySummaryAsync(_dailySummary.BuildReport(DateTime.Now), ct))
+                                await Sec("status:daily-summary", token => _dashboard.ReportDailySummaryAsync(_dailySummary.BuildReport(DateTime.Now), token), 10, 12, ct, false))
                                 _dailySummary.MarkReported(DateTime.Now);
                         }
                         catch (OperationCanceledException) { throw; }
@@ -2525,8 +2553,8 @@ public sealed class Worker
                                     DateTime.UtcNow - mlast < TimeSpan.FromHours(23))
                                     continue;
                                 var mhours = _printHours.Get(mkey);
-                                if (await _dashboard.ReportMaintenanceAsync(
-                                        MaintenanceHours.Evaluate(mst.Name, mhours.Hours, mhours.Basis), ct))
+                                if (await Sec("status:maintenance", token => _dashboard.ReportMaintenanceAsync(
+                                        MaintenanceHours.Evaluate(mst.Name, mhours.Hours, mhours.Basis), token), 10, 12, ct, false))
                                     _lastMaintenanceReportUtc[mkey] = DateTime.UtcNow;
                             }
                         }
@@ -2539,13 +2567,13 @@ public sealed class Worker
                         // bridge version on every status response; check it once per status
                         // cycle. Fire-and-forget: the notifier never throws and never blocks
                         // the tick (its GitHub verify is throttled; the install waits for idle).
-                        _ = BridgeUpdateNotifier.CheckAsync(_dashboard);
+                        Sections.StartDetached("update-notify", _ => BridgeUpdateNotifier.CheckAsync(_dashboard), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(70));
                         // 2026.1112.2143-printer-access-codes —
                         // fetch the dashboard code for any Bambu
                         // printer that is offline, before a
                         // config-change self-test runs, so the
                         // self-test sees the adopted code.
-                        await RequestAccessCodesAsync(statuses, ct);
+                        await Sec("access-codes:request", token => RequestAccessCodesAsync(statuses, token), 30, 35, ct);
                         // 2026.1129.1777-access-code-persist —
                         // persist any adopted code that has now
                         // proven itself (a live report with it),
@@ -2554,15 +2582,15 @@ public sealed class Worker
                         // status tick (every
                         // status_interval_seconds, default 30 s).
                         PersistProvenAdoptedCodes(statuses);
-                        await PollAccessCodeVerifyRequestsAsync(ct);
+                        await Sec("access-codes:verify", token => PollAccessCodeVerifyRequestsAsync(token), 20, 25, ct);
                         // BRIDGE-CONFIG HEALTH (2026.1109.2139):
                         // status responses carry
                         // machine_config_version too.
-                        await CheckMachineConfigVersionAsync(ct);
+                        await Sec("config:machine-version", token => CheckMachineConfigVersionAsync(token), 20, 25, ct);
                         // SCRIPT VERSIONS (2026.1116.0211,
                         // contract §T.3): status responses
                         // carry scripts_version too.
-                        await CheckScriptsVersionAsync(ct);
+                        await Sec("config:scripts-version", token => CheckScriptsVersionAsync(token), 20, 25, ct);
                     }
                     else
                         foreach (var st in statuses.Values)
@@ -2587,7 +2615,7 @@ public sealed class Worker
                     // must not abort the tick (it is the last line
                     // of the status block, and a throw here would
                     // also skip _lastStatuses = statuses).
-                    try { await _ipReconciler.LearnHostnamesAsync(statuses, ct); }
+                    try { await Sec("discovery:learn-hostnames", token => _ipReconciler.LearnHostnamesAsync(statuses, token), 15, 18, ct); }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception ex) { Program.Log($"[status] LearnHostnames failed ({ex.Message}); the tick continues."); }
                     // 2026.1129.1777 STALL RESILIENCE — the
@@ -2640,7 +2668,7 @@ public sealed class Worker
                 // cheap no-op when nothing is due. Guarded
                 // like LearnHostnamesAsync: a fault here
                 // must not abort the tick.
-                try { await _ipReconciler.RescanOfflineAsync(statuses, ct); }
+                try { await Sec("discovery:rescan-offline", token => _ipReconciler.RescanOfflineAsync(statuses, token), 30, 35, ct); }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { Program.Log($"[discovery] Offline auto-rescan failed ({ex.Message}); the tick continues."); }
 
@@ -2682,8 +2710,8 @@ public sealed class Worker
                             !string.Equals(ba.RecordedIp, a.Ip, StringComparison.OrdinalIgnoreCase))))
                     {
                         _lastPromptRescanUtc = now;
-                        await _ipReconciler.RescanOnlineAsync(statuses, _machineConfigSync.RecordedPrinters, ct, force: true);
-                        await _ipReconciler.FlushMoveReportsAsync(ct);
+                        await Sec("discovery:rescan-online-prompt", token => _ipReconciler.RescanOnlineAsync(statuses, _machineConfigSync.RecordedPrinters, token, force: true), 30, 35, ct);
+                        await Sec("discovery:flush-move-reports", token => _ipReconciler.FlushMoveReportsAsync(token), 15, 18, ct);
                     }
                 }
                 catch (OperationCanceledException) { throw; }
@@ -2707,14 +2735,14 @@ public sealed class Worker
                 _slicingSnapshot = slicingNow;
                 RefreshTransferState();
 
-                // 2. Heartbeat (dashboard treats >10 min old as stale).
-                if (_dashboard.HasKey && (_heartbeatPostPending || now - lastHeartbeat >= TimeSpan.FromSeconds(_cfg.HeartbeatIntervalSeconds)))
+                // 2. Heartbeat post-steps (heartbeat itself is on
+                // its own loop, Phase 2; a stuck post-step can no
+                // longer block later heartbeats).
+                if (_dashboard.HasKey && _heartbeatPostPending)
                 {
-                    var heartbeatOk = _heartbeatPostPending;
                     _heartbeatPostPending = false;
-                    if (!heartbeatOk) { lastHeartbeat = now; heartbeatOk = await _dashboard.HeartbeatAsync(ct, SliceStatus()); }
-                    if (heartbeatOk)
                     {
+
                         // 2026.1204.1795-watchdog — the
                         // heartbeat completed: stamp it. (The
                         // heartbeat is recorded here for
@@ -2729,7 +2757,7 @@ public sealed class Worker
                         {
                             _heartbeatFailed = false;
                             Program.Log("Heartbeat re-established after a failure; running the bridge self-test.");
-                            await _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, ct, _sliceService, _machineConfigSync.RecordedPrinters, _networkDiscovery);
+                            await Sec("heartbeat:self-test", token => _selfTest.RunAsync(_cfg, _printers.All, _startedUtc, token, _sliceService, _machineConfigSync.RecordedPrinters, _networkDiscovery), 60, 70, ct);
                         }
                         // First successful heartbeat: fetch the
                         // dashboard-held machine config, auto-
@@ -2737,14 +2765,10 @@ public sealed class Worker
                         if (!_firstHeartbeatDone)
                         {
                             _firstHeartbeatDone = true;
-                            await ApplyConfigChangeAsync(ct);
+                            await Sec("config:apply-change", token => ApplyConfigChangeAsync(token), 90, 100, ct);
                         }
-                        await CheckMachineConfigVersionAsync(ct);
-                        await CheckScriptsVersionAsync(ct);
-                    }
-                    else
-                    {
-                        _heartbeatFailed = true;
+                        await Sec("config:machine-version", token => CheckMachineConfigVersionAsync(token), 20, 25, ct);
+                        await Sec("config:scripts-version", token => CheckScriptsVersionAsync(token), 20, 25, ct);
                     }
                 }
 
@@ -2763,7 +2787,7 @@ public sealed class Worker
                 if (_dashboard.HasKey && now - _lastOwnershipRecheckUtc >= TimeSpan.FromMinutes(2))
                 {
                     _lastOwnershipRecheckUtc = now;
-                    await RefreshOwnershipAsync(ct);
+                    await Sec("config:ownership", token => RefreshOwnershipAsync(token), 30, 35, ct);
                 }
 
                 // SECOND-ADDRESS FALLBACK (2026.1129.1775): the
@@ -2777,7 +2801,7 @@ public sealed class Worker
                 if (_dashboard.HasKey && now - _lastDeviceConfigSyncUtc >= TimeSpan.FromMinutes(30))
                 {
                     _lastDeviceConfigSyncUtc = now;
-                    await _deviceConfigSync.SyncSecondAddressesAsync(ct);
+                    await Sec("config:second-addresses", token => _deviceConfigSync.SyncSecondAddressesAsync(token), 20, 25, ct);
                 }
 
                 // 3. Job poll + execution + monitoring.
@@ -2785,7 +2809,7 @@ public sealed class Worker
                     now - lastPoll >= TimeSpan.FromSeconds(_cfg.JobPollIntervalSeconds))
                 {
                     lastPoll = now;
-                    var (jobs, problem) = await _dashboard.PollJobsAsync(ct);
+                    var (jobs, problem) = await Sec("jobs:poll", token => _dashboard.PollJobsAsync(token), 15, 18, ct, ((List<DashboardJob>?)null, (string?)"section timed out"));
                     if (jobs is not null)
                     {
                         _lastPollJobs = jobs;
@@ -2794,7 +2818,7 @@ public sealed class Worker
                             _lastPollProblem = "";
                             Program.Log("Dashboard job poll recovered.");
                         }
-                        await ExecuteReadyJobsAsync(statuses, ct);
+                        await Sec("dispatch", token => ExecuteReadyJobsAsync(statuses, token), 120, 135, ct);
                         // AUTO-START BUILD: FarmPoller is still
                         // the SINGLE starter for farm jobs
                         // (same gates as before: dispatch=
@@ -2814,7 +2838,7 @@ public sealed class Worker
                         // reconciliation (throttled inside) and
                         // pending move-report retries, on the
                         // same job-poll tick.
-                        await _ipReconciler.ReconcileAsync(statuses, ct);
+                        await Sec("discovery:reconcile", token => _ipReconciler.ReconcileAsync(statuses, token), 30, 35, ct);
                         // §F.4 PROACTIVE RE-SCAN (2026.1129.1775):
                         // the offline reconciler above never fires
                         // for a printer that is ONLINE at a new
@@ -2825,14 +2849,14 @@ public sealed class Worker
                         // move when the printer verifies by serial
                         // at the live address. Same tick, same
                         // pending-report flush below.
-                        await _ipReconciler.RescanOnlineAsync(statuses, _machineConfigSync.RecordedPrinters, ct);
-                        await _ipReconciler.FlushMoveReportsAsync(ct);
+                        await Sec("discovery:rescan-online", token => _ipReconciler.RescanOnlineAsync(statuses, _machineConfigSync.RecordedPrinters, token), 30, 35, ct);
+                        await Sec("discovery:flush-move-reports", token => _ipReconciler.FlushMoveReportsAsync(token), 15, 18, ct);
                         // AUTO-START BUILD: in-dashboard slicing
                         // (dashboard Slice action → bridge slicer
                         // CLI → verified G-code back). One slice
                         // at a time, in the background; it never
                         // blocks status polls or heartbeats.
-                        await _slicePoller.PollAsync(ct);
+                        await Sec("poll:slice", token => _slicePoller.PollAsync(token), 30, 35, ct);
                         // BLENDER MESH TOOL (2026.1109.0163):
                         // mesh check / mesh fix jobs from the
                         // library rows, run by Blender headless
@@ -2840,21 +2864,21 @@ public sealed class Worker
                         // background; it never blocks status
                         // polls or heartbeats, and never starts
                         // a print.
-                        await _blenderPoller.PollAsync(ct);
+                        await Sec("poll:blender", token => _blenderPoller.PollAsync(token), 30, 35, ct);
                         // LITHOPHANE (2026.1107): print-file
                         // generation for lithophane orders, on
                         // the same job-poll tick. One generation
                         // at a time, in the background; it never
                         // blocks status polls or heartbeats, and
                         // never starts a print.
-                        await _lithophanePoller.PollAsync(ct);
+                        await Sec("poll:lithophane", token => _lithophanePoller.PollAsync(token), 30, 35, ct);
                         // Bridge OCR stage: poll bridge/ocr-jobs
                         // too, on the same job-poll tick as the
                         // farm poller. OcrPoller never starts a
                         // print, never touches a printer, and
                         // only posts extracted text back — OCR
                         // jobs are paperwork only.
-                        await _ocrPoller.PollAsync(ct);
+                        await Sec("poll:ocr", token => _ocrPoller.PollAsync(token), 30, 35, ct);
                         // SHOP AI CHAT RELAY (2026.1210-ai-chat-bridge-relay,
                         // CONTRACT.md §Z): one queued chat turn at a time,
                         // asked of local Ollama on this PC and reported back.
@@ -2862,7 +2886,7 @@ public sealed class Worker
                         // at a time, in the background, so a slow model never
                         // blocks status polls or heartbeats, and never starts
                         // a print.
-                        await _aiChatPoller.PollAsync(ct);
+                        await Sec("poll:ai-chat", token => _aiChatPoller.PollAsync(token), 30, 35, ct);
                         // THERMAL LABEL PRINTING (2026.1114.2145,
                         // contract §S): shipping-label + packing-
                         // sheet print jobs from the dashboard,
@@ -2873,7 +2897,7 @@ public sealed class Worker
                         // 3D print and never decides whether a
                         // label should print — it only prints
                         // jobs the dashboard queued.
-                        await _thermalPrintPoller.PollAsync(ct);
+                        await Sec("poll:thermal", token => _thermalPrintPoller.PollAsync(token), 30, 35, ct);
                         // 2026.1204.1795-watchdog — the whole
                         // job-poll block completed, thermal
                         // poller included: stamp both. A throw
@@ -2914,7 +2938,7 @@ public sealed class Worker
                 // its own failure handling inside PollAsync.
                 if (_dashboard.HasKey && !_dashboard.KeyRejected)
                 {
-                    await _farmPoller.PollAsync(statuses, ct);
+                    await Sec("dispatch", token => _farmPoller.PollAsync(statuses, token), 120, 135, ct);
                     // 2026.1204.1795-watchdog — the farm poll
                     // completed: stamp it.
                     _health.LastFarmPollUtc = DateTime.UtcNow;
@@ -2927,9 +2951,9 @@ public sealed class Worker
                 // printers from 5 minutes, idle from 10.
                 // The mqtt_push_silent report still fires
                 // at 10 minutes, once per episode.
-                await _mqttWatchdog.CheckAsync(_printers.All, statuses, _startedUtc, ct);
+                await Sec("mqtt-watchdog", token => _mqttWatchdog.CheckAsync(_printers.All, statuses, _startedUtc, token), 15, 18, ct);
 
-                await MonitorActiveJobsAsync(statuses, ct);
+                await Sec("monitor:active-jobs", token => MonitorActiveJobsAsync(statuses, token), 30, 35, ct);
                 // Snapshot-route latch expires after 10 minutes
                 // (Oct 30, 2026: a deploy window's 404 latched it
                 // forever until a bridge restart). After cooldown,
@@ -2937,7 +2961,7 @@ public sealed class Worker
                 if (_bedSnapshotEndpointMissing && DateTime.UtcNow - _bedSnapshotEndpointMissingSince >= TimeSpan.FromMinutes(10))
                     _bedSnapshotEndpointMissing = false;
                 if (_dashboard.HasKey && !_dashboard.KeyRejected && !_bedSnapshotEndpointMissing)
-                    await CaptureBedSnapshotsAsync(statuses, ct);
+                    await Sec("camera:bed-snapshots", token => CaptureBedSnapshotsAsync(statuses, token), 30, 35, ct);
                 // AI FAILURE DETECTION (2026.1206.1807-failure-
                 // detection): the print-watch path — snapshots
                 // DURING prints, analysed on this PC. Separate
@@ -2947,7 +2971,7 @@ public sealed class Worker
                 if (_failureDetectionEndpointMissing && DateTime.UtcNow - _failureDetectionEndpointMissingSince >= TimeSpan.FromMinutes(10))
                     _failureDetectionEndpointMissing = false;
                 if (_dashboard.HasKey && !_dashboard.KeyRejected && !_failureDetectionEndpointMissing)
-                    await CapturePrintSnapshotsAsync(statuses, ct);
+                    await Sec("camera:print-snapshots", token => CapturePrintSnapshotsAsync(statuses, token), 30, 35, ct);
                 _lastStatuses = statuses;
                 LastStatusesSnapshot = statuses.Values.ToList();
                 // 2026.1204.1795-watchdog — one health stamp
@@ -2963,6 +2987,7 @@ public sealed class Worker
                 _health.PendingUpdateVersion = BridgeUpdateNotifier.PendingVersion;
                 _health.Printers = BuildHealthPrinters(statuses);
                 _health.Circuits = Supervisor.Snapshot();
+                _health.Sections = Sections.Snapshot();
                 BridgeHealth.Write(_health);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -2987,6 +3012,7 @@ public sealed class Worker
                 _health.PendingUpdateVersion = BridgeUpdateNotifier.PendingVersion;
                 _health.Printers = BuildHealthPrinters(_lastStatuses);
                 _health.Circuits = Supervisor.Snapshot();
+                _health.Sections = Sections.Snapshot();
                 BridgeHealth.Write(_health);
             }
 

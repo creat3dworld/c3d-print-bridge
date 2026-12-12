@@ -57,7 +57,7 @@ rollback (2026.1211.2153-update-timeout-rollback), poll hard-cap + heartbeat-fir
 - Gate: kill/hang any one dependency → heartbeat + other printers unaffected, proven
   in harness + live.
 
-### Phase 2 — Tick isolation + observability
+### Phase 2 — Tick isolation + observability  ← CORE BUILT 2026.1211.2227-tick-isolation (heartbeat own loop, all tick sections single-flight bounded, health sections[]; structured-log/SLO/offline-queue remainder)
 - Every tick section (status, farm, slice, thermal, AI, camera, discovery) runs
   under its own budget; a slow section is abandoned that tick, stamped stale in
   health, and the watchdog restarts only on true wedge shapes.

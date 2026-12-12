@@ -121,6 +121,10 @@ public sealed class BridgeHealthSnapshot
     // file. An open circuit names the wedged dependency and its
     // backoff, so the watchdog/dashboard see why, not just down.
     public List<SupervisorCircuitSnapshot> Circuits { get; set; } = new();
+    // 2026.1211.2227-tick-isolation (Phase 2): per-section
+    // running/metrics, local-only. A section running far past
+    // its budget + timeouts/skipped names the wedged section.
+    public List<SectionSnapshot> Sections { get; set; } = new();
 }
 
 public static class BridgeHealth
@@ -191,6 +195,18 @@ public static class BridgeHealth
             ["last_loop_error"] = s.LastLoopError,
             ["last_loop_error_utc"] = Iso(s.LastLoopErrorUtc),
             ["printers"] = printers,
+            ["sections"] = s.Sections.Select(x => new Dictionary<string, object?>
+            {
+                ["name"] = x.Name,
+                ["running"] = x.Running,
+                ["running_since_utc"] = Iso(x.RunningSinceUtc),
+                ["last_completed_utc"] = Iso(x.LastCompletedUtc),
+                ["last_duration_ms"] = x.LastDurationMs,
+                ["runs"] = x.Runs,
+                ["timeouts"] = x.Timeouts,
+                ["skipped"] = x.Skipped,
+                ["last_error"] = x.LastError,
+            }).ToList(),
             ["circuits"] = s.Circuits.Select(c => new Dictionary<string, object?>
             {
                 ["key"] = c.Key,

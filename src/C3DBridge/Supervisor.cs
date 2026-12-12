@@ -171,7 +171,7 @@ public static class Bounded
         CancellationToken ct)
     {
         var started = DateTime.UtcNow;
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(cancelAfter);
         Task<T> task;
         try { task = work(cts.Token); }
@@ -221,4 +221,183 @@ public static class Bounded
         CancellationToken ct) =>
         await RunAsync(name, async token => { await work(token); return true; },
             cancelAfter, abandonAfter, ct);
+}
+
+/// <summary>Phase 2 tick isolation (2026.1211.2227-tick-isolation).
+/// Every tick section runs single-flight under a cancel+abandon
+/// budget. A section that ignores cancellation is abandoned for
+/// THIS tick (tick + heartbeat move on) but keeps its gate until
+/// the underlying work truly finishes, so the next tick skips
+/// that one section instead of starting a duplicate — critical
+/// for dispatch sections, where a duplicate could double-send.
+/// Other sections are unaffected. Metrics snapshot to health.</summary>
+public sealed class SectionSnapshot
+{
+    public string Name { get; set; } = "";
+    public bool Running { get; set; }
+    public DateTime? RunningSinceUtc { get; set; }
+    public DateTime? LastCompletedUtc { get; set; }
+    public long LastDurationMs { get; set; }
+    public long Runs { get; set; }
+    public long Timeouts { get; set; }
+    public long Skipped { get; set; }
+    public string LastError { get; set; } = "";
+}
+
+public static class Sections
+{
+    private sealed class State
+    {
+        public Task? InFlight;
+        public DateTime RunningSinceUtc;
+        public DateTime? LastCompletedUtc;
+        public long LastDurationMs;
+        public long Runs;
+        public long Timeouts;
+        public long Skipped;
+        public string LastError = "";
+        public DateTime LastSkipLogUtc = DateTime.MinValue;
+    }
+
+    private static readonly object Gate = new();
+    private static readonly Dictionary<string, State> States =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static State For(string name)
+    {
+        lock (Gate)
+        {
+            if (!States.TryGetValue(name, out var s)) { s = new State(); States[name] = s; }
+            return s;
+        }
+    }
+
+    public static List<SectionSnapshot> Snapshot()
+    {
+        lock (Gate)
+            return States.Select(kv => new SectionSnapshot
+            {
+                Name = kv.Key,
+                Running = kv.Value.InFlight is { IsCompleted: false },
+                RunningSinceUtc = kv.Value.InFlight is { IsCompleted: false } ? kv.Value.RunningSinceUtc : null,
+                LastCompletedUtc = kv.Value.LastCompletedUtc,
+                LastDurationMs = kv.Value.LastDurationMs,
+                Runs = kv.Value.Runs,
+                Timeouts = kv.Value.Timeouts,
+                Skipped = kv.Value.Skipped,
+                LastError = kv.Value.LastError,
+            }).OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static bool TryClaim(string name, State s)
+    {
+        lock (Gate)
+        {
+            if (s.InFlight is { IsCompleted: false })
+            {
+                s.Skipped++;
+                if (DateTime.UtcNow - s.LastSkipLogUtc >= TimeSpan.FromMinutes(1))
+                {
+                    s.LastSkipLogUtc = DateTime.UtcNow;
+                    Program.Log($"[section] '{name}' still running since {s.RunningSinceUtc:HH:mm:ss}Z (abandoned earlier or long); skipping this tick, other sections continue.");
+                }
+                return false;
+            }
+            s.InFlight = null;
+            s.RunningSinceUtc = DateTime.UtcNow;
+            s.Runs++;
+            return true;
+        }
+    }
+
+    private static void Finish(string name, State s, Task task, DateTime started, string error, bool timedOut)
+    {
+        lock (Gate)
+        {
+            if (ReferenceEquals(s.InFlight, task)) s.InFlight = null;
+            s.LastCompletedUtc = DateTime.UtcNow;
+            s.LastDurationMs = (long)(DateTime.UtcNow - started).TotalMilliseconds;
+            if (timedOut) s.Timeouts++;
+            s.LastError = error ?? "";
+        }
+    }
+
+    public static async Task<Bounded.Result<T>> RunAsync<T>(
+        string name, Func<CancellationToken, Task<T>> work,
+        TimeSpan cancelAfter, TimeSpan abandonAfter,
+        CancellationToken ct, T fallback)
+    {
+        var s = For(name);
+        if (!TryClaim(name, s))
+            return new Bounded.Result<T>(false, fallback,
+                "skipped: previous run still in flight", true, 0);
+        var started = DateTime.UtcNow;
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(cancelAfter);
+        Task<T> task;
+        try { task = work(cts.Token); }
+        catch (Exception ex)
+        {
+            cts.Dispose(); Finish(name, s, Task.CompletedTask, started, ex.Message, false);
+            return new Bounded.Result<T>(false, fallback, ex.Message, false,
+                (long)(DateTime.UtcNow - started).TotalMilliseconds);
+        }
+        lock (Gate) s.InFlight = task;
+        try
+        {
+            var value = await task.WaitAsync(abandonAfter, ct);
+            cts.Dispose(); Finish(name, s, task, started, "", false);
+            return new Bounded.Result<T>(true, value, "", false,
+                (long)(DateTime.UtcNow - started).TotalMilliseconds);
+        }
+        catch (TimeoutException)
+        {
+            // Abandon for this tick; gate stays held by the real
+            // task until it finishes (no duplicate next tick).
+            lock (Gate) { s.Timeouts++; s.LastError = $"abandoned after {abandonAfter.TotalSeconds:F0}s hard cap"; }
+            Program.Log($"[section] '{name}' abandoned after {abandonAfter.TotalSeconds:F0}s hard cap; tick continues, section gate held until work finishes.");
+            _ = task.ContinueWith(t =>
+            {
+                var err = t.IsFaulted ? (t.Exception?.GetBaseException().Message ?? "faulted") : "";
+                Finish(name, s, task, started, err, false);
+                if (err != "") Program.Log($"[section] '{name}' abandoned work later faulted ({err}).");
+                else Program.Log($"[section] '{name}' abandoned work eventually completed; gate released.");
+                cts.Dispose();
+            }, TaskContinuationOptions.ExecuteSynchronously);
+            return new Bounded.Result<T>(false, fallback,
+                $"timed out after {abandonAfter.TotalSeconds:F0}s (hard cap)", true,
+                (long)(DateTime.UtcNow - started).TotalMilliseconds);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            cts.Dispose(); Finish(name, s, task, started, $"timed out after {cancelAfter.TotalSeconds:F0}s", true);
+            Program.Log($"[section] '{name}' timed out after {cancelAfter.TotalSeconds:F0}s; tick continues.");
+            return new Bounded.Result<T>(false, fallback,
+                $"timed out after {cancelAfter.TotalSeconds:F0}s", true,
+                (long)(DateTime.UtcNow - started).TotalMilliseconds);
+        }
+        catch (Exception ex)
+        {
+            cts.Dispose(); Finish(name, s, task, started, ex.Message, false);
+            return new Bounded.Result<T>(false, fallback, ex.Message, false,
+                (long)(DateTime.UtcNow - started).TotalMilliseconds);
+        }
+    }
+
+    public static async Task<bool> RunAsync(
+        string name, Func<CancellationToken, Task> work,
+        TimeSpan cancelAfter, TimeSpan abandonAfter, CancellationToken ct)
+    {
+        var r = await RunAsync(name, async token => { await work(token); return true; },
+            cancelAfter, abandonAfter, ct, false);
+        return r.Ok;
+    }
+
+    /// <summary>Detached but bounded + single-flight: replaces
+    /// bare fire-and-forget (which could pile up unbounded).</summary>
+    public static void StartDetached(string name, Func<CancellationToken, Task> work,
+        TimeSpan cancelAfter, TimeSpan abandonAfter)
+    {
+        _ = RunAsync(name, work, cancelAfter, abandonAfter, CancellationToken.None);
+    }
 }
