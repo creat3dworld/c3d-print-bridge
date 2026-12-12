@@ -238,7 +238,9 @@ public sealed class FarmPoller
     // a failed send (FTPS upload / start command / background
     // send) NEVER gives up and never reports the job failed.
     // It schedules the next attempt with exponential backoff
-    // (30s,60s,120s,240s,480s, then 900s cap, unlimited) and
+    // (30s,60s,120s cap, unlimited — 2026.1212.1135: backoff
+    // must never idle a capable printer >2 min; dashboard
+    // recovery also capped 120s, double 900s waits compounded) and
     // reports held send-retry so the dashboard runs the
     // recovery sequence: colour checklist (temp-shift to a
     // printer holding the colour, reslice missing, remap),
@@ -246,7 +248,7 @@ public sealed class FarmPoller
     // recheck, then dispatch when backoff expires.
     private readonly ConcurrentDictionary<string, (int Attempt, DateTime NextUtc)> _sendRetry = new(StringComparer.OrdinalIgnoreCase);
     internal static int SendRetryBackoffSeconds(int attempt) =>
-        Math.Min(900, 30 << Math.Min(Math.Max(attempt - 1, 0), 5));
+        Math.Min(120, 30 << Math.Min(Math.Max(attempt - 1, 0), 2));
     private async Task ScheduleSendRetryAsync(FarmJob job, IPrinterAdapter adapter, string stage, string reason, CancellationToken ct)
     {
         var attempt = _sendRetry.TryGetValue(job.JobId, out var prev) ? prev.Attempt + 1 : 1;

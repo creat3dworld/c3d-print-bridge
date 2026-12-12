@@ -5608,9 +5608,25 @@ internal static class FtpsPool
     {
         Gates[host] = new SemaphoreSlim(1, 1);
         Holders.TryRemove(host, out _);
+        // 2026.1212.1135 ROOT CAUSE (Dec 12): reset overwrote
+        // a longer congestion drain (up to 8 min at level 4)
+        // with the 60s reset drain, so redispatch probed a
+        // printer whose single FTPS slot had not reaped yet
+        // and failed again (upload_failed / 421), then the
+        // 900s recovery wait idled X2D. Reset must NEVER
+        // shorten an active drain: keep the later of the
+        // existing drain, reset drain, and congestion-level
+        // drain. Single send probe runs after that drain
+        // (AcquireAsync waits it out; list ops suppressed).
         var until = DateTime.UtcNow + drain;
-        DrainUntil[host] = until;
-        Program.Log($"[FtpsPool] {host}: drop-all reset — pool lease/queue cleared, draining {drain.TotalSeconds:F0}s before redispatch");
+        if (CongestionLevel.TryGetValue(host, out var level) && level > 0)
+        {
+            var congestionUntil = DateTime.UtcNow + CongestionDrainForLevel(level);
+            if (congestionUntil > until) until = congestionUntil;
+        }
+        DrainUntil.AddOrUpdate(host, until, (_, old) => old > until ? old : until);
+        until = DrainUntil[host];
+        Program.Log($"[FtpsPool] {host}: drop-all reset — pool lease/queue cleared, draining {(until - DateTime.UtcNow).TotalSeconds:F0}s before redispatch (never shortened below congestion drain)");
         return until;
     }
 
