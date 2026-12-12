@@ -586,6 +586,7 @@
      "skip_object",
      "unload_filament",
      "drop_all_reset",
+     "cancel_reset_ladder",
      "restart_bridge"
     ]
    }

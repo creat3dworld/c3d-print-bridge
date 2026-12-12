@@ -5015,6 +5015,16 @@ public sealed class FarmPoller
                 HandleInstallSlicersControl(control);
                 continue;
             }
+            if (command == "cancel_reset_ladder")
+            {
+                // 2026.1212.1503: auto-reset OFF cancels the
+                // persisted ladder immediately, all printers.
+                var (pend, states) = ResetLadderState.ClearAll();
+                var msg = $"Reset ladder cancelled {DateTime.UtcNow:HH:mm:ss} UTC: auto-reset OFF — cleared {pend} pending escalation(s) + {states} reset state(s), no ladder step will fire; dispatch resumes";
+                Program.Log($"[reset] {msg}");
+                await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), control), control.Command, true, msg, ct);
+                continue;
+            }
             if (command == "restart_bridge")
             {
                 // RESTART BRIDGE (2026.1212.1101): machine-level,
@@ -7161,6 +7171,29 @@ public sealed class FarmPoller
             }
             else if (step == 3)
             {
+                // 2026.1212.1503: never restart while a send is
+                // in flight / pending-ready, and at most once
+                // per hour (persisted claim). Defer, don't drop.
+                if (SendRegistry.InFlight(null) > 0 || _sendingFarm.Count > 0)
+                {
+                    result = $"{printer}: step 3 bridge restart deferred — send in flight/pending-ready ({SendRegistry.InFlight(null)} in flight), retry in 5 min; dispatch wins";
+                    ResetLadderState.Record(printer, 3, reason, result, TimeSpan.Zero);
+                    ResetLadderState.ScheduleEscalation(printer, 3, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
+                    Program.Log($"[reset] {result}");
+                    await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
+                        $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct);
+                    continue;
+                }
+                if (!ResetLadderState.TryClaimBridgeRestart(out var nextOk))
+                {
+                    result = $"{printer}: step 3 bridge restart deferred — ladder already restarted the bridge within the hour, next allowed {nextOk:HH:mm:ss} UTC";
+                    ResetLadderState.Record(printer, 3, reason, result, TimeSpan.Zero);
+                    ResetLadderState.ScheduleEscalation(printer, 3, reason, nextOk);
+                    Program.Log($"[reset] {result}");
+                    await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
+                        $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct);
+                    continue;
+                }
                 result = $"{printer}: step 3 bridge restart — restarting bridge process via its scheduled task";
                 ResetLadderState.Record(printer, 3, reason, result, TimeSpan.Zero);
                 ResetLadderState.ScheduleEscalation(printer, 4, reason);

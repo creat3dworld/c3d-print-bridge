@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1212.1432-ftps-implicit-curl-primary";
+    public const string Version = "2026.1212.1503-autoreset-off-clears-ladder";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

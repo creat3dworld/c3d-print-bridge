@@ -90,7 +90,8 @@ internal static class ResetLadderState
     private static string StateFile => Path.Combine(Config.AppDir, "reset-ladder-state.json");
     private static bool _loaded;
     private static readonly object PersistGate = new();
-    private sealed record Persisted(List<ResetState> States, List<PendingEntry> Pending);
+    private sealed record Persisted(List<ResetState> States, List<PendingEntry> Pending, DateTime LastBridgeRestartUtc = default);
+    private static DateTime _lastBridgeRestartUtc;
     private static void EnsureLoaded()
     {
         lock (PersistGate)
@@ -102,6 +103,7 @@ internal static class ResetLadderState
                 var doc = JsonSerializer.Deserialize<Persisted>(File.ReadAllText(StateFile));
                 if (doc is null) return;
                 foreach (var st in doc.States) States[st.Printer] = st;
+                _lastBridgeRestartUtc = doc.LastBridgeRestartUtc;
                 foreach (var pe in doc.Pending)
                     if (pe.NextStep is >= 2 and <= 4 && !string.IsNullOrWhiteSpace(pe.Printer))
                         Pending[pe.Printer] = pe with { StartedUtc = pe.StartedUtc == default ? DateTime.UtcNow : pe.StartedUtc };
@@ -116,7 +118,7 @@ internal static class ResetLadderState
             try
             {
                 Directory.CreateDirectory(Config.AppDir);
-                var doc = new Persisted(States.Values.ToList(), Pending.Values.ToList());
+                var doc = new Persisted(States.Values.ToList(), Pending.Values.ToList(), _lastBridgeRestartUtc);
                 File.WriteAllText(StateFile, JsonSerializer.Serialize(doc));
             }
             catch { }
@@ -156,6 +158,30 @@ internal static class ResetLadderState
         var ok = FtpsHealth.LastSuccessUtc(host);
         return ok is not null && ok > startedUtc;
     }
+    // 2026.1212.1503-autoreset-off-clears-ladder: auto-reset
+    // OFF saved 14:52 Dec 12 but the persisted ladder kept
+    // restarting the bridge and the collar never dispatched
+    // after 14:48. Cancel = wipe ALL pending + state,
+    // persisted, so no step can fire after. Returns counts.
+    internal static (int Pending, int States) ClearAll()
+    {
+        EnsureLoaded();
+        var n = Pending.Count; var s = States.Count;
+        Pending.Clear(); States.Clear(); Persist();
+        return (n, s);
+    }
+    // Ladder bridge restart at most once per hour, persisted
+    // across the restart itself. Claim only when firing.
+    internal static bool TryClaimBridgeRestart(out DateTime nextAllowedUtc)
+    {
+        EnsureLoaded();
+        nextAllowedUtc = _lastBridgeRestartUtc + TimeSpan.FromHours(1);
+        if (_lastBridgeRestartUtc != default && DateTime.UtcNow < nextAllowedUtc) return false;
+        _lastBridgeRestartUtc = DateTime.UtcNow; Persist();
+        nextAllowedUtc = _lastBridgeRestartUtc + TimeSpan.FromHours(1);
+        return true;
+    }
+    internal static DateTime LastBridgeRestartUtc { get { EnsureLoaded(); return _lastBridgeRestartUtc; } }
     internal static void ClearEscalation(string printer)
     { EnsureLoaded(); Pending.TryRemove(printer, out _); Persist(); }
 
