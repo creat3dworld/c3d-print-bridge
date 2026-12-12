@@ -1297,8 +1297,8 @@ public sealed class SlicePoller
             var preview = await ThumbnailRenderer.ParsePreviewAsync(gcodePath, ct);
             var processCopy = Path.Combine(workDir, "process.json");
             var specs = File.Exists(processCopy)
-                ? ThumbnailRenderer.ThumbnailSpecsFromPreset(processCopy).ToList()
-                : new List<ThumbnailRenderer.ThumbnailSpec> { new(ThumbnailRenderer.DefaultSize, "png") };
+                ? ThumbnailRenderer.WithRequired(ThumbnailRenderer.ThumbnailSpecsFromPreset(processCopy))
+                : ThumbnailRenderer.RequiredSpecs();
             var largest = specs.Max(s => s.Size);
             if (!specs.Any(s => s.Format == "png" && s.Size == largest))
                 specs.Add(new ThumbnailRenderer.ThumbnailSpec(largest, "png"));

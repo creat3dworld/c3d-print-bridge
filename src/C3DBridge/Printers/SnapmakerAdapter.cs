@@ -3177,9 +3177,17 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
         var uploadFileName = BambuAdapter.SanitizePrinterFileName(fileName);
         if (!string.Equals(uploadFileName, fileName, StringComparison.Ordinal))
             Program.Log($"[Snapmaker] Sanitized printer filename '{fileName}' -> '{uploadFileName}' for upload");
+        // U1 THUMBNAILS (2026.1211.2015): guarantee the
+        // uploaded G-code carries 48+300 thumbnail blocks
+        // (render+inject a temp copy when missing) so the
+        // U1 screen/Moonraker shows what is printing, even
+        // for files sliced before the required-size fix.
+        var (uploadPath, thumbInjected) = await ThumbnailRenderer.EnsureThumbnailsInGcodeAsync(localPath, ct);
+        if (thumbInjected)
+            Program.Log($"[Snapmaker] Injected missing U1 thumbnails (32/48/300) into '{uploadFileName}' before upload.");
         try
         {
-            var bytes = await File.ReadAllBytesAsync(localPath, ct);
+            var bytes = await File.ReadAllBytesAsync(uploadPath, ct);
             // Upload timeout scales with file size (Oct 30, 2026:
             // the shared 15s client timed out uploading the 41MB
             // collar G-code, failing the first live print). Floor
@@ -3211,7 +3219,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
             // CachedFileReprint). Best-effort, never throws.
             try
             {
-                var fullMd5 = CachedFileReprint.ComputeFileMd5(localPath);
+                var fullMd5 = CachedFileReprint.ComputeFileMd5(uploadPath);
                 if (!string.IsNullOrEmpty(fullMd5))
                     CachedFileReprint.RecordUpload(SerialKey, uploadFileName, bytes.Length, fullMd5, plateMd5: null);
             }
@@ -3224,6 +3232,11 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
         catch (Exception ex)
         {
             return (false, $"Upload to '{Name}' failed: {ex.Message}");
+        }
+        finally
+        {
+            if (thumbInjected)
+                try { File.Delete(uploadPath); } catch { }
         }
     }
 

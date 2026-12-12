@@ -46,6 +46,25 @@ namespace C3DBridge;
 public static class ThumbnailRenderer
 {
     public const int DefaultSize = 300;
+    // U1 THUMBNAILS (2026.1211.2015): sizes the U1 /
+    // Moonraker actually read — 32+300 for Moonraker
+    // metadata, 48 for the U1 touchscreen. Always rendered
+    // and injected, whatever the process preset lists:
+    // a preset with no/partial "thumbnails" (or a plate-
+    // cache hit with no process.json at all) used to yield
+    // only the slicer's own 300 block, and the U1 showed
+    // the generic file icon — no picture of the print.
+    public static readonly int[] RequiredSizes = { 32, 48, 300 };
+    public static List<ThumbnailSpec> RequiredSpecs()
+        => RequiredSizes.Select(s => new ThumbnailSpec(s, "png")).ToList();
+    public static List<ThumbnailSpec> WithRequired(IEnumerable<ThumbnailSpec> specs)
+    {
+        var outList = new List<ThumbnailSpec>();
+        foreach (var s in specs.Concat(RequiredSpecs()))
+            if (!outList.Any(o => o.Size == s.Size && o.Format == s.Format))
+                outList.Add(s);
+        return outList.Take(MaxThumbnailSpecs).ToList();
+    }
     public const int MaxPoints = 1_000_000;
     public const int MaxThumbnailSpecs = 8;
     public const string FallbackColorHex = "FF6A14";
@@ -1377,6 +1396,52 @@ public static class ThumbnailRenderer
     /// The caller writes the result via temp file + rename
     /// and verifies the new file is not smaller than the old
     /// one; this function is pure string work.</summary>
+
+    /// <summary>U1 THUMBNAILS (2026.1211.2015): guarantee a
+    /// plain-G-code file carries the required thumbnail
+    /// blocks before it is uploaded to the U1. Files sliced
+    /// before the required-size fix (or hand-sliced, or
+    /// served from cache) may carry only the slicer's 300
+    /// block or none at all. Returns (path to upload,
+    /// injected): the original path when 48+300 are already
+    /// present or nothing could be rendered (never blocks
+    /// the print), else a temp copy with the missing blocks
+    /// injected — caller deletes it when it differs.</summary>
+    public static async Task<(string Path, bool Injected)> EnsureThumbnailsInGcodeAsync(string gcodePath, CancellationToken ct)
+    {
+        try
+        {
+            var present = new HashSet<int>();
+            using (var reader = new StreamReader(gcodePath))
+            {
+                string? line; var scanned = 0;
+                while ((line = await reader.ReadLineAsync(ct)) != null && scanned++ < 20000)
+                {
+                    var m = ThumbnailBegin.Match(line.Trim());
+                    if (m.Success && int.TryParse(m.Groups[1].Value, out var w)) present.Add(w);
+                    if (present.Contains(48) && present.Contains(300)) break;
+                }
+            }
+            if (present.Contains(48) && present.Contains(300))
+                return (gcodePath, false);
+            var preview = await ParsePreviewAsync(gcodePath, ct);
+            if (!preview.Layers.Any(l => l.Polylines.Count > 0))
+                return (gcodePath, false);
+            var rendered = RenderThumbnails(preview, RequiredSpecs());
+            var text = await File.ReadAllTextAsync(gcodePath, ct);
+            var injected = InjectMissingThumbnails(text, rendered);
+            if (injected == text)
+                return (gcodePath, false);
+            var tmp = Path.Combine(Path.GetTempPath(), "c3d-u1-thumb-" + Guid.NewGuid().ToString("N") + ".gcode");
+            await File.WriteAllTextAsync(tmp, injected, ct);
+            return (tmp, true);
+        }
+        catch
+        {
+            return (gcodePath, false);
+        }
+    }
+
     /// <summary>U1 THUMBNAIL FIX (2026.1206.1804): inject every
     /// configured-size thumbnail block that is MISSING from the
     /// G-code. The old InjectThumbnail bailed out when ANY
@@ -1574,7 +1639,7 @@ public static class ThumbnailRenderer
             if (doc.RootElement.TryGetProperty("thumbnails", out var el) && el.ValueKind == System.Text.Json.JsonValueKind.String)
                 raw = el.GetString();
             if (string.IsNullOrWhiteSpace(raw))
-                return new[] { new ThumbnailSpec(DefaultSize, "png") };
+                return RequiredSpecs();
             var specs = new List<ThumbnailSpec>();
             foreach (var part in raw.Split(','))
             {
@@ -1594,13 +1659,11 @@ public static class ThumbnailRenderer
                 if (specs.Count >= MaxThumbnailSpecs)
                     break;
             }
-            return specs.Count == 0
-                ? new[] { new ThumbnailSpec(DefaultSize, "png") }
-                : specs;
+            return specs.Count == 0 ? RequiredSpecs() : WithRequired(specs);
         }
         catch
         {
-            return new[] { new ThumbnailSpec(DefaultSize, "png") };
+            return RequiredSpecs();
         }
     }
 }
