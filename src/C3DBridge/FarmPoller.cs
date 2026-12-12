@@ -6500,6 +6500,14 @@ public sealed class FarmPoller
         // FAILED.
         await Task.Delay(TimeSpan.FromSeconds(2), ct);
         var live = await bambu.GetStatusAsync(ct);
+        // 2026.1211.1958: P2S .127 clear ladder - retry clean once
+        // (live IP via PublishCommand ladder) before reporting failure.
+        if ((live.State ?? "").Trim().ToLowerInvariant() == "error")
+        {
+            await bambu.ClearPrintErrorAsync(ct);
+            await Task.Delay(TimeSpan.FromSeconds(3), ct);
+            live = await bambu.GetStatusAsync(ct);
+        }
         var liveState = (live.State ?? "").Trim().ToLowerInvariant();
         if (liveState == "error")
             return (false, $"Clear error sent to {bambu.Name} but the printer still reports error ({live.NativeState} / {live.FaultSummary}). The clear did not take effect.", "");

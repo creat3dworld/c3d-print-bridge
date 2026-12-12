@@ -6327,7 +6327,7 @@ internal static class CurlFtps
         // built-in uploader as before. Only while budget
         // remains — a budget-exhausted ladder does not
         // spend another attempt.
-        if (lastExitCode == 35 && RemainingBudget() > TimeSpan.Zero)
+        if ((lastExitCode == 35 || lastExitCode == 56 || lastExitCode == 60) && RemainingBudget() > TimeSpan.Zero)
         {
             var started = DateTime.UtcNow;
             var explicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
@@ -6419,7 +6419,7 @@ internal static class CurlFtps
         var attemptTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
         var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
         if (ok) return (true, "", false);
-        if (exitCode == 35 && RemainingBudget() > TimeSpan.Zero)
+        if ((exitCode == 35 || exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
         {
             var explicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
             var (expOk, expReason, _) = await OnceAsync(explicitFtps: true, explicitTimeout);
@@ -6495,7 +6495,7 @@ internal static class CurlFtps
         var attemptTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
         var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
         if (ok) return (true, "", false);
-        if (exitCode == 35 && RemainingBudget() > TimeSpan.Zero)
+        if ((exitCode == 35 || exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
         {
             var explicitTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
             var (expOk, expReason, _) = await OnceAsync(explicitFtps: true, explicitTimeout);
@@ -6736,7 +6736,7 @@ internal static class CurlFtps
         // list already cost its timeout once). Then ONE
         // explicit FTPS retry: the server sends a plaintext
         // greeting first, which implicit TLS cannot read.
-        if (exitCode == 35 && RemainingBudget() > TimeSpan.Zero)
+        if ((exitCode == 35 || exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
         {
             try { await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: false, port, AttemptTimeout(), ct); } catch { /* best effort */ }
             var (expOk, expEntries, expReason, _) = await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: true, port, AttemptTimeout(), ct);
