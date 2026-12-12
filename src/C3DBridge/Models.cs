@@ -1279,6 +1279,13 @@ public sealed record FarmControl
     [JsonPropertyName("reset_source")] public string ResetSource { get; init; } = "";
     [JsonPropertyName("set_at")] public string SetAt { get; init; } = "";
     [JsonPropertyName("set_unix")] public long SetUnix { get; init; }
+    // 2026.1212.1603: dashboard-assigned ack correlation +
+    // monotonic order + expiry (CONTRACT §F.1). Empty/0 on
+    // legacy dashboard records.
+    [JsonPropertyName("control_id")] public string ControlId { get; init; } = "";
+    [JsonPropertyName("control_seq")] public long ControlSeq { get; init; }
+    [JsonPropertyName("expires_unix")] public long ExpiresUnix { get; init; }
+    [JsonPropertyName("attempt")] public int Attempt { get; init; }
     [JsonPropertyName("tray_index")] public int? TrayIndex { get; init; }
     [JsonPropertyName("material")] public string Material { get; init; } = "";
     [JsonPropertyName("color")] public string Color { get; init; } = "";

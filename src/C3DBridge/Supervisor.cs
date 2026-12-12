@@ -249,6 +249,8 @@ public static class Sections
     private sealed class State
     {
         public Task? InFlight;
+        public long ClaimId;
+        public bool Claimed;
         public DateTime RunningSinceUtc;
         public TimeSpan AbandonAfter;
         public DateTime? LastCompletedUtc;
@@ -279,8 +281,8 @@ public static class Sections
             return States.Select(kv => new SectionSnapshot
             {
                 Name = kv.Key,
-                Running = kv.Value.InFlight is { IsCompleted: false },
-                RunningSinceUtc = kv.Value.InFlight is { IsCompleted: false } ? kv.Value.RunningSinceUtc : null,
+                Running = kv.Value.Claimed,
+                RunningSinceUtc = kv.Value.Claimed ? kv.Value.RunningSinceUtc : null,
                 LastCompletedUtc = kv.Value.LastCompletedUtc,
                 LastDurationMs = kv.Value.LastDurationMs,
                 Runs = kv.Value.Runs,
@@ -290,47 +292,52 @@ public static class Sections
             }).OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    private static bool TryClaim(string name, State s)
+    // Claim installs a placeholder task + claim id under
+    // the lock BEFORE work starts: a concurrent RunAsync can
+    // never also claim in the window before the real task is
+    // assigned. Finish/metrics apply only to the current
+    // claim, so force-released abandoned work cannot clear
+    // or overwrite its successor.
+    private static bool TryClaim(string name, State s, out long claimId)
     {
         lock (Gate)
         {
-            if (s.InFlight is { IsCompleted: false })
+            claimId = 0;
+            if (s.Claimed)
             {
-                // GATE LEASE (2026.1212): abandoned work that
-                // ignores cancellation forever must not wedge a
-                // section (dispatch/slice) for the life of the
-                // process. Past abandon + 180s the gate is
-                // force-released with a loud log; job-level
-                // guards (_sendingFarm, dashboard revalidation
-                // before start) prevent a duplicate send.
                 if (DateTime.UtcNow - s.RunningSinceUtc > s.AbandonAfter + TimeSpan.FromSeconds(180))
                 {
                     Program.Log($"[section] '{name}' gate force-released: abandoned work still running since {s.RunningSinceUtc:HH:mm:ss}Z, past its lease. Section resumes; job-level guards prevent duplicates.");
+                    s.Claimed = false;
                     s.InFlight = null;
                 }
                 else
                 {
-                s.Skipped++;
-                if (DateTime.UtcNow - s.LastSkipLogUtc >= TimeSpan.FromMinutes(1))
-                {
-                    s.LastSkipLogUtc = DateTime.UtcNow;
-                    Program.Log($"[section] '{name}' still running since {s.RunningSinceUtc:HH:mm:ss}Z (abandoned earlier or long); skipping this tick, other sections continue.");
-                }
-                return false;
+                    s.Skipped++;
+                    if (DateTime.UtcNow - s.LastSkipLogUtc >= TimeSpan.FromMinutes(1))
+                    {
+                        s.LastSkipLogUtc = DateTime.UtcNow;
+                        Program.Log($"[section] '{name}' still running since {s.RunningSinceUtc:HH:mm:ss}Z (abandoned earlier or long); skipping this tick, other sections continue.");
+                    }
+                    return false;
                 }
             }
-            s.InFlight = null;
+            claimId = ++s.ClaimId;
+            s.Claimed = true;
+            s.InFlight = new TaskCompletionSource().Task; // placeholder
             s.RunningSinceUtc = DateTime.UtcNow;
             s.Runs++;
             return true;
         }
     }
 
-    private static void Finish(string name, State s, Task task, DateTime started, string error, bool timedOut)
+    private static void Finish(string name, State s, long claimId, DateTime started, string error, bool timedOut)
     {
         lock (Gate)
         {
-            if (ReferenceEquals(s.InFlight, task)) s.InFlight = null;
+            if (s.ClaimId != claimId || !s.Claimed) return; // superseded claim
+            s.Claimed = false;
+            s.InFlight = null;
             s.LastCompletedUtc = DateTime.UtcNow;
             s.LastDurationMs = (long)(DateTime.UtcNow - started).TotalMilliseconds;
             if (timedOut) s.Timeouts++;
@@ -345,7 +352,7 @@ public static class Sections
     {
         var s = For(name);
         lock (Gate) s.AbandonAfter = abandonAfter;
-        if (!TryClaim(name, s))
+        if (!TryClaim(name, s, out var claimId))
             return new Bounded.Result<T>(false, fallback,
                 "skipped: previous run still in flight", true, 0);
         var started = DateTime.UtcNow;
@@ -355,15 +362,15 @@ public static class Sections
         try { task = work(cts.Token); }
         catch (Exception ex)
         {
-            cts.Dispose(); Finish(name, s, Task.CompletedTask, started, ex.Message, false);
+            cts.Dispose(); Finish(name, s, claimId, started, ex.Message, false);
             return new Bounded.Result<T>(false, fallback, ex.Message, false,
                 (long)(DateTime.UtcNow - started).TotalMilliseconds);
         }
-        lock (Gate) s.InFlight = task;
+        lock (Gate) { if (s.ClaimId == claimId && s.Claimed) s.InFlight = task; }
         try
         {
             var value = await task.WaitAsync(abandonAfter, ct);
-            cts.Dispose(); Finish(name, s, task, started, "", false);
+            cts.Dispose(); Finish(name, s, claimId, started, "", false);
             return new Bounded.Result<T>(true, value, "", false,
                 (long)(DateTime.UtcNow - started).TotalMilliseconds);
         }
@@ -371,12 +378,12 @@ public static class Sections
         {
             // Abandon for this tick; gate stays held by the real
             // task until it finishes (no duplicate next tick).
-            lock (Gate) { s.Timeouts++; s.LastError = $"abandoned after {abandonAfter.TotalSeconds:F0}s hard cap"; }
+            lock (Gate) { if (s.ClaimId == claimId) { s.Timeouts++; s.LastError = $"abandoned after {abandonAfter.TotalSeconds:F0}s hard cap"; } }
             Program.Log($"[section] '{name}' abandoned after {abandonAfter.TotalSeconds:F0}s hard cap; tick continues, section gate held until work finishes.");
             _ = task.ContinueWith(t =>
             {
                 var err = t.IsFaulted ? (t.Exception?.GetBaseException().Message ?? "faulted") : "";
-                Finish(name, s, task, started, err, false);
+                Finish(name, s, claimId, started, err, false);
                 if (err != "") Program.Log($"[section] '{name}' abandoned work later faulted ({err}).");
                 else Program.Log($"[section] '{name}' abandoned work eventually completed; gate released.");
                 cts.Dispose();
@@ -387,7 +394,7 @@ public static class Sections
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            cts.Dispose(); Finish(name, s, task, started, $"timed out after {cancelAfter.TotalSeconds:F0}s", true);
+            cts.Dispose(); Finish(name, s, claimId, started, $"timed out after {cancelAfter.TotalSeconds:F0}s", true);
             Program.Log($"[section] '{name}' timed out after {cancelAfter.TotalSeconds:F0}s; tick continues.");
             return new Bounded.Result<T>(false, fallback,
                 $"timed out after {cancelAfter.TotalSeconds:F0}s", true,
@@ -395,7 +402,7 @@ public static class Sections
         }
         catch (Exception ex)
         {
-            cts.Dispose(); Finish(name, s, task, started, ex.Message, false);
+            cts.Dispose(); Finish(name, s, claimId, started, ex.Message, false);
             return new Bounded.Result<T>(false, fallback, ex.Message, false,
                 (long)(DateTime.UtcNow - started).TotalMilliseconds);
         }

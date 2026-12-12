@@ -82,7 +82,8 @@ public sealed record FirmwarePushRequest(
     string FirmwareProfile,
     string FirmwareChannel,
     string RolloutId,
-    string FirmwareModel = "");
+    string FirmwareModel = "",
+    string ControlId = "");
 
 /// <summary>2026.1206.1809-firmware-push: one transport run's
 /// outcome. TransportUnavailable means the transport itself
@@ -662,6 +663,10 @@ public sealed class FirmwarePushService
         }
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> ControlIdsByIp =
+        new(StringComparer.OrdinalIgnoreCase);
+    internal static string? ControlIdFor(string ip) =>
+        ControlIdsByIp.TryGetValue(ip ?? "", out var id) ? id : null;
     private async Task ReportAsync(string printerIp, string status, string detail, string? rolloutId)
     {
         try
@@ -861,6 +866,7 @@ public sealed class FirmwarePushService
         var ip = !string.IsNullOrWhiteSpace(request.PrinterIp) ? request.PrinterIp : (adapter.LiveIp ?? adapter.Ip);
         var target = (request.FirmwareVersion ?? "").Trim();
         var rollout = string.IsNullOrWhiteSpace(request.RolloutId) ? null : request.RolloutId.Trim();
+        if (!string.IsNullOrWhiteSpace(request.ControlId)) ControlIdsByIp[ip] = request.ControlId;
         if (!TryBeginPush(name))
         {
             // Refused WITHOUT touching the push state: the

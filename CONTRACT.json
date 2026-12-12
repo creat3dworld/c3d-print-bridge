@@ -513,7 +513,11 @@
     "firmware_model",
     "reset_scope",
     "reset_reason",
-     "reset_source"
+    "reset_source",
+    "control_id",
+    "control_seq",
+    "expires_unix",
+    "attempt"
    ],
    "dashboard_serves": [
     "printer_ip",
@@ -550,10 +554,17 @@
     "rollout_id",
     "firmware_model",
     "reset_scope",
-    "reset_reason"
+    "reset_reason",
+    "control_id",
+    "control_seq",
+    "expires_unix",
+    "attempt"
    ],
    "envelope_serves": [
-    "controls"
+    "controls",
+    "auto_reset_enabled",
+    "auto_reset_cancelled_at",
+    "auto_reset_cancelled_seq"
    ],
    "values": {
     "command": [
@@ -1942,7 +1953,8 @@
     "ok",
     "detail",
     "status",
-    "rollout_id"
+    "rollout_id",
+    "control_id"
    ],
    "dashboard_reads": [
     "printer_ip",
@@ -1950,7 +1962,8 @@
     "ok",
     "detail",
     "status",
-    "rollout_id"
+    "rollout_id",
+    "control_id"
    ],
    "response_serves": [
     "ok"

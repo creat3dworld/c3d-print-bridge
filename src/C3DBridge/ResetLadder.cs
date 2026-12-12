@@ -90,10 +90,11 @@ internal static class ResetLadderState
     private static string StateFile => Path.Combine(Config.AppDir, "reset-ladder-state.json");
     private static bool _loaded;
     private static readonly object PersistGate = new();
-    private sealed record Persisted(List<ResetState> States, List<PendingEntry> Pending, DateTime LastBridgeRestartUtc = default, bool AutoResetOff = false, long CancelledAtUnix = 0);
+    private sealed record Persisted(List<ResetState> States, List<PendingEntry> Pending, DateTime LastBridgeRestartUtc = default, bool AutoResetOff = false, long CancelledAtUnix = 0, long CancelledSeq = 0);
     private static DateTime _lastBridgeRestartUtc;
     private static bool _autoResetOff;
     private static long _cancelledAtUnix;
+    private static long _cancelledSeq;
     private static void EnsureLoaded()
     {
         lock (PersistGate)
@@ -106,7 +107,7 @@ internal static class ResetLadderState
                 if (doc is null) return;
                 foreach (var st in doc.States) States[st.Printer] = st;
                 _lastBridgeRestartUtc = doc.LastBridgeRestartUtc;
-                _autoResetOff = doc.AutoResetOff; _cancelledAtUnix = doc.CancelledAtUnix;
+                _autoResetOff = doc.AutoResetOff; _cancelledAtUnix = doc.CancelledAtUnix; _cancelledSeq = doc.CancelledSeq;
                 foreach (var pe in doc.Pending)
                     if (pe.NextStep is >= 2 and <= 4 && !string.IsNullOrWhiteSpace(pe.Printer))
                         Pending[pe.Printer] = pe with { StartedUtc = pe.StartedUtc == default ? DateTime.UtcNow : pe.StartedUtc };
@@ -121,7 +122,7 @@ internal static class ResetLadderState
             try
             {
                 Directory.CreateDirectory(Config.AppDir);
-                var doc = new Persisted(States.Values.ToList(), Pending.Values.ToList(), _lastBridgeRestartUtc, _autoResetOff, _cancelledAtUnix);
+                var doc = new Persisted(States.Values.ToList(), Pending.Values.ToList(), _lastBridgeRestartUtc, _autoResetOff, _cancelledAtUnix, _cancelledSeq);
                 // (G) atomic persist: temp + move, so a kill
                 // mid-write never leaves a torn state file.
                 // Resolve the shared-state symlink first —
@@ -193,7 +194,7 @@ internal static class ResetLadderState
     // restarting the bridge and the collar never dispatched
     // after 14:48. Cancel = wipe ALL pending + state,
     // persisted, so no step can fire after. Returns counts.
-    internal static (int Pending, int States) ClearAll(long cancelledAtUnix = 0)
+    internal static (int Pending, int States) ClearAll(long cancelledAtUnix = 0, long cancelledSeq = 0)
     {
         lock (PersistGate)
         {
@@ -202,13 +203,32 @@ internal static class ResetLadderState
             Pending.Clear(); States.Clear();
             _autoResetOff = true;
             if (cancelledAtUnix > 0) _cancelledAtUnix = Math.Max(_cancelledAtUnix, cancelledAtUnix);
+            if (cancelledSeq > 0) _cancelledSeq = Math.Max(_cancelledSeq, cancelledSeq);
             Persist();
             return (n, s);
         }
     }
+    internal static void NoteCancelledThreshold(long cancelledAtUnix, long cancelledSeq)
+    {
+        lock (PersistGate)
+        {
+            EnsureLoaded();
+            var changed = false;
+            if (cancelledAtUnix > _cancelledAtUnix) { _cancelledAtUnix = cancelledAtUnix; changed = true; }
+            if (cancelledSeq > _cancelledSeq) { _cancelledSeq = cancelledSeq; changed = true; }
+            if (changed) Persist();
+        }
+    }
+    internal static long CancelledSeq { get { EnsureLoaded(); return _cancelledSeq; } }
+    // Fresh manual tap after OFF: sequence decides same-
+    // second order; legacy (no seq) needs strict >.
+    internal static bool IsFreshManual(long controlSeq, long setUnix) =>
+        controlSeq > 0 && CancelledSeq > 0
+            ? controlSeq > CancelledSeq
+            : setUnix > CancelledAtUnix;
     internal static bool AutoResetOff { get { EnsureLoaded(); return _autoResetOff; } }
     internal static long CancelledAtUnix { get { EnsureLoaded(); return _cancelledAtUnix; } }
-    internal static void NoteAutoResetOn() { lock (PersistGate) { EnsureLoaded(); if (_autoResetOff) { _autoResetOff = false; Persist(); } } }
+    internal static void NoteAutoResetOn() { lock (PersistGate) { EnsureLoaded(); if (_autoResetOff) { _autoResetOff = false; _cancelledSeq = 0; Persist(); } } }
     // Ladder bridge restart at most once per hour, persisted
     // across the restart itself. Claim only when firing.
     internal static bool TryClaimBridgeRestart(out DateTime nextAllowedUtc)
@@ -282,11 +302,12 @@ internal static class FtpsHealth
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly object Gate = new();
 
+    private static string Key(string host) => C3DBridge.Printers.FtpsPool.CanonicalKey(host);
     private static void Add(ConcurrentDictionary<string, List<DateTime>> map, string host)
     {
         lock (Gate)
         {
-            var list = map.GetOrAdd(host, _ => new List<DateTime>());
+            var list = map.GetOrAdd(Key(host), _ => new List<DateTime>());
             list.Add(DateTime.UtcNow);
             Prune(list);
         }
@@ -296,15 +317,15 @@ internal static class FtpsHealth
         list.RemoveAll(t => t < DateTime.UtcNow.AddHours(-1));
 
     private static readonly ConcurrentDictionary<string, DateTime> Successes = new(StringComparer.OrdinalIgnoreCase);
-    internal static void NoteSuccess(string host) => Successes[host] = DateTime.UtcNow;
+    internal static void NoteSuccess(string host) => Successes[Key(host)] = DateTime.UtcNow;
     internal static DateTime? LastSuccessUtc(string host) =>
-        Successes.TryGetValue(host, out var s) ? s : null;
+        Successes.TryGetValue(Key(host), out var s) ? s : null;
     internal static void NoteFailure(string host) => Add(Failures, host);
     internal static DateTime? LastFailureUtc(string host)
     {
         lock (Gate)
         {
-            return Failures.TryGetValue(host, out var l) && l.Count > 0 ? l.Max() : null;
+            return Failures.TryGetValue(Key(host), out var l) && l.Count > 0 ? l.Max() : null;
         }
     }
     internal static void NoteStall(string host) => Add(Stalls, host);
@@ -313,8 +334,8 @@ internal static class FtpsHealth
     {
         lock (Gate)
         {
-            var f = Failures.TryGetValue(host, out var fl) ? fl : new List<DateTime>();
-            var s = Stalls.TryGetValue(host, out var sl) ? sl : new List<DateTime>();
+            var f = Failures.TryGetValue(Key(host), out var fl) ? fl : new List<DateTime>();
+            var s = Stalls.TryGetValue(Key(host), out var sl) ? sl : new List<DateTime>();
             Prune(f); Prune(s);
             return (f.Count, s.Count);
         }

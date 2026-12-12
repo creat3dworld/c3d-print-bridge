@@ -182,7 +182,7 @@ public sealed class Worker
     {
         reason = null;
         if (!AnyTransferring) return false;
-        if (UpdatePreempting && DrainExpired(BridgeUpdateNotifier.PendingSinceUtc, DateTime.UtcNow))
+        if (UpdatePreempting && DrainExpired(BridgeUpdateNotifier.InstallWantedSinceUtc, DateTime.UtcNow))
         {
             if (_drainExpiredWarnedFor != BridgeUpdateNotifier.PendingVersion)
             {
@@ -3072,7 +3072,7 @@ public sealed class Worker
                 _health.HasApiKey = _dashboard.HasKey;
                 _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
                 _health.PendingUpdateVersion = BridgeUpdateNotifier.PendingVersion;
-                _health.PendingUpdateSinceUtc = BridgeUpdateNotifier.PendingSinceUtc;
+                _health.PendingUpdateSinceUtc = BridgeUpdateNotifier.InstallWantedSinceUtc;
                 _health.UpdatePreempting = UpdatePreempting;
                 _health.Printers = BuildHealthPrinters(statuses);
                 _health.Circuits = Supervisor.Snapshot();
@@ -3099,7 +3099,7 @@ public sealed class Worker
                 _health.HasApiKey = _dashboard.HasKey;
                 _health.LastKeyRejectedUtc = _dashboard.KeyRejected ? DateTime.UtcNow : null;
                 _health.PendingUpdateVersion = BridgeUpdateNotifier.PendingVersion;
-                _health.PendingUpdateSinceUtc = BridgeUpdateNotifier.PendingSinceUtc;
+                _health.PendingUpdateSinceUtc = BridgeUpdateNotifier.InstallWantedSinceUtc;
                 _health.UpdatePreempting = UpdatePreempting;
                 _health.Printers = BuildHealthPrinters(_lastStatuses);
                 _health.Circuits = Supervisor.Snapshot();

@@ -475,7 +475,7 @@ public sealed class FarmPoller
         _errors = errors;
         _firmwarePush = new FirmwarePushService(
             config,
-            (ip, status, detail, rollout, ct) => dashboard.ReportFirmwareControlAsync(ip, status, status != "firmware_failed", detail, rollout, ct),
+            (ip, status, detail, rollout, ct) => dashboard.ReportFirmwareControlAsync(ip, status, status != "firmware_failed", detail, rollout, ct, FirmwarePushService.ControlIdFor(ip)),
             AssignedJobLabel,
             () => Updater.UpdateStarted,
             new SshNetSessionFactory());
@@ -642,10 +642,21 @@ public sealed class FarmPoller
         }
     }
 
+    // 2026.1212.1603: escalation is its own bounded
+    // single-flight section — never gated on job-poll
+    // success, HandleJobs duration, or the farm token.
+    private void StartEscalationTick() =>
+        Sections.StartDetached("reset-escalation",
+            token => ResetEscalationTickAsync(token),
+            TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(90));
+
     public async Task PollAsync(IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
         if (!_dashboard.HasKey)
+        {
+            StartEscalationTick(); // ladder state is local
             return;
+        }
         RestoreCalibrationStates();
         // 2026.1212.1536: poll controls/cancel FIRST, on its
         // OWN bounded token, before HandleJobsAsync — a
@@ -662,6 +673,9 @@ public sealed class FarmPoller
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             { Program.Log("[farm] Control poll timed out after 45s (own token); dispatch continues this tick."); }
         }
+        // After controls (a just-received cancel clears the
+        // ladder first), independent of everything below.
+        StartEscalationTick();
         var (jobs, problem) = await _dashboard.PollFarmJobsAsync(ct);
         if (jobs is null)
         {
@@ -722,7 +736,6 @@ public sealed class FarmPoller
                 Program.Log($"[offline-queue] Dashboard reachable again — flushed {flushed} queued result(s).");
         }
         await HandleJobsAsync(jobs, statuses, ct);
-        await ResetEscalationTickAsync(ct); // controls already polled first, own token
     }
 
     /// <summary>OFFLINE-FIRST QUEUE (V2a, §F.27): dispatch
@@ -4320,7 +4333,7 @@ public sealed class FarmPoller
             var localDir = Path.Combine(Config.TempDir, "timelapses");
             Directory.CreateDirectory(localDir);
             var localPath = Path.Combine(localDir, candidate.Name);
-            var (ok, reason) = await bambu.DownloadPrinterFileAsync("/timelapse/" + candidate.Name, localPath, ct);
+            var (ok, reason) = await bambu.DownloadPrinterFileAsync("/timelapse/" + candidate.Name, localPath, ct, candidate.SizeBytes);
             if (!ok)
             {
                 Program.Log($"[farm] Job {active.Job.JobId} timelapse: download of '{candidate.Name}' failed ({reason}).");
@@ -4396,6 +4409,24 @@ public sealed class FarmPoller
                     Program.Log($"[farm] Printer '{printerName}' storage {state}: {live.StorageFreeBytes?.ToString() ?? "?"} free of {live.StorageTotalBytes?.ToString() ?? "?"} bytes.");
                     continue;
                 }
+                // 2026.1212.1603: prune never competes with a
+                // send — FTPS list/delete would queue behind
+                // (or ahead of) the upload on the printer's
+                // single slot. Defer ~10 min, hourly cap for
+                // actual prunes unchanged.
+                if (C3DBridge.Printers.PrinterSendGate.Holder(printerName) is not null
+                    || SendRegistry.InFlight(printerName) > 0)
+                {
+                    _lastStoragePruneUtc[printerName] = now - TimeSpan.FromMinutes(50);
+                    Program.Log($"[farm] Printer '{printerName}' storage critical but a send is in flight — prune deferred until the send finishes (no FTPS competition).");
+                    if (reportDue)
+                    {
+                        _lastStorageReportUtc[printerName] = now;
+                        await _dashboard.ReportPrinterStorageAsync(printerName, live.StorageFreeBytes, live.StorageTotalBytes, state,
+                            Array.Empty<string>(), 0, ct);
+                    }
+                    continue;
+                }
                 // Critical: prune at most once an hour, then report.
                 if (_lastStoragePruneUtc.TryGetValue(printerName, out var lastPrune) && now - lastPrune < TimeSpan.FromHours(1))
                 {
@@ -4443,6 +4474,13 @@ public sealed class FarmPoller
                         var (victims, _) = PrinterStorage.PickPruneVictims(files, printingFile, targetFree, live.StorageFreeBytes ?? 0);
                         foreach (var victim in victims)
                         {
+                            if (C3DBridge.Printers.PrinterSendGate.Holder(printerName) is not null
+                                || SendRegistry.InFlight(printerName) > 0)
+                            {
+                                _lastStoragePruneUtc[printerName] = DateTime.UtcNow - TimeSpan.FromMinutes(50);
+                                Program.Log($"[farm] Printer '{printerName}' storage prune paused mid-run: a send started — remaining deletes deferred (no FTPS competition).");
+                                break;
+                            }
                             var (ok, reason) = adapter switch
                             {
                                 BambuAdapter b => await b.DeletePrinterFileAsync(
@@ -5079,10 +5117,10 @@ public sealed class FarmPoller
         var cancel = controls.FirstOrDefault(c => string.Equals(c.Command.Trim(), "cancel_reset_ladder", StringComparison.OrdinalIgnoreCase));
         if (cancel is not null)
         {
-            var (pend0, states0) = ResetLadderState.ClearAll(cancel.SetUnix);
+            var (pend0, states0) = ResetLadderState.ClearAll(cancel.SetUnix, ResetLadderState.CancelledSeq);
             var msg0 = $"Reset ladder cancelled {DateTime.UtcNow:HH:mm:ss} UTC: auto-reset OFF — cleared {pend0} pending escalation(s) + {states0} reset state(s), no ladder step will fire; dispatch resumes";
             Program.Log($"[reset] {msg0}");
-            await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), cancel), cancel.Command, true, msg0, ct);
+            await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), cancel), cancel.Command, true, msg0, ct, cancel.ControlId);
             var kept = new List<FarmControl>();
             foreach (var c in controls)
             {
@@ -5090,12 +5128,15 @@ public sealed class FarmPoller
                 if (cc == "cancel_reset_ladder") continue;
                 if ((cc == "drop_all_reset" || cc == "restart_bridge")
                     && (string.Equals(c.ResetSource, "auto_reset", StringComparison.OrdinalIgnoreCase)
-                        || (cancel.SetUnix > 0 && c.SetUnix <= cancel.SetUnix)
-                        || (c.ResetReason ?? "").StartsWith("auto:", StringComparison.OrdinalIgnoreCase)))
+                        || (c.ResetReason ?? "").StartsWith("auto:", StringComparison.OrdinalIgnoreCase)
+                        || !(string.Equals(c.ResetSource, "manual_explicit", StringComparison.OrdinalIgnoreCase)
+                             && ResetLadderState.IsFreshManual(c.ControlSeq, c.SetUnix))
+                           && (cancel.SetUnix > 0 && c.SetUnix <= cancel.SetUnix
+                               || (c.ControlSeq > 0 && ResetLadderState.CancelledSeq > 0 && c.ControlSeq <= ResetLadderState.CancelledSeq))))
                 {
                     Program.Log($"[reset] Queued {cc} ignored — auto-reset OFF cancel clears queued resets (source '{c.ResetSource}', set_unix {c.SetUnix}).");
                     await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), c), c.Command, true,
-                        "Ignored: auto-reset OFF — queued reset cleared by cancel_reset_ladder; no ladder step will fire.", ct);
+                        "Ignored: auto-reset OFF — queued reset cleared by cancel_reset_ladder; no ladder step will fire.", ct, c.ControlId);
                     continue;
                 }
                 kept.Add(c);
@@ -5110,12 +5151,15 @@ public sealed class FarmPoller
                 var cc = c.Command.Trim().ToLowerInvariant();
                 if ((cc == "drop_all_reset" || cc == "restart_bridge")
                     && (string.Equals(c.ResetSource, "auto_reset", StringComparison.OrdinalIgnoreCase)
-                        || (ResetLadderState.CancelledAtUnix > 0 && c.SetUnix <= ResetLadderState.CancelledAtUnix)
-                        || (c.ResetReason ?? "").StartsWith("auto:", StringComparison.OrdinalIgnoreCase)))
+                        || (c.ResetReason ?? "").StartsWith("auto:", StringComparison.OrdinalIgnoreCase)
+                        || !(string.Equals(c.ResetSource, "manual_explicit", StringComparison.OrdinalIgnoreCase)
+                             && ResetLadderState.IsFreshManual(c.ControlSeq, c.SetUnix))
+                           && (ResetLadderState.CancelledAtUnix > 0 && c.SetUnix <= ResetLadderState.CancelledAtUnix
+                               || (c.ControlSeq > 0 && ResetLadderState.CancelledSeq > 0 && c.ControlSeq <= ResetLadderState.CancelledSeq))))
                 {
                     Program.Log($"[reset] Queued {cc} ignored — auto-reset OFF is known on this bridge (source '{c.ResetSource}', set_unix {c.SetUnix}).");
                     await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), c), c.Command, true,
-                        "Ignored: auto-reset OFF — automatic resets (incl. stale heartbeat) are blocked; no ladder step will fire.", ct);
+                        "Ignored: auto-reset OFF — automatic resets (incl. stale heartbeat) are blocked; no ladder step will fire.", ct, c.ControlId);
                     continue;
                 }
                 kept.Add(c);
@@ -5144,10 +5188,10 @@ public sealed class FarmPoller
             {
                 // 2026.1212.1503: auto-reset OFF cancels the
                 // persisted ladder immediately, all printers.
-                var (pend, states) = ResetLadderState.ClearAll(control.SetUnix);
+                var (pend, states) = ResetLadderState.ClearAll(control.SetUnix, ResetLadderState.CancelledSeq);
                 var msg = $"Reset ladder cancelled {DateTime.UtcNow:HH:mm:ss} UTC: auto-reset OFF — cleared {pend} pending escalation(s) + {states} reset state(s), no ladder step will fire; dispatch resumes";
                 Program.Log($"[reset] {msg}");
-                await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), control), control.Command, true, msg, ct);
+                await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), control), control.Command, true, msg, ct, control.ControlId);
                 continue;
             }
             if (command == "restart_bridge")
@@ -5194,7 +5238,7 @@ public sealed class FarmPoller
             if (adapter is null)
             {
                 Program.Log($"[farm] Control '{control.Command}' for '{control.PrinterName}' / {control.PrinterIp} has no matching printer on this bridge. No substitution; reported as failed.");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, "No matching printer configured on this bridge.", ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, "No matching printer configured on this bridge.", ct, control.ControlId);
                 continue;
             }
             if (!groups.TryGetValue(adapter, out var group))
@@ -5239,7 +5283,7 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Control '{control.Command}' for '{adapter.Name}' failed unexpectedly: {ex.Message}");
                 try
                 {
-                    await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, $"Control failed unexpectedly: {ex.Message}", ct);
+                    await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, $"Control failed unexpectedly: {ex.Message}", ct, control.ControlId);
                 }
                 catch (Exception reportEx)
                 {
@@ -5279,7 +5323,7 @@ public sealed class FarmPoller
                 ? $"Calibration refused: printer '{adapter.Name}' is already calibrating."
                 : $"Control '{command}' refused: printer '{adapter.Name}' is calibrating — wait for the run to finish.";
             Program.Log($"[farm] Control '{control.Command}' for {adapter.Name} not executed: {calReason}");
-            await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, calReason, ct);
+            await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, calReason, ct, control.ControlId);
             return;
         }
         if (command == "drop_all_reset")
@@ -5307,7 +5351,7 @@ public sealed class FarmPoller
             {
                 var unknownName = $"Lights refused: printer '{control.PrinterName}' is not in this bridge's farm list — the IP alone does not identify a farm printer.";
                 Program.Log($"[farm] Control 'lights' for '{control.PrinterName}' / {control.PrinterIp} not executed: {unknownName}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, unknownName, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, unknownName, ct, control.ControlId);
                 return;
             }
             var (ledOk, ledReason, ledDetail) = adapter switch
@@ -5322,7 +5366,7 @@ public sealed class FarmPoller
                 ? $"[farm] Lights ON sent to {adapter.Name}."
                 : $"[farm] Lights ON to {adapter.Name} failed: {ledReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, ledOk,
-                ledOk ? ledDetail : ledReason, ct);
+                ledOk ? ledDetail : ledReason, ct, control.ControlId);
             return;
         }
         if (command == "reboot")
@@ -5346,7 +5390,7 @@ public sealed class FarmPoller
                 ? $"[farm] Reboot sent to {adapter.Name}."
                 : $"[farm] Reboot to {adapter.Name} failed: {rebootReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, rebootOk,
-                rebootOk ? rebootDetail : rebootReason, ct);
+                rebootOk ? rebootDetail : rebootReason, ct, control.ControlId);
             return;
         }
         if (command == "firmware_push")
@@ -5365,7 +5409,7 @@ public sealed class FarmPoller
             {
                 const string notU1 = "Firmware push is only for a Snapmaker U1 running Paxx firmware — this printer is not a U1 (Bambu printers update through Bambu OTA).";
                 Program.Log($"[farm] Control 'firmware_push' for '{adapter.Name}' not executed: {notU1}");
-                await _dashboard.ReportFirmwareControlAsync(control.PrinterIp, "firmware_failed", false, notU1, control.RolloutId, ct);
+                await _dashboard.ReportFirmwareControlAsync(control.PrinterIp, "firmware_failed", false, notU1, control.RolloutId, ct, control.ControlId);
                 return;
             }
             HandleFirmwarePushControl(control, snap);
@@ -5392,7 +5436,7 @@ public sealed class FarmPoller
             {
                 const string noMaterial = "Load refused: no material and color were supplied with the load request.";
                 Program.Log($"[farm] Control 'load_filament' for {adapter.Name} not executed: {noMaterial}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, noMaterial, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, noMaterial, ct, control.ControlId);
                 return;
             }
             var (loadOk, loadReason, loadDetail) = adapter switch
@@ -5406,7 +5450,7 @@ public sealed class FarmPoller
                 ? $"[farm] {verb} filament sent to {adapter.Name} (tray {(control.TrayIndex?.ToString() ?? "default")}, {control.Material} {control.Color})."
                 : $"[farm] {verb} filament to {adapter.Name} failed: {loadReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, loadOk,
-                loadOk ? loadDetail : loadReason, ct);
+                loadOk ? loadDetail : loadReason, ct, control.ControlId);
             return;
         }
         if (command == "ams_dry_start" || command == "ams_dry_stop")
@@ -5432,7 +5476,7 @@ public sealed class FarmPoller
             {
                 const string notBambu = "AMS drying is only supported on Bambu printers with a heated AMS.";
                 Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {notBambu}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notBambu, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notBambu, ct, control.ControlId);
                 return;
             }
             var isStart = command == "ams_dry_start";
@@ -5442,7 +5486,7 @@ public sealed class FarmPoller
                 ? $"[farm] {dryVerb} sent to {adapter.Name}."
                 : $"[farm] {dryVerb} to {adapter.Name} failed: {dryReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, dryOk,
-                dryOk ? dryDetail : dryReason, ct);
+                dryOk ? dryDetail : dryReason, ct, control.ControlId);
             return;
         }
         if (command == "lights_off")
@@ -5468,7 +5512,7 @@ public sealed class FarmPoller
                 ? $"[farm] Lights OFF sent to {adapter.Name}."
                 : $"[farm] Lights OFF to {adapter.Name} failed: {offReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, offOk,
-                offOk ? offDetail : offReason, ct);
+                offOk ? offDetail : offReason, ct, control.ControlId);
             return;
         }
         if (command == "set_temp")
@@ -5491,7 +5535,7 @@ public sealed class FarmPoller
                 ? $"[farm] Temp set sent to {adapter.Name} ({control.Heater} {control.TargetTemp}°C)."
                 : $"[farm] Temp set to {adapter.Name} failed: {tempReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, tempOk,
-                tempOk ? tempDetail : tempReason, ct);
+                tempOk ? tempDetail : tempReason, ct, control.ControlId);
             return;
         }
         if (command == "set_fan")
@@ -5510,7 +5554,7 @@ public sealed class FarmPoller
                 ? $"[farm] Fan set sent to {adapter.Name} ({control.FanPercent}%)."
                 : $"[farm] Fan set to {adapter.Name} failed: {fanReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, fanOk,
-                fanOk ? fanDetail : fanReason, ct);
+                fanOk ? fanDetail : fanReason, ct, control.ControlId);
             return;
         }
         if (command == "set_speed")
@@ -5532,7 +5576,7 @@ public sealed class FarmPoller
                 ? $"[farm] Speed set sent to {adapter.Name}."
                 : $"[farm] Speed set to {adapter.Name} failed: {speedReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, speedOk,
-                speedOk ? speedDetail : speedReason, ct);
+                speedOk ? speedDetail : speedReason, ct, control.ControlId);
             return;
         }
         if (command == "set_flow")
@@ -5545,7 +5589,7 @@ public sealed class FarmPoller
             {
                 const string notU1 = "Flow set is only supported on the U1 (M221).";
                 Program.Log($"[farm] Control 'set_flow' for {adapter.Name} not executed: {notU1}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct, control.ControlId);
                 return;
             }
             var (flowOk, flowReason, flowDetail) = await ExecSnapmakerFlowAsync(snapFlow, control, ct);
@@ -5553,7 +5597,7 @@ public sealed class FarmPoller
                 ? $"[farm] Flow set sent to {adapter.Name} ({control.FlowPercent}%)."
                 : $"[farm] Flow set to {adapter.Name} failed: {flowReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, flowOk,
-                flowOk ? flowDetail : flowReason, ct);
+                flowOk ? flowDetail : flowReason, ct, control.ControlId);
             return;
         }
         if (command == "skip_object")
@@ -5565,7 +5609,7 @@ public sealed class FarmPoller
             {
                 const string notBambu = "Skip object is only supported on Bambu printers (skip_objects).";
                 Program.Log($"[farm] Control 'skip_object' for {adapter.Name} not executed: {notBambu}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notBambu, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notBambu, ct, control.ControlId);
                 return;
             }
             var (skipOk, skipReason, skipDetail) = await ExecBambuSkipObjectAsync(bambuSkip, control, ct);
@@ -5573,7 +5617,7 @@ public sealed class FarmPoller
                 ? $"[farm] Skip object sent to {adapter.Name}."
                 : $"[farm] Skip object to {adapter.Name} failed: {skipReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, skipOk,
-                skipOk ? skipDetail : skipReason, ct);
+                skipOk ? skipDetail : skipReason, ct, control.ControlId);
             return;
         }
         if (command == "exclude_object")
@@ -5587,7 +5631,7 @@ public sealed class FarmPoller
             {
                 const string notU1 = "Exclude object is only supported on the U1 (EXCLUDE_OBJECT).";
                 Program.Log($"[farm] Control 'exclude_object' for {adapter.Name} not executed: {notU1}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct, control.ControlId);
                 return;
             }
             var (exOk, exReason, exDetail) = await ExecSnapmakerExcludeObjectAsync(snapEx, control, ct);
@@ -5595,7 +5639,7 @@ public sealed class FarmPoller
                 ? $"[farm] Exclude object sent to {adapter.Name}."
                 : $"[farm] Exclude object to {adapter.Name} failed: {exReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, exOk,
-                exOk ? exDetail : exReason, ct);
+                exOk ? exDetail : exReason, ct, control.ControlId);
             return;
         }
         if (command == "clear_error")
@@ -5609,7 +5653,7 @@ public sealed class FarmPoller
             {
                 const string notBambu = "Clear error is only supported on Bambu printers (clean_print_error).";
                 Program.Log($"[farm] Control 'clear_error' for {adapter.Name} not executed: {notBambu}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notBambu, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notBambu, ct, control.ControlId);
                 return;
             }
             var (errOk, errReason, errDetail) = await ExecBambuClearErrorAsync(bambuErr, ct);
@@ -5617,7 +5661,7 @@ public sealed class FarmPoller
                 ? $"[farm] Clear error sent to {adapter.Name}."
                 : $"[farm] Clear error to {adapter.Name} failed: {errReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, errOk,
-                errOk ? errDetail : errReason, ct);
+                errOk ? errDetail : errReason, ct, control.ControlId);
             return;
         }
         if (command == "calibrate")
@@ -5645,7 +5689,7 @@ public sealed class FarmPoller
                 ? $"[farm] Calibration started on {adapter.Name}."
                 : $"[farm] Calibration to {adapter.Name} failed: {calReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, calOk,
-                calOk ? calDetail : calReason, ct);
+                calOk ? calDetail : calReason, ct, control.ControlId);
             return;
         }
         if (command == "emergency_stop")
@@ -5663,7 +5707,7 @@ public sealed class FarmPoller
             {
                 const string notU1 = "Emergency stop is only supported on the U1. On a Bambu printer, Cancel (stop) is the abort.";
                 Program.Log($"[farm] Control 'emergency_stop' for {adapter.Name} not executed: {notU1}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct, control.ControlId);
                 return;
             }
             var (estopOk, estopReason) = await snapEstop.EmergencyStopAsync(ct);
@@ -5674,7 +5718,7 @@ public sealed class FarmPoller
                 ? $"[farm] Emergency stop sent to {adapter.Name}."
                 : $"[farm] Emergency stop to {adapter.Name} failed: {estopReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, estopOk,
-                estopOk ? estopDetail : $"Emergency stop to {adapter.Name} failed: {estopReason}", ct);
+                estopOk ? estopDetail : $"Emergency stop to {adapter.Name} failed: {estopReason}", ct, control.ControlId);
             return;
         }
         if (command == "restart" || command == "firmware_restart")
@@ -5688,7 +5732,7 @@ public sealed class FarmPoller
             {
                 const string notU1 = "Restart is only supported on the U1. On a Bambu printer, Reboot is the restart.";
                 Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {notU1}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct, control.ControlId);
                 return;
             }
             var (restartOk, restartReason, restartDetail) = await ExecSnapmakerRestartAsync(snapRestart, command == "firmware_restart", ct);
@@ -5697,7 +5741,7 @@ public sealed class FarmPoller
                 ? $"[farm] {restartVerb} sent to {adapter.Name}."
                 : $"[farm] {restartVerb} to {adapter.Name} failed: {restartReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, restartOk,
-                restartOk ? restartDetail : restartReason, ct);
+                restartOk ? restartDetail : restartReason, ct, control.ControlId);
             return;
         }
         if (command == "set_z_offset")
@@ -5710,7 +5754,7 @@ public sealed class FarmPoller
             {
                 const string notU1 = "Z offset is only supported on the U1.";
                 Program.Log($"[farm] Control 'set_z_offset' for {adapter.Name} not executed: {notU1}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct, control.ControlId);
                 return;
             }
             var (zOk, zReason, zDetail) = await ExecSnapmakerZOffsetAsync(snapZ, control, ct);
@@ -5718,7 +5762,7 @@ public sealed class FarmPoller
                 ? $"[farm] Z offset sent to {adapter.Name} ({control.ZAdjust} mm)."
                 : $"[farm] Z offset to {adapter.Name} failed: {zReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, zOk,
-                zOk ? zDetail : zReason, ct);
+                zOk ? zDetail : zReason, ct, control.ControlId);
             return;
         }
         if (command == "motors_off")
@@ -5731,7 +5775,7 @@ public sealed class FarmPoller
             {
                 const string notU1 = "Motors off is only supported on the U1 (M84).";
                 Program.Log($"[farm] Control 'motors_off' for {adapter.Name} not executed: {notU1}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct, control.ControlId);
                 return;
             }
             var (mOk, mReason, mDetail) = await ExecSnapmakerMotorsOffAsync(snapM, ct);
@@ -5739,7 +5783,7 @@ public sealed class FarmPoller
                 ? $"[farm] Motors off sent to {adapter.Name}."
                 : $"[farm] Motors off to {adapter.Name} failed: {mReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, mOk,
-                mOk ? mDetail : mReason, ct);
+                mOk ? mDetail : mReason, ct, control.ControlId);
             return;
         }
         if (command == "set_filament_record")
@@ -5757,14 +5801,14 @@ public sealed class FarmPoller
             {
                 const string notU1 = "Set filament record is only supported on the U1.";
                 Program.Log($"[farm] Control 'set_filament_record' for {adapter.Name} not executed: {notU1}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notU1, ct, control.ControlId);
                 return;
             }
             if (string.IsNullOrWhiteSpace(control.Material) || string.IsNullOrWhiteSpace(control.Color))
             {
                 const string noMaterial = "Filament record refused: no material and color were supplied with the record request.";
                 Program.Log($"[farm] Control 'set_filament_record' for {adapter.Name} not executed: {noMaterial}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, noMaterial, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, noMaterial, ct, control.ControlId);
                 return;
             }
             var (recOk, recReason, recDetail) = await ExecSnapmakerFilamentRecordAsync(snapRec, control, ct);
@@ -5772,7 +5816,7 @@ public sealed class FarmPoller
                 ? $"[farm] Filament record set on {adapter.Name} (tray {control.TrayIndex}, {control.Material} {control.Color})."
                 : $"[farm] Filament record to {adapter.Name} failed: {recReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, recOk,
-                recOk ? recDetail : recReason, ct);
+                recOk ? recDetail : recReason, ct, control.ControlId);
             return;
         }
         if (command == "raw_gcode")
@@ -5808,7 +5852,7 @@ public sealed class FarmPoller
                 ? $"[farm] Raw G-code sent to {adapter.Name}."
                 : $"[farm] Raw G-code to {adapter.Name} failed: {rawReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, rawOk,
-                rawOk ? rawDetail : rawReason, ct);
+                rawOk ? rawDetail : rawReason, ct, control.ControlId);
             return;
         }
         if (command == "set_filament")
@@ -5838,14 +5882,14 @@ public sealed class FarmPoller
             {
                 const string notBambu = "Set filament is only supported on Bambu printers (AMS / external spool).";
                 Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {notBambu}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notBambu, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notBambu, ct, control.ControlId);
                 return;
             }
             if (control.TrayIndex is null || string.IsNullOrWhiteSpace(control.Material) || string.IsNullOrWhiteSpace(control.Color))
             {
                 const string noArgs = "Set filament refused: the control needs a tray (tray_index 0–3, or 254 for the external spool), a material, and a hex color.";
                 Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {noArgs}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, noArgs, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, noArgs, ct, control.ControlId);
                 return;
             }
             var tray = control.TrayIndex.Value;
@@ -5864,7 +5908,7 @@ public sealed class FarmPoller
                         ? $"Set filament refused: tray {tray} is not reported live on '{adapter.Name}' right now — the printer may be offline or the tray empty. No tray was changed."
                         : $"Set filament refused: tray {tray} is not reported live on '{adapter.Name}' right now — the printer is live but reports no AMS unit for that tray. No tray was changed.";
                     Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {noTray}");
-                    await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, noTray, ct);
+                    await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, noTray, ct, control.ControlId);
                     return;
                 }
                 setResult = await bambuSet.SetFilamentAsync(trayAmsId, tray, tray, control.Material, control.Color, trayTagUid, ct);
@@ -5873,14 +5917,14 @@ public sealed class FarmPoller
             {
                 var badTray = $"Set filament refused: tray_index {tray} is not a valid tray (0–3 for AMS slots, 254 for the external spool).";
                 Program.Log($"[farm] Control 'set_filament' for {adapter.Name} not executed: {badTray}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, badTray, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, badTray, ct, control.ControlId);
                 return;
             }
             Program.Log(setResult.Ok
                 ? $"[farm] Filament set on {adapter.Name} (tray {tray}, {control.Material} {control.Color})."
                 : $"[farm] Filament set on {adapter.Name} failed: {setResult.Reason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, setResult.Ok,
-                setResult.Ok ? $"Filament set on {adapter.Name} (tray {tray}, {control.Material} {control.Color}) — sent; the next status push shows the new tray." : setResult.Reason, ct);
+                setResult.Ok ? $"Filament set on {adapter.Name} (tray {tray}, {control.Material} {control.Color}) — sent; the next status push shows the new tray." : setResult.Reason, ct, control.ControlId);
             return;
         }
         if (command == "bed_clean")
@@ -5897,7 +5941,7 @@ public sealed class FarmPoller
             {
                 const string notBambu = "Bed clean is only supported on Bambu printers.";
                 Program.Log($"[farm] Control 'bed_clean' for {adapter.Name} not executed: {notBambu}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notBambu, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, notBambu, ct, control.ControlId);
                 return;
             }
             var (cleanOk, cleanReason) = await bambuClean.BedCleanAsync(ct);
@@ -5905,7 +5949,7 @@ public sealed class FarmPoller
                 ? $"[farm] Bed clean confirmed on {adapter.Name}."
                 : $"[farm] Bed clean on {adapter.Name} failed: {cleanReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, cleanOk,
-                cleanOk ? $"Bed confirmed clear on {adapter.Name}." : cleanReason, ct);
+                cleanOk ? $"Bed confirmed clear on {adapter.Name}." : cleanReason, ct, control.ControlId);
             return;
         }
         if (command == "home" || command == "power")
@@ -5923,14 +5967,14 @@ public sealed class FarmPoller
                 // missing feature.
                 var gated = $"{char.ToUpper(command[0]) + command[1..]} execution is gated: this bridge's stored config has home_power_allowed off (owner A7 was approved Nov 22 — flip the stored flag on this machine). This is a gate, not a missing feature.";
                 Program.Log($"[farm] Control '{command}' for {adapter.Name} not executed: {gated}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, gated, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, gated, ct, control.ControlId);
                 return;
             }
             if (command == "power")
             {
                 const string noPower = "Power has no verified execution path on any brand: powering a printer needs a smart-plug decision that has not been made. Not executed.";
                 Program.Log($"[farm] Control 'power' for {adapter.Name} not executed: {noPower}");
-                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, noPower, ct);
+                await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, noPower, ct, control.ControlId);
                 return;
             }
             // Home, flag on: verified paths only.
@@ -5944,12 +5988,12 @@ public sealed class FarmPoller
                 ? $"[farm] Home sent to {adapter.Name}."
                 : $"[farm] Home to {adapter.Name} failed: {homeReason}");
             await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, homeOk,
-                homeOk ? $"Home command sent to {adapter.Name}." : homeReason, ct);
+                homeOk ? $"Home command sent to {adapter.Name}." : homeReason, ct, control.ControlId);
             return;
         }
         var detail = $"Unknown control command '{control.Command}' — never executed.";
         Program.Log($"[farm] Control '{control.Command}' for {adapter.Name} not executed: {detail}");
-        await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, detail, ct);
+        await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, detail, ct, control.ControlId);
     }
 
     /// <summary>INSTALL SLICERS (2026.1203.1790-install-
@@ -6003,19 +6047,19 @@ public sealed class FarmPoller
                 if (discovery is null)
                 {
                     Program.Log("[farm] scan_now failed: network discovery is not available on this bridge.");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, "network discovery is not available on this bridge", CancellationToken.None);
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, "network discovery is not available on this bridge", CancellationToken.None, control.ControlId);
                     return;
                 }
                 var (scanResult, throttled) = await discovery.ScanNowAsync(CancellationToken.None);
                 if (throttled is not null)
                 {
                     Program.Log($"[farm] scan_now not run: {throttled}");
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, throttled, CancellationToken.None);
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, throttled, CancellationToken.None, control.ControlId);
                     return;
                 }
                 if (scanResult is null)
                 {
-                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, "scan did not run", CancellationToken.None);
+                    await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, "scan did not run", CancellationToken.None, control.ControlId);
                     return;
                 }
                 if (scanResult.Discovered.Count > 0)
@@ -6025,16 +6069,16 @@ public sealed class FarmPoller
                 await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, true,
                     scanResult.Discovered.Count == 0
                         ? "scan finished — no new printers found"
-                        : $"scan finished — {scanResult.Discovered.Count} new printer(s) found", CancellationToken.None);
+                        : $"scan finished — {scanResult.Discovered.Count} new printer(s) found", CancellationToken.None, control.ControlId);
             }
             catch (OperationCanceledException)
             {
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, "scan was cancelled", CancellationToken.None);
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, "scan was cancelled", CancellationToken.None, control.ControlId);
             }
             catch (Exception ex)
             {
                 Program.Log($"[farm] scan_now failed: {ex.Message}");
-                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, $"scan failed: {ex.Message}", CancellationToken.None);
+                await _dashboard.ReportControlAsync(control.PrinterIp, control.Command, false, $"scan failed: {ex.Message}", CancellationToken.None, control.ControlId);
             }
             finally
             {
@@ -6112,7 +6156,8 @@ public sealed class FarmPoller
             // 2026.1206.1810-firmware-compat-gate — the
             // target model, re-verified by the service
             // against the file name at execution.
-            control.FirmwareModel ?? "");
+            control.FirmwareModel ?? "",
+            control.ControlId ?? "");
         var cts = new CancellationTokenSource(TimeSpan.FromMinutes(45));
         _ = Task.Run(async () =>
         {
@@ -6175,7 +6220,7 @@ public sealed class FarmPoller
                 return;
             }
             var reported = await _dashboard.ReportControlAsync(
-                reportIp, "install_slicers", allOk, detail, CancellationToken.None);
+                reportIp, "install_slicers", allOk, detail, CancellationToken.None, control.ControlId);
             if (!reported)
                 Program.Log("[farm] Install Slicers: the control-report did not reach the dashboard; the intent stays pending and the install will be re-reported on the next install run. The per-slicer outcome is in the log.");
         }
@@ -7186,7 +7231,7 @@ public sealed class FarmPoller
     private static bool ResetBlockedByOff(FarmControl control) =>
         ResetLadderState.AutoResetOff
         && !(string.Equals(control.ResetSource, "manual_explicit", StringComparison.OrdinalIgnoreCase)
-             && control.SetUnix >= ResetLadderState.CancelledAtUnix);
+             && ResetLadderState.IsFreshManual(control.ControlSeq, control.SetUnix));
 
     private async Task HandleDropAllResetAsync(FarmControl control, IPrinterAdapter? only, CancellationToken ct)
     {
@@ -7194,7 +7239,7 @@ public sealed class FarmPoller
         {
             Program.Log($"[reset] drop_all_reset ignored at execution — auto-reset OFF (source '{control.ResetSource}', set_unix {control.SetUnix}).");
             await _dashboard.ReportControlAsync(AckIp(only ?? _printers.All.FirstOrDefault(), control), control.Command, true,
-                "Ignored: auto-reset OFF — automatic resets are blocked; no ladder step will fire.", ct);
+                "Ignored: auto-reset OFF — automatic resets are blocked; no ladder step will fire.", ct, control.ControlId);
             return;
         }
         var reason = string.IsNullOrWhiteSpace(control.ResetReason)
@@ -7226,7 +7271,7 @@ public sealed class FarmPoller
                 results.Add(cont);
                 Program.Log($"[reset] {cont}");
                 await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
-                    $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {cont}", ct);
+                    $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {cont}", ct, "");
                 continue;
             }
             var step1 = await ResetStep1Async(adapter, reason, ct);
@@ -7236,7 +7281,7 @@ public sealed class FarmPoller
             // the single ack at control.PrinterIp (stale/empty
             // for scope=all) was invisible on the card Dec 12.
             await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
-                $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {step1}", ct);
+                $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {step1}", ct, "");
         }
         var detail = $"Drop all & reset ack {DateTime.UtcNow:HH:mm:ss} UTC: " + string.Join("; ", results)
             + ". Jobs return to queued (dropped by dashboard reset — will retry automatically); software redispatches after drain. Ladder auto-escalates in 3 min if not cleared (MQTT reconnect, bridge restart, printer reboot only if idle).";
@@ -7245,7 +7290,7 @@ public sealed class FarmPoller
         // 10.0.0.125 Dec 12 — only ack scope=all summary to
         // first target live IP.
         var summaryIp = targets.FirstOrDefault() is { } firstTarget ? LiveHost(firstTarget) : control.PrinterIp;
-        await _dashboard.ReportControlAsync(summaryIp, control.Command, true, detail, ct);
+        await _dashboard.ReportControlAsync(summaryIp, control.Command, true, detail, ct, control.ControlId);
     }
 
     private async Task<string> ResetStep1Async(IPrinterAdapter adapter, string reason, CancellationToken ct)
@@ -7324,7 +7369,7 @@ public sealed class FarmPoller
                     ResetLadderState.ScheduleEscalation(printer, 3, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
                     Program.Log($"[reset] {result}");
                     await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
-                        $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct);
+                        $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
                     continue;
                 }
                 if (!ResetLadderState.TryClaimBridgeRestart(out var nextOk))
@@ -7334,14 +7379,14 @@ public sealed class FarmPoller
                     ResetLadderState.ScheduleEscalation(printer, 3, reason, nextOk);
                     Program.Log($"[reset] {result}");
                     await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
-                        $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct);
+                        $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
                     continue;
                 }
                 result = $"{printer}: step 3 bridge restart — restarting bridge process via its scheduled task";
                 ResetLadderState.Record(printer, 3, reason, result, TimeSpan.Zero);
                 ResetLadderState.ScheduleEscalation(printer, 4, reason);
                 await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
-                    $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct);
+                    $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
                 RestartBridgeProcess();
                 return; // process is going away
             }
@@ -7368,7 +7413,7 @@ public sealed class FarmPoller
             }
             Program.Log($"[reset] {result} (reason: {reason})");
             await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
-                $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct);
+                $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
         }
     }
 
@@ -7378,7 +7423,7 @@ public sealed class FarmPoller
         {
             Program.Log($"[reset] restart_bridge ignored at execution — auto-reset OFF (source '{control.ResetSource}', set_unix {control.SetUnix}).");
             await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), control), control.Command, true,
-                "Ignored: auto-reset OFF — automatic bridge restart is blocked.", ct);
+                "Ignored: auto-reset OFF — automatic bridge restart is blocked.", ct, control.ControlId);
             return;
         }
         var reason = string.IsNullOrWhiteSpace(control.ResetReason)
@@ -7387,7 +7432,7 @@ public sealed class FarmPoller
             ResetLadderState.Record(adapter.Name, 3, reason,
                 $"{adapter.Name}: bridge restart requested from dashboard", TimeSpan.Zero);
         await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), control), control.Command, true,
-            $"Restart bridge ack {DateTime.UtcNow:HH:mm:ss} UTC: restarting bridge process via its scheduled task (Admin context). Queue preserved; software redispatches after restart.", ct);
+            $"Restart bridge ack {DateTime.UtcNow:HH:mm:ss} UTC: restarting bridge process via its scheduled task (Admin context). Queue preserved; software redispatches after restart.", ct, control.ControlId);
         RestartBridgeProcess();
     }
 

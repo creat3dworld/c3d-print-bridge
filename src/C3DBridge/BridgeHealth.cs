@@ -136,21 +136,38 @@ public static class BridgeHealth
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = false };
     private static DateTime _lastWriteFailureLogUtc = DateTime.MinValue;
     private static readonly object _failureGate = new();
+    private static readonly object _writeGate = new();
+    private static DateTime _lastStartedUtc;
+    private static long _lastTickCount = -1;
 
     /// <summary>Write the snapshot atomically (temp + move).
     /// Never throws: a health write must never crash the
     /// bridge. pathOverride exists for the harness only.</summary>
     public static void Write(BridgeHealthSnapshot snap, string? pathOverride = null)
     {
+        // Serialized: concurrent writers shared one .tmp and
+        // could move a torn snapshot. Unique temp per write,
+        // and a stale tick never overwrites a newer one
+        // (stopped always writes).
+        lock (_writeGate)
+        {
         try
         {
+            if (pathOverride is null && snap.Status != "stopped"
+                && snap.StartedUtc == _lastStartedUtc && snap.TickCount < _lastTickCount)
+                return;
             var path = pathOverride ?? HealthPath;
             var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             var json = JsonSerializer.Serialize(ToJson(snap), JsonOptions);
-            var tmp = path + ".tmp";
+            var tmp = path + ".tmp-" + Environment.ProcessId + "-" + Guid.NewGuid().ToString("N");
             File.WriteAllText(tmp, json);
             File.Move(tmp, path, overwrite: true);
+            if (pathOverride is null)
+            {
+                _lastStartedUtc = snap.StartedUtc;
+                _lastTickCount = Math.Max(_lastTickCount, snap.TickCount);
+            }
         }
         catch (Exception ex)
         {
@@ -160,6 +177,7 @@ public static class BridgeHealth
                 _lastWriteFailureLogUtc = DateTime.UtcNow;
             }
             Program.Log($"[health] WARNING: could not write bridge-health.json ({ex.Message}); the watchdog cannot judge this bridge until the write succeeds.");
+        }
         }
     }
 

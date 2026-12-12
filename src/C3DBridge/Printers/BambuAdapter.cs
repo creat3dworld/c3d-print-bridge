@@ -372,7 +372,16 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// points). Null until the Worker sets it; CameraHosts
     /// skips a null rung, so a printer with no recorded
     /// address behaves exactly as before.</summary>
-    public string? RecordedIp { get; set; }
+    private string? _recordedIp;
+    public string? RecordedIp
+    {
+        get => _recordedIp;
+        set { _recordedIp = value; BindFtpsPool(); }
+    }
+    internal string FtpsCanonicalKey =>
+        !string.IsNullOrWhiteSpace(SerialKey) ? "serial:" + SerialKey.Trim() : "name:" + Name;
+    internal void BindFtpsPool() =>
+        FtpsPool.BindPrinter(FtpsCanonicalKey, Name, Ip, _cfg.SecondAddress, LiveIp, _recordedIp, SerialKey);
     public IReadOnlyList<string> CameraHosts() =>
         PrinterAddressFallback.CameraHosts(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp);
     /// <summary>RTSP stream URL for one camera host
@@ -421,6 +430,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         // rebuilt disk code is unchanged from this value (or
         // empty) — a deliberately changed disk code stands.
         _configAccessCode = cfg.AccessCode ?? "";
+        BindFtpsPool();
     }
 
     /// <summary>2026.1129.1777-access-code-persist — the LAN
@@ -1772,6 +1782,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         if (string.Equals(key, _lastReportAddress, StringComparison.OrdinalIgnoreCase)) return;
         var was = _lastReportAddress;
         _lastReportAddress = key;
+        BindFtpsPool();
         // B8a: persist the learned LiveIp so a bridge restart
         // keeps it (same store the Worker feeds; only the IP
         // changes here — firmware/filaments are preserved).
@@ -2245,12 +2256,13 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// file from the printer over FTPS to a local path.
     /// Returns (ok, reason). The local file is left in place
     /// on failure for the caller to delete.</summary>
-    public async Task<(bool Ok, string Reason)> DownloadPrinterFileAsync(string remotePath, string localPath, CancellationToken ct)
+    public async Task<(bool Ok, string Reason)> DownloadPrinterFileAsync(string remotePath, string localPath, CancellationToken ct, long? expectedBytes = null)
     {
         if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
             return (false, $"Printer '{Name}': no LAN access code in config — FTPS download is not possible.");
         var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp)[0].Host;
-        var (ok, reason, _) = await CurlFtps.DownloadAsync(host, "bblp", _cfg.AccessCode, remotePath, localPath, ct);
+        var (ok, reason, _) = await CurlFtps.DownloadAsync(host, "bblp", _cfg.AccessCode, remotePath, localPath, ct,
+            expectedBytes is > 0 ? UploadBudget.ForBytes(expectedBytes.Value) : null, expectedBytes);
         if (!ok) Program.Log($"[Bambu] Printer '{Name}': FTPS download of '{remotePath}' failed ({reason}).");
         return (ok, reason);
     }
@@ -2659,7 +2671,12 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 // CurlBroken built-in-only branch — explicit curl
                 // is always probed first (CurlFtps.UploadAsync),
                 // implicit curl fallback, built-in last.
-                var curl = await CurlFtps.UploadAsync(attempt.Host, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
+                // One deadline for the whole ladder: pool
+                // wait + curl + drain + built-in all draw
+                // from the same remaining budget.
+                TimeSpan Remaining() => overallBudget - (DateTime.UtcNow - uploadStarted);
+                if (Remaining() <= TimeSpan.Zero) break;
+                var curl = await CurlFtps.UploadAsync(attempt.Host, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct, Remaining());
                 if (curl.Ok)
                 {
                     LogUploadTarget(attempt.Host);
@@ -2680,8 +2697,12 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 // single giant write) are fixed in this build.
                 // Drain between rungs: curl session must clear
                 // printer's single slot before built-in connects.
-                await Task.Delay(FtpsPool.IsCongestion(curl.Reason) ? FtpsPool.CongestionDrain : FtpsPool.Drain, ct);
-                var implicitResult = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
+                var drainWait = FtpsPool.IsCongestion(curl.Reason) ? FtpsPool.CongestionDrain : FtpsPool.Drain;
+                if (drainWait > Remaining()) drainWait = Remaining() > TimeSpan.Zero ? Remaining() : TimeSpan.Zero;
+                if (drainWait > TimeSpan.Zero) await Task.Delay(drainWait, ct);
+                (bool Ok, string Reason) implicitResult = Remaining() <= TimeSpan.Zero
+                    ? (false, $"FTPS upload deadline exhausted after curl rung ({overallBudget.TotalSeconds:F0}s file-sized budget); built-in rung not started")
+                    : await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct, Remaining());
                 // STALL RETRY (2026.1212.1006, kept from the old
                 // CurlBroken branch): a stall abort freed the
                 // session; drain, then ONE built-in retry.
@@ -2691,8 +2712,12 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                     FtpsHealth.NoteStall(attempt.Host);
                     Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host} stalled ({CurlFtps.OneLine(implicitResult.Reason)}); draining {FtpsPool.CongestionDrain.TotalMinutes:F0} min and retrying built-in once (single probe).");
                     FtpsPool.MarkCongested(attempt.Host, implicitResult.Reason);
-                    await Task.Delay(FtpsPool.CongestionDrain, ct);
-                    implicitResult = await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct);
+                    var stallDrain = FtpsPool.CongestionDrain;
+                    if (stallDrain > Remaining()) stallDrain = Remaining();
+                    if (stallDrain > TimeSpan.Zero) await Task.Delay(stallDrain, ct);
+                    implicitResult = Remaining() <= TimeSpan.Zero
+                        ? (false, implicitResult.Reason + "; stall retry not started: file-sized deadline exhausted")
+                        : await ImplicitFtps.UploadAsync(attempt.Host, 990, "bblp", _cfg.AccessCode!, localPath, "/cache/" + uploadFileName, ct, Remaining());
                 }
                 if (implicitResult.Ok)
                 {
@@ -5503,6 +5528,52 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
 /// after it instead of hammering.</summary>
 internal static class FtpsPool
 {
+    // 2026.1212.1603-medium-audit-fixes: ONE gate/state per
+    // PRINTER, not per address spelling. Adapters bind every
+    // alias (name, configured/second/live/recorded IP, serial)
+    // to a canonical key (serial-first, else name); every pool
+    // entry point resolves through it, so a moved printer can
+    // never get two concurrent FTPS sessions via two IPs.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> AliasToCanonical =
+        new(StringComparer.OrdinalIgnoreCase);
+    public static string CanonicalKey(string host)
+    {
+        var h = (host ?? "").Trim();
+        return h.Length > 0 && AliasToCanonical.TryGetValue(h, out var c) ? c : h;
+    }
+    public static void BindPrinter(string canonical, params string?[] aliases)
+    {
+        var canon = (canonical ?? "").Trim();
+        if (canon.Length == 0) return;
+        AliasToCanonical[canon] = canon;
+        foreach (var a in aliases)
+        {
+            var alias = (a ?? "").Trim();
+            if (alias.Length == 0) continue;
+            AliasToCanonical[alias] = canon;
+            if (!string.Equals(alias, canon, StringComparison.OrdinalIgnoreCase))
+                MigrateState(alias, canon);
+        }
+    }
+    private static void MigrateState(string alias, string canon)
+    {
+        // Legacy per-IP state folds into the canonical key
+        // (latest expiry wins; congestion keeps the higher level).
+        if (SilenceUntil.TryRemove(alias, out var sil))
+            SilenceUntil.AddOrUpdate(canon, sil, (_, old) => old > sil ? old : sil);
+        if (CurlBrokenUntil.TryRemove(alias, out var cb))
+            CurlBrokenUntil.AddOrUpdate(canon, cb, (_, old) => old > cb ? old : cb);
+        if (DrainUntil.TryRemove(alias, out var dr))
+            DrainUntil.AddOrUpdate(canon, dr, (_, old) => old > dr ? old : dr);
+        if (CongestionLevel.TryRemove(alias, out var lvl))
+            CongestionLevel.AddOrUpdate(canon, lvl, (_, old) => Math.Max(old, lvl));
+        // A gate created under an alias before binding is
+        // adopted only if canonical has none; if both exist
+        // the canonical gate wins and the alias gate drains
+        // with its current holder (new work uses canonical).
+        if (Gates.TryGetValue(alias, out var gate))
+            Gates.GetOrAdd(canon, gate);
+    }
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> Gates = new(StringComparer.OrdinalIgnoreCase);
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> DrainUntil = new(StringComparer.OrdinalIgnoreCase);
     private static readonly AsyncLocal<HashSet<string>?> Held = new();
@@ -5536,7 +5607,7 @@ internal static class FtpsPool
         }
         catch { }
     }
-    public static bool CurlBroken(string host) => CurlBrokenUntil.TryGetValue(host, out var u) && u > DateTime.UtcNow;
+    public static bool CurlBroken(string host) => CurlBrokenUntil.TryGetValue(CanonicalKey(host), out var u) && u > DateTime.UtcNow;
     public static bool IsCurlTlsBroken(string? reason, int exitCode = 0) =>
         exitCode == 35 || (reason?.Contains("SEC_E_INVALID_TOKEN", StringComparison.OrdinalIgnoreCase) ?? false)
         || (reason?.Contains("0x80090308", StringComparison.OrdinalIgnoreCase) ?? false);
@@ -5544,7 +5615,7 @@ internal static class FtpsPool
     {
         lock (CurlBrokenGate)
         {
-            try { File.WriteAllText(CurlBrokenFile,
+            try { AtomicWriteShared(CurlBrokenFile,
                 System.Text.Json.JsonSerializer.Serialize(
                     CurlBrokenUntil.Where(kv => kv.Value > DateTime.UtcNow)
                         .ToDictionary(kv => kv.Key, kv => kv.Value))); }
@@ -5566,12 +5637,14 @@ internal static class FtpsPool
     // explicit (or implicit) curl success clears the flag.
     public static void MarkCurlBroken(string host)
     {
+        host = CanonicalKey(host);
         CurlBrokenUntil[host] = DateTime.UtcNow.AddHours(24);
         PersistCurlBroken();
         Program.Log($"[FtpsPool] {host}: curl FTPS TLS broken on BOTH explicit and implicit (exit 35) — implicit curl rung skipped for 24h (persisted); explicit curl still probed once per operation, built-in uploader last");
     }
     public static void ClearCurlBroken(string host)
     {
+        host = CanonicalKey(host);
         if (CurlBrokenUntil.TryRemove(host, out _))
         {
             PersistCurlBroken();
@@ -5585,14 +5658,15 @@ internal static class FtpsPool
     public static TimeSpan CongestionDrainForLevel(int level)=>TimeSpan.FromMinutes(Math.Min(8,1<<Math.Clamp(level-1,0,3)));
     public sealed class FtpsSuppressedException(string m):Exception(m){}
     public static bool IsSendOp(string op)=>op.Contains("upload",StringComparison.OrdinalIgnoreCase);
-    public static bool CongestionActive(string host,out TimeSpan remaining){remaining=TimeSpan.Zero; if(CongestionLevel.TryGetValue(host,out var l)&&l>0&&DrainUntil.TryGetValue(host,out var u)&&u>DateTime.UtcNow){remaining=u-DateTime.UtcNow;return true;} return false;}
-    public static void MarkSuccess(string host){CongestionLevel.TryRemove(host,out _); FtpsHealth.NoteSuccess(host); SilenceUntil.TryRemove(host,out _); PersistSilence();}
+    public static bool CongestionActive(string host,out TimeSpan remaining){host=CanonicalKey(host);remaining=TimeSpan.Zero; if(CongestionLevel.TryGetValue(host,out var l)&&l>0&&DrainUntil.TryGetValue(host,out var u)&&u>DateTime.UtcNow){remaining=u-DateTime.UtcNow;return true;} return false;}
+    public static void MarkSuccess(string host){host=CanonicalKey(host);CongestionLevel.TryRemove(host,out _); FtpsHealth.NoteSuccess(host); SilenceUntil.TryRemove(host,out _); PersistSilence();}
 
     public static bool IsCongestion(string? reason, int exitCode = 0)
     {
         if (exitCode == 56) return true;
         if (string.IsNullOrEmpty(reason)) return false;
-        string[] marks = { "too many", "421", "425", "unexpected eof", "tls eof", "eof occurred",
+        if (HasFtpReplyCode(reason, 421) || HasFtpReplyCode(reason, 425)) return true;
+        string[] marks = { "too many", "unexpected eof", "tls eof", "eof occurred",
             "connection reset", "connection aborted", "server closed", "closed connection",
             "recv failure", "send failure", "broken pipe", "control-channel tls" };
         return marks.Any(m => reason.Contains(m, StringComparison.OrdinalIgnoreCase));
@@ -5614,15 +5688,48 @@ internal static class FtpsPool
     public static readonly TimeSpan Silence421 = TimeSpan.FromMinutes(10);
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> SilenceUntil =
         new(StringComparer.OrdinalIgnoreCase);
+    // Exact FTP reply code only: "421" inside a filename,
+    // byte count, port or timestamp must not arm silence.
+    // Matches reply shapes: line-start 421 / 421- / 421 ,
+    // curl verbose "< 421 ...", "response: 421", "(421)".
+    internal static bool HasFtpReplyCode(string? reason, int code)
+    {
+        if (string.IsNullOrEmpty(reason)) return false;
+        return System.Text.RegularExpressions.Regex.IsMatch(reason,
+            @"(?m)(?:^|[<\(\s:])" + code + @"(?:[ \-\):]|$)");
+    }
     public static bool Is421(string? reason) => reason is not null &&
-        (reason.Contains("421") || reason.Contains("too many", StringComparison.OrdinalIgnoreCase));
+        (HasFtpReplyCode(reason, 421) || reason.Contains("too many", StringComparison.OrdinalIgnoreCase));
     // Silence persisted: step-3 bridge restart must not
     // forget silence and probe immediately (1243).
     private static string SilenceFile => Path.Combine(AppContext.BaseDirectory, "ftps-silence.json");
+    private static readonly object SilenceGate = new();
     private static void PersistSilence()
     {
-        try { File.WriteAllText(SilenceFile, System.Text.Json.JsonSerializer.Serialize(
-            SilenceUntil.Where(kv => kv.Value > DateTime.UtcNow).ToDictionary(kv => kv.Key, kv => kv.Value))); } catch { }
+        lock (SilenceGate)
+        {
+            try { AtomicWriteShared(SilenceFile, System.Text.Json.JsonSerializer.Serialize(
+                SilenceUntil.Where(kv => kv.Value > DateTime.UtcNow).ToDictionary(kv => kv.Key, kv => kv.Value))); } catch { }
+        }
+    }
+    // Temp+move under the caller's lock, resolving the
+    // A/B shared-state symlink so the move never replaces
+    // the link with a slot-local file.
+    internal static void AtomicWriteShared(string path, string content)
+    {
+        var target = path;
+        try
+        {
+            var link = new FileInfo(path).LinkTarget;
+            if (!string.IsNullOrWhiteSpace(link))
+                target = Path.IsPathRooted(link) ? link
+                    : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(path) ?? ".", link));
+        }
+        catch { }
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        var tmp = target + ".tmp-" + Environment.ProcessId + "-" + Guid.NewGuid().ToString("N");
+        File.WriteAllText(tmp, content);
+        File.Move(tmp, target, overwrite: true);
     }
     private static void LoadSilence()
     {
@@ -5635,10 +5742,11 @@ internal static class FtpsPool
     }
     static FtpsPool() { LoadCurlBroken(); LoadSilence(); }
     public static DateTime? SilenceUntilUtc(string host) =>
-        SilenceUntil.TryGetValue(host, out var u) && u > DateTime.UtcNow ? u : null;
+        SilenceUntil.TryGetValue(CanonicalKey(host), out var u) && u > DateTime.UtcNow ? u : null;
     public static TimeSpan MarkCongested(string host) => MarkCongested(host, null);
     public static TimeSpan MarkCongested(string host, string? reason)
     {
+        host = CanonicalKey(host);
         FtpsHealth.NoteFailure(host);
         var level = CongestionLevel.AddOrUpdate(host, 1, (_, old) => Math.Min(old + 1, 4));
         var drain = CongestionDrainForLevel(level);
@@ -5668,6 +5776,7 @@ internal static class FtpsPool
 
     public static async Task<IDisposable> AcquireAsync(string host, string op, CancellationToken ct, TimeSpan? budget = null)
     {
+        host = CanonicalKey(host);
         // Silence BEFORE held re-entrancy: nested ops during
         // silence must not connect (2026.1212.1243 audit).
         if (SilenceUntilUtc(host) is { } sil)
@@ -5741,8 +5850,15 @@ internal static class FtpsPool
     /// Congestion level is kept: a 421 host stays cautious.</summary>
     public static DateTime ResetHost(string host, TimeSpan drain)
     {
-        Gates[host] = new SemaphoreSlim(1, 1);
-        Holders.TryRemove(host, out _);
+        host = CanonicalKey(host);
+        // 2026.1212.1603-medium-audit-fixes: NEVER replace
+        // the gate — a fresh semaphore beside the old one is
+        // a second concurrent FTPS session to the same
+        // printer while the old holder/waiters still run.
+        // Keep the one gate; drain below bounds redispatch,
+        // drop-all already cancelled the sends, and the old
+        // holder releases this same gate when it unwinds.
+        Gates.GetOrAdd(host, _ => new SemaphoreSlim(1, 1));
         // 2026.1212.1135 ROOT CAUSE (Dec 12): reset overwrote
         // a longer congestion drain (up to 8 min at level 4)
         // with the 60s reset drain, so redispatch probed a
@@ -5767,7 +5883,7 @@ internal static class FtpsPool
     }
 
     public static DateTime? DrainUntilUtc(string host) =>
-        DrainUntil.TryGetValue(host, out var u) && u > DateTime.UtcNow ? u : null;
+        DrainUntil.TryGetValue(CanonicalKey(host), out var u) && u > DateTime.UtcNow ? u : null;
 
     public sealed class LeaseHandle : IDisposable { private readonly IDisposable _inner; internal LeaseHandle(IDisposable inner)=>_inner=inner; public void Dispose()=>_inner.Dispose(); }
     public static async Task<LeaseHandle> AcquireHandleAsync(string host,string op,CancellationToken ct,TimeSpan? budget=null)=>new((Lease)await AcquireAsync(host,op,ct,budget));
@@ -5882,8 +5998,14 @@ internal static class ImplicitFtps
         string localPath, string remotePath, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
-        using var lease = await FtpsPool.AcquireAsync(host, "built-in upload", ct, totalBudgetOverride ?? TimeSpan.FromSeconds(UploadTotalBudgetSeconds));
-        var r = await UploadCoreAsync(host, port, user, password, localPath, remotePath, ct, totalBudgetOverride);
+        long bytes = 0; try { bytes = new FileInfo(localPath).Length; } catch { }
+        var budget = totalBudgetOverride ?? UploadBudget.ForBytes(bytes);
+        var started = DateTime.UtcNow;
+        using var lease = await FtpsPool.AcquireAsync(host, "built-in upload", ct, budget);
+        var remaining = budget - (DateTime.UtcNow - started);
+        if (remaining <= TimeSpan.Zero)
+            return (false, $"FTPS upload via built-in uploader deadline exhausted waiting for the FTPS pool ({budget.TotalSeconds:F0}s file-sized budget)");
+        var r = await UploadCoreAsync(host, port, user, password, localPath, remotePath, ct, remaining);
         if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host, r.Reason);
         return r;
     }
@@ -5910,7 +6032,7 @@ internal static class ImplicitFtps
         try { fileBytes = new FileInfo(localPath).Length; } catch { /* floor budget */ }
         var budget = totalBudgetOverride ?? UploadBudget.ForBytes(fileBytes);
         var first = await UploadAttemptAsync(host, port, user, password, localPath, remotePath, ct,
-            plainData: false, totalBudgetOverride);
+            plainData: false, budget);
         if (first.Ok || !IsDataTlsHandshakeFailure(first.Reason)) return first;
         var remaining = budget - (DateTime.UtcNow - started);
         if (remaining <= TimeSpan.FromSeconds(5))
@@ -6223,23 +6345,8 @@ internal static class ImplicitFtps
             var entries = new List<CurlFtps.FtpEntry>();
             foreach (var raw in Encoding.UTF8.GetString(ms.ToArray()).Split('\n'))
             {
-                var line = raw.Trim();
-                if (line.Length == 0) continue;
-                // Same parse as CurlFtps.ListAsync: long listing
-                // (name = last token, size = token 4, leading
-                // 'd' = directory) or bare name. The date tokens
-                // (month/day/time-or-year, tokens 5–7) yield the
-                // modified time when present (V2b §F.40/§F.45 —
-                // prune order); a bare-name line has no date.
-                var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                var name = parts.Length == 0 ? "" : parts[^1];
-                if (name.Length == 0) continue;
-                var isDir = line.StartsWith('d');
-                long? size = null;
-                if (!isDir && parts.Length >= 9
-                    && long.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var s))
-                    size = s;
-                entries.Add(new CurlFtps.FtpEntry(name, size, isDir, CurlFtps.ParseListDate(parts)));
+                var entry = CurlFtps.ParseListLine(raw);
+                if (entry is not null) entries.Add(entry);
             }
             return (true, entries, "");
         }
@@ -6828,26 +6935,40 @@ internal static class CurlFtps
         };
         using var proc = new Process { StartInfo = psi };
         proc.Start();
-        using var reg = ct.Register(() => { try { proc.Kill(entireProcessTree: true); } catch { /* best effort */ } });
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-        var exitTask = proc.WaitForExitAsync(ct);
+        // Drains/exit are NOT tied to ct: cancellation kills
+        // the process, then we still WAIT for actual exit —
+        // a surviving curl keeps the printer's single FTPS
+        // session while the pool lease is released.
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        var exitTask = proc.WaitForExitAsync();
         var all = Task.WhenAll(stdoutTask, stderrTask, exitTask);
-        var winner = await Task.WhenAny(all, Task.Delay(timeout));
-        if (winner != all)
+        async Task<bool> KillAndWaitAsync()
         {
-            // Timeout: kill the tree, then give the drains
-            // a short grace to finish (the pipes close when
-            // the process dies). Whatever was read is kept
-            // for the trace; unread streams read as empty.
-            try { proc.Kill(entireProcessTree: true); } catch { /* best effort */ }
-            await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(5)));
-            ct.ThrowIfCancellationRequested();
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            var done = await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(10)));
+            if (done != all)
+            {
+                Program.Log($"[CurlFtps] WARNING: curl pid {proc.Id} did not exit within 10s of kill — its FTPS session may still hold the printer slot; pool drain/silence must cover it");
+                _ = all.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                return false;
+            }
+            try { await all; } catch { /* killed streams */ }
+            return true;
+        }
+        using var reg = ct.Register(() => { try { proc.Kill(entireProcessTree: true); } catch { } });
+        var winner = await Task.WhenAny(all, Task.Delay(timeout));
+        if (winner != all || ct.IsCancellationRequested)
+        {
+            var exited = await KillAndWaitAsync();
             var stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : "";
             var stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : "";
+            if (!exited) stderr += " [curl kill unconfirmed: process did not exit within 10s]";
+            ct.ThrowIfCancellationRequested();
             return (CurlTimeoutExitCode, stdout, stderr, true);
         }
         await all;
+        ct.ThrowIfCancellationRequested();
         return (proc.ExitCode, await stdoutTask, await stderrTask, false);
     }
 
@@ -6856,8 +6977,14 @@ internal static class CurlFtps
         string localPath, string remotePath, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
-        using var lease = await FtpsPool.AcquireAsync(host, "upload", ct, totalBudgetOverride ?? TimeSpan.FromSeconds(UploadTotalBudgetSeconds));
-        var r = await UploadCoreAsync(host, user, password, localPath, remotePath, ct, totalBudgetOverride);
+        long bytes = 0; try { bytes = new FileInfo(localPath).Length; } catch { }
+        var budget = totalBudgetOverride ?? UploadBudget.ForBytes(bytes);
+        var started = DateTime.UtcNow;
+        using var lease = await FtpsPool.AcquireAsync(host, "upload", ct, budget);
+        var remaining = budget - (DateTime.UtcNow - started);
+        if (remaining <= TimeSpan.Zero)
+            return (false, $"curl FTPS upload deadline exhausted waiting for the FTPS pool ({budget.TotalSeconds:F0}s file-sized budget)", false);
+        var r = await UploadCoreAsync(host, user, password, localPath, remotePath, ct, remaining);
         if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host, r.Reason);
         return r;
     }
@@ -6879,7 +7006,7 @@ internal static class CurlFtps
         // 3 x 300 s + an explicit retry + the built-in
         // rung's unbounded waits. The harness overrides
         // the budget to prove the bound quickly.
-        var budget = totalBudgetOverride ?? TimeSpan.FromSeconds(UploadTotalBudgetSeconds);
+        var budget = totalBudgetOverride ?? UploadBudget.ForBytes(fileLen);
         var budgetStarted = DateTime.UtcNow;
         TimeSpan RemainingBudget() => budget - (DateTime.UtcNow - budgetStarted);
         string lastReason = "";
@@ -6907,7 +7034,7 @@ internal static class CurlFtps
                 Program.Log($"[CurlFtps] Upload budget exhausted after {budget.TotalSeconds:F0}s: {lastReason}");
                 break;
             }
-            var attemptTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
+            var attemptTimeout = RemainingBudget();
             var started = DateTime.UtcNow;
             var verbose = attempt == 1 || attempt == maxExplicitAttempts;
             var (ok, reason, exitCode) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, attempt == 1, explicitFtps: false, attemptTimeout, ct);
@@ -6935,7 +7062,7 @@ internal static class CurlFtps
             && !FtpsPool.IsCongestion(lastReason, lastExitCode) && RemainingBudget() > TimeSpan.Zero)
         {
             var started = DateTime.UtcNow;
-            var implicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
+            var implicitTimeout = RemainingBudget();
             var (impOk, impReason, impExit) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose: true, logArgs: true, explicitFtps: true, implicitTimeout, ct);
             var elapsed = DateTime.UtcNow - started;
             if (impOk)
@@ -6969,17 +7096,22 @@ internal static class CurlFtps
     public static async Task<(bool Ok, string Reason, bool CurlMissing)> DownloadAsync(
         string host, string user, string password,
         string remotePath, string localPath, CancellationToken ct,
-        TimeSpan? totalBudgetOverride = null)
+        TimeSpan? totalBudgetOverride = null, long? expectedBytes = null)
     {
-        using var lease = await FtpsPool.AcquireAsync(host, "download", ct, totalBudgetOverride ?? TimeSpan.FromSeconds(UploadTotalBudgetSeconds));
-        var r = await DownloadCoreAsync(host, user, password, remotePath, localPath, ct, totalBudgetOverride);
+        var budget = totalBudgetOverride ?? (expectedBytes is > 0 ? UploadBudget.ForBytes(expectedBytes.Value) : TimeSpan.FromSeconds(UploadTotalBudgetSeconds));
+        var started = DateTime.UtcNow;
+        using var lease = await FtpsPool.AcquireAsync(host, "download", ct, budget);
+        var remaining = budget - (DateTime.UtcNow - started);
+        if (remaining <= TimeSpan.Zero)
+            return (false, $"curl FTPS download deadline exhausted waiting for the FTPS pool ({budget.TotalSeconds:F0}s budget)", false);
+        var r = await DownloadCoreAsync(host, user, password, remotePath, localPath, ct, remaining, expectedBytes);
         if (r.Ok) FtpsPool.MarkSuccess(host); else if (FtpsPool.IsCongestion(r.Reason)) FtpsPool.MarkCongested(host, r.Reason);
         return r;
     }
     private static async Task<(bool Ok, string Reason, bool CurlMissing)> DownloadCoreAsync(
         string host, string user, string password,
         string remotePath, string localPath, CancellationToken ct,
-        TimeSpan? totalBudgetOverride = null)
+        TimeSpan? totalBudgetOverride = null, long? expectedBytes = null)
     {
         // 2026.1212.1412-ftps-explicit-curl-shift: CurlBroken
         // never skips explicit curl (see UploadCoreAsync).
@@ -6997,6 +7129,9 @@ internal static class CurlFtps
         async Task<(bool Ok, string Reason, int ExitCode)> OnceAsync(bool explicitFtps, TimeSpan timeout)
         {
             var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
+            // Temp sibling: a truncated download must never
+            // overwrite a previously good file.
+            var tmpPath = localPath + ".part-" + Guid.NewGuid().ToString("N");
             try
             {
                 var scheme = explicitFtps ? "ftp" : "ftps";
@@ -7008,13 +7143,14 @@ internal static class CurlFtps
                     "tlsv1.2",
                     "tls-max = 1.2",
                     "connect-timeout = 10",
-                    "max-time = 300",
-                    "output = \"" + Esc(localPath) + "\"",
+                    "max-time = " + Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds)),
+                    "output = \"" + Esc(tmpPath) + "\"",
                     "url = \"" + scheme + "://" + host + ":" + (explicitFtps ? 21 : 990) + urlPath + "\"",
                     "silent",
-                    "show-error");
+                    "show-error",
+                    "write-out = \"%{size_download}\"");
                 await File.WriteAllTextAsync(configPath, config, ct);
-                var (exitCode, _, stderr, timedOut) = await RunCurlProcessAsync(curlExe, configPath, timeout, ct);
+                var (exitCode, stdout, stderr, timedOut) = await RunCurlProcessAsync(curlExe, configPath, timeout, ct);
                 if (timedOut)
                     return (false, $"curl FTPS download timed out after {timeout.TotalSeconds:F0}s (no reply from the printer)", CurlTimeoutExitCode);
                 if (exitCode != 0)
@@ -7024,9 +7160,15 @@ internal static class CurlFtps
                     return (false, $"curl FTPS download failed (exit {exitCode}): {err}", exitCode);
                 }
                 long len;
-                try { len = new FileInfo(localPath).Length; }
+                try { len = new FileInfo(tmpPath).Length; }
                 catch (Exception ex) { return (false, $"downloaded file cannot be read: {ex.Message}", 0); }
                 if (len <= 0) return (false, "downloaded file is empty (truncated transfer)", 0);
+                if (long.TryParse(stdout.Trim(), out var reported) && reported != len)
+                    return (false, $"download size mismatch: curl reported {reported} bytes, file has {len} (truncated transfer)", 0);
+                if (expectedBytes is > 0 && len != expectedBytes.Value)
+                    return (false, $"download size mismatch: got {len} bytes, listing said {expectedBytes.Value} (truncated transfer)", 0);
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(localPath))!);
+                File.Move(tmpPath, localPath, overwrite: true);
                 return (true, "", 0);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -7040,17 +7182,18 @@ internal static class CurlFtps
             finally
             {
                 try { File.Delete(configPath); } catch { /* best effort */ }
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { /* best effort */ }
             }
         }
         if (RemainingBudget() <= TimeSpan.Zero)
             return (false, $"curl FTPS download timed out after {budget.TotalSeconds:F0}s (total budget)", false);
-        var attemptTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
+        var attemptTimeout = RemainingBudget();
         var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
         if (ok) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
         if ((exitCode == 35 || exitCode == 60)
             && !FtpsPool.IsCongestion(reason, exitCode) && RemainingBudget() > TimeSpan.Zero)
         {
-            var implicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
+            var implicitTimeout = RemainingBudget();
             var (impOk, impReason, impExit) = await OnceAsync(explicitFtps: true, implicitTimeout);
             if (impOk) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
             if (exitCode == 35 && impExit == 35) FtpsPool.MarkCurlBroken(host);
@@ -7213,7 +7356,7 @@ internal static class CurlFtps
                 "tlsv1.2",
                 "tls-max = 1.2",
                 "connect-timeout = 10",
-                "max-time = 300",
+                "max-time = " + Math.Max(1, (int)Math.Ceiling(attemptTimeout.TotalSeconds)),
                 "ftp-create-dirs",
                 "upload-file = \"" + Esc(localPath) + "\"",
                 "url = \"" + scheme + "://" + host + ":" + (explicitFtps ? 21 : 990) + urlPath + "\"",
@@ -7310,6 +7453,30 @@ internal static class CurlFtps
     /// size-less listing can only report, never skip an
     /// upload.</summary>
     internal sealed record FtpEntry(string Name, long? Size, bool IsDirectory, DateTimeOffset? Modified = null);
+
+    // Unix long listing: name is tokens 9.. joined (names
+    // may carry spaces); symlink "name -> target" keeps the
+    // link name; bare NLST line is the whole line.
+    internal static FtpEntry? ParseListLine(string raw)
+    {
+        var line = (raw ?? "").Trim();
+        if (line.Length == 0) return null;
+        var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        var isLong = parts.Length >= 9
+            && parts[0].Length >= 10
+            && (parts[0][0] is '-' or 'd' or 'l')
+            && long.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out _);
+        if (!isLong) return new FtpEntry(line, null, false, null);
+        var name = string.Join(" ", parts.Skip(8));
+        var arrow = name.IndexOf(" -> ", StringComparison.Ordinal);
+        if (parts[0][0] == 'l' && arrow > 0) name = name[..arrow];
+        if (name.Length == 0 || name is "." or "..") return null;
+        var isDir = parts[0][0] == 'd';
+        long? size = null;
+        if (!isDir && long.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var s))
+            size = s;
+        return new FtpEntry(name, size, isDir, ParseListDate(parts));
+    }
 
     /// <summary>TIMELAPSE / PRINTER STORAGE (Bridge V2b, §F.40/
     /// §F.45): modified time from a Unix long-listing line's
@@ -7525,29 +7692,8 @@ internal static class CurlFtps
             var entries = new List<FtpEntry>();
             foreach (var raw in stdout.Split('\n'))
             {
-                var line = raw.Trim();
-                if (line.Length == 0) continue;
-                // Long listing: "-rw-r--r-- 1 ... 123456 name"
-                // or "drwxr-xr-x 2 ... cache" — the name is
-                // the last whitespace token, the size is
-                // token 4 for regular files, and a leading
-                // 'd' marks a directory. A bare name
-                // (NLST-style) is the whole line, size
-                // unknown. (Printer file names carry no
-                // spaces, so last-token is the name — the
-                // same assumption the old listing made.) The
-                // date tokens (month/day/time-or-year, tokens
-                // 5–7) yield the modified time when present
-                // (V2b §F.40/§F.45 — prune order).
-                var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                var name = parts.Length == 0 ? "" : parts[^1];
-                if (name.Length == 0) continue;
-                var isDir = line.StartsWith('d');
-                long? size = null;
-                if (!isDir && parts.Length >= 9
-                    && long.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out var s))
-                    size = s;
-                entries.Add(new FtpEntry(name, size, isDir, ParseListDate(parts)));
+                var entry = ParseListLine(raw);
+                if (entry is not null) entries.Add(entry);
             }
             return (true, entries, "", 0);
         }

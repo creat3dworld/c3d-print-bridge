@@ -2998,8 +2998,14 @@ public sealed class DashboardClient : IDisposable
                     { "1" or "true" or "yes" or "on" => true, "0" or "false" or "no" or "off" or "" => false, _ => null },
                     _ => null,
                 };
+                long cancelledAt = doc.RootElement.TryGetProperty("auto_reset_cancelled_at", out var ca) && ca.TryGetInt64(out var cav) ? cav : 0;
+                long cancelledSeq = doc.RootElement.TryGetProperty("auto_reset_cancelled_seq", out var cs) && cs.TryGetInt64(out var csv) ? csv : 0;
                 if (autoReset == true) ResetLadderState.NoteAutoResetOn();
-                else if (autoReset == false && !ResetLadderState.AutoResetOff) ResetLadderState.ClearAll();
+                else if (autoReset == false)
+                {
+                    if (!ResetLadderState.AutoResetOff) ResetLadderState.ClearAll(cancelledAt, cancelledSeq);
+                    else ResetLadderState.NoteCancelledThreshold(cancelledAt, cancelledSeq);
+                }
             }
             if (doc.RootElement.TryGetProperty("controls", out var arr) && arr.ValueKind == JsonValueKind.Array)
             {
@@ -3022,9 +3028,17 @@ public sealed class DashboardClient : IDisposable
     /// dashboard records it as the control's confirmation and
     /// clears the pending intent. ok=false never claims the
     /// control worked — the detail says why it did not.</summary>
-    public async Task<bool> ReportControlAsync(string printerIp, string command, bool ok, string detail, CancellationToken ct)
+    public async Task<bool> ReportControlAsync(string printerIp, string command, bool ok, string detail, CancellationToken ct, string? controlId = null)
     {
-        var payload = new { printer_ip = printerIp, command, ok, detail };
+        // control_id: exact ack correlation. null = legacy
+        // (field omitted, dashboard FIFO fallback); "" =
+        // synthetic outcome ack consuming no pending control.
+        var payload = new Dictionary<string, object?>
+        {
+            ["printer_ip"] = printerIp, ["command"] = command,
+            ["ok"] = ok, ["detail"] = detail,
+        };
+        if (controlId is not null) payload["control_id"] = controlId;
         var (sent, sendStatus, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/control-report", payload, ct);
         // OFFLINE-FIRST QUEUE (V2a, §F.27): a control
         // outcome the dashboard never received is queued,
@@ -3047,10 +3061,16 @@ public sealed class DashboardClient : IDisposable
     /// other control; later reports update the rollout record.
     /// `status` is sent ONLY here — ReportControlAsync keeps
     /// sending exactly the §F.1 four fields.</summary>
-    public async Task<bool> ReportFirmwareControlAsync(string printerIp, string status, bool ok, string detail, string? rolloutId, CancellationToken ct)
+    public async Task<bool> ReportFirmwareControlAsync(string printerIp, string status, bool ok, string detail, string? rolloutId, CancellationToken ct, string? controlId = null)
     {
-        var (sent, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/control-report",
-            new { printer_ip = printerIp, command = "firmware_push", status, ok, detail, rollout_id = rolloutId ?? "" }, ct);
+        var payload = new Dictionary<string, object?>
+        {
+            ["printer_ip"] = printerIp, ["command"] = "firmware_push",
+            ["status"] = status, ["ok"] = ok, ["detail"] = detail,
+            ["rollout_id"] = rolloutId ?? "",
+        };
+        if (controlId is not null) payload["control_id"] = controlId;
+        var (sent, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/control-report", payload, ct);
         return sent;
     }
 

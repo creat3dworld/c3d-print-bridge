@@ -658,6 +658,45 @@ public static class UpdateSupervisor
         public string LastResult { get; set; } = "";
         public string LastReason { get; set; } = "";
         public string UpdatedUtc { get; set; } = "";
+        // Rollback quarantine (2026.1212.1603): a desired
+        // version+sha that health-gate-failed / switch-failed
+        // is not retried until backoff expires; a changed
+        // version or sha bypasses immediately.
+        public string QuarantineVersion { get; set; } = "";
+        public string QuarantineSha256 { get; set; } = "";
+        public int QuarantineFailures { get; set; }
+        public string QuarantineUntilUtc { get; set; } = "";
+        public string QuarantineReason { get; set; } = "";
+    }
+
+    internal static TimeSpan QuarantineBackoff(int failures) =>
+        TimeSpan.FromMinutes(Math.Min(360, 15 * (1 << Math.Clamp(failures - 1, 0, 5))));
+    internal static bool IsQuarantined(SlotState state, string desired, string sha, DateTime nowUtc, out DateTime untilUtc)
+    {
+        untilUtc = default;
+        if (!string.Equals(state.QuarantineVersion, desired, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(state.QuarantineSha256, sha, StringComparison.OrdinalIgnoreCase))
+            return false;
+        return DateTime.TryParse(state.QuarantineUntilUtc, null,
+                System.Globalization.DateTimeStyles.RoundtripKind, out untilUtc)
+            && nowUtc < untilUtc;
+    }
+    private static void Quarantine(SlotState state, UpdateManifest manifest, string reason)
+    {
+        var same = string.Equals(state.QuarantineVersion, manifest.DesiredVersion, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(state.QuarantineSha256, manifest.Sha256, StringComparison.OrdinalIgnoreCase);
+        state.QuarantineFailures = same ? state.QuarantineFailures + 1 : 1;
+        state.QuarantineVersion = manifest.DesiredVersion;
+        state.QuarantineSha256 = manifest.Sha256;
+        state.QuarantineReason = reason;
+        state.QuarantineUntilUtc = (DateTime.UtcNow + QuarantineBackoff(state.QuarantineFailures))
+            .ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
+    }
+    private static void ClearQuarantine(SlotState state)
+    {
+        state.QuarantineVersion = ""; state.QuarantineSha256 = "";
+        state.QuarantineFailures = 0; state.QuarantineUntilUtc = "";
+        state.QuarantineReason = "";
     }
 
     internal static SlotState? ReadState(string installRoot)
@@ -939,6 +978,16 @@ public static class UpdateSupervisor
         }
         if (!string.IsNullOrWhiteSpace(newEtag)) state.ManifestEtag = newEtag;
         state.DesiredVersion = manifest.DesiredVersion;
+        if (IsQuarantined(state, manifest.DesiredVersion, manifest.Sha256, DateTime.UtcNow, out var quarantineUntil))
+        {
+            await EnsureBridgeAliveAsync(installRoot, state, "rollback quarantine");
+            await ReportAsync(installRoot, cfg, state, "pending", manifest.DesiredVersion,
+                $"quarantined after {state.QuarantineFailures} failed install(s) of this exact version+sha ({state.QuarantineReason}); retry at {quarantineUntil:yyyy-MM-dd'T'HH:mm:ss'Z'} — publishing a changed version or sha bypasses quarantine at once");
+            return 0;
+        }
+        if (!string.Equals(state.QuarantineVersion, manifest.DesiredVersion, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(state.QuarantineSha256, manifest.Sha256, StringComparison.OrdinalIgnoreCase))
+            ClearQuarantine(state);
 
         // 3. Desired-state decision.
         var healthPath = Path.Combine(activeDir, "bridge-health.json");
@@ -952,6 +1001,7 @@ public static class UpdateSupervisor
             // the pinned supervisor to this build.
             RefreshSupervisorExe(installRoot,
                 Path.Combine(installRoot, "app"), state.ActiveVersion);
+            ClearQuarantine(state);
             await EnsureBridgeAliveAsync(installRoot, state, "up to date");
             await ReportAsync(installRoot, cfg, state, "up_to_date",
                 manifest.DesiredVersion, decision.Reason);
@@ -1122,9 +1172,10 @@ public static class UpdateSupervisor
                 restartNote = $"; restore/restart also failed: {rex.Message}";
             }
             // EVERY switch-failure path ends ensure-alive.
+            Quarantine(state, manifest, $"switch failed: {ex.Message}");
             await EnsureBridgeAliveAsync(installRoot, state, "switch failure");
             await ReportAsync(installRoot, cfg, state, "failed", manifest.DesiredVersion,
-                $"switch failed: {ex.Message}{restartNote}");
+                $"switch failed: {ex.Message}{restartNote}; quarantined until {state.QuarantineUntilUtc}");
             return 1;
         }
 
@@ -1142,6 +1193,7 @@ public static class UpdateSupervisor
                 // new build's code for the next pass.
                 RefreshSupervisorExe(installRoot, inactiveDir,
                     builtVersion ?? manifest.DesiredVersion);
+                ClearQuarantine(state);
                 await ReportAsync(installRoot, cfg, state, "succeeded",
                     manifest.DesiredVersion, verdict.Reason);
                 return 0;
@@ -1181,6 +1233,7 @@ public static class UpdateSupervisor
                         await StartBridgeAsync();
                     }
                     catch { }
+                    Quarantine(state, manifest, $"health gate failed and rollback failed: {verdict.Reason}");
                     await EnsureBridgeAliveAsync(installRoot, state, "rollback failure");
                     await ReportAsync(installRoot, cfg, state, "failed",
                         manifest.DesiredVersion,
@@ -1189,10 +1242,11 @@ public static class UpdateSupervisor
                 }
                 RefreshSupervisorExe(installRoot,
                     SlotDir(installRoot, state.ActiveSlot), state.ActiveVersion);
+                Quarantine(state, manifest, $"health gate failed: {verdict.Reason}");
                 await EnsureBridgeAliveAsync(installRoot, state, "rolled back");
                 await ReportAsync(installRoot, cfg, state, "rolled_back",
                     manifest.DesiredVersion,
-                    $"health gate failed: {verdict.Reason}; back on {previousVersion}");
+                    $"health gate failed: {verdict.Reason}; back on {previousVersion}; quarantined until {state.QuarantineUntilUtc} (changed version/sha bypasses)");
                 return 1;
             }
         }

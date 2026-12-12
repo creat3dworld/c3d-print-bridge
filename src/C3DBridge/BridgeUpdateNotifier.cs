@@ -105,6 +105,30 @@ public static class BridgeUpdateNotifier
     /// Auto-update off = notify only, work never pauses.</summary>
     public static bool InstallWanted { get; private set; }
 
+    /// <summary>2026.1212.1603: drain clock starts when the
+    /// install becomes WANTED (false->true for a pending
+    /// version), not when first verified — an update pending
+    /// unwated for hours must still get its drain period.</summary>
+    public static DateTime? InstallWantedSinceUtc { get; private set; }
+    private static string? _installWantedVersion;
+    internal static void NoteInstallWanted(bool wanted)
+    {
+        if (!wanted || PendingVersion is null)
+        {
+            NoteInstallWanted(false);
+            InstallWantedSinceUtc = null;
+            _installWantedVersion = null;
+            return;
+        }
+        if (!InstallWanted || InstallWantedSinceUtc is null
+            || !string.Equals(_installWantedVersion, PendingVersion, StringComparison.Ordinal))
+        {
+            InstallWantedSinceUtc = DateTime.UtcNow;
+            _installWantedVersion = PendingVersion;
+        }
+        InstallWanted = true;
+    }
+
     /// <summary>Last version the balloon was shown for (null =
     /// none yet). One balloon per version, never one per poll.</summary>
     public static string? LastNotifiedVersion { get; private set; }
@@ -313,7 +337,7 @@ public static class BridgeUpdateNotifier
                 PendingSize = null;
                 PendingCommandId = null;
                 PendingSinceUtc = null;
-                InstallWanted = false;
+                NoteInstallWanted(false);
                 _pendingDashboardAutoUpdate = null;
                 _commandInstallRequested = false;
             }
@@ -460,7 +484,7 @@ public static class BridgeUpdateNotifier
             }
             if (!Updater.IsSameVersion(previousPending, confirmed) || PendingSinceUtc is null)
                 PendingSinceUtc = DateTime.UtcNow;
-            InstallWanted = _commandInstallRequested || AutoUpdateEnabled(dashboard);
+            NoteInstallWanted(_commandInstallRequested || AutoUpdateEnabled(dashboard));
             if (!string.Equals(LastNotifiedVersion, confirmed, StringComparison.Ordinal))
             {
                 LastNotifiedVersion = confirmed;
@@ -505,7 +529,7 @@ public static class BridgeUpdateNotifier
     private static bool MaybeFireInstallReady(DashboardClient dashboard)
     {
         if (PendingVersion is null) return false;
-        InstallWanted = _commandInstallRequested || AutoUpdateEnabled(dashboard);
+        NoteInstallWanted(_commandInstallRequested || AutoUpdateEnabled(dashboard));
         if (string.Equals(_installReadyFiredVersion, PendingVersion, StringComparison.Ordinal)) return false;
         // UPDATE-WHILE-PRINTING (2026.1206.1806): the install
         // waits ONLY for a file transfer or a slice — never
@@ -586,7 +610,7 @@ public static class BridgeUpdateNotifier
         PendingSize = null;
         PendingCommandId = null;
         PendingSinceUtc = null;
-        InstallWanted = false;
+        NoteInstallWanted(false);
         LastNotifiedVersion = null;
         LastVerifyUtc = null;
         LastVerifiedVersion = null;
