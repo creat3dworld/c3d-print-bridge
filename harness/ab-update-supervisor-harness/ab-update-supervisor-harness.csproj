@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- A/B update supervisor harness
+         (2026.1211.1540-ab-update-supervisor).
+         Direct DLL reference to the Release bridge build,
+         like the update-notify harness. Build the bridge
+         Release FIRST, then this. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="C3DBridge">
+      <HintPath>../../src/C3DBridge/bin/Release/net8.0-windows/C3DBridge.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+</Project>

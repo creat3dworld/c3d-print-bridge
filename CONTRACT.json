@@ -2144,6 +2144,95 @@
    },
    "dashboard_reads": [],
    "notes": "PROPOSED for the dashboard (bridge 2026.1207.1933-telemetry-setup-tray, contract §F.40). A printer's internal storage state and what a critical-state prune deleted. Warn below 10% free or 500 MiB; critical below 5% or 200 MiB. Pruning runs only on 'critical', at most once an hour per printer: old plates oldest-first, never the currently printing file, newest 5 timelapses always kept, stopping when free reaches 10% of total. A warn/critical state is reported at most once an hour per printer. The same state also rides every status push (storage_free_bytes / storage_total_bytes / storage_state), so the dashboard sees it even before this endpoint exists. No SEND_CHECKS entry yet: the dashboard handler does not exist."
+  },
+  "GET /wp-json/c3d-shipping/v1/bridge/update/manifest": {
+   "bridge_reads": [
+    "manifest_version",
+    "channel",
+    "desired_version",
+    "sha256",
+    "size",
+    "download_path",
+    "auto_update",
+    "supervisor_protocol",
+    "published_at",
+    "notes",
+    "signing_public_key",
+    "signature"
+   ],
+   "dashboard_serves": [
+    "manifest_version",
+    "channel",
+    "desired_version",
+    "sha256",
+    "size",
+    "download_path",
+    "auto_update",
+    "supervisor_protocol",
+    "published_at",
+    "notes",
+    "signing_public_key",
+    "signature"
+   ],
+   "notes": "Read-only signed update manifest (2026.1212.0758-ab-update-supervisor, contract Y.2). Bearer bridge key. Desired state only: desired_version is the channel release version (older = rollback). ETag/If-None-Match 304 cheap poll. ECDSA P-256 DER signature over canonical lines manifest_version/channel/desired_version/sha256/size/download_path/auto_update(1|0)/supervisor_protocol/published_at; signing_public_key is SPKI base64, supervisor TOFU-pins it and refuses a changed key. No command queue; nothing commands an install.",
+   "query_params": [
+    "channel"
+   ],
+   "query_param_values": {
+    "channel": [
+     "stable",
+     "beta"
+    ]
+   }
+  },
+  "GET /wp-json/c3d-shipping/v1/bridge/update/manifest/download": {
+   "bridge_reads": [],
+   "dashboard_serves": [],
+   "notes": "Repeatable Bearer-auth zip download for the manifest desired version only (Y.2); no token to burn, failed downloads retry. Version not equal to current desired = 404.",
+   "query_params": [
+    "channel",
+    "version"
+   ]
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/update/status": {
+   "bridge_sends": [
+    "machine_id",
+    "version",
+    "current_version",
+    "desired_version",
+    "slot",
+    "status",
+    "detail",
+    "channel"
+   ],
+   "dashboard_reads": [
+    "machine_id",
+    "version",
+    "current_version",
+    "desired_version",
+    "slot",
+    "status",
+    "detail",
+    "channel"
+   ],
+   "status_values": [
+    "checking",
+    "pending",
+    "downloading",
+    "up_to_date",
+    "installing",
+    "restarting",
+    "succeeded",
+    "failed",
+    "rolled_back"
+   ],
+   "response_serves": [
+    "ok",
+    "machine_id",
+    "status",
+    "command_cleared"
+   ],
+   "notes": "Write-only supervisor status (Y.2). Answer carries no instruction; a failed status write never blocks an update. pending = verified desired waiting (busy/auto-update off) with exact reason, distinct from a wedge."
   }
  },
  "etsy_sync_off": {

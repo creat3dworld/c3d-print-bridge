@@ -92,6 +92,7 @@ rollback (2026.1211.2153-update-timeout-rollback), poll hard-cap + heartbeat-fir
 - Gate: no slice job waits >5 min unclaimed; no empty plate reaches a printer.
 
 ### Phase 6 — Update/install perfection
+- Built 2026.1212.0758-ab-update-supervisor (Dec 12, 2026, Marlena): read-only signed manifest pull, pinned supervisor, A/B slots + junction switch, health-gated activation + auto-rollback, write-only status. Delta updates not built. Live migration + first switch proof owed.
 - A/B install slots, signed packages, health-gated activation (new version must
   heartbeat + tick within 2 min or auto-rollback), delta updates, no slicer
   downloads on update (done), installer never clears a working exe (build-first,

@@ -41,7 +41,12 @@ param(
     [string]$InstallDir = "C:\C3D_Bridge",
     [string]$SourceDir = $PSScriptRoot,
     [switch]$DotnetRestarted,
-    [switch]$FromUpdate
+    [switch]$FromUpdate,
+    # 2026.1212.0758-ab-update-supervisor: build into an
+    # inactive A/B slot only. No bridge stop, no task
+    # changes, no slicers/firewall/start - the supervisor
+    # switches slots after its health gate.
+    [string]$SlotDir = ""
 )
 
 # Self-elevate: installing to C:\C3D_Bridge and registering the logon
@@ -51,6 +56,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
     $elevArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -InstallDir `"$InstallDir`" -SourceDir `"$SourceDir`""
     if ($DotnetRestarted) { $elevArgs += " -DotnetRestarted" }
     if ($FromUpdate) { $elevArgs += " -FromUpdate" }
+    if ($SlotDir) { $elevArgs += " -SlotDir `"$SlotDir`"" }
     Start-Process powershell.exe -Verb RunAs -ArgumentList $elevArgs
     exit
 }
@@ -114,7 +120,7 @@ if (-not $dotnet) {
 }
 
 # --- 2. Build + publish ----------------------------------------------
-$appDir = Join-Path $InstallDir 'app'
+$appDir = if ($SlotDir) { $SlotDir } else { Join-Path $InstallDir 'app' }
 # Project check FIRST, before stopping the old bridge or clearing its
 # files. A failed check here leaves the previous install intact.
 $projCheck = Join-Path $SourceDir 'src\C3DBridge\C3DBridge.csproj'
@@ -194,7 +200,7 @@ function Backup-BridgeEvidencePs {
 }
 $backupRoot = Join-Path (Split-Path $InstallDir -Parent) 'Bridge-Backup'
 $oldExe = Join-Path $appDir 'C3DBridge.exe'
-if (Test-Path $oldExe) {
+if (-not $SlotDir -and (Test-Path $oldExe)) {
     $backedUp = $null
     try {
         # The old bridge's own backup command. Its exit code is
@@ -245,21 +251,30 @@ if (Test-Path $oldExe) {
 # the same lock before it runs this installer, so the whole
 # update window is covered.
 $updateLock = Join-Path $InstallDir 'bridge-updating.lock'
-try { New-Item -ItemType File -Force -Path $updateLock | Out-Null } catch {
+if ($SlotDir) { Write-Host 'Slot build: running bridge untouched, no update lock.' -ForegroundColor Green }
+try { if (-not $SlotDir) { New-Item -ItemType File -Force -Path $updateLock | Out-Null } } catch {
     Write-Host "WARNING: could not create the update lock ($($_.Exception.Message)). The watchdog may restart the bridge mid-install; the install continues." -ForegroundColor Yellow
 }
 # Stop a running bridge first (v1.0.0 console or v1.1.0 tray),
 # otherwise Windows locks the exe and publish cannot replace it.
 # Best effort only: a missing task/process is not a failure.
-Stop-ScheduledTask -TaskName 'C3D Print Bridge' -ErrorAction SilentlyContinue
-Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 2
+if (-not $SlotDir) {
+    Stop-ScheduledTask -TaskName 'C3D Print Bridge' -ErrorAction SilentlyContinue
+    Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+}
 Write-Host 'Building the bridge (this takes a minute or two the first time)...'
 # Overwrite an existing install cleanly: keep config/key, clear the old
 # app files (so stale files never linger), publish, then restore.
 $preserveDir = Join-Path $env:TEMP 'C3DBridge-preserve'
 $preserveApp = Join-Path $env:TEMP 'C3DBridge-preserve-app'
-if (Test-Path $appDir) {
+if ($SlotDir -and (Test-Path $appDir)) {
+    # Inactive slot rebuild: clear it outright. Shared
+    # state lives outside the slot and is re-linked by
+    # the supervisor; nothing here is the running bridge.
+    Get-ChildItem $appDir -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
+if (-not $SlotDir -and (Test-Path $appDir)) {
     if (Test-Path $preserveApp) { Remove-Item $preserveApp -Recurse -Force -ErrorAction SilentlyContinue }
     Copy-Item $appDir $preserveApp -Recurse -Force -ErrorAction SilentlyContinue
 
@@ -475,6 +490,7 @@ if (-not (Test-Path $configPath)) {
 # may run in that context. All three installers are NSIS, so the
 # silent form is /S with /D=<dir> as the last argument.
 try {
+    if ($SlotDir) { throw 'slot build - slicer step skipped (supervisor switch only)' }
     function Get-GitHubLatestInstallerUrl {
         param([string]$Repo, [string]$AssetPattern)
         try {
@@ -628,6 +644,7 @@ try {
 # install - the service still answers on loopback, and the
 # self-test's slice_service check will say so.
 try {
+    if ($SlotDir) { throw 'slot build - firewall step skipped (rule already points at app junction)' }
     $sliceEnabled = $true
     $slicePort = 8092
     try {
@@ -653,6 +670,7 @@ try {
 # --- 4. Start at logon (Scheduled Task, current user) ------------------
 $taskName = 'C3D Print Bridge'
 try {
+    if ($SlotDir) { throw 'slot build - scheduled task unchanged (app junction)' }
     $action = New-ScheduledTaskAction -Execute (Join-Path $appDir 'C3DBridge.exe') -WorkingDirectory $appDir
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
@@ -695,6 +713,7 @@ try {
 # <script> -NamedParam ...` can silently drop parameters on
 # this machine).
 try {
+    if ($SlotDir) { throw 'slot build - watchdog task unchanged' }
     $watchdogScript = Join-Path $InstallDir 'Watch-C3DBridge.ps1'
     if (Test-Path $watchdogScript) {
         & $watchdogScript -EnsureTask
@@ -708,6 +727,79 @@ try {
     }
 } catch {
     Write-Host "WARNING: the watchdog task could not be registered ($($_.Exception.Message)). The bridge will try again on its next startup." -ForegroundColor Yellow
+}
+
+
+# --- 4c. A/B update supervisor migration -------------------------------
+# 2026.1212.0758-ab-update-supervisor (Marlena, Dec 12 2026):
+# read-only manifest pull, A/B slots, separate supervisor.
+# This normal install is the ONE migration step: shared state
+# moves to state\ (symlinked back into app\), the supervisor
+# exe is pinned under supervisor\ (copied only when absent -
+# it rarely changes), update-state.json names the active
+# slot, and a 5-minute task runs the supervisor pass. Later
+# updates never run this installer against the live app; the
+# supervisor builds the inactive slot (-SlotDir) and switches
+# the app junction after a health gate. Warn-and-continue: a
+# migration failure leaves the legacy updater working.
+if (-not $SlotDir) {
+    try {
+        $stateDir = Join-Path $InstallDir 'state'
+        New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+        foreach ($shared in @('bridge-config.json','bridge-key.txt','bridge.log')) {
+            $inApp = Join-Path $appDir $shared
+            $inState = Join-Path $stateDir $shared
+            $isLink = (Test-Path $inApp) -and ((Get-Item $inApp -Force).LinkType)
+            if ((Test-Path $inApp) -and -not $isLink -and -not (Test-Path $inState)) {
+                Move-Item $inApp $inState -Force
+            } elseif ((Test-Path $inApp) -and -not $isLink -and (Test-Path $inState)) {
+                Remove-Item $inApp -Force
+            }
+            if ((Test-Path $inState) -and -not (Test-Path $inApp)) {
+                try { New-Item -ItemType SymbolicLink -Path $inApp -Target $inState | Out-Null }
+                catch { Copy-Item $inState $inApp -Force }
+            }
+        }
+        $failedState = Join-Path $stateDir 'failed-slices'
+        $failedApp = Join-Path $appDir 'failed-slices'
+        New-Item -ItemType Directory -Force -Path $failedState | Out-Null
+        if ((Test-Path $failedApp) -and -not (Get-Item $failedApp -Force).LinkType) {
+            Get-ChildItem $failedApp -Force -ErrorAction SilentlyContinue | Move-Item -Destination $failedState -Force -ErrorAction SilentlyContinue
+            Remove-Item $failedApp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (-not (Test-Path $failedApp)) {
+            try { New-Item -ItemType SymbolicLink -Path $failedApp -Target $failedState | Out-Null }
+            catch { New-Item -ItemType Directory -Force -Path $failedApp | Out-Null }
+        }
+        $supervisorDir = Join-Path $InstallDir 'supervisor'
+        New-Item -ItemType Directory -Force -Path $supervisorDir | Out-Null
+        if (-not (Test-Path (Join-Path $supervisorDir 'C3DBridge.exe'))) {
+            Copy-Item (Join-Path $appDir '*') $supervisorDir -Recurse -Force -Exclude @('bridge-config.json','bridge-key.txt','bridge.log','bridge-health.json','failed-slices','tools','temp','Outdated or Unknown Files')
+            Write-Host 'Update supervisor pinned under supervisor\.' -ForegroundColor Green
+        }
+        $stateFile = Join-Path $InstallDir 'update-state.json'
+        if (-not (Test-Path $stateFile)) {
+            $verOut = & (Join-Path $appDir 'C3DBridge.exe') --version 2>$null
+            $ver = ''
+            if ($verOut -match '(\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]*)?)') { $ver = $Matches[1] }
+            $slotState = [ordered]@{
+                active_slot = 'app'; active_version = $ver
+                previous_slot = ''; previous_version = ''
+                manifest_etag = ''; last_result = 'migrated'
+                last_reason = 'A/B supervisor migration'; updated_utc = ''
+            }
+            $slotState | ConvertTo-Json | Set-Content $stateFile -Encoding UTF8
+            Write-Host "A/B update state created (active slot app, $ver)." -ForegroundColor Green
+        }
+        $supAction = New-ScheduledTaskAction -Execute (Join-Path $supervisorDir 'C3DBridge.exe') -Argument "--update-supervisor --install-dir `"$InstallDir`"" -WorkingDirectory $supervisorDir
+        $supTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 5)
+        $supSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+        $supPrincipal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+        Register-ScheduledTask -TaskName 'C3D Bridge Update Supervisor' -Action $supAction -Trigger $supTrigger -Settings $supSettings -Principal $supPrincipal -Force | Out-Null
+        Write-Host 'Scheduled Task "C3D Bridge Update Supervisor" registered: read-only manifest pull every 5 minutes.' -ForegroundColor Green
+    } catch {
+        Write-Host "WARNING: A/B supervisor migration failed ($($_.Exception.Message)). Legacy updater still works; migration retries on the next install." -ForegroundColor Yellow
+    }
 }
 
 # --- 5. Self-test ------------------------------------------------------
@@ -739,6 +831,10 @@ if (-not (Test-Path (Join-Path $appDir 'bridge-key.txt'))) {
 # 2026.1204.1795-watchdog: remove the update lock first, so the
 # watchdog (which runs every 5 minutes) can judge the freshly
 # started bridge on its next run.
+if ($SlotDir) {
+    Write-Host "Slot built at $appDir - supervisor owns the switch." -ForegroundColor Green
+    return
+}
 Remove-Item $updateLock -Force -ErrorAction SilentlyContinue
 Start-ScheduledTask -TaskName 'C3D Print Bridge' -ErrorAction SilentlyContinue
 Write-Host 'Bridge started.' -ForegroundColor Green

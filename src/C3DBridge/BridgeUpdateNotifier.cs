@@ -506,6 +506,15 @@ public static class BridgeUpdateNotifier
         // staleness bound opens the gate (Worker logs it).
         // An update_now command waits at this same gate: when
         // idle is when it installs.
+        // 2026.1212.0758-ab-update-supervisor: once the A/B
+        // supervisor is migrated in (update-state.json in the
+        // install root), it owns installs via the read-only
+        // manifest. The legacy in-process installer must
+        // never race it.
+        if (File.Exists(Path.Combine(
+                Directory.GetParent(Config.AppDir)?.FullName ?? Config.AppDir,
+                UpdateSupervisor.StateFileName)))
+            return false;
         if (Worker.UpdateInstallBlocked(out var blockReason))
         {
             if (!string.Equals(_lastBlockReason, blockReason, StringComparison.Ordinal))

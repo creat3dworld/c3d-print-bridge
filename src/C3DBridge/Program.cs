@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1212.0752-update-check-unwedge";
+    public const string Version = "2026.1212.0758-ab-update-supervisor";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -223,6 +223,18 @@ public static class Program
         // copy must never abort/loop an update again.
         if (args.Contains("--backup-log"))
             return RunBackupLogCommand(args);
+
+        // UPDATE SUPERVISOR (2026.1212.0758-ab-update-supervisor):
+        // separate pinned process, read-only manifest pull,
+        // A/B slots. Short command: no tray, no single-instance,
+        // no farm work. --install-dir names the install root.
+        if (args.Contains("--update-supervisor"))
+        {
+            var root = ArgValue(args, "--install-dir")
+                ?? Directory.GetParent(Config.AppDir)?.FullName
+                ?? Config.AppDir;
+            return await UpdateSupervisor.RunAsync(root);
+        }
 
         // LOG ROTATION (2026.1128.1774-bridge-slice-service): a restart
         // never truncates the log — the only log writes in this
