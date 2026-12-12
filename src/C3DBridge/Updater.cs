@@ -387,9 +387,23 @@ public static class Updater
             };
             using var proc = Process.Start(psi);
             if (proc is null) return (false, "gh could not be started.");
-            var stdout = await proc.StandardOutput.ReadToEndAsync();
-            var stderr = await proc.StandardError.ReadToEndAsync();
-            await proc.WaitForExitAsync();
+            // 2026.1212.0752-update-check-unwedge: hard cap.
+            // RunGhAsync had NO timeout — a hung gh (auth prompt,
+            // network wedge) held the update-notify section gate
+            // forever on 2026.1211.2319-invoke-bounded-exitcode
+            // (no gate lease there), so 'checking' never resolved
+            // and no later cycle could retry. Kill the tree.
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            using var ghCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try { await proc.WaitForExitAsync(ghCts.Token); }
+            catch (OperationCanceledException)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return (false, "gh timed out after 15s and was killed.");
+            }
+            var stdout = await stdoutTask;
+            var stderr = await stderrTask;
             return (proc.ExitCode == 0, (stdout + stderr).Trim());
         }
         catch (Exception ex)
@@ -439,7 +453,20 @@ public static class Updater
             return (true, info,
                 $"Dashboard ({safeChannel} channel) reports latest v{info.LatestVersion}.");
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException ex)
+        {
+            // 2026.1212.0752-update-check-unwedge: HttpClient's
+            // own 15s Timeout surfaces as TaskCanceledException
+            // with ct NOT cancelled. Rethrowing it (the old code)
+            // escaped CheckForUpdateWithDashboardAsync, so no
+            // GitHub fallback ran and no failed status was ever
+            // reported — dashboard stuck on 'checking' while
+            // every cycle silently re-failed. A timeout is a
+            // failed check: return ok=false and let the caller
+            // fall back / report / retry.
+            return (false, null, $"dashboard update check timed out: {ex.Message}");
+        }
         catch (Exception ex)
         {
             return (false, null, $"dashboard update check failed: {ex.Message}");

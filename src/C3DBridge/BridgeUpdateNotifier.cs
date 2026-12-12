@@ -162,6 +162,9 @@ public static class BridgeUpdateNotifier
     private static bool? _pendingDashboardAutoUpdate;
     private static bool _commandInstallRequested;
     private static readonly HashSet<string> _handledCommandKeys = new(StringComparer.Ordinal);
+    private static DateTime? _lastFailedVerifyUtc;
+    private static string? _lastPendingReportDetail;
+    private static DateTime? _lastPendingReportUtc;
     private static string? _lastMarkerReportSignature;
     private static DateTime? _lastMarkerReportAttemptUtc;
 
@@ -325,6 +328,8 @@ public static class BridgeUpdateNotifier
             // the gate, do not re-verify every cycle.
             if (MaybeFireInstallReady(dashboard) && updateNow)
                 _handledCommandKeys.Add(CommandKey(dashboard));
+            else
+                await ReportPendingIfBlockedAsync(dashboard);
             return;
         }
         // Throttle the verification: once per candidate
@@ -343,6 +348,14 @@ public static class BridgeUpdateNotifier
             MaybeFireInstallReady(dashboard);
             return;
         }
+        // 2026.1212.0752-update-check-unwedge: a failed verify
+        // under update_now retries, but not every status cycle
+        // (30s hammer + a fresh 'checking' report each time
+        // hid the failure). Floor: one retry per 2 minutes;
+        // the failed report already told the dashboard why.
+        if (updateNow && _lastFailedVerifyUtc is { } failedAt
+            && DateTime.UtcNow - failedAt < TimeSpan.FromMinutes(2))
+            return;
         if (!await _gate.WaitAsync(0)) return; // a verify is already running; next cycle picks it up
         try
         {
@@ -353,7 +366,36 @@ public static class BridgeUpdateNotifier
                 updateNow ? "Dashboard update_now command received; checking for the update."
                           : "Checking the dashboard for the advertised bridge update.",
                 updateNow ? dashboard.BridgeUpdateCommandId : null);
-            var result = await VerifyFunc(dashboard);
+            // 2026.1212.0752-update-check-unwedge: bound the
+            // WHOLE verify (dashboard 15s + GitHub 20s + gh
+            // 15s x2 can stack past the 70s section abandon,
+            // and abandoned work held the section gate for
+            // the process life on 2026.1211.2319). On timeout:
+            // report failed, release the gate, retry after
+            // the floor above — never sit on 'checking'.
+            UpdateCheckResult result;
+            try
+            {
+                result = await VerifyFunc(dashboard).WaitAsync(TimeSpan.FromSeconds(50));
+            }
+            catch (TimeoutException)
+            {
+                _lastFailedVerifyUtc = DateTime.UtcNow;
+                Program.Log("[update-notify] update check timed out after 50s; reporting failed, will retry.");
+                await ReportStatusAsync(dashboard, "failed", Program.Version,
+                    "Update check timed out after 50s; the bridge will retry automatically.",
+                    updateNow ? dashboard.BridgeUpdateCommandId : null);
+                return;
+            }
+            catch (Exception ex)
+            {
+                _lastFailedVerifyUtc = DateTime.UtcNow;
+                Program.Log($"[update-notify] update check threw ({ex.Message}); reporting failed, will retry.");
+                await ReportStatusAsync(dashboard, "failed", Program.Version,
+                    $"Update check failed: {ex.Message}; the bridge will retry automatically.",
+                    updateNow ? dashboard.BridgeUpdateCommandId : null);
+                return;
+            }
             if (result.Kind == UpdateCheckResultKind.UpToDate)
             {
                 if (updateNow)
@@ -376,6 +418,7 @@ public static class BridgeUpdateNotifier
                 // but NOT marked handled — the throttle above
                 // bounds the retry, and a transient failure
                 // must not eat the operator's command.
+                _lastFailedVerifyUtc = DateTime.UtcNow;
                 Program.Log($"[update-notify] dashboard advertised {(string.IsNullOrEmpty(latest) ? "(no version)" : latest)} but the update check says {result.Kind}; no update pending.");
                 if (updateNow)
                     await ReportStatusAsync(dashboard, "failed", Program.Version,
@@ -383,6 +426,7 @@ public static class BridgeUpdateNotifier
                         dashboard.BridgeUpdateCommandId);
                 return;
             }
+            _lastFailedVerifyUtc = null;
             var confirmed = result.LatestVersion!.Trim();
             PendingVersion = confirmed;
             // 2026.1207.1648 (§Y): remember how the update
@@ -415,11 +459,35 @@ public static class BridgeUpdateNotifier
             }
             if (MaybeFireInstallReady(dashboard) && updateNow)
                 _handledCommandKeys.Add(CommandKey(dashboard));
+            else
+                await ReportPendingIfBlockedAsync(dashboard);
         }
         finally { _gate.Release(); }
     }
 
     private static string? _lastBlockReason;
+
+    /// <summary>2026.1212.0752-update-check-unwedge: when a
+    /// verified update is waiting at the install gate
+    /// (slice/transfer running), say so on the dashboard as
+    /// 'pending' instead of leaving the last report at
+    /// 'checking' forever — Dec 12 2026 the Revolution/
+    /// slicer backlog made 'checking' look wedged for 16+
+    /// minutes with no reason shown. Throttled: on detail
+    /// change, at most every 5 minutes.</summary>
+    private static async Task ReportPendingIfBlockedAsync(DashboardClient dashboard)
+    {
+        if (PendingVersion is null) return;
+        if (!Worker.UpdateInstallBlocked(out var reason)) return;
+        var detail = $"Update {PendingVersion} verified; install waits: {reason}. It installs automatically when idle.";
+        if (string.Equals(detail, _lastPendingReportDetail, StringComparison.Ordinal)
+            && _lastPendingReportUtc is { } last
+            && DateTime.UtcNow - last < TimeSpan.FromMinutes(5))
+            return;
+        _lastPendingReportDetail = detail;
+        _lastPendingReportUtc = DateTime.UtcNow;
+        await ReportStatusAsync(dashboard, "pending", PendingVersion, detail, PendingCommandId);
+    }
 
     /// <summary>Fire InstallReady when the pending update may
     /// install now. Returns whether it fired.</summary>
@@ -501,5 +569,8 @@ public static class BridgeUpdateNotifier
         _lastMarkerReportSignature = null;
         _lastMarkerReportAttemptUtc = null;
         _lastBlockReason = null;
+        _lastFailedVerifyUtc = null;
+        _lastPendingReportDetail = null;
+        _lastPendingReportUtc = null;
     }
 }
