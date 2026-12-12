@@ -5457,11 +5457,44 @@ internal static class FtpsPool
     // before the built-in uploader ever ran. Remember per host
     // for 1h and skip the curl rung entirely.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> CurlBrokenUntil = new(StringComparer.OrdinalIgnoreCase);
+    // 2026.1212.0927-bridge-never-down: persist curl-broken
+    // per host across bridge restarts/switches. In-memory
+    // only meant every restart burned the printer's single
+    // FTPS slot on a doomed curl SEC_E_INVALID_TOKEN rung
+    // (X2D 10.0.0.214 Revolution upload_failed) before the
+    // built-in uploader ran. 24h, refreshed on each mark.
+    private static string CurlBrokenFile =>
+        Path.Combine(AppContext.BaseDirectory, "ftps-curl-broken.json");
+    private static readonly object CurlBrokenGate = new();
+    private static void LoadCurlBroken()
+    {
+        try
+        {
+            if (!File.Exists(CurlBrokenFile)) return;
+            var map = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, DateTime>>(
+                File.ReadAllText(CurlBrokenFile));
+            if (map is null) return;
+            foreach (var kv in map)
+                if (kv.Value > DateTime.UtcNow) CurlBrokenUntil[kv.Key] = kv.Value;
+        }
+        catch { }
+    }
+    static FtpsPool() { LoadCurlBroken(); }
     public static bool CurlBroken(string host) => CurlBrokenUntil.TryGetValue(host, out var u) && u > DateTime.UtcNow;
+    public static bool IsCurlTlsBroken(string? reason, int exitCode = 0) =>
+        exitCode == 35 || (reason?.Contains("SEC_E_INVALID_TOKEN", StringComparison.OrdinalIgnoreCase) ?? false)
+        || (reason?.Contains("0x80090308", StringComparison.OrdinalIgnoreCase) ?? false);
     public static void MarkCurlBroken(string host)
     {
-        CurlBrokenUntil[host] = DateTime.UtcNow.AddHours(1);
-        Program.Log($"[FtpsPool] {host}: curl FTPS TLS deterministically broken (exit 35) — skipping curl rung for 1h, built-in uploader only");
+        CurlBrokenUntil[host] = DateTime.UtcNow.AddHours(24);
+        lock (CurlBrokenGate)
+        {
+            try { File.WriteAllText(CurlBrokenFile,
+                System.Text.Json.JsonSerializer.Serialize(
+                    CurlBrokenUntil.ToDictionary(kv => kv.Key, kv => kv.Value))); }
+            catch { }
+        }
+        Program.Log($"[FtpsPool] {host}: curl FTPS TLS deterministically broken (SEC_E_INVALID_TOKEN) — skipping curl rung for 24h (persisted), built-in uploader only");
     }
     public static readonly TimeSpan CongestionDrain = TimeSpan.FromSeconds(20);
 
@@ -6552,6 +6585,10 @@ internal static class CurlFtps
         string remotePath, string localPath, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
+        // 2026.1212.0927: curl TLS broken on this host — fail
+        // fast, never burn the single FTPS slot retrying it.
+        if (FtpsPool.CurlBroken(host))
+            return (false, "curl FTPS TLS broken on this printer (SEC_E_INVALID_TOKEN, persisted) — download skipped, built-in uploader only for uploads", false);
         var selection = await SelectCurlExeAsync(ct);
         if (selection is null) return (false, "curl.exe not found", true);
         var curlExe = selection.Path;
@@ -6611,7 +6648,8 @@ internal static class CurlFtps
         var attemptTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
         var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
         if (ok) return (true, "", false);
-        if ((exitCode == 35 || exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
+        if (exitCode == 35) FtpsPool.MarkCurlBroken(host);
+        if ((exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
         {
             var explicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
             var (expOk, expReason, _) = await OnceAsync(explicitFtps: true, explicitTimeout);
@@ -6643,6 +6681,8 @@ internal static class CurlFtps
         string remotePath, CancellationToken ct,
         TimeSpan? totalBudgetOverride = null)
     {
+        if (FtpsPool.CurlBroken(host))
+            return (false, "curl FTPS TLS broken on this printer (SEC_E_INVALID_TOKEN, persisted) — delete skipped, built-in uploader only for uploads", false);
         var selection = await SelectCurlExeAsync(ct);
         if (selection is null) return (false, "curl.exe not found", true);
         var curlExe = selection.Path;
@@ -6697,7 +6737,8 @@ internal static class CurlFtps
         var attemptTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
         var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
         if (ok) return (true, "", false);
-        if ((exitCode == 35 || exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
+        if (exitCode == 35) FtpsPool.MarkCurlBroken(host);
+        if ((exitCode == 56 || exitCode == 60) && RemainingBudget() > TimeSpan.Zero)
         {
             var explicitTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
             var (expOk, expReason, _) = await OnceAsync(explicitFtps: true, explicitTimeout);

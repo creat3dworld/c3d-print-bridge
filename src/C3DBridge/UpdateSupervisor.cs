@@ -235,6 +235,60 @@ public static class UpdateSupervisor
         catch { return null; }
     }
 
+    /// <summary>Bridge-down judge (2026.1212.0927-bridge-never-down):
+    /// down = no bridge process, or health heartbeat older
+    /// than 3 minutes, or status stopped. Pure.</summary>
+    public static string? BridgeDownReason(string? healthJson, bool processRunning, DateTime nowUtc)
+    {
+        if (!processRunning) return "no C3DBridge process running";
+        if (string.IsNullOrWhiteSpace(healthJson)) return "no bridge-health.json";
+        try
+        {
+            using var doc = JsonDocument.Parse(healthJson);
+            var r = doc.RootElement;
+            string? Str(string n) => r.TryGetProperty(n, out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null;
+            if (Str("status") == "stopped") return "bridge reported stopped";
+            var hb = Str("last_heartbeat_utc");
+            if (!DateTime.TryParse(hb, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var t))
+                return "no heartbeat timestamp in health file";
+            var age = nowUtc - t;
+            return age > TimeSpan.FromMinutes(3)
+                ? $"heartbeat {(int)age.TotalSeconds}s old (>3min)" : null;
+        }
+        catch (Exception ex) { return $"health file unreadable: {ex.Message}"; }
+    }
+
+    private static bool BridgeProcessRunning() =>
+        Process.GetProcessesByName("C3DBridge").Any(p => p.Id != Environment.ProcessId);
+
+    /// <summary>Watchdog: a supervisor pass NEVER leaves the
+    /// bridge down. Runs before the manifest pull, on 304,
+    /// and on manifest failure. Restart = scheduled task Run
+    /// on the active slot (junction already points there);
+    /// if the process is wedged (running but heartbeat dead
+    /// >3min) End+kill first, then Run.</summary>
+    private static async Task EnsureBridgeAliveAsync(string installRoot, SlotState state, string context)
+    {
+        try
+        {
+            var activeDir = SlotDir(installRoot, state.ActiveSlot);
+            var healthPath = Path.Combine(activeDir, "bridge-health.json");
+            var reason = BridgeDownReason(
+                File.Exists(healthPath) ? File.ReadAllText(healthPath) : null,
+                BridgeProcessRunning(), DateTime.UtcNow);
+            if (reason is null) return;
+            Log(installRoot, $"watchdog ({context}): bridge down — {reason}; restarting active slot {state.ActiveSlot} ({state.ActiveVersion})");
+            if (BridgeProcessRunning())
+            {
+                try { await StopBridgeAsync(); } catch (Exception ex) { Log(installRoot, $"watchdog stop: {ex.Message}"); }
+            }
+            await StartBridgeAsync();
+            Log(installRoot, "watchdog: bridge restart issued");
+        }
+        catch (Exception ex) { Log(installRoot, $"watchdog restart failed ({context}): {ex.Message}"); }
+    }
+
     // ---- state file ----
 
     internal sealed class SlotState
@@ -316,6 +370,11 @@ public static class UpdateSupervisor
             if (File.Exists(lockPath)
                 && DateTime.UtcNow - File.GetLastWriteTimeUtc(lockPath) < TimeSpan.FromMinutes(15))
             {
+                // A hung pass must not block bridge recovery:
+                // if the lock is >4min old and the bridge is
+                // down, restart it anyway (2026.1212.0927).
+                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(lockPath) > TimeSpan.FromMinutes(4))
+                    await EnsureBridgeAliveAsync(installRoot, state, "stale supervisor lock");
                 Log(installRoot, "another supervisor pass is running; skipping");
                 return 0;
             }
@@ -433,6 +492,7 @@ public static class UpdateSupervisor
         if (string.IsNullOrWhiteSpace(state.ActiveVersion))
             state.ActiveVersion = ReadExeVersion(Path.Combine(activeDir, "C3DBridge.exe")) ?? "";
 
+        await EnsureBridgeAliveAsync(installRoot, state, "pass start");
         // 1. Pull the manifest (read-only, ETag cheap poll).
         UpdateManifest? manifest;
         string? newEtag;
@@ -447,10 +507,12 @@ public static class UpdateSupervisor
             if (resp.StatusCode == System.Net.HttpStatusCode.NotModified)
             {
                 Log(installRoot, "manifest unchanged (304)");
+                await EnsureBridgeAliveAsync(installRoot, state, "manifest 304");
                 return 0;
             }
             if (!resp.IsSuccessStatusCode)
             {
+                await EnsureBridgeAliveAsync(installRoot, state, "manifest HTTP failure");
                 await ReportAsync(installRoot, cfg, state, "failed", "",
                     $"manifest read HTTP {(int)resp.StatusCode}");
                 return 1;
@@ -462,6 +524,7 @@ public static class UpdateSupervisor
         {
             // Dashboard down/slow: keep running the current
             // slot, report failed with reason, retry next pass.
+            await EnsureBridgeAliveAsync(installRoot, state, "manifest read failure");
             await ReportAsync(installRoot, cfg, state, "failed", "",
                 $"manifest read failed: {ex.Message}");
             return 1;
@@ -614,9 +677,28 @@ public static class UpdateSupervisor
         }
         catch (Exception ex)
         {
+            // Never leave the bridge down or half-switched:
+            // point the junction back at the previous slot,
+            // restore state, then restart (2026.1212.0927).
             var restartNote = "";
-            try { await StartBridgeAsync(); restartNote = "; bridge restarted on the previous slot"; }
-            catch (Exception rex) { restartNote = $"; bridge restart also failed: {rex.Message}"; }
+            try
+            {
+                try { await StopBridgeAsync(); } catch { }
+                var restoreSlot = previousSlot == "app" ? "app-a" : previousSlot;
+                if (Directory.Exists(SlotDir(installRoot, restoreSlot)))
+                    PointAppJunction(installRoot, restoreSlot, inactiveSlot);
+                state.ActiveSlot = restoreSlot;
+                state.ActiveVersion = previousVersion;
+                state.ManifestEtag = "";
+                WriteState(installRoot, state);
+                await StartBridgeAsync();
+                restartNote = "; junction restored and bridge restarted on the previous slot";
+            }
+            catch (Exception rex)
+            {
+                restartNote = $"; restore/restart also failed: {rex.Message}";
+                await EnsureBridgeAliveAsync(installRoot, state, "switch failure");
+            }
             await ReportAsync(installRoot, cfg, state, "failed", manifest.DesiredVersion,
                 $"switch failed: {ex.Message}{restartNote}");
             return 1;
@@ -655,9 +737,10 @@ public static class UpdateSupervisor
                 }
                 catch (Exception ex)
                 {
+                    await EnsureBridgeAliveAsync(installRoot, state, "rollback failure");
                     await ReportAsync(installRoot, cfg, state, "failed",
                         manifest.DesiredVersion,
-                        $"health gate failed ({verdict.Reason}) and rollback failed: {ex.Message}");
+                        $"health gate failed ({verdict.Reason}) and rollback failed: {ex.Message}; watchdog restart attempted");
                     return 1;
                 }
                 await ReportAsync(installRoot, cfg, state, "rolled_back",
