@@ -90,7 +90,12 @@ internal static class ResetLadderState
     private static string StateFile => Path.Combine(Config.AppDir, "reset-ladder-state.json");
     private static bool _loaded;
     private static readonly object PersistGate = new();
-    private sealed record Persisted(List<ResetState> States, List<PendingEntry> Pending, DateTime LastBridgeRestartUtc = default, bool AutoResetOff = false, long CancelledAtUnix = 0, long CancelledSeq = 0);
+    // Generation is PERSISTED (2026.1212.1630-final-reaudit-fixes):
+    // it used to live only in memory, so after a bridge restart
+    // _generation reset to 0 and every persisted pending entry
+    // carrying generation > 0 was dropped as stale by
+    // DueEscalations — step 4 after a step-3 restart never fired.
+    private sealed record Persisted(List<ResetState> States, List<PendingEntry> Pending, DateTime LastBridgeRestartUtc = default, bool AutoResetOff = false, long CancelledAtUnix = 0, long CancelledSeq = 0, long Generation = 0);
     private static DateTime _lastBridgeRestartUtc;
     private static bool _autoResetOff;
     // 2026.1212.1617-reaudit-fixes: ladder generation. A
@@ -114,9 +119,18 @@ internal static class ResetLadderState
                 foreach (var st in doc.States) States[st.Printer] = st;
                 _lastBridgeRestartUtc = doc.LastBridgeRestartUtc;
                 _autoResetOff = doc.AutoResetOff; _cancelledAtUnix = doc.CancelledAtUnix; _cancelledSeq = doc.CancelledSeq;
+                _generation = doc.Generation;
                 foreach (var pe in doc.Pending)
                     if (pe.NextStep is >= 2 and <= 4 && !string.IsNullOrWhiteSpace(pe.Printer))
+                    {
                         Pending[pe.Printer] = pe with { StartedUtc = pe.StartedUtc == default ? DateTime.UtcNow : pe.StartedUtc };
+                        // Legacy state files (pre-generation-persist)
+                        // carry pending entries with Generation > 0
+                        // and no persisted generation: adopt the
+                        // entries' generation instead of dropping
+                        // them as stale on first load.
+                        if (pe.Generation > _generation) _generation = pe.Generation;
+                    }
             }
             catch { /* corrupt state never blocks the ladder */ }
         }
@@ -128,7 +142,7 @@ internal static class ResetLadderState
             try
             {
                 Directory.CreateDirectory(Config.AppDir);
-                var doc = new Persisted(States.Values.ToList(), Pending.Values.ToList(), _lastBridgeRestartUtc, _autoResetOff, _cancelledAtUnix, _cancelledSeq);
+                var doc = new Persisted(States.Values.ToList(), Pending.Values.ToList(), _lastBridgeRestartUtc, _autoResetOff, _cancelledAtUnix, _cancelledSeq, _generation);
                 // (G) atomic persist: temp + move, so a kill
                 // mid-write never leaves a torn state file.
                 // Resolve the shared-state symlink first —
@@ -173,21 +187,53 @@ internal static class ResetLadderState
     // every ~5 min Dec 12) overwrote pending step 3/4 with
     // step 2, so the ladder never escalated. Scheduling a
     // step <= the pending step is a no-op keeping StartedUtc.
-    internal static PendingEntry ScheduleEscalation(string printer, int nextStep, string reason, DateTime? dueUtc = null)
+    internal static PendingEntry ScheduleEscalation(string printer, int nextStep, string reason, DateTime? dueUtc = null, DateTime? startedUtc = null)
     {
         EnsureLoaded();
-        // 2026.1212.1527: OFF known = no ladder step is
-        // ever scheduled (manual step 1 still runs; its
-        // escalation does not).
         lock (PersistGate)
         {
-            if (_autoResetOff) return new PendingEntry(printer, nextStep, DateTime.MaxValue, reason, DateTime.UtcNow, _generation);
-            if (Pending.TryGetValue(printer, out var cur) && cur.NextStep >= nextStep) return cur;
-            var started = cur?.StartedUtc ?? DateTime.UtcNow;
-            var entry = new PendingEntry(printer, nextStep, dueUtc ?? DateTime.UtcNow + EscalateAfter, reason, started, _generation);
-            Pending[printer] = entry; Persist(); return entry;
+            // 2026.1212.1527: OFF known = no ladder step is
+            // ever scheduled (manual step 1 still runs; its
+            // escalation does not).
+            if (_autoResetOff) return new PendingEntry(printer, nextStep, DateTime.MaxValue, reason, startedUtc ?? DateTime.UtcNow, _generation);
+            return ScheduleLocked(printer, nextStep, reason, dueUtc, startedUtc);
         }
     }
+    // Caller must hold PersistGate and have checked OFF.
+    // StartedUtc is the LADDER's start, preserved across every
+    // deferral/reschedule (2026.1212.1630-final-reaudit-fixes):
+    // DueEscalations removes the entry before the tick runs, so
+    // a reschedule that only looked at Pending restarted the
+    // clock every 5 minutes and the 2h bound never fired. The
+    // tick passes entry.StartedUtc back in; an existing pending
+    // entry's earlier start also wins.
+    private static PendingEntry ScheduleLocked(string printer, int nextStep, string reason, DateTime? dueUtc, DateTime? startedUtc)
+    {
+        Pending.TryGetValue(printer, out var cur);
+        if (cur is not null && cur.Generation != _generation) cur = null; // stale-generation pending never blocks a fresh ladder
+        if (cur is not null && cur.NextStep >= nextStep) return cur;
+        var started = startedUtc ?? DateTime.UtcNow;
+        if (cur is not null && cur.StartedUtc < started) started = cur.StartedUtc;
+        var entry = new PendingEntry(printer, nextStep, dueUtc ?? DateTime.UtcNow + EscalateAfter, reason, started, _generation);
+        Pending[printer] = entry; Persist(); return entry;
+    }
+    /// <summary>Schedule only if the generation the caller
+    /// started under is still current — checked atomically
+    /// under PersistGate, so a cancel landing between the
+    /// caller's Current() check and the schedule cannot
+    /// resurrect a cancelled ladder. Preserves StartedUtc.</summary>
+    internal static bool ScheduleEscalationIfCurrent(long generation, string printer, int nextStep, string reason, DateTime? dueUtc = null, DateTime? startedUtc = null)
+    {
+        EnsureLoaded();
+        lock (PersistGate)
+        {
+            if (_autoResetOff || generation != _generation) return false;
+            ScheduleLocked(printer, nextStep, reason, dueUtc, startedUtc);
+            return true;
+        }
+    }
+    internal static bool ScheduleEscalationIfCurrent(PendingEntry entry, int nextStep, string reason, DateTime? dueUtc = null) =>
+        ScheduleEscalationIfCurrent(entry.Generation, entry.Printer, nextStep, reason, dueUtc, entry.StartedUtc);
     internal static bool OutcomeCleared(string host, DateTime startedUtc, string? state)
     {
         var st = (state ?? "").ToLowerInvariant();
@@ -246,16 +292,35 @@ internal static class ResetLadderState
     }
     // Ladder bridge restart at most once per hour, persisted
     // across the restart itself. Claim only when firing.
-    internal static bool TryClaimBridgeRestart(out DateTime nextAllowedUtc)
+    internal static bool TryClaimBridgeRestart(out DateTime nextAllowedUtc, out DateTime claimedUtc, out DateTime previousUtc)
     {
         lock (PersistGate)
         {
             EnsureLoaded();
+            previousUtc = _lastBridgeRestartUtc;
+            claimedUtc = default;
             nextAllowedUtc = _lastBridgeRestartUtc + TimeSpan.FromHours(1);
             if (_lastBridgeRestartUtc != default && DateTime.UtcNow < nextAllowedUtc) return false;
-            _lastBridgeRestartUtc = DateTime.UtcNow; Persist();
+            _lastBridgeRestartUtc = DateTime.UtcNow; claimedUtc = _lastBridgeRestartUtc; Persist();
             nextAllowedUtc = _lastBridgeRestartUtc + TimeSpan.FromHours(1);
             return true;
+        }
+    }
+    /// <summary>Give back a restart claim that never fired
+    /// (send appeared / ladder cancelled at fire time): the
+    /// claim used to be burned, deferring the retry a full
+    /// hour for a restart that never happened. Only the exact
+    /// claim holder can release, and only to its own previous
+    /// value — a later claim is never rewound.</summary>
+    internal static void ReleaseBridgeRestartClaim(DateTime claimedUtc, DateTime previousUtc)
+    {
+        lock (PersistGate)
+        {
+            EnsureLoaded();
+            if (claimedUtc != default && _lastBridgeRestartUtc == claimedUtc)
+            {
+                _lastBridgeRestartUtc = previousUtc; Persist();
+            }
         }
     }
     internal static DateTime LastBridgeRestartUtc { get { EnsureLoaded(); return _lastBridgeRestartUtc; } }
@@ -270,10 +335,14 @@ internal static class ResetLadderState
             EnsureLoaded();
             if (_autoResetOff) { if (Pending.Count > 0) { Pending.Clear(); Persist(); } return new List<PendingEntry>(); }
             var due = new List<PendingEntry>();
+            var removed = 0;
             foreach (var (printer, p) in Pending.ToList())
-                if (p.DueUtc <= DateTime.UtcNow && Pending.TryRemove(printer, out _)
-                    && p.Generation == _generation) due.Add(p);
-            if (due.Count > 0) Persist();
+                if (p.DueUtc <= DateTime.UtcNow && Pending.TryRemove(printer, out _))
+                {
+                    removed++;
+                    if (p.Generation == _generation) due.Add(p);
+                }
+            if (removed > 0) Persist();
             return due;
         }
     }

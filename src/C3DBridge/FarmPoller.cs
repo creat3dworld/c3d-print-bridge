@@ -7273,6 +7273,7 @@ public sealed class FarmPoller
         }
         var reason = string.IsNullOrWhiteSpace(control.ResetReason)
             ? "dashboard drop all & reset" : control.ResetReason.Trim();
+        var ladderGeneration = ResetLadderState.Generation;
         var targets = only is not null
             ? new List<IPrinterAdapter> { only }
             : _printers.All.ToList();
@@ -7305,7 +7306,9 @@ public sealed class FarmPoller
             }
             var step1 = await ResetStep1Async(adapter, reason, ct);
             results.Add(step1);
-            ResetLadderState.ScheduleEscalation(adapter.Name, 2, reason);
+            // Generation-checked: a cancel landing during
+            // step 1 must not have its ladder resurrected.
+            ResetLadderState.ScheduleEscalationIfCurrent(ladderGeneration, adapter.Name, 2, reason);
             // 2026.1212.1151: ack PER PRINTER at its LIVE ip —
             // the single ack at control.PrinterIp (stale/empty
             // for scope=all) was invisible on the card Dec 12.
@@ -7355,8 +7358,10 @@ public sealed class FarmPoller
                 string.Equals(a.Name, printer, StringComparison.OrdinalIgnoreCase));
             if (adapter is null)
             {
-                if (DateTime.UtcNow - entry.StartedUtc < TimeSpan.FromHours(2) && Current())
-                    ResetLadderState.ScheduleEscalation(printer, step, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
+                // StartedUtc is preserved by the reschedule,
+                // so this 2h bound actually fires.
+                if (DateTime.UtcNow - entry.StartedUtc < TimeSpan.FromHours(2))
+                    ResetLadderState.ScheduleEscalationIfCurrent(entry, step, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
                 else
                     Program.Log($"[reset] {printer}: escalation step {step} dropped — printer not configured on this bridge for 2h.");
                 continue;
@@ -7388,6 +7393,7 @@ public sealed class FarmPoller
             if (step == 2)
             {
                 var fresh = await adapter.GetStatusAsync(ct);
+                if (!Current()) continue; // cancelled during fetch: no record/schedule/ack
                 var sil = C3DBridge.Printers.FtpsPool.SilenceUntilUtc(host);
                 result = $"{printer}: step 2 connection reconnect — live state {fresh.State}"
                     + (sil is { } su ? $"; FTPS 421 silence until {su:HH:mm:ss} UTC (no FTPS connect), ladder continues to bridge restart then printer reboot if 421 persists" : "");
@@ -7397,7 +7403,7 @@ public sealed class FarmPoller
                 // window: if probe still 421, outcome advances.
                 var due3 = sil is { } su3 && su3 + TimeSpan.FromMinutes(2) > DateTime.UtcNow + ResetLadderState.EscalateAfter
                     ? su3 + TimeSpan.FromMinutes(2) : (DateTime?)null;
-                ResetLadderState.ScheduleEscalation(printer, 3, reason, due3);
+                if (!ResetLadderState.ScheduleEscalationIfCurrent(entry, 3, reason, due3)) continue;
             }
             else if (step == 3)
             {
@@ -7409,21 +7415,23 @@ public sealed class FarmPoller
                 {
                     result = $"{printer}: step 3 bridge restart deferred — send in flight/pending-ready ({SendRegistry.InFlight(null)} in flight), retry in 5 min; dispatch wins";
                     ResetLadderState.RecordIfCurrent(printer, 3, reason, result, TimeSpan.Zero, entry.Generation);
-                    ResetLadderState.ScheduleEscalation(printer, 3, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
+                    if (!ResetLadderState.ScheduleEscalationIfCurrent(entry, 3, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5))) continue;
                     Program.Log($"[reset] {result}");
-                    await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
-                        $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
+                    if (Current())
+                        await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
+                            $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
                     continue;
                 }
-                if (!ResetLadderState.TryClaimBridgeRestart(out var nextOk))
+                if (!ResetLadderState.TryClaimBridgeRestart(out var nextOk, out var claimedUtc, out var previousClaimUtc))
                 {
                     C3DBridge.Printers.PrinterSendGate.UnblockDispatch();
                     result = $"{printer}: step 3 bridge restart deferred — ladder already restarted the bridge within the hour, next allowed {nextOk:HH:mm:ss} UTC";
                     ResetLadderState.RecordIfCurrent(printer, 3, reason, result, TimeSpan.Zero, entry.Generation);
-                    ResetLadderState.ScheduleEscalation(printer, 3, reason, nextOk);
+                    if (!ResetLadderState.ScheduleEscalationIfCurrent(entry, 3, reason, nextOk)) continue;
                     Program.Log($"[reset] {result}");
-                    await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
-                        $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
+                    if (Current())
+                        await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
+                            $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
                     continue;
                 }
                 // Dispatch is blocked + no claim existed at
@@ -7432,20 +7440,35 @@ public sealed class FarmPoller
                 if (SendRegistry.InFlight(null) > 0 || _sendingFarm.Count > 0 || !Current())
                 {
                     C3DBridge.Printers.PrinterSendGate.UnblockDispatch();
-                    if (Current())
-                        ResetLadderState.ScheduleEscalation(printer, 3, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
-                    Program.Log($"[reset] {printer}: step 3 bridge restart aborted at fire time — send appeared or ladder was cancelled; dispatch unblocked.");
+                    // Restart never fired: give the hourly
+                    // claim back instead of burning it.
+                    ResetLadderState.ReleaseBridgeRestartClaim(claimedUtc, previousClaimUtc);
+                    ResetLadderState.ScheduleEscalationIfCurrent(entry, 3, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
+                    Program.Log($"[reset] {printer}: step 3 bridge restart aborted at fire time — send appeared or ladder was cancelled; dispatch unblocked, restart claim released.");
                     continue;
                 }
                 result = $"{printer}: step 3 bridge restart — restarting bridge process via its scheduled task";
                 ResetLadderState.RecordIfCurrent(printer, 3, reason, result, TimeSpan.Zero, entry.Generation);
-                ResetLadderState.ScheduleEscalation(printer, 4, reason);
+                if (!ResetLadderState.ScheduleEscalationIfCurrent(entry, 4, reason))
+                {
+                    C3DBridge.Printers.PrinterSendGate.UnblockDispatch();
+                    ResetLadderState.ReleaseBridgeRestartClaim(claimedUtc, previousClaimUtc);
+                    Program.Log($"[reset] {printer}: step 3 cancelled before ack — bridge NOT restarted, dispatch unblocked, restart claim released.");
+                    continue;
+                }
+                if (!Current())
+                {
+                    C3DBridge.Printers.PrinterSendGate.UnblockDispatch();
+                    ResetLadderState.ReleaseBridgeRestartClaim(claimedUtc, previousClaimUtc);
+                    continue;
+                }
                 await _dashboard.ReportControlAsync(LiveHost(adapter), "drop_all_reset", true,
                     $"Reset ladder ack {DateTime.UtcNow:HH:mm:ss} UTC: {result}", ct, "");
                 if (!Current())
                 {
                     C3DBridge.Printers.PrinterSendGate.UnblockDispatch();
-                    Program.Log($"[reset] {printer}: step 3 cancelled after ack — bridge NOT restarted, dispatch unblocked.");
+                    ResetLadderState.ReleaseBridgeRestartClaim(claimedUtc, previousClaimUtc);
+                    Program.Log($"[reset] {printer}: step 3 cancelled after ack — bridge NOT restarted, dispatch unblocked, restart claim released.");
                     return;
                 }
                 RestartBridgeProcess();
@@ -7463,8 +7486,7 @@ public sealed class FarmPoller
                 {
                     result = $"{printer}: step 4 printer reboot deferred — send in flight (job {sendHolder}), retry in 5 min; dispatch wins";
                     ResetLadderState.RecordIfCurrent(printer, 4, reason, result, TimeSpan.Zero, entry.Generation);
-                    if (Current())
-                        ResetLadderState.ScheduleEscalation(printer, 4, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
+                    ResetLadderState.ScheduleEscalationIfCurrent(entry, 4, reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
                 }
                 else
                 {
@@ -7502,8 +7524,7 @@ public sealed class FarmPoller
             catch (Exception ex)
             {
                 Program.Log($"[reset] {entry.Printer}: escalation step {entry.NextStep} failed ({ex.Message}) — rescheduled in 5 min, not dropped.");
-                if (ResetLadderState.IsCurrent(entry.Generation))
-                    ResetLadderState.ScheduleEscalation(entry.Printer, entry.NextStep, entry.Reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
+                ResetLadderState.ScheduleEscalationIfCurrent(entry, entry.NextStep, entry.Reason, DateTime.UtcNow + TimeSpan.FromMinutes(5));
             }
         }
     }

@@ -47,6 +47,21 @@ internal static class PrinterSendGate
     {
         lock (GateLock)
         {
+            // Stale-claim steal (2026.1212.1630-final-reaudit-
+            // fixes): a wedged claim older than StaleAfter is
+            // stealable by TryClaimCore, but step 3's block
+            // refused on ANY claim, so one wedged send blocked
+            // the bridge restart forever (deferring every
+            // 5 min). Prune stale claims here too, loudly;
+            // the old send's Release is job-checked and
+            // cannot drop a later claim.
+            var now = DateTime.UtcNow;
+            foreach (var (printer, claim) in Claims.ToList())
+            {
+                if (now - claim.SinceUtc > StaleAfter
+                    && Claims.TryRemove(new KeyValuePair<string, Claim>(printer, claim)))
+                    Program.Log($"[send-gate] '{printer}': stale send claim by job {claim.JobId} since {claim.SinceUtc:HH:mm:ss} UTC stolen by reset-escalation dispatch block.");
+            }
             if (Claims.Count > 0) return false;
             _dispatchBlockedUntilUtc = DateTime.UtcNow + span;
             return true;
@@ -112,9 +127,12 @@ internal static class PrinterSendGate
     internal static void Release(string printer, string jobId)
     {
         if (string.IsNullOrWhiteSpace(printer)) return;
-        if (Claims.TryGetValue(printer, out var existing)
-            && string.Equals(existing.JobId, jobId, StringComparison.OrdinalIgnoreCase))
-            Claims.TryRemove(new KeyValuePair<string, Claim>(printer, existing));
+        lock (GateLock)
+        {
+            if (Claims.TryGetValue(printer, out var existing)
+                && string.Equals(existing.JobId, jobId, StringComparison.OrdinalIgnoreCase))
+                Claims.TryRemove(new KeyValuePair<string, Claim>(printer, existing));
+        }
     }
 
     internal static string? Holder(string printer) =>

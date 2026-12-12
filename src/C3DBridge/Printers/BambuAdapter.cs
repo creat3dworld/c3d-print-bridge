@@ -6085,7 +6085,7 @@ internal static class ImplicitFtps
         try { fileBytes = new FileInfo(localPath).Length; } catch { /* floor budget */ }
         var budget = totalBudgetOverride ?? UploadBudget.ForBytes(fileBytes);
         var first = await UploadAttemptAsync(host, port, user, password, localPath, remotePath, ct,
-            plainData: false, CurlFtps.RungTimeout(budget));
+            plainData: false, CurlFtps.TransferRungTimeout(budget, fileBytes));
         if (first.Ok || !IsDataTlsHandshakeFailure(first.Reason)) return first;
         var remaining = budget - (DateTime.UtcNow - started);
         if (remaining <= TimeSpan.FromSeconds(5))
@@ -6968,6 +6968,28 @@ internal static class CurlFtps
         if (cap < floor) cap = floor;
         return cap < remaining ? cap : remaining;
     }
+    /// <summary>Progress-aware transfer rung cap
+    /// (2026.1212.1630-final-reaudit-fixes): the fraction cap
+    /// alone killed a transfer that was progressing and would
+    /// have finished inside the total budget (file-sized
+    /// budget, rung at 60% of it). A data rung now gets at
+    /// least the file-sized time it needs at the floor
+    /// throughput, never more than the remaining total;
+    /// a stalled/slow transfer is aborted by curl's
+    /// low-speed limit (8 KiB/s x 30s) / the built-in stall
+    /// abort, freeing the remainder for the next rung.
+    /// Unknown size: the whole remaining total, low-speed
+    /// is the only early abort.</summary>
+    internal static TimeSpan TransferRungTimeout(TimeSpan remaining, long bytes, double fraction = 0.6)
+    {
+        if (remaining <= TimeSpan.Zero) return TimeSpan.Zero;
+        if (bytes <= 0) return remaining;
+        var needed = UploadBudget.ForBytes(bytes);
+        var cap = RungTimeout(remaining, fraction);
+        var fileCap = needed < remaining ? needed : remaining;
+        if (fileCap > cap) cap = fileCap;
+        return cap < remaining ? cap : remaining;
+    }
     internal const string LowSpeedLimitLine = "speed-limit = 8192";
     internal const string LowSpeedTimeLine = "speed-time = 30";
 
@@ -7105,7 +7127,7 @@ internal static class CurlFtps
                 Program.Log($"[CurlFtps] Upload budget exhausted after {budget.TotalSeconds:F0}s: {lastReason}");
                 break;
             }
-            var attemptTimeout = RungTimeout(RemainingBudget());
+            var attemptTimeout = TransferRungTimeout(RemainingBudget(), fileLen);
             var started = DateTime.UtcNow;
             var verbose = attempt == 1 || attempt == maxExplicitAttempts;
             var (ok, reason, exitCode) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose, attempt == 1, explicitFtps: false, attemptTimeout, ct);
@@ -7133,7 +7155,7 @@ internal static class CurlFtps
             && !FtpsPool.IsCongestion(lastReason, lastExitCode) && RemainingBudget() > TimeSpan.Zero)
         {
             var started = DateTime.UtcNow;
-            var implicitTimeout = RungTimeout(RemainingBudget(), 0.7);
+            var implicitTimeout = TransferRungTimeout(RemainingBudget(), fileLen, 0.7);
             var (impOk, impReason, impExit) = await UploadOnceAsync(curlExe, host, user, password, localPath, remotePath, fileLen, verbose: true, logArgs: true, explicitFtps: true, implicitTimeout, ct);
             var elapsed = DateTime.UtcNow - started;
             if (impOk)
@@ -7260,7 +7282,7 @@ internal static class CurlFtps
         }
         if (RemainingBudget() <= TimeSpan.Zero)
             return (false, $"curl FTPS download timed out after {budget.TotalSeconds:F0}s (total budget)", false);
-        var attemptTimeout = RungTimeout(RemainingBudget());
+        var attemptTimeout = TransferRungTimeout(RemainingBudget(), expectedBytes ?? 0);
         var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
         if (ok) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
         if ((exitCode == 35 || exitCode == 60)
