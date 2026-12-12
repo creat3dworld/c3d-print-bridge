@@ -230,7 +230,10 @@ public sealed class FarmPoller
     // task writes them while the poll loop reads them),
     // and _sendingFarm guards against a second send for
     // the same job while one is in flight.
-    private readonly ConcurrentDictionary<string, byte> _sendingFarm = new(StringComparer.OrdinalIgnoreCase);
+    // Value = send start (UTC). A claim older than the
+    // 15-minute send token is stale and expires in
+    // TryStartFarmJobAsync instead of blocking forever.
+    private readonly ConcurrentDictionary<string, DateTime> _sendingFarm = new(StringComparer.OrdinalIgnoreCase);
     // 2026.1211.2044-failure-recovery-cycle (Marlena Dec 11):
     // a failed send (FTPS upload / start command / background
     // send) NEVER gives up and never reports the job failed.
@@ -2478,21 +2481,47 @@ public sealed class FarmPoller
         // monitored, never re-started — even if its
         // 'started' report POST failed on the last poll.
         if (_startedFarm.ContainsKey(job.JobId))
+        {
+            // Surface it: a queued job this bridge believes
+            // it already started must not wait silently.
+            await ReportHoldAsync(job.JobId, "already-started",
+                $"[farm] Job {job.JobId}: this bridge already handed it to a printer this run and is monitoring it; not re-starting. If the printer is idle and nothing is printing, the start did not take — software recovery re-dispatches.", ct);
             return;
+        }
         // WEDGE (2026.1207.0137-ftps-upload-nonblocking): a send already in flight
         // for this job (background task) — the poll loop
         // must not prep or launch a second one. Silent:
         // the launch logged when the send started, and a
         // per-poll log line would spam every tick while
         // an upload is in flight.
-        if (_sendingFarm.ContainsKey(job.JobId))
-            return;
+        if (_sendingFarm.TryGetValue(job.JobId, out var sendStartedUtc))
+        {
+            if (DateTime.UtcNow - sendStartedUtc < TimeSpan.FromMinutes(16))
+            {
+                await ReportHoldAsync(job.JobId, "send-in-flight",
+                    $"[farm] Job {job.JobId}: send already in flight since {sendStartedUtc:HH:mm:ss} UTC; waiting for it to finish or expire.", ct);
+                return;
+            }
+            // Stale send claim (2026.1212.0830): the send
+            // token caps at 15 minutes, so a claim older
+            // than that is a wedged background send, not a
+            // live upload. Expire it and fall through to a
+            // fresh attempt instead of waiting forever.
+            _sendingFarm.TryRemove(job.JobId, out _);
+            ClearHold(job.JobId, "send-in-flight");
+            Program.Log($"[farm] Job {job.JobId}: stale send claim from {sendStartedUtc:HH:mm:ss} UTC expired — retrying the send.");
+        }
         // FAILURE RECOVERY backoff gate: not yet due = wait
         // (other ready jobs proceed); due = fall through the
         // full gate sequence again (AMS/remap/reslice/bed
         // visual/clear-error all re-run before dispatch).
         if (_sendRetry.TryGetValue(job.JobId, out var retry) && retry.NextUtc > DateTime.UtcNow)
+        {
+            await ReportHoldAsync(job.JobId, "send-retry-backoff",
+                $"[farm] Job {job.JobId}: send-retry attempt {retry.Attempt} backing off until {retry.NextUtc:HH:mm:ss} UTC; dispatch resumes automatically then.", ct);
             return;
+        }
+        ClearHold(job.JobId, "send-retry-backoff");
         // Only queued / pending jobs start. A printing job
         // still carries its start dispatch until its
         // 'finished' report clears it, so the status guard
@@ -3614,7 +3643,7 @@ public sealed class FarmPoller
             await _dashboard.ReportChamberWarningAsync(job.JobId, adapter.Name, trickyMaterial,
                 live.ChamberTemp!.Value, decl.ChamberTemp!.Value, chamberReason, ct);
         }
-        _sendingFarm.TryAdd(job.JobId, 0);
+        _sendingFarm.TryAdd(job.JobId, DateTime.UtcNow);
         Program.Log($"[farm] Job {job.JobId} ('{job.Title}') send launched in the background to '{adapter.Name}' (poll loop continues).");
         // SEND-TOKEN FIX (2026.1212): the background send must NOT
         // inherit the dispatch section's 120s cancellation token.

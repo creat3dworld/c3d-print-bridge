@@ -604,7 +604,11 @@ public static class UpdateSupervisor
             state.PreviousSlot = previousSlot == "app" ? "app-a" : previousSlot;
             state.PreviousVersion = previousVersion;
             state.ActiveSlot = inactiveSlot;
-            state.ActiveVersion = manifest.DesiredVersion;
+            // Store the program's full slug version, not the
+            // manifest label: desired may be YYYY.MMDD.HHMM-main
+            // while the exe reports YYYY.MMDD.HHMM-<slug>
+            // (same release, canonical core compare).
+            state.ActiveVersion = builtVersion ?? manifest.DesiredVersion;
             WriteState(installRoot, state);
             await StartBridgeAsync();
         }
@@ -639,7 +643,7 @@ public static class UpdateSupervisor
                     state.ActiveSlot = state.PreviousSlot;
                     state.ActiveVersion = previousVersion;
                     state.PreviousSlot = inactiveSlot;
-                    state.PreviousVersion = manifest.DesiredVersion;
+                    state.PreviousVersion = builtVersion ?? manifest.DesiredVersion;
                     // Force a fresh manifest read next pass so
                     // a republished fix is picked up at once.
                     state.ManifestEtag = "";
@@ -705,10 +709,24 @@ public static class UpdateSupervisor
         if (info.Exists && info.LinkTarget is null)
         {
             // Real directory (pre-first-switch slot A).
+            // Rename, never delete: an in-use folder can be
+            // renamed where recursive delete fails with
+            // "app is in use" (Dec 12 2026). A stale app-a
+            // is renamed aside, not deleted under a
+            // possibly running process.
             var appA = SlotDir(installRoot, "app-a");
             Directory.CreateDirectory(Path.GetDirectoryName(appA)!);
-            if (Directory.Exists(appA)) Directory.Delete(appA, recursive: true);
-            Directory.Move(appPath, appA);
+            if (Directory.Exists(appA))
+                Directory.Move(appA, appA + ".aside-"
+                    + DateTime.UtcNow.ToString("yyyyMMddHHmmss"));
+            for (var attempt = 0; ; attempt++)
+            {
+                try { Directory.Move(appPath, appA); break; }
+                catch (IOException) when (attempt < 4)
+                {
+                    System.Threading.Thread.Sleep(1000);
+                }
+            }
         }
         else if (info.Exists)
         {
@@ -774,14 +792,26 @@ public static class UpdateSupervisor
     {
         await RunBoundedAsync("schtasks.exe", "/End /TN \"C3D Print Bridge\"",
             TimeSpan.FromSeconds(30));
-        for (var i = 0; i < 30; i++)
+        // Kill survivors rather than throwing: a rollback
+        // that never switches because the failed bridge
+        // would not exit is worse than a hard stop (the
+        // update lock holds the watchdog off throughout).
+        for (var round = 0; round < 3; round++)
         {
             var running = Process.GetProcessesByName("C3DBridge")
                 .Where(p => p.Id != Environment.ProcessId).ToArray();
             if (running.Length == 0) return;
-            await Task.Delay(1000);
+            if (round > 0)
+                foreach (var proc in running)
+                    try { proc.Kill(entireProcessTree: true); } catch { }
+            for (var i = 0; i < 10; i++)
+            {
+                if (Process.GetProcessesByName("C3DBridge")
+                    .All(p => p.Id == Environment.ProcessId)) return;
+                await Task.Delay(1000);
+            }
         }
-        throw new InvalidOperationException("bridge process still running 30s after task End");
+        throw new InvalidOperationException("bridge process still running after task End + kill");
     }
 
     private static async Task StartBridgeAsync()

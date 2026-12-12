@@ -88,8 +88,8 @@ internal static class BridgeUpdatesDashboardHarness
 
         // ---- A. Version + check-response parse ----
         Section("A. Version + dashboard check-response parse");
-        Check("A1 version is the 1540 build",
-            Program.Version == "2026.1211.1540-bridge-updates-dashboard", Program.Version);
+        Check("A1 version is a full slug version",
+            Program.Version.Contains("-") && Updater.VersionCore(Program.Version).Length > 0, Program.Version);
         var info = (DashboardUpdateInfo)CallInternal(typeof(Updater), "ParseDashboardUpdateResponse",
             $$"""{"latest_version":"{{newer}}","download_url":"https://example.invalid/dl?token=t","sha256":"{{sha.ToUpperInvariant()}}","size":123456,"auto_update":false,"update_command":"update_now","command_id":"cmd-7"}""")!;
         Check("A2 latest/download parsed", info.LatestVersion == newer && info.DownloadUrl!.Contains("token=t"));
@@ -145,7 +145,7 @@ internal static class BridgeUpdatesDashboardHarness
             Idx("--backup-log") < Idx("Invoke-WebRequest")
             && Idx("Invoke-WebRequest") < Idx("Get-FileHash")
             && Idx("Get-FileHash") < Idx("Expand-Archive")
-            && Idx("if (-not (Stop-BridgeProcesses))") > Idx("Expand-Archive"));
+            && script.LastIndexOf("if (-not (Stop-BridgeProcesses))", StringComparison.Ordinal) > Idx("Expand-Archive"));
         Check("C6 sha mismatch aborts before install, old untouched",
             script.Contains("SHA-256 mismatch") && script.Contains("old bridge was not touched"));
         Check("C7 app-dir rollback copy before installer",
@@ -154,7 +154,7 @@ internal static class BridgeUpdatesDashboardHarness
             && Idx(@"Copy-Item 'D:\C3D-Tools\Bridge\app\*' $rollbackDir") < Idx("-FromUpdate"));
         Check("C8 rollback restore + rolled_back marker",
             script.Contains("Write-UpdateMarker 'rolled_back'")
-            && Idx("Copy-Item ($rollbackDir + '\\*')") >= 0);
+            && script.Contains("Restore-AppRollback"));
         Check("C9 scheduled task restarted (success/abort/rollback paths)",
             script.Contains("Start-ScheduledTask -TaskName 'C3D Print Bridge'")
             && script.Split("Restart-BridgeTask").Length >= 5);
@@ -167,11 +167,25 @@ internal static class BridgeUpdatesDashboardHarness
         Check("C12 no secret in the script",
             !script.Contains("Bearer") && !script.Contains("bridge-key")
             && !script.Contains("Invoke-RestMethod"));
-        Check("C13 installs in place at D:", script.Contains(@"-InstallDir 'D:\C3D-Tools\Bridge'"));
+        Check("C13 installs in place at D:", script.Contains(@"'-InstallDir', 'D:\C3D-Tools\Bridge'"));
         var ghScript = BuildScript(null, null, null, null);
         Check("C14 GitHub fallback script: no hash pin, still rollback+marker",
             !ghScript.Contains("Get-FileHash") && ghScript.Contains("app-rollback")
             && ghScript.Contains("bridge-update-pending.json"));
+        // Canonical verify + switch rollback (2026.1212.0830):
+        // label 2026.1211.1600-next must verify any slug with
+        // that core, and rollback must never delete the
+        // in-use app dir.
+        Check("C15 verify pattern is canonical core, not literal label",
+            script.Contains(@"2026\.1211\.1600(?:-[A-Za-z0-9._-]*)?(?![0-9])")
+            && !script.Contains("-match '2026\\.1211\\.1600-next'"));
+        Check("C16 rollback switches/renames aside, never deletes app",
+            script.Contains("Restore-AppRollback")
+            && script.Contains("Remove-LinkOnly")
+            && script.Contains(".aside-")
+            && !script.Contains(@"Remove-Item 'D:\C3D-Tools\Bridge\app' -Recurse"));
+        Check("C17 stop ends task before kill (no relaunch mid-rollback)",
+            script.Contains("schtasks.exe /End /TN 'C3D Print Bridge'"));
 
         // ---- D. Marker resolution ----
         Section("D. Marker resolution");

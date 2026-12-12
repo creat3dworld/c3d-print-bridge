@@ -316,14 +316,30 @@ public static class Updater
     /// split the suffixed part on '.' and read it as 0, so
     /// 1790 > 0 and the updater "found" an update every 60
     /// seconds forever — the 1790 auto-update loop.)</summary>
-    private static string VersionCore(string version)
+    public static string VersionCore(string version)
     {
-        var m = Regex.Match(version, @"^(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[A-Za-z0-9._-]*)?$");
+        var m = Regex.Match(version.Trim(), @"^(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[A-Za-z0-9._-]*)?$");
         if (m.Success) return m.Groups[1].Value;
-        var stamp = Regex.Match(version, @"^(\d{12})$");
+        var stamp = Regex.Match(version.Trim(), @"^(\d{12})(?:-[A-Za-z0-9._-]*)?$");
         if (stamp.Success) return stamp.Groups[1].Value;
-        return version;
+        return version.Trim();
     }
+
+    /// <summary>Canonical match pattern for a version label,
+    /// for the generated PowerShell verify step
+    /// (2026.1212.0830-canonical-version-verify). A Stable
+    /// label "2026.1212.0758-main" and the program version
+    /// "2026.1212.0758-ab-update-supervisor" are the SAME
+    /// release: only the YYYY.MMDD.HHMM core identifies it,
+    /// the -slug is a human name. The legacy script matched
+    /// the label literally, so a correctly installed bridge
+    /// "failed" verify and rollback then failed on the
+    /// in-use app dir (Dec 12 2026 08:26 EST). This pattern
+    /// matches the core with ANY slug (or none), bounded so
+    /// a longer core never prefix-matches.</summary>
+    public static string CanonicalVersionRegex(string version)
+        => @"(?<![0-9.])" + Regex.Escape(VersionCore(version))
+           + @"(?:-[A-Za-z0-9._-]*)?(?![0-9])";
 
     private static int CompareVersions(string a, string b)
     {
@@ -800,8 +816,11 @@ $zip = Join-Path $env:TEMP 'c3d-bridge-update.zip'
 Invoke-WebRequest -Uri '{dashboardZipUrl}' -OutFile $zip -UseBasicParsing -TimeoutSec 180{verifyStep}{expandStep}";
         }
         var versionLabel = latestVersion is null ? "the latest version" : $"v{latestVersion}";
-        var versionMatch = latestVersion is null ? @"C3D Print Bridge \d" : Regex.Escape(latestVersion);
-        var fromVersionMatch = Regex.Escape(Program.Version);
+        // Canonical verify (2026.1212.0830): the label may be
+        // YYYY.MMDD.HHMM-main while the program reports
+        // YYYY.MMDD.HHMM-<slug> — same core, same release.
+        var versionMatch = latestVersion is null ? @"C3D Print Bridge \d" : CanonicalVersionRegex(latestVersion);
+        var fromVersionMatch = CanonicalVersionRegex(Program.Version);
         var successText = latestVersion is null
             ? "'Bridge reinstalled to the latest version (' + $ver + '). It is starting now.'"
             : "'Bridge updated to ' + $ver + '. It is starting now.'";
@@ -909,12 +928,80 @@ function Restart-BridgeTask {{
     Start-ScheduledTask -TaskName 'C3D Print Bridge' -ErrorAction SilentlyContinue
 }}
 function Stop-BridgeProcesses {{
-    Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    for ($i = 0; $i -lt 15; $i++) {{
-        if (-not (Get-Process C3DBridge -ErrorAction SilentlyContinue)) {{ return $true }}
-        Start-Sleep -Seconds 1
+    # End the task first so nothing relaunches the bridge
+    # mid-rollback, then kill any survivor. The update lock
+    # already holds the watchdog off.
+    & schtasks.exe /End /TN 'C3D Print Bridge' 2>$null | Out-Null
+    for ($round = 0; $round -lt 3; $round++) {{
+        Get-Process C3DBridge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 10; $i++) {{
+            if (-not (Get-Process C3DBridge -ErrorAction SilentlyContinue)) {{ return $true }}
+            Start-Sleep -Seconds 1
+        }}
     }}
     return (-not (Get-Process C3DBridge -ErrorAction SilentlyContinue))
+}}
+function Test-IsLink($path) {{
+    $item = Get-Item $path -Force -ErrorAction SilentlyContinue
+    return ($null -ne $item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+}}
+function Remove-LinkOnly($path) {{
+    # Delete a junction/symlink itself, never its target.
+    # Remove-Item -Recurse on a junction can walk into the
+    # target slot in Windows PowerShell 5.1.
+    [IO.Directory]::Delete($path, $false)
+}}
+function Remove-DirSafe($path) {{
+    # Best-effort delete that unlinks reparse points first
+    # (shared state symlinks must never be followed) and
+    # renames aside instead of failing when a file is in
+    # use. Returns $true when the path is gone or renamed
+    # out of the way.
+    if (-not (Test-Path $path)) {{ return $true }}
+    if (Test-IsLink $path) {{ Remove-LinkOnly $path; return $true }}
+    try {{
+        Get-ChildItem $path -Force -Recurse -ErrorAction SilentlyContinue |
+            Where-Object {{ ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }} |
+            ForEach-Object {{
+                if ($_.PSIsContainer) {{ [IO.Directory]::Delete($_.FullName, $false) }}
+                else {{ [IO.File]::Delete($_.FullName) }}
+            }}
+    }} catch {{ }}
+    try {{ Remove-Item $path -Recurse -Force -ErrorAction Stop; return $true }} catch {{ }}
+    # In use: rename aside (allowed for a running exe's
+    # folder where delete is not) and leave cleanup for a
+    # later pass. Never fail the update over cleanup.
+    $aside = $path + '.aside-' + (Get-Date -Format 'yyyyMMddHHmmss')
+    try {{ Move-Item $path $aside -Force -ErrorAction Stop; return $true }} catch {{ return $false }}
+}}
+function Restore-AppRollback($appPath, $backupPath) {{
+    # Rollback by SWITCH, never by deleting the in-use app
+    # (2026.1212.0830-canonical-version-verify; Dec 12 2026
+    # rollback died on 'app is in use' and left a failed
+    # marker on a healthy bridge). Junction: drop the link
+    # only. Real dir: rename it aside. Then move the
+    # backup into place as the real app dir.
+    if (-not (Stop-BridgeProcesses)) {{
+        throw 'the failed bridge would not stop for rollback'
+    }}
+    if (Test-Path $appPath) {{
+        if (Test-IsLink $appPath) {{
+            Remove-LinkOnly $appPath
+        }} elseif (-not (Remove-DirSafe $appPath)) {{
+            throw 'the failed app folder is in use and could not be renamed aside'
+        }}
+    }}
+    Move-Item $backupPath $appPath -Force
+    # Keep A/B state honest: app is a real dir again.
+    try {{
+        $statePath = '{Ps(installRoot)}\update-state.json'
+        if (Test-Path $statePath) {{
+            $state = Get-Content $statePath -Raw | ConvertFrom-Json
+            $state.active_slot = 'app'
+            $state.active_version = '{Ps(Program.Version)}'
+            $state | ConvertTo-Json | Set-Content -Path $statePath -Encoding ASCII
+        }}
+    }} catch {{ }}
 }}
 # 2026.1204.1795-watchdog: tell the watchdog an update is
 # running - it must not restart the bridge mid-install. The
@@ -980,7 +1067,7 @@ if (-not (Stop-BridgeProcesses)) {{
 # does not verify, this copy is restored and the scheduled
 # task restarted, so a bad build never strands the farm.
 try {{
-    if (Test-Path $rollbackDir) {{ Remove-Item $rollbackDir -Recurse -Force }}
+    if (Test-Path $rollbackDir) {{ [void](Remove-DirSafe $rollbackDir) }}
     New-Item -ItemType Directory -Path $rollbackDir | Out-Null
     Copy-Item '{Ps(appDir)}\*' $rollbackDir -Recurse -Force
 }} catch {{
@@ -996,7 +1083,7 @@ $installerExit = Invoke-Bounded 'powershell.exe' @('-NoProfile', '-ExecutionPoli
 $ver = Get-BoundedVersion '{Ps(installRoot)}\app\C3DBridge.exe'
 if ($installerExit -eq 0 -and $ver -match '{versionMatch}') {{
     Write-UpdateMarker 'succeeded' ('Bridge updated to ' + $ver + '.' + $backupNote)
-    Remove-Item $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
+    [void](Remove-DirSafe $rollbackDir)
     Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
     Restart-BridgeTask
     Show-UpdateMessage {successText}
@@ -1005,16 +1092,12 @@ if ($installerExit -eq 0 -and $ver -match '{versionMatch}') {{
 # Version verify failed - roll the app dir back.
 $failDetail = 'installer exit code ' + $installerExit + '; installed program reports ' + $ver + '; expected {Ps(versionLabel)}'
 try {{
-    if (-not (Stop-BridgeProcesses)) {{ throw 'the failed bridge would not stop for rollback' }}
-    Remove-Item '{Ps(appDir)}' -Recurse -Force
-    New-Item -ItemType Directory -Path '{Ps(appDir)}' | Out-Null
-    Copy-Item ($rollbackDir + '\*') '{Ps(appDir)}' -Recurse -Force
+    Restore-AppRollback '{Ps(appDir)}' $rollbackDir
     $oldVer = Get-BoundedVersion '{Ps(appDir)}\C3DBridge.exe'
     if ($oldVer -notmatch '{fromVersionMatch}') {{
         throw ('the restored program reports ' + $oldVer)
     }}
     Write-UpdateMarker 'rolled_back' ('Update did not verify (' + $failDetail + '); rolled back to ' + $oldVer + '.')
-    Remove-Item $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
     Restart-BridgeTask
     Show-UpdateMessage ('Bridge update did not verify (' + $failDetail + '). The previous bridge (' + $oldVer + ') was restored and is starting now. Your config and key were preserved. Try Get updates again, or reinstall with the normal install command.')

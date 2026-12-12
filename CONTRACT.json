@@ -2174,7 +2174,7 @@
     "signing_public_key",
     "signature"
    ],
-   "notes": "Read-only signed update manifest (2026.1212.0758-ab-update-supervisor, contract Y.2). Bearer bridge key. Desired state only: desired_version is the channel release version (older = rollback). ETag/If-None-Match 304 cheap poll. ECDSA P-256 DER signature over canonical lines manifest_version/channel/desired_version/sha256/size/download_path/auto_update(1|0)/supervisor_protocol/published_at; signing_public_key is SPKI base64, supervisor TOFU-pins it and refuses a changed key. No command queue; nothing commands an install.",
+   "notes": "Read-only signed update manifest (2026.1212.0758-ab-update-supervisor, contract Y.2). Bearer bridge key. Desired state only: desired_version is the full program (slug) version derived from the stored release zip, never the admin channel label (older = rollback). Canonical core rule (2026.1212.0830-canonical-version-verify): YYYY.MMDD.HHMM identifies a release, slug ignored in comparisons; a same-timestamp -main label is the same release as the slug version. ETag/If-None-Match 304 cheap poll. ECDSA P-256 DER signature over canonical lines manifest_version/channel/desired_version/sha256/size/download_path/auto_update(1|0)/supervisor_protocol/published_at; signing_public_key is SPKI base64, supervisor TOFU-pins it and refuses a changed key. No command queue; nothing commands an install.",
    "query_params": [
     "channel"
    ],

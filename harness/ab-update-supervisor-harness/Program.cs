@@ -118,6 +118,35 @@ var stopped = UpdateSupervisor.JudgeHealth(
     TimeSpan.FromMinutes(2));
 Check("stopped new bridge fails gate at once", stopped.Kind == HealthVerdictKind.Failed);
 
+
+// Canonical version (2026.1212.0830-canonical-version-verify):
+// -main label == slug version, same timestamp.
+Check("canonical: -main label is same release as slug",
+    Updater.IsSameVersion("2026.1212.0758-main", "2026.1212.0758-ab-update-supervisor"));
+Check("canonical: different timestamp is not same release",
+    !Updater.IsSameVersion("2026.1212.0758-main", "2026.1212.0830-canonical-version-verify"));
+Check("canonical: decide up-to-date on -main desired",
+    UpdateSupervisor.Decide("2026.1212.0758-main",
+        "2026.1212.0758-ab-update-supervisor", true, null).Kind
+        == UpdateDecisionKind.UpToDate);
+Check("canonical: health gate accepts slug vs -main desired",
+    UpdateSupervisor.JudgeHealth(
+        Health("2026.1212.0758-ab-update-supervisor", "2026-12-12T13:00:30Z", "2026-12-12T13:00:40Z"),
+        "2026.1212.0758-main", switched, switched.AddSeconds(45),
+        TimeSpan.FromMinutes(2)).Kind == HealthVerdictKind.Healthy);
+var verifyPattern = Updater.CanonicalVersionRegex("2026.1212.0758-main");
+Check("canonical: verify regex matches slug report",
+    System.Text.RegularExpressions.Regex.IsMatch(
+        "C3D Print Bridge 2026.1212.0758-ab-update-supervisor", verifyPattern));
+Check("canonical: verify regex matches -main and bare core",
+    System.Text.RegularExpressions.Regex.IsMatch("2026.1212.0758-main", verifyPattern)
+    && System.Text.RegularExpressions.Regex.IsMatch("2026.1212.0758", verifyPattern));
+Check("canonical: verify regex rejects other core + prefix trap",
+    !System.Text.RegularExpressions.Regex.IsMatch("2026.1212.0830-canonical-version-verify", verifyPattern)
+    && !System.Text.RegularExpressions.Regex.IsMatch("2026.1212.07580-main", verifyPattern));
+Check("canonical: core strips slug",
+    Updater.VersionCore("2026.1212.0830-canonical-version-verify") == "2026.1212.0830");
+
 // Cross-language: a PHP openssl_sign manifest (dashboard
 // code path) must verify in C# when the fixture exists.
 if (File.Exists("/tmp/php-manifest.json"))

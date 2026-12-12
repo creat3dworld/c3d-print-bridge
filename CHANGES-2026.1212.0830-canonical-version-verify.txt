@@ -1,0 +1,25 @@
+2026.1212.0830-canonical-version-verify (Dec 12, 2026)
+
+Version-label verify mismatch fixed: Stable label YYYY.MMDD.HHMM-main and
+program version YYYY.MMDD.HHMM-slug with same timestamp are same release
+everywhere (dashboard desired_version carries full slug derived from stored
+program_version / zip Program.cs; upload refuses disagreeing core; updater
+verify regex canonical; supervisor state stores full slug).
+Rollback no longer fails "app is in use": stop task + kill rounds, junction
+dropped link-only, shared-state symlinks never followed, in-use dir renamed
+aside instead of recursive delete, update-state.json corrected.
+
+Revolution dispatch fixed: stale-pending revert now CLEARS the stale start
+dispatch (it only flipped status, and dispatch_confirmed silently skipped
+any job with a dispatch entry — queued + "start already sent" forever,
+recovery cycling file/bed checks, no job_sent). Queued stale dispatches
+swept too; dispatch-time stale clear + fresh-age reason surfaced; safety
+hold names AMS confirmation; recovery-due clears stale dispatch.
+Bridge silent gates surface exact holds (already-started, send-in-flight,
+send-retry backoff); stale send claim >16 min expires and retries.
+Stale slicing claims >45 min expire and requeue to pending in software
+(claimed_at parsed in site timezone); wired into slice poll.
+
+Checks: dotnet Release 0 errors; PHP lint 222 clean; contract 50/50;
+version-sync PASS; PHP harness 19/19; ab-update-supervisor harness ALL
+PASS; bridge-updates harness 47/47. Package only, not deployed/live-tested.
