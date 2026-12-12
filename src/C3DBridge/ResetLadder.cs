@@ -122,17 +122,37 @@ internal static class ResetLadderState
             {
                 Directory.CreateDirectory(Config.AppDir);
                 var doc = new Persisted(States.Values.ToList(), Pending.Values.ToList(), _lastBridgeRestartUtc, _autoResetOff, _cancelledAtUnix);
-                File.WriteAllText(StateFile, JsonSerializer.Serialize(doc));
+                // (G) atomic persist: temp + move, so a kill
+                // mid-write never leaves a torn state file.
+                // Resolve the shared-state symlink first —
+                // moving over the LINK would replace it with
+                // a slot-local file and break A/B sharing.
+                var target = StateFile;
+                try
+                {
+                    var link = new FileInfo(StateFile).LinkTarget;
+                    if (!string.IsNullOrWhiteSpace(link))
+                        target = Path.IsPathRooted(link) ? link
+                            : Path.GetFullPath(Path.Combine(Config.AppDir, link));
+                }
+                catch { }
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                var tmp = target + ".tmp-" + Environment.ProcessId;
+                File.WriteAllText(tmp, JsonSerializer.Serialize(doc));
+                File.Move(tmp, target, overwrite: true);
             }
             catch { }
         }
     }
     internal static void Record(string printer, int step, string reason, string result, TimeSpan drain)
     {
-        EnsureLoaded();
-        var now = DateTime.UtcNow;
-        States[printer] = new ResetState(printer, step, reason, result, now, now + drain);
-        Persist();
+        lock (PersistGate)
+        {
+            EnsureLoaded();
+            var now = DateTime.UtcNow;
+            States[printer] = new ResetState(printer, step, reason, result, now, now + drain);
+            Persist();
+        }
     }
 
     internal static ResetState? For(string printer)
@@ -152,11 +172,14 @@ internal static class ResetLadderState
         // 2026.1212.1527: OFF known = no ladder step is
         // ever scheduled (manual step 1 still runs; its
         // escalation does not).
-        if (_autoResetOff) return new PendingEntry(printer, nextStep, DateTime.MaxValue, reason, DateTime.UtcNow);
-        if (Pending.TryGetValue(printer, out var cur) && cur.NextStep >= nextStep) return cur;
-        var started = cur?.StartedUtc ?? DateTime.UtcNow;
-        var entry = new PendingEntry(printer, nextStep, dueUtc ?? DateTime.UtcNow + EscalateAfter, reason, started);
-        Pending[printer] = entry; Persist(); return entry;
+        lock (PersistGate)
+        {
+            if (_autoResetOff) return new PendingEntry(printer, nextStep, DateTime.MaxValue, reason, DateTime.UtcNow);
+            if (Pending.TryGetValue(printer, out var cur) && cur.NextStep >= nextStep) return cur;
+            var started = cur?.StartedUtc ?? DateTime.UtcNow;
+            var entry = new PendingEntry(printer, nextStep, dueUtc ?? DateTime.UtcNow + EscalateAfter, reason, started);
+            Pending[printer] = entry; Persist(); return entry;
+        }
     }
     internal static bool OutcomeCleared(string host, DateTime startedUtc, string? state)
     {
@@ -172,42 +195,51 @@ internal static class ResetLadderState
     // persisted, so no step can fire after. Returns counts.
     internal static (int Pending, int States) ClearAll(long cancelledAtUnix = 0)
     {
-        EnsureLoaded();
-        var n = Pending.Count; var s = States.Count;
-        Pending.Clear(); States.Clear();
-        _autoResetOff = true;
-        if (cancelledAtUnix > 0) _cancelledAtUnix = Math.Max(_cancelledAtUnix, cancelledAtUnix);
-        Persist();
-        return (n, s);
+        lock (PersistGate)
+        {
+            EnsureLoaded();
+            var n = Pending.Count; var s = States.Count;
+            Pending.Clear(); States.Clear();
+            _autoResetOff = true;
+            if (cancelledAtUnix > 0) _cancelledAtUnix = Math.Max(_cancelledAtUnix, cancelledAtUnix);
+            Persist();
+            return (n, s);
+        }
     }
     internal static bool AutoResetOff { get { EnsureLoaded(); return _autoResetOff; } }
     internal static long CancelledAtUnix { get { EnsureLoaded(); return _cancelledAtUnix; } }
-    internal static void NoteAutoResetOn() { EnsureLoaded(); if (_autoResetOff) { _autoResetOff = false; Persist(); } }
+    internal static void NoteAutoResetOn() { lock (PersistGate) { EnsureLoaded(); if (_autoResetOff) { _autoResetOff = false; Persist(); } } }
     // Ladder bridge restart at most once per hour, persisted
     // across the restart itself. Claim only when firing.
     internal static bool TryClaimBridgeRestart(out DateTime nextAllowedUtc)
     {
-        EnsureLoaded();
-        nextAllowedUtc = _lastBridgeRestartUtc + TimeSpan.FromHours(1);
-        if (_lastBridgeRestartUtc != default && DateTime.UtcNow < nextAllowedUtc) return false;
-        _lastBridgeRestartUtc = DateTime.UtcNow; Persist();
-        nextAllowedUtc = _lastBridgeRestartUtc + TimeSpan.FromHours(1);
-        return true;
+        lock (PersistGate)
+        {
+            EnsureLoaded();
+            nextAllowedUtc = _lastBridgeRestartUtc + TimeSpan.FromHours(1);
+            if (_lastBridgeRestartUtc != default && DateTime.UtcNow < nextAllowedUtc) return false;
+            _lastBridgeRestartUtc = DateTime.UtcNow; Persist();
+            nextAllowedUtc = _lastBridgeRestartUtc + TimeSpan.FromHours(1);
+            return true;
+        }
     }
     internal static DateTime LastBridgeRestartUtc { get { EnsureLoaded(); return _lastBridgeRestartUtc; } }
     internal static void ClearEscalation(string printer)
-    { EnsureLoaded(); Pending.TryRemove(printer, out _); Persist(); }
+    { lock (PersistGate) { EnsureLoaded(); Pending.TryRemove(printer, out _); Persist(); } }
 
     /// <summary>Escalations due now (removed as returned).</summary>
     internal static List<PendingEntry> DueEscalations()
     {
-        EnsureLoaded();
-        if (_autoResetOff) { if (Pending.Count > 0) { Pending.Clear(); Persist(); } return new List<PendingEntry>(); }
-        var due = new List<PendingEntry>();
-        foreach (var (printer, p) in Pending.ToList())
-            if (p.DueUtc <= DateTime.UtcNow && Pending.TryRemove(printer, out _)) due.Add(p);
-        if (due.Count > 0) Persist();
-        return due;
+        lock (PersistGate)
+        {
+            EnsureLoaded();
+            if (_autoResetOff) { if (Pending.Count > 0) { Pending.Clear(); Persist(); } return new List<PendingEntry>(); }
+            var due = new List<PendingEntry>();
+            foreach (var (printer, p) in Pending.ToList())
+                if (p.DueUtc <= DateTime.UtcNow && Pending.TryRemove(printer, out _)) due.Add(p);
+            if (due.Count > 0) Persist();
+            return due;
+        }
     }
 
     /// <summary>Health score 0-100 from FTPS failures/stalls

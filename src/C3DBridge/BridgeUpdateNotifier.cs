@@ -542,10 +542,27 @@ public static class BridgeUpdateNotifier
         // dashboard's bridge_auto_update overrides the local
         // toggle when present.
         if (!_commandInstallRequested && !AutoUpdateEnabled(dashboard)) return false;
+        if (OnInstallReady is null) return false; // declined: no handler, guard stays clear
         _installReadyFiredVersion = PendingVersion;
-        try { OnInstallReady?.Invoke(PendingVersion); }
-        catch (Exception ex) { Program.Log($"[update-notify] install-ready callback failed (continuing): {ex.Message}"); }
+        try { OnInstallReady.Invoke(PendingVersion); }
+        catch (Exception ex)
+        {
+            // (G) failed callback resets the guard so the
+            // next cycle retries instead of never firing.
+            _installReadyFiredVersion = null;
+            Program.Log($"[update-notify] install-ready callback failed (continuing): {ex.Message}");
+            return false;
+        }
         return true;
+    }
+
+    /// <summary>(G) The install handler declined or the
+    /// install start failed: clear the fired guard so the
+    /// next cycle can fire InstallReady again.</summary>
+    public static void ResetInstallReadyGuard(string? version = null)
+    {
+        if (version is null || string.Equals(_installReadyFiredVersion, version, StringComparison.Ordinal))
+            _installReadyFiredVersion = null;
     }
 
     private static bool AutoUpdateEnabled(DashboardClient dashboard)

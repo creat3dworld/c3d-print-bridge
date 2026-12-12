@@ -2422,6 +2422,9 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         // the status fetch.
         foreach (var attempt in PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp, RecordedIp))
         {
+            // (C) cancelled = stop: never republish the
+            // command to the next address.
+            ct.ThrowIfCancellationRequested();
             var (attemptOk, attemptReason) = await PublishCommandToAsync(command, attempt.Host, attempt.Port, ct);
             if (attemptOk)
             {
@@ -2463,6 +2466,13 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 .WithQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce)
                 .Build(), ct);
             return (true, "");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // (C) caller cancellation propagates; the
+            // connect-timeout token alone (ct live) still
+            // reports as a plain failure below.
+            throw;
         }
         catch (Exception ex)
         {
@@ -2633,6 +2643,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
             var targets = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp);
             for (var i = 0; i < targets.Count; i++)
             {
+                ct.ThrowIfCancellationRequested(); // (C) no next-address upload on cancel
                 if (DateTime.UtcNow - uploadStarted >= overallBudget)
                 {
                     Program.Log($"[Bambu] FTPS upload to printer '{Name}' stopped: overall {overallBudget.TotalSeconds:F0}s budget reached after {i} host(s); job fails instead of spiralling.");
@@ -2718,6 +2729,10 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                     : $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed via curl ({curl.Reason}) and via built-in uploader ({CurlFtps.OneLine(implicitResult.Reason)}); no more addresses to try.");
             }
             return (false, $"FTPS upload to printer '{Name}' failed: {firstReason ?? "no address answered"}");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw; // (C) drop-all/shutdown cancel propagates
         }
         catch (Exception ex)
         {
@@ -6916,8 +6931,8 @@ internal static class CurlFtps
         // shape explicit failure, never when CurlBroken already
         // proved implicit exit-35s on this host, never into
         // congestion (protect the single slot).
-        if ((lastExitCode == 35 || lastExitCode == 56 || lastExitCode == 60)
-            && !FtpsPool.IsCongestion(lastReason) && RemainingBudget() > TimeSpan.Zero)
+        if ((lastExitCode == 35 || lastExitCode == 60)
+            && !FtpsPool.IsCongestion(lastReason, lastExitCode) && RemainingBudget() > TimeSpan.Zero)
         {
             var started = DateTime.UtcNow;
             var implicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
@@ -7014,6 +7029,10 @@ internal static class CurlFtps
                 if (len <= 0) return (false, "downloaded file is empty (truncated transfer)", 0);
                 return (true, "", 0);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw; // (C) cancel propagates, no next rung/address
+            }
             catch (Exception ex)
             {
                 return (false, $"curl FTPS download failed: {OneLine(Redact(ex.Message, password))}", -1);
@@ -7028,8 +7047,8 @@ internal static class CurlFtps
         var attemptTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
         var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
         if (ok) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
-        if ((exitCode == 35 || exitCode == 56 || exitCode == 60)
-            && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
+        if ((exitCode == 35 || exitCode == 60)
+            && !FtpsPool.IsCongestion(reason, exitCode) && RemainingBudget() > TimeSpan.Zero)
         {
             var implicitTimeout = TimeSpan.FromSeconds(Math.Min(UploadAttemptTimeoutSeconds, RemainingBudget().TotalSeconds));
             var (impOk, impReason, impExit) = await OnceAsync(explicitFtps: true, implicitTimeout);
@@ -7072,8 +7091,11 @@ internal static class CurlFtps
         var budgetStarted = DateTime.UtcNow;
         TimeSpan RemainingBudget() => budget - (DateTime.UtcNow - budgetStarted);
         string Esc(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");
-        var delePath = "/" + string.Join("/", remotePath.Split('/', StringSplitOptions.RemoveEmptyEntries)
-            .Select(Uri.EscapeDataString));
+        // (E) DELE is an FTP command, not a URL: the path
+        // goes UNESCAPED (EscapeDataString turned spaces
+        // into %20 and the printer deleted nothing). Only
+        // curl-config quoting is escaped, at use below.
+        var delePath = "/" + string.Join("/", remotePath.Split('/', StringSplitOptions.RemoveEmptyEntries));
         async Task<(bool Ok, string Reason, int ExitCode)> OnceAsync(bool explicitFtps, TimeSpan timeout)
         {
             var configPath = Path.Combine(Path.GetTempPath(), "c3d-curl-" + Guid.NewGuid().ToString("N") + ".txt");
@@ -7089,8 +7111,9 @@ internal static class CurlFtps
                     "tls-max = 1.2",
                     "connect-timeout = 10",
                     "max-time = 60",
-                    "quote = \"DELE " + delePath + "\"",
-                    "url = \"" + scheme + "://" + host + ":990/\"",
+                    "quote = \"DELE " + Esc(delePath) + "\"",
+                    // (E) explicit FTPS is port 21, implicit 990.
+                    "url = \"" + scheme + "://" + host + ":" + (explicitFtps ? 21 : 990) + "/\"",
                     "silent",
                     "show-error");
                 await File.WriteAllTextAsync(configPath, config, ct);
@@ -7104,6 +7127,10 @@ internal static class CurlFtps
                     return (false, $"curl FTPS delete failed (exit {exitCode}): {err}", exitCode);
                 }
                 return (true, "", 0);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw; // (C) cancel propagates, no next rung/address
             }
             catch (Exception ex)
             {
@@ -7119,8 +7146,8 @@ internal static class CurlFtps
         var attemptTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
         var (ok, reason, exitCode) = await OnceAsync(explicitFtps: false, attemptTimeout);
         if (ok) { FtpsPool.ClearCurlBroken(host); return (true, "", false); }
-        if ((exitCode == 35 || exitCode == 56 || exitCode == 60)
-            && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
+        if ((exitCode == 35 || exitCode == 60)
+            && !FtpsPool.IsCongestion(reason, exitCode) && RemainingBudget() > TimeSpan.Zero)
         {
             var implicitTimeout = TimeSpan.FromSeconds(Math.Min(60, RemainingBudget().TotalSeconds));
             var (impOk, impReason, impExit) = await OnceAsync(explicitFtps: true, implicitTimeout);
@@ -7262,6 +7289,10 @@ internal static class CurlFtps
                 return (false, $"curl FTPS upload size mismatch (uploaded {stdout.Trim()} of {fileLen} bytes)", 0);
             return (true, "", 0);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw; // (C) cancel propagates, no next rung/address
+        }
         catch (Exception ex)
         {
             return (false, $"curl FTPS upload failed: {OneLine(Redact(ex.Message, password))}", -1);
@@ -7371,6 +7402,11 @@ internal static class CurlFtps
         var (ok, entries, reason, exitCode) = await ListOnceAsync(curlExe, host, user, password, path, verbose, explicitFtps: false, port, AttemptTimeout(), ct);
         if (ok) { FtpsPool.ClearCurlBroken(host); return (true, entries, ""); }
         if (verbose) return (false, new List<FtpEntry>(), reason);
+        // (D) 421/congestion/timeout: the printer's single
+        // FTPS slot is the problem — no explicit retry and
+        // NO built-in rung may connect again this ladder.
+        var noMoreRungs = exitCode == CurlTimeoutExitCode
+            || FtpsPool.IsCongestion(reason, exitCode) || FtpsPool.Is421(reason);
         // FTPS HANDSHAKE (2026.1206.2307-ftps-handshake):
         // exit 35 only. First the diagnostic verbose re-run
         // (its result is discarded — it only leaves the
@@ -7378,12 +7414,14 @@ internal static class CurlFtps
         // list already cost its timeout once). Then ONE
         // explicit FTPS retry: the server sends a plaintext
         // greeting first, which implicit TLS cannot read.
-        if ((exitCode == 35 || exitCode == 56 || exitCode == 60)
-            && !FtpsPool.IsCongestion(reason) && RemainingBudget() > TimeSpan.Zero)
+        if ((exitCode == 35 || exitCode == 60)
+            && !FtpsPool.IsCongestion(reason, exitCode) && RemainingBudget() > TimeSpan.Zero)
         {
             var (impOk2, impEntries2, impReason2, impExit) = await ListOnceAsync(curlExe, host, user, password, path, verbose: true, explicitFtps: true, port, AttemptTimeout(), ct);
             if (impOk2) { FtpsPool.ClearCurlBroken(host); return (true, impEntries2, ""); }
             if (exitCode == 35 && impExit == 35) FtpsPool.MarkCurlBroken(host);
+            if (impExit == CurlTimeoutExitCode || FtpsPool.IsCongestion(impReason2, impExit) || FtpsPool.Is421(impReason2))
+                noMoreRungs = true;
             reason = $"{reason}; {impReason2}";
         }
         else if (exitCode == 35 && FtpsPool.CurlBroken(host)) FtpsPool.MarkCurlBroken(host);
@@ -7394,6 +7432,12 @@ internal static class CurlFtps
         // address the operator checks first). The built-in
         // rung gets only the budget that is left.
         var curlReason = reason;
+        if (noMoreRungs)
+        {
+            Program.Log($"[CurlFtps] curl list failed ({curlReason}); built-in list NOT tried (421/congestion/timeout — single FTPS slot drains).");
+            return (false, new List<FtpEntry>(), curlReason);
+        }
+        ct.ThrowIfCancellationRequested();
         var (impOk, impEntries, impReason) = await ImplicitFtps.ListAsync(host, port, user, password, path, ct,
             totalBudgetOverride: RemainingBudget() > TimeSpan.Zero ? RemainingBudget() : TimeSpan.FromSeconds(1));
         if (impOk) return (true, impEntries, "");
@@ -7506,6 +7550,10 @@ internal static class CurlFtps
                 entries.Add(new FtpEntry(name, size, isDir, ParseListDate(parts)));
             }
             return (true, entries, "", 0);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw; // (C) cancel propagates, no next rung/address
         }
         catch (Exception ex)
         {

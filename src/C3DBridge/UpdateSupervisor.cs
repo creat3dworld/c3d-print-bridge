@@ -82,7 +82,16 @@ public static class UpdateSupervisor
             if (desired is null || download is null || pub is null || sig is null) return null;
             if (channel is not ("stable" or "beta")) return null;
             if (sha is null || sha.Length != 64 || !sha.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')) return null;
-            if (!download.StartsWith("/wp-json/", StringComparison.Ordinal)) return null;
+            // (A) Dashboard publishes download_path in the
+            // permalink-independent /?rest_route= form
+            // (class-c3d-bridge.php); accept that exact route
+            // as well as the /wp-json/ form. Anything else
+            // (absolute URL, other route) still refuses.
+            var downloadOk = download.StartsWith(
+                    "/wp-json/c3d-shipping/v1/bridge/update/manifest/download", StringComparison.Ordinal)
+                || download.StartsWith(
+                    "/?rest_route=/c3d-shipping/v1/bridge/update/manifest/download", StringComparison.Ordinal);
+            if (!downloadOk) return null;
             var size = Num("size");
             if (size <= 0) return null;
             var auto = r.TryGetProperty("auto_update", out var au)
@@ -1195,10 +1204,21 @@ public static class UpdateSupervisor
     {
         var stateDir = Path.Combine(installRoot, "state");
         Directory.CreateDirectory(stateDir);
-        foreach (var file in new[] { "bridge-config.json", "bridge-key.txt", "bridge.log" })
+        // (G) ladder state is SHARED across A/B slots: a
+        // switch/rollback must not resurrect a cancelled
+        // ladder or lose a pending escalation. FTPS
+        // silence/curl-broken ride along for the same reason.
+        foreach (var file in new[] { "bridge-config.json", "bridge-key.txt", "bridge.log",
+            "reset-ladder-state.json", "ftps-silence.json", "ftps-curl-broken.json" })
         {
             var target = Path.Combine(stateDir, file);
             var link = Path.Combine(slotDir, file);
+            // Seed shared JSON state so the link exists from
+            // the first slot build, not after first write.
+            if (!File.Exists(target) && !File.Exists(link)
+                && file.EndsWith(".json", StringComparison.Ordinal)
+                && file != "bridge-config.json")
+                File.WriteAllText(target, "{}");
             if (!File.Exists(target) && File.Exists(link)
                 && new FileInfo(link).LinkTarget is null)
                 File.Move(link, target);

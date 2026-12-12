@@ -2701,7 +2701,12 @@ public sealed class TrayApplicationContext : ApplicationContext
             // a non-elevated bridge still prompts once, via the update script.
             // 2026.1207.1648 (§Y): the dashboard download URL rides along when the
             // dashboard verified the update; otherwise the GitHub path runs.
-            if (_autoUpdateRunning || _exitRequested) return;
+            if (_autoUpdateRunning || _exitRequested)
+            {
+                // (G) declined: reset guard, retry next cycle.
+                BridgeUpdateNotifier.ResetInstallReadyGuard(version);
+                return;
+            }
             _autoUpdateRunning = true;
             _ = InstallPendingUpdateAsync(version);
         };
@@ -2768,11 +2773,15 @@ public sealed class TrayApplicationContext : ApplicationContext
             if (!await StartUpdateWithReportsAsync(version, BridgeUpdateNotifier.PendingDownloadUrl,
                     BridgeUpdateNotifier.PendingSha256, BridgeUpdateNotifier.PendingCommandId,
                     BridgeUpdateNotifier.PendingSize))
+            {
+                BridgeUpdateNotifier.ResetInstallReadyGuard(version); // (G) failed start retries
                 return;
+            }
             ExitApp();
         }
         catch (Exception ex)
         {
+            BridgeUpdateNotifier.ResetInstallReadyGuard(version); // (G)
             Program.Log($"[update-notify] install failed to start (continuing): {ex.Message}");
         }
         finally

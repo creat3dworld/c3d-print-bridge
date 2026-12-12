@@ -706,21 +706,22 @@ public sealed class Worker
     private async Task<bool> Sec(string name, Func<CancellationToken, Task> work,
         int cancelSec, int abandonSec, CancellationToken ct)
     {
-        _health.LastTickUtc = DateTime.UtcNow;
-        try { return await Sections.RunAsync(name, work, TimeSpan.FromSeconds(cancelSec),
-            TimeSpan.FromSeconds(abandonSec), ct); }
-        finally { _health.LastTickUtc = DateTime.UtcNow; }
+        // (G) LastTickUtc stamps ONLY on section success.
+        // Stamping at start/finally masked a wedged or
+        // abandoned section as a healthy tick forever.
+        var ok = await Sections.RunAsync(name, work, TimeSpan.FromSeconds(cancelSec),
+            TimeSpan.FromSeconds(abandonSec), ct);
+        if (ok) _health.LastTickUtc = DateTime.UtcNow;
+        return ok;
     }
 
     private async Task<T> Sec<T>(string name, Func<CancellationToken, Task<T>> work,
         int cancelSec, int abandonSec, CancellationToken ct, T fallback)
     {
-        _health.LastTickUtc = DateTime.UtcNow;
-        try {
-            var r = await Sections.RunAsync(name, work, TimeSpan.FromSeconds(cancelSec),
-                TimeSpan.FromSeconds(abandonSec), ct, fallback);
-            return r.Value ?? fallback;
-        } finally { _health.LastTickUtc = DateTime.UtcNow; }
+        var r = await Sections.RunAsync(name, work, TimeSpan.FromSeconds(cancelSec),
+            TimeSpan.FromSeconds(abandonSec), ct, fallback);
+        if (r.Ok) _health.LastTickUtc = DateTime.UtcNow;
+        return r.Value ?? fallback;
     }
 
     /// <summary>Heartbeat on its own loop (Phase 2): a wedged
@@ -1834,10 +1835,13 @@ public sealed class Worker
                 // them next tick (~5s).
                 if (_dashboard.HasKey && !_dashboard.KeyRejected)
                 {
-                    await Sec("dispatch:farm", token => _farmPoller.PollAsync(
+                    var farmOk = await Sec("dispatch:farm", token => _farmPoller.PollAsync(
                         new Dictionary<string, PrinterStatus>(_lastStatuses, StringComparer.OrdinalIgnoreCase), token), 120, 135, ct);
-                    _health.LastFarmPollUtc = DateTime.UtcNow;
-                    _health.LastTickUtc = DateTime.UtcNow;
+                    if (farmOk)
+                    {
+                        _health.LastFarmPollUtc = DateTime.UtcNow;
+                        _health.LastTickUtc = DateTime.UtcNow;
+                    }
                 }
 
                 // SPEED FIX (2026.1103): while a farm job
@@ -3183,6 +3187,10 @@ public sealed class Worker
         if (UpdatePreempting) return; // no new sends while a verified update drains
         foreach (var job in _lastPollJobs)
         {
+            // (B) per-job recheck: one ready job's download
+            // can take minutes; preempt starting mid-loop
+            // must stop the NEXT job's send.
+            if (UpdatePreempting) return;
             if (!string.Equals(job.SafetyVerdict, "ready", StringComparison.OrdinalIgnoreCase)) continue;
             if (_terminalReported.Contains(job.JobKey)) continue;
             if (_active.ContainsKey(job.PrinterName)) continue;
@@ -3244,6 +3252,9 @@ public sealed class Worker
                 continue;
             }
 
+            // (B) download done: if preempt started during
+            // it, do not launch the send region.
+            if (UpdatePreempting) { Cleanup(tempPath); return; }
             var fileName = Path.GetFileName(tempPath);
             // UPDATE-WHILE-PRINTING (2026.1206.1806): this
             // cache-check → upload → start region IS the send
@@ -3263,6 +3274,7 @@ public sealed class Worker
                 Cleanup(tempPath);
                 continue;
             }
+            var readySendSucceeded = false;
             BeginSend($"upload of job {job.JobKey} to '{job.PrinterName}'");
             // Drop-all & reset: linked token registered per job.
             using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -3313,6 +3325,7 @@ public sealed class Worker
             // behaviour if a ready non-farm job ever arrives
             // here without a slot.
             var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobKey, sendCt, tempPath, trayIndex: null);
+            if (startOk) readySendSucceeded = true;
             if (!startOk)
             {
                 Cleanup(tempPath);
@@ -3328,11 +3341,15 @@ public sealed class Worker
             {
                 SendRegistry.Unregister(job.JobKey);
                 EndSend();
-                C3DBridge.Printers.PrinterSendGate.Release(job.PrinterName, job.JobKey);
+                // (F) success: gate released after _active
+                // is set below, never before.
+                if (!readySendSucceeded)
+                    C3DBridge.Printers.PrinterSendGate.Release(job.PrinterName, job.JobKey);
             }
 
             _active[job.PrinterName] = new ActiveJob(job, adapter, tempPath,
                 DateTime.UtcNow, false, -1, DateTime.MinValue, DateTime.UtcNow);
+            C3DBridge.Printers.PrinterSendGate.Release(job.PrinterName, job.JobKey);
             await _dashboard.ReportJobAsync(new JobReport
             {
                 JobKey = job.JobKey, OrderId = job.OrderId, PrinterName = job.PrinterName,

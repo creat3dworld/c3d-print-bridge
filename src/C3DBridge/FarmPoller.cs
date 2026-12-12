@@ -2513,6 +2513,17 @@ public sealed class FarmPoller
 
     private async Task TryStartFarmJobAsync(FarmJob job, IReadOnlyDictionary<string, PrinterStatus> statuses, CancellationToken ct)
     {
+        // (B) Update preempt blocks farm sends HERE, at the
+        // send entry — not only in the AMS safety report.
+        // A job already sending is in _sendingFarm and its
+        // background task drains; no NEW send launches.
+        if (Worker.UpdatePreempting && !_sendingFarm.ContainsKey(job.JobId))
+        {
+            await ReportHoldAsync(job.JobId, "update-preempting",
+                $"[farm] Job {job.JobId}: held — verified bridge update {BridgeUpdateNotifier.PendingVersion} is preempting; new sends pause, in-flight work drains (max {Worker.UpdateDrainBound.TotalMinutes:0} min), then it installs and dispatch resumes.", ct);
+            return;
+        }
+        ClearHold(job.JobId, "update-preempting");
         // A job already handed to a printer (this run) is
         // monitored, never re-started — even if its
         // 'started' report POST failed on the last poll.
@@ -3695,6 +3706,16 @@ public sealed class FarmPoller
             await _dashboard.ReportChamberWarningAsync(job.JobId, adapter.Name, trickyMaterial,
                 live.ChamberTemp!.Value, decl.ChamberTemp!.Value, chamberReason, ct);
         }
+        // (B) recheck preempt at launch: prep above can
+        // take minutes and a verified update may have
+        // started preempting during it.
+        if (Worker.UpdatePreempting)
+        {
+            CleanupStartFiles();
+            await ReportHoldAsync(job.JobId, "update-preempting",
+                $"[farm] Job {job.JobId}: held at launch — verified bridge update {BridgeUpdateNotifier.PendingVersion} is preempting; dispatch resumes after install.", ct);
+            return;
+        }
         // SEND SERIALIZE: atomic per-printer claim at launch.
         // Losing the race here (another job claimed during
         // prep) leaves this job queued with the exact hold —
@@ -3707,7 +3728,19 @@ public sealed class FarmPoller
             return;
         }
         ClearHold(job.JobId, "printer-send-busy");
-        _sendingFarm.TryAdd(job.JobId, DateTime.UtcNow);
+        // (F) TryAdd honored: the send gate returns true
+        // for the SAME job, so a duplicate launch could
+        // pass the gate; if this job already has a send
+        // registered, release the gate and do not launch
+        // a second background send.
+        if (!_sendingFarm.TryAdd(job.JobId, DateTime.UtcNow))
+        {
+            C3DBridge.Printers.PrinterSendGate.Release(adapter.Name, job.JobId);
+            CleanupStartFiles();
+            await ReportHoldAsync(job.JobId, "send-in-flight",
+                $"[farm] Job {job.JobId}: send already in flight; duplicate launch refused.", ct);
+            return;
+        }
         Program.Log($"[farm] Job {job.JobId} ('{job.Title}') send launched in the background to '{adapter.Name}' (poll loop continues).");
         // SEND-TOKEN FIX (2026.1212): the background send must NOT
         // inherit the dispatch section's 120s cancellation token.
@@ -3764,6 +3797,7 @@ public sealed class FarmPoller
         // declared outside the try: it is read after the
         // send region ends (FarmActive + bed watch).
         var printedFromCache = false;
+        var sendSucceeded = false;
         Worker.BeginSend($"upload of farm job {job.JobId} to '{adapter.Name}'");
         try
         {
@@ -3788,11 +3822,16 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {job.JobId} {cacheDetail}");
                 printedFromCache = cacheHit;
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw; // (C) cancelled send must not proceed to upload
+            }
             catch (Exception ex)
             {
                 Program.Log($"[farm] Job {job.JobId} cache check failed ({ex.Message}) — upload proceeds.");
                 printedFromCache = false;
             }
+            ct.ThrowIfCancellationRequested();
             var upOk = printedFromCache;
             var upReason = "";
             if (!printedFromCache)
@@ -3827,7 +3866,7 @@ public sealed class FarmPoller
                 return;
             }
             var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx, trayMap);
-            if (startOk) _sendRetry.TryRemove(job.JobId, out _);
+            if (startOk) { _sendRetry.TryRemove(job.JobId, out _); sendSucceeded = true; }
             if (!startOk)
             {
                 cleanupStartFiles();
@@ -3862,8 +3901,16 @@ public sealed class FarmPoller
         finally
         {
             Worker.EndSend();
-            _sendingFarm.TryRemove(job.JobId, out _);
-            C3DBridge.Printers.PrinterSendGate.Release(adapter.Name, job.JobId);
+            // (F) on success the gate + sending marker are
+            // released only AFTER _activeFarm is set below;
+            // releasing here opened a window where another
+            // job claimed the printer before this job was
+            // tracked active. Failure paths release now.
+            if (!sendSucceeded)
+            {
+                _sendingFarm.TryRemove(job.JobId, out _);
+                C3DBridge.Printers.PrinterSendGate.Release(adapter.Name, job.JobId);
+            }
         }
         cleanupStartFiles();
         _startedFarm.TryAdd(job.JobId, 0);
@@ -3886,6 +3933,10 @@ public sealed class FarmPoller
             TimelapseEnabled: bambuSend?.LastSendTimelapseEnabled ?? false,
             LayerInspectEnabled: bambuSend?.LastSendLayerInspectEnabled ?? false,
             SentFileName: fileName);
+        // (F) _activeFarm now tracks this job: safe to
+        // release the send gate + sending marker.
+        _sendingFarm.TryRemove(job.JobId, out _);
+        C3DBridge.Printers.PrinterSendGate.Release(adapter.Name, job.JobId);
         if (bedDelegated)
         {
             // BED WATCH: the "started" report waits until the
