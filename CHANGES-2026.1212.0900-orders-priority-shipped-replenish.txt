@@ -1,0 +1,31 @@
+2026.1212.0900-orders-priority-shipped-replenish (Dec 12, 2026)
+
+Base: 2026.1212.0830-canonical-version-verify.
+
+Orders get priority in slice claim order: SliceJob gains
+order_priority, replenishment_priority, origin (contract E.1,
+dashboard owns the names). Claim tiers order > inventory
+replenishment > waiting job (stock/test/AutoPrint) > library/manual,
+stable within a tier, matching the dashboard slice queue.
+
+Supervisor switch hardening: the first switch to
+2026.1212.0830-canonical-version-verify failed file-in-use and only
+the retry succeeded. StopBridge now kills survivors promptly
+instead of waiting 10 s before killing (the locked exe was the
+file-in-use), PointAppJunction retries bounded then renames the
+in-use app aside instead of failing, and a failed switch restarts
+the bridge on the previous slot and reports the restart outcome —
+never leaves the bridge down.
+
+Dashboard half (same version): dispatch/slice order priority,
+order jobs never age-park, shipped/filled drop out of queue+Parked
+(auto-delete toggle default ON, OFF stays marked shipped never
+dispatched), inventory-replenishment conversion below target stock,
+automatic order sync dead-chain auto-resume with exact reasons,
+pending-confirmation timeout 30 -> 12 min into the recovery cycle.
+
+Checks: dotnet Release 0 errors (5 pre-existing warnings), contract
+50/50 explicit paths, dashboard harness 67/67, PHP lint 222 clean,
+version-sync PASS. Package only — not deployed, not live-tested.
+Stable label going forward: the full slug
+2026.1212.0900-orders-priority-shipped-replenish.

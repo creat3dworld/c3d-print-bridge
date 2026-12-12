@@ -588,7 +588,10 @@
     "arrange_min_x_mm",
     "support_material",
     "support_color",
-    "support_explicit"
+    "support_explicit",
+    "order_priority",
+    "replenishment_priority",
+    "origin"
    ],
    "dashboard_serves": [
     "slice_job_id",
@@ -612,12 +615,15 @@
     "support_material",
     "support_color",
     "support_explicit",
-    "support_source"
+    "support_source",
+    "order_priority",
+    "replenishment_priority",
+    "origin"
    ],
    "envelope_serves": [
     "jobs"
    ],
-   "notes": "arrange_min_x_mm (2026.1204.0353-aux-reach): the leftmost X, in mm, any arranged copy may start at (21.0 for an aux-nozzle job on the X2D, so the slicer arranges inside aux reach from the start); null = no constraint. The bridge slice service honors it when arranging. expected_filaments (2026.1206.0369-color-change): dashboard-internal verify list of {material, color, color_name} per filament position, present only on slice jobs queued for a colour change; served on the record but never read by the bridge (see CONTRACT.md §E.1/E.4). support_material / support_color / support_explicit / support_source (2026.1206.0373-queue-clearing, CONTRACT.md §E.4e): the support filament for the slice — material, colour (hex, colour name, literal \"any\", or \"\" when supports use the model filament), explicit (true only when the support type differs from the model type), source (user | file | model). Served on the record since dashboard 2026.1206.0373-queue-clearing; support_material / support_color / support_explicit are in bridge_reads since bridge 2026.1206.1803-queue-clearing, which reads them as named SliceJob properties (EffectiveSupportMaterial: explicit > file > model, never invented). support_source is NOT read by the bridge (dashboard-only provenance) and stays out of bridge_reads — the checker fails on dead names.",
+   "notes": "arrange_min_x_mm (2026.1204.0353-aux-reach): the leftmost X, in mm, any arranged copy may start at (21.0 for an aux-nozzle job on the X2D, so the slicer arranges inside aux reach from the start); null = no constraint. The bridge slice service honors it when arranging. expected_filaments (2026.1206.0369-color-change): dashboard-internal verify list of {material, color, color_name} per filament position, present only on slice jobs queued for a colour change; served on the record but never read by the bridge (see CONTRACT.md §E.1/E.4). support_material / support_color / support_explicit / support_source (2026.1206.0373-queue-clearing, CONTRACT.md §E.4e): the support filament for the slice — material, colour (hex, colour name, literal \"any\", or \"\" when supports use the model filament), explicit (true only when the support type differs from the model type), source (user | file | model). Served on the record since dashboard 2026.1206.0373-queue-clearing; support_material / support_color / support_explicit are in bridge_reads since bridge 2026.1206.1803-queue-clearing, which reads them as named SliceJob properties (EffectiveSupportMaterial: explicit > file > model, never invented). support_source is NOT read by the bridge (dashboard-only provenance) and stays out of bridge_reads — the checker fails on dead names. order_priority/origin (Marlena Dec 12, 2026, orders get priority): dashboard stamps order_priority at slice queue time (true only for a slice queued for a real order job) and resolves it for legacy pending slices at serve time; origin is job|library|drop-upload. Bridge claim order tiers order > job > library/manual, stable within a tier; dashboard slice queue uses the same tiers. replenishment_priority (Marlena Dec 12, 2026): true only for a slice queued for an inventory-replenishment job; claim tiers order > replenishment > job > library/manual on both sides.",
    "query": [
     "machine_id"
    ],

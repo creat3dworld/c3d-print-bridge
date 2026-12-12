@@ -614,8 +614,11 @@ public static class UpdateSupervisor
         }
         catch (Exception ex)
         {
+            var restartNote = "";
+            try { await StartBridgeAsync(); restartNote = "; bridge restarted on the previous slot"; }
+            catch (Exception rex) { restartNote = $"; bridge restart also failed: {rex.Message}"; }
             await ReportAsync(installRoot, cfg, state, "failed", manifest.DesiredVersion,
-                $"switch failed: {ex.Message}");
+                $"switch failed: {ex.Message}{restartNote}");
             return 1;
         }
 
@@ -722,9 +725,22 @@ public static class UpdateSupervisor
             for (var attempt = 0; ; attempt++)
             {
                 try { Directory.Move(appPath, appA); break; }
-                catch (IOException) when (attempt < 4)
+                catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt < 4)
                 {
                     System.Threading.Thread.Sleep(1000);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    // Still in use after bounded retries:
+                    // rename aside (a locked folder can often
+                    // be renamed where move-to-slot fails),
+                    // then junction app at the new slot. The
+                    // aside copy is reported, never deleted
+                    // under a possibly running process.
+                    var aside = appPath + ".aside-"
+                        + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+                    Directory.Move(appPath, aside);
+                    break;
                 }
             }
         }
@@ -801,7 +817,10 @@ public static class UpdateSupervisor
             var running = Process.GetProcessesByName("C3DBridge")
                 .Where(p => p.Id != Environment.ProcessId).ToArray();
             if (running.Length == 0) return;
-            if (round > 0)
+            // Kill survivors promptly (Dec 12 file-in-use:
+            // waiting 10s before killing left the exe locked
+            // and the first switch failed; retry succeeded).
+            if (round > 0 || true)
                 foreach (var proc in running)
                     try { proc.Kill(entireProcessTree: true); } catch { }
             for (var i = 0; i < 10; i++)

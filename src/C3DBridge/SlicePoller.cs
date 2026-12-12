@@ -353,6 +353,19 @@ public sealed class SlicePoller
         _running.Select(a => a.Job.SliceJobId).ToList();
 
 
+    /// <summary>Claim order (Marlena, Dec 12, 2026:
+    /// "Orders get priority"): order slices first, then
+    /// other waiting print-job slices (stock/test/
+    /// AutoPrint), then library/manual slices. Stable
+    /// within a tier, so the dashboard's served order
+    /// (oldest first inside a tier) is kept. The dashboard
+    /// already serves this order; the bridge enforces it
+    /// at claim time too, so a served head that mixes
+    /// tiers can never make the bridge claim a stock slice
+    /// ahead of a waiting order slice.</summary>
+    internal static IReadOnlyList<SliceJob> OrderSliceJobsForClaim(IReadOnlyList<SliceJob> jobs)
+        => jobs.OrderBy(j => j.OrderPriority ? 0 : (j.ReplenishmentPriority ? 1 : (j.Origin == "job" ? 2 : 3))).ToList();
+
     public async Task PollAsync(CancellationToken ct)
     {
         if (!_dashboard.HasKey)
@@ -372,7 +385,7 @@ public sealed class SlicePoller
                 Program.Log($"[slice] Poll failed: {problem}");
             return;
         }
-        foreach (var job in jobs)
+        foreach (var job in OrderSliceJobsForClaim(jobs))
         {
             await StartSliceAsync(job, ct);
             // At most MaxConcurrentSlices at once; the rest

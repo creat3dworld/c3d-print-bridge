@@ -915,6 +915,20 @@ public sealed record SliceJob
     /// the dashboard sets this; the bridge never
     /// invents a constraint for a job.</summary>
     [JsonPropertyName("arrange_min_x_mm")] public double? ArrangeMinXMm { get; init; }
+    /// <summary>ORDERS GET PRIORITY (contract E.1, Marlena
+    /// Dec 12, 2026): true when this slice was queued for a
+    /// real order job. The dashboard stamps and serves it;
+    /// the bridge claims order slices ahead of stock/test/
+    /// AutoPrint job slices and library pre-slices, whatever
+    /// order they were served in. Absent/false = today's
+    /// behavior. The bridge never invents it.</summary>
+    [JsonPropertyName("order_priority")] public bool OrderPriority { get; init; }
+    [JsonPropertyName("replenishment_priority")] public bool ReplenishmentPriority { get; init; }
+    /// <summary>Slice origin as the dashboard stamps it:
+    /// "job" (a waiting print job), "library" (pre-slice),
+    /// "drop-upload", or "" on a legacy record. Claim tier
+    /// only — never a gate.</summary>
+    [JsonPropertyName("origin")] public string Origin { get; init; } = "";
 }
 
 /// <summary>One thermal print job from GET farm/print-jobs
