@@ -311,6 +311,8 @@ Write-Host "Project: $projectFile"
 $buildLog = Join-Path $env:TEMP 'C3DBridge-build.log'
 Write-Host "Build log: $buildLog"
 $publishProc = Start-Process -FilePath $dotnet -ArgumentList @('publish', $projectPath, '-c', 'Release', '-r', 'win-x64', '--self-contained', 'false', '-o', $appDir) -PassThru -NoNewWindow -RedirectStandardOutput $buildLog -RedirectStandardError "$buildLog.err"
+# 2026.1211.2319-invoke-bounded-exitcode: cache the handle while publish runs, or ExitCode can read $null after a fast exit (same bug that aborted updates at the backup step).
+$null = $publishProc.Handle
 $publishDeadline = (Get-Date).AddSeconds(420)
 while (-not $publishProc.HasExited) {
     if ((Get-Date) -gt $publishDeadline) {
@@ -324,7 +326,8 @@ while (-not $publishProc.HasExited) {
 }
 if (Test-Path "$buildLog.err") { Get-Content "$buildLog.err" | Add-Content $buildLog -ErrorAction SilentlyContinue }
 if (Test-Path $buildLog) { Get-Content $buildLog | ForEach-Object { Write-Host $_ } }
-$publishExit = if ($publishProc.HasExited) { $publishProc.ExitCode } else { 124 }
+if ($publishProc.HasExited) { $publishProc.WaitForExit() }
+$publishExit = if ($publishProc.HasExited -and $null -ne $publishProc.ExitCode) { [int]$publishProc.ExitCode } elseif ($publishProc.HasExited) { 127 } else { 124 }
 if (Test-Path $preserveDir) {
     $hadKey = Test-Path (Join-Path $preserveDir 'bridge-key.txt')
     $hadCfg = Test-Path (Join-Path $preserveDir 'bridge-config.json')

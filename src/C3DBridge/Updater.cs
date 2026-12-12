@@ -837,6 +837,14 @@ function Invoke-Bounded($file, $argList, $timeoutSec) {{
     # return 124. Never blocks forever.
     try {{
         $proc = Start-Process -FilePath $file -ArgumentList $argList -PassThru -NoNewWindow
+        # 2026.1211.2319-invoke-bounded-exitcode: cache the process
+        # handle NOW, while the child is alive. Without it, a child
+        # that exits during the 5s sleep below (the --backup-log
+        # copy of a small log) leaves $proc.ExitCode $null in
+        # Windows PowerShell 5.1 - and $null -ne 0 aborted every
+        # update from 2026.1211.2208-supervisor-core with
+        # 'pre-update backup failed (exit code )'.
+        $null = $proc.Handle
     }} catch {{ return 127 }}
     $deadline = (Get-Date).AddSeconds($timeoutSec)
     while (-not $proc.HasExited) {{
@@ -849,7 +857,12 @@ function Invoke-Bounded($file, $argList, $timeoutSec) {{
         Start-Sleep -Seconds 5
         $proc.Refresh()
     }}
-    return $proc.ExitCode
+    # WaitForExit() is what populates ExitCode; HasExited polling
+    # alone can leave it $null (see Handle cache above). A still-
+    # null code is reported as 127, never passed through as empty.
+    $proc.WaitForExit()
+    if ($null -eq $proc.ExitCode) {{ return 127 }}
+    return [int]$proc.ExitCode
 }}
 function Get-BoundedVersion($exe) {{
     # --version with a 30s cap via a temp output file.
