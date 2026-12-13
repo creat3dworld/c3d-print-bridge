@@ -2644,6 +2644,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         // returned: it names the live/configured address the
         // operator checks first.
         string? firstReason = null;
+        bool ftpsHealthCounted = false; // 2026.1213.0155 one health count per dispatch
         // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the whole upload — all
         // hosts, both rungs — is bounded (10 min). Each
         // host's ladder is already bounded (curl 240 s +
@@ -2724,7 +2725,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 {
                     FtpsHealth.NoteStall(attempt.Host);
                     Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host} stalled ({CurlFtps.OneLine(implicitResult.Reason)}); draining {FtpsPool.CongestionDrain.TotalMinutes:F0} min and retrying built-in once (single probe).");
-                    FtpsPool.MarkCongested(attempt.Host, implicitResult.Reason);
+                    FtpsPool.MarkCongested(attempt.Host, implicitResult.Reason); ftpsHealthCounted = true;
                     var stallDrain = FtpsPool.CongestionDrain;
                     if (stallDrain > Remaining()) stallDrain = Remaining();
                     if (stallDrain > TimeSpan.Zero) await Task.Delay(stallDrain, ct);
@@ -2766,6 +2767,16 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                     ? $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed via curl ({curl.Reason}) and via built-in uploader ({CurlFtps.OneLine(implicitResult.Reason)}); trying the next address."
                     : $"[Bambu] FTPS upload to '{Name}' at {attempt.Host}:990 failed via curl ({curl.Reason}) and via built-in uploader ({CurlFtps.OneLine(implicitResult.Reason)}); no more addresses to try.");
             }
+            // 2026.1213.0155-ftps-health-count-all-upload-failures:
+            // FtpsHealth only counted congestion-class reasons
+            // (421/EOF/reset via MarkCongested). TLS handshake
+            // timeouts / exit 35 / auth failures never counted,
+            // so ftps_failures_hour stayed under the dashboard
+            // FTPS-blocked threshold and both Bambus looped
+            // job_sent -> upload_failed -> job_sent. Count every
+            // failed dispatch once (congestion rungs already did).
+            if (!ftpsHealthCounted && !FtpsPool.IsCongestion(firstReason))
+                FtpsHealth.NoteFailure(FtpsCanonicalKey);
             return (false, $"FTPS upload to printer '{Name}' failed: {firstReason ?? "no address answered"}");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
