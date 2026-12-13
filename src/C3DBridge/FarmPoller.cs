@@ -1717,9 +1717,10 @@ public sealed class FarmPoller
                     return await OllamaClient.VisionBedAsync(frame, ct);
                 }
                 var v1 = await JudgeAsync(frame1);
-                if (v1.IsObject) verdict = v1;
-                else
+                // 2026.1213.0358: object needs two frames too
+                // (was single-frame, asymmetric vs clear).
                 {
+
                     await Task.Delay(TimeSpan.FromSeconds(3), ct);
                     var frame2 = await adapter.TryGetSnapshotAsync(ct);
                     if (frame2 is null || frame2.Length == 0) verdict = BedVisualCheck.Uncertain("second camera frame unavailable");
@@ -1729,6 +1730,25 @@ public sealed class FarmPoller
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { verdict = BedVisualCheck.Uncertain("visual check failed: " + ex.Message); }
+        // 2026.1213.0358-bed-object-reconcile: a bed already
+        // confirmed clear since the last finish (dashboard
+        // BED CLEAR: CONFIRMED) cannot be overturned by the
+        // local detector alone — no print ran since, so an
+        // object verdict is a detector false positive unless
+        // Qwen vision independently confirms object on the
+        // evidence frame. Qwen clear/uncertain/unavailable
+        // leaves the confirmed clear standing.
+        if (verdict.IsObject && verdict.Model == LocalDetector.ModelName
+            && string.Equals(bed.BedCleanState, "confirmed", StringComparison.OrdinalIgnoreCase)
+            && evidence is not null)
+        {
+            var qwen = await OllamaClient.VisionBedAsync(evidence, ct);
+            if (!qwen.IsObject)
+                verdict = new BedVisualVerdict("clear", Math.Max(85, qwen.Confidence),
+                    $"confirmed-clear stands: local detector object ({verdict.Reason}) not confirmed by vision ({qwen.State}: {qwen.Reason})",
+                    qwen.Model);
+            else verdict = qwen;
+        }
         bed.MarkBedVisual(verdict.State, verdict.Confidence, verdict.Reason, verdict.Model);
         if (evidence is not null)
         {
@@ -2983,7 +3003,8 @@ public sealed class FarmPoller
         // Never asks the user, no time auto-release.
         if (adapter is IBedCleanState bedHold)
         {
-            var recentClear = bedHold.BedVisualState == "clear" && bedHold.BedVisualUnix is long vu
+            var recentClear = string.Equals(bedHold.BedCleanState, "confirmed", StringComparison.OrdinalIgnoreCase)
+                || bedHold.BedVisualState == "clear" && bedHold.BedVisualUnix is long vu
                 && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - vu < 600
                 && !string.Equals(bedHold.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase);
             if (!recentClear)

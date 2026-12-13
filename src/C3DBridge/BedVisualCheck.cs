@@ -78,8 +78,10 @@ public static class BedVisualCheck
     /// any object frame holds as object; else uncertain.</summary>
     public static BedVisualVerdict Combine(BedVisualVerdict a, BedVisualVerdict b)
     {
-        if (a.IsObject || b.IsObject)
-            return a.IsObject ? a : b;
+        // 2026.1213.0358: object needs BOTH frames (was any).
+        if (a.IsObject && b.IsObject)
+            return new BedVisualVerdict("object", Math.Min(a.Confidence, b.Confidence),
+                "two camera frames object: " + b.Reason, b.Model);
         if (a.IsClear && b.IsClear)
             return new BedVisualVerdict("clear", Math.Min(a.Confidence, b.Confidence),
                 "two camera frames clear: " + b.Reason, b.Model);
