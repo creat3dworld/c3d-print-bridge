@@ -5635,6 +5635,7 @@ internal static class FtpsPool
         // with its current holder (new work uses canonical).
         if (Gates.TryGetValue(alias, out var gate))
             Gates.GetOrAdd(canon, gate);
+        FtpsHealth.Migrate(alias, canon);
     }
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> Gates = new(StringComparer.OrdinalIgnoreCase);
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> DrainUntil = new(StringComparer.OrdinalIgnoreCase);

@@ -378,9 +378,65 @@ internal static class ResetLadderState
 }
 
 /// <summary>FTPS failure/stall counters per host (rolling
-/// hour) feeding the health score.</summary>
+/// hour) feeding the health score. 2026.1213.0052: persisted
+/// to ftps-health.json — in-memory only meant every bridge
+/// update restart wiped ftps_failures_hour to 0, so the
+/// dashboard FTPS-blocked guard read a clean row post-land
+/// and re-dispatched straight into the FTPS wall (the loop
+/// persisting after 2026.1213.0036-ftps-loop-break-u1).</summary>
 internal static class FtpsHealth
 {
+    private static string HealthFile => Path.Combine(AppContext.BaseDirectory, "ftps-health.json");
+    private sealed class HealthState
+    {
+        public Dictionary<string, List<DateTime>> Failures { get; set; } = new();
+        public Dictionary<string, List<DateTime>> Stalls { get; set; } = new();
+        public Dictionary<string, DateTime> Successes { get; set; } = new();
+    }
+    static FtpsHealth()
+    {
+        try
+        {
+            if (!File.Exists(HealthFile)) return;
+            var st = System.Text.Json.JsonSerializer.Deserialize<HealthState>(File.ReadAllText(HealthFile));
+            if (st is null) return;
+            foreach (var kv in st.Failures) { var l = kv.Value.Where(t => t > DateTime.UtcNow.AddHours(-1)).ToList(); if (l.Count > 0) Failures[kv.Key] = l; }
+            foreach (var kv in st.Stalls) { var l = kv.Value.Where(t => t > DateTime.UtcNow.AddHours(-1)).ToList(); if (l.Count > 0) Stalls[kv.Key] = l; }
+            foreach (var kv in st.Successes) Successes[kv.Key] = kv.Value;
+        }
+        catch { }
+    }
+    private static void Persist()
+    {
+        try
+        {
+            var st = new HealthState
+            {
+                Failures = Failures.ToDictionary(kv => kv.Key, kv => kv.Value.ToList()),
+                Stalls = Stalls.ToDictionary(kv => kv.Key, kv => kv.Value.ToList()),
+                Successes = Successes.ToDictionary(kv => kv.Key, kv => kv.Value),
+            };
+            File.WriteAllText(HealthFile, System.Text.Json.JsonSerializer.Serialize(st));
+        }
+        catch { }
+    }
+    /// <summary>Fold alias-keyed counters into the canonical
+    /// printer key on bind (persisted rows may predate binding).</summary>
+    internal static void Migrate(string alias, string canon)
+    {
+        lock (Gate)
+        {
+            foreach (var map in new[] { Failures, Stalls })
+                if (map.TryRemove(alias, out var l))
+                {
+                    var dst = map.GetOrAdd(canon, _ => new List<DateTime>());
+                    dst.AddRange(l); Prune(dst);
+                }
+            if (Successes.TryRemove(alias, out var s))
+                Successes.AddOrUpdate(canon, s, (_, old) => old > s ? old : s);
+            Persist();
+        }
+    }
     private static readonly ConcurrentDictionary<string, List<DateTime>> Failures =
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, List<DateTime>> Stalls =
@@ -395,6 +451,7 @@ internal static class FtpsHealth
             var list = map.GetOrAdd(Key(host), _ => new List<DateTime>());
             list.Add(DateTime.UtcNow);
             Prune(list);
+            Persist();
         }
     }
 
@@ -402,7 +459,7 @@ internal static class FtpsHealth
         list.RemoveAll(t => t < DateTime.UtcNow.AddHours(-1));
 
     private static readonly ConcurrentDictionary<string, DateTime> Successes = new(StringComparer.OrdinalIgnoreCase);
-    internal static void NoteSuccess(string host) => Successes[Key(host)] = DateTime.UtcNow;
+    internal static void NoteSuccess(string host) { lock (Gate) { Successes[Key(host)] = DateTime.UtcNow; Persist(); } }
     internal static DateTime? LastSuccessUtc(string host) =>
         Successes.TryGetValue(Key(host), out var s) ? s : null;
     internal static void NoteFailure(string host) => Add(Failures, host);
