@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1213.1620-wake-live-ip-latch-clear";
+    public const string Version = "2026.1213.1646-live-ip-authoritative";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

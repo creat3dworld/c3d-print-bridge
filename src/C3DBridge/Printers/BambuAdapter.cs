@@ -345,6 +345,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     public string Name => _cfg.Name;
     public string Type => _cfg.Type;
     public string Ip => _cfg.Ip;
+    public string? SecondAddress => _cfg.SecondAddress;
     /// <summary>IP AUTO-FIX (2026.1130.1780, §F.17): the host
     /// live MQTT reports last came from (NoteReportAddress) —
     /// the address the printer verified by serial at. Null
@@ -521,8 +522,38 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     {
         var host = PrinterAddressFallback.HostPart(ip);
         if (string.IsNullOrWhiteSpace(host)) return;
-        if (string.Equals(host, LiveIp, StringComparison.OrdinalIgnoreCase)) return;
+        var oldConfigured = _cfg.Ip;
         _lastReportAddress = host + ":" + _mqttPort;
+        // 2026.1213.1646-live-ip-authoritative: live-proved address becomes the
+        // config PRIMARY (old primary kept as second
+        // address), in memory and persisted — preserving
+        // serial/access code/every other field (record
+        // `with`, Config.Load/Save re-protects secrets).
+        // Before this, configured stayed stale .125 and
+        // every config-keyed lookup (ownership, dispatch
+        // by IP, device-config push) kept serving it.
+        if (!string.Equals(host, oldConfigured, StringComparison.OrdinalIgnoreCase))
+        {
+            _cfg = _cfg with { Ip = host, SecondAddress = PrinterAddressFallback.NormalizeSecondAddress(oldConfigured, host) ?? _cfg.SecondAddress };
+            try
+            {
+                var (loaded, _) = Config.Load();
+                if (loaded is not null)
+                {
+                    var printers = loaded.Printers.ToList();
+                    var idx = printers.FindIndex(p => !string.IsNullOrWhiteSpace(p.Serial) && !string.IsNullOrWhiteSpace(_cfg.Serial)
+                        && string.Equals(p.Serial!.Trim(), _cfg.Serial!.Trim(), StringComparison.OrdinalIgnoreCase));
+                    if (idx < 0) idx = printers.FindIndex(p => string.Equals(p.Name, Name, StringComparison.OrdinalIgnoreCase));
+                    if (idx >= 0 && !string.Equals(printers[idx].Ip, host, StringComparison.OrdinalIgnoreCase))
+                    {
+                        printers[idx] = printers[idx] with { Ip = host, SecondAddress = PrinterAddressFallback.NormalizeSecondAddress(printers[idx].Ip, host) ?? printers[idx].SecondAddress };
+                        Config.Save(loaded with { Printers = printers });
+                        Program.Log($"[Bambu] Printer '{Name}': stored config IP promoted {oldConfigured} -> {host} (access code preserved, old kept as second address).");
+                    }
+                }
+            }
+            catch (Exception ex) { Program.Log($"[Bambu] Printer '{Name}': live address {host} adopted in memory; config persist failed ({ex.Message})."); }
+        }
         BindFtpsPool();
         try { LastKnownStateStore.ForAppDir(Config.AppDir).RecordLiveIp(_cfg.Serial, host, DateTime.UtcNow); } catch { }
         Program.Log($"[Bambu] Printer '{Name}': adopted live address {host} for wake/commands (configured {_cfg.Ip}).");

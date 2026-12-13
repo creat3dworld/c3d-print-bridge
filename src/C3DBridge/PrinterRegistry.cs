@@ -46,7 +46,53 @@ public sealed class PrinterRegistry
 
     public IPrinterAdapter? Find(string name)
     {
-        lock (_gate) { return _byName.TryGetValue(name, out var adapter) ? adapter : null; }
+        lock (_gate)
+        {
+            if (_byName.TryGetValue(name, out var adapter)) return adapter;
+            // 2026.1213.1646-live-ip-authoritative: normalized name identity —
+            // dashboard 'Bambu P2S' / 'Bambu Lab P2S' must
+            // resolve the adapter configured as 'P2S' (and
+            // vice versa). Exact match above always wins;
+            // normalized match only when UNIQUE.
+            var key = NameKey(name);
+            if (key.Length == 0) return null;
+            var hits = _byName.Values.Where(a => NameKey(a.Name) == key).ToList();
+            return hits.Count == 1 ? hits[0] : null;
+        }
+    }
+
+    /// <summary>2026.1213.1646-live-ip-authoritative: dashboard printer_name_key
+    /// twin — alnum only, brand prefix stripped.</summary>
+    internal static string NameKey(string? name)
+    {
+        var k = new string((name ?? "").Trim().ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray());
+        foreach (var brand in new[] { "bambulab", "bambu", "snapmaker", "lab" })
+        {
+            if (k.StartsWith(brand, StringComparison.Ordinal) && k.Length > brand.Length)
+            { k = k.Substring(brand.Length); break; }
+        }
+        return k;
+    }
+
+    /// <summary>2026.1213.1646-live-ip-authoritative: resolve by ANY address the
+    /// adapter is known at — configured, live-proved,
+    /// dashboard-recorded, or second address. A job
+    /// carrying the stale configured address still finds
+    /// its printer after the config primary was promoted
+    /// to the live address (and vice versa).</summary>
+    public IPrinterAdapter? FindByAddress(string? ip)
+    {
+        var host = (ip ?? "").Trim();
+        if (host.Length == 0) return null;
+        lock (_gate)
+        {
+            return _byName.Values.FirstOrDefault(a =>
+                string.Equals(a.Ip, host, StringComparison.OrdinalIgnoreCase)
+                || (a.LiveIp is not null && string.Equals(a.LiveIp, host, StringComparison.OrdinalIgnoreCase))
+                || (a is BambuAdapter b && ((b.RecordedIp is not null && string.Equals(b.RecordedIp, host, StringComparison.OrdinalIgnoreCase))
+                    || (b.SecondAddress is not null && string.Equals(b.SecondAddress, host, StringComparison.OrdinalIgnoreCase))))
+                || (a is SnapmakerAdapter sn && sn.SecondAddress is not null && string.Equals(sn.SecondAddress, host, StringComparison.OrdinalIgnoreCase)));
+        }
     }
 
     /// <summary>2026.1206.1811-serial-matching: the

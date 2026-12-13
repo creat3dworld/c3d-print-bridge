@@ -275,6 +275,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
     public string Name => _cfg.Name;
     public string Type => _cfg.Type;
     public string Ip => _cfg.Ip;
+    public string? SecondAddress => _cfg.SecondAddress;
     // 2026.1030.1511-farm-dedupe: Moonraker exposes no factory
     // serial, so the learned Moonraker hostname is this printer's
     // stable identity key; the configured serial is the fallback.

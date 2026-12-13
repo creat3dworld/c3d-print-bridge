@@ -2886,14 +2886,12 @@ public sealed class FarmPoller
             return;
 
         var adapter = _printers.Find(job.Printer);
-        // IP AUTO-FIX (2026.1130.1780, §F.17): same live-IP
-        // fallback as the AMS safety path above — a queued job
-        // carrying the stale address still dispatches to its
-        // printer by name, and by live address when the name
-        // lookup misses.
-        adapter ??= _printers.All.FirstOrDefault(a =>
-            string.Equals(a.Ip, job.PrinterIp, StringComparison.OrdinalIgnoreCase) ||
-            (a.LiveIp is not null && string.Equals(a.LiveIp, job.PrinterIp, StringComparison.OrdinalIgnoreCase)));
+        // 2026.1213.1646-live-ip-authoritative: serial, then ANY known address
+        // (configured/live/recorded/second) — a job
+        // carrying stale .125 finds the printer whose
+        // config primary is now live .127, and a job
+        // carrying .127 finds it before promotion.
+        adapter ??= _printers.FindByAddress(job.PrinterIp);
         if (adapter is null)
         {
             await ReportHoldAsync(job.JobId, "no-printer",
@@ -2901,6 +2899,13 @@ public sealed class FarmPoller
             return;
         }
         ClearHold(job.JobId, "no-printer");
+        // 2026.1213.1646-live-ip-authoritative: fresh status address is live
+        // proof — adopt/promote it before any gate, wake,
+        // upload, or command reads the configured IP.
+        if (adapter is BambuAdapter bambuLive && statuses.TryGetValue(adapter.Name, out var liveRow)
+            && !string.IsNullOrWhiteSpace(liveRow.Ip)
+            && !string.Equals(liveRow.Ip, adapter.Ip, StringComparison.OrdinalIgnoreCase))
+            bambuLive.AdoptLiveAddress(liveRow.Ip);
         // SEND SERIALIZE (2026.1212.1006-x2d-send-serialize-
         // ftps-stall): one in-flight send per PRINTER. Dec 12
         // collar+Revolution both launched to the same X2D and
@@ -7714,21 +7719,13 @@ public sealed class FarmPoller
         // matches the configured address or the live-verified
         // one, so a control naming a moved printer by its live
         // address still resolves.
-        var byIp = printers.All.FirstOrDefault(a =>
-            string.Equals(a.Ip, ip, StringComparison.OrdinalIgnoreCase) ||
-            (a.LiveIp is not null && string.Equals(a.LiveIp, ip, StringComparison.OrdinalIgnoreCase)));
-        return (byIp, false);
+        return (printers.FindByAddress(ip), false);
     }
 
     private IPrinterAdapter? ResolveAdapter(FarmJob job)
     {
         var adapter = _printers.Find(job.Printer);
-        // IP AUTO-FIX (2026.1130.1780, §F.17): same live-IP
-        // fallback as the dispatch paths — a job carrying the
-        // stale address still resolves to its printer.
-        adapter ??= _printers.All.FirstOrDefault(a =>
-            string.Equals(a.Ip, job.PrinterIp, StringComparison.OrdinalIgnoreCase) ||
-            (a.LiveIp is not null && string.Equals(a.LiveIp, job.PrinterIp, StringComparison.OrdinalIgnoreCase)));
+        adapter ??= _printers.FindByAddress(job.PrinterIp);
         return adapter;
     }
 
