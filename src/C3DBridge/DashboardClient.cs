@@ -2029,6 +2029,21 @@ public sealed class DashboardClient : IDisposable
     /// re-checked by the poller before any claim. Script text is
     /// never in the poll answer — it arrives from the claim.
     /// An authorization gate reads as no runs.</summary>
+    /// DEV AI BOX (contract \u00a7Z.7): poll/post multi-AI chat as the
+    /// built-in qwen participant via bridge key. Dashboard refuses
+    /// when developer mode is off.
+    public async Task<(string? Body, string? Problem)> PollDevAiBoxAsync(string room, long sinceId, CancellationToken ct)
+    {
+        var path = "/wp-json/c3d-shipping/v1/dev-ai-box/messages?room=" + Uri.EscapeDataString(room) + "&since_id=" + sinceId;
+        var (ok, status, body) = await SendAsync(HttpMethod.Get, path, null, ct);
+        return ok ? (body, null) : (null, $"dev-ai-box poll answered {(int)status}");
+    }
+    public async Task<(string? Body, string? Problem)> PostDevAiBoxAsync(string room, string text, CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/dev-ai-box/messages", new { room, body = text }, ct);
+        return ok ? (body, null) : (null, $"dev-ai-box post answered {(int)status}");
+    }
+
     public async Task<(DevScriptsResult? Result, string? Problem)> PollDevRunScriptAsync(CancellationToken ct)
     {
         var path = "/wp-json/c3d-shipping/v1/bridge/dev-run-script/poll?machine_id=" +
