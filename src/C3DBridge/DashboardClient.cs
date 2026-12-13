@@ -1164,10 +1164,10 @@ public sealed class DashboardClient : IDisposable
                     reset_last_result = ResetLadderState.For(p.Name)?.Result ?? "",
                     reset_last_step = ResetLadderState.For(p.Name)?.Step ?? 0,
                     reset_drain_until_unix = ResetLadderState.For(p.Name) is { } rd && rd.DrainUntilUtc > DateTime.UtcNow ? new DateTimeOffset(rd.DrainUntilUtc).ToUnixTimeSeconds() : 0,
-                    ftps_failures_hour = FtpsHealth.Counts(p.Ip).Failures,
-                    ftps_stalls_hour = FtpsHealth.Counts(p.Ip).Stalls,
-                    ftps_silence_until_unix = C3DBridge.Printers.FtpsPool.SilenceUntilUtc(p.Ip) is { } fsu ? new DateTimeOffset(fsu).ToUnixTimeSeconds() : 0,
-                    health_score = ResetLadderState.HealthScoreForState(p.State, FtpsHealth.Counts(p.Ip).Failures, FtpsHealth.Counts(p.Ip).Stalls, 0),
+                    ftps_failures_hour = FtpsHealth.CountsFor(p.Serial, p.Name, p.Ip).Failures,
+                    ftps_stalls_hour = FtpsHealth.CountsFor(p.Serial, p.Name, p.Ip).Stalls,
+                    ftps_silence_until_unix = C3DBridge.Printers.FtpsPool.SilenceUntilFor(p.Serial, p.Name, p.Ip) is { } fsu ? new DateTimeOffset(fsu).ToUnixTimeSeconds() : 0,
+                    health_score = ResetLadderState.HealthScoreForState(p.State, FtpsHealth.CountsFor(p.Serial, p.Name, p.Ip).Failures, FtpsHealth.CountsFor(p.Serial, p.Name, p.Ip).Stalls, 0),
                     detail = p.Detail,
                     // FLEET-HUB PARITY GAP G4 (2026.1202.1785):
                     // the fault codes the printer currently

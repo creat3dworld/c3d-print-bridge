@@ -381,7 +381,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     internal string FtpsCanonicalKey =>
         !string.IsNullOrWhiteSpace(SerialKey) ? "serial:" + SerialKey.Trim() : "name:" + Name;
     internal void BindFtpsPool() =>
-        FtpsPool.BindPrinter(FtpsCanonicalKey, Name, "name:" + Name, Ip, _cfg.SecondAddress, LiveIp, _recordedIp, SerialKey);
+        FtpsPool.BindPrinter(FtpsCanonicalKey, Name, "name:" + Name, "Bambu " + Name, "Bambu Lab " + Name, Ip, _cfg.SecondAddress, LiveIp, _recordedIp, SerialKey, string.IsNullOrWhiteSpace(SerialKey) ? null : "serial:" + SerialKey.Trim());
     public IReadOnlyList<string> CameraHosts() =>
         PrinterAddressFallback.CameraHosts(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp);
     /// <summary>RTSP stream URL for one camera host
@@ -2644,7 +2644,18 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         // returned: it names the live/configured address the
         // operator checks first.
         string? firstReason = null;
-        bool ftpsHealthCounted = false; // 2026.1213.0155 one health count per dispatch
+        // 2026.1213.0220: snapshot before the ladder; a failed
+        // dispatch whose wrappers counted nothing (non-
+        // congestion, suppressed/exception exit, or the 0155
+        // congestion exemption when no wrapper marked it)
+        // gets exactly one NoteFailure at the exit. Wrappers
+        // that already counted are never double-counted.
+        int ftpsFailuresBefore = FtpsHealth.CountsFor(FtpsCanonicalKey, Name, Ip, LiveIp, SerialKey).Failures;
+        void CountFtpsFailureOnce()
+        {
+            if (FtpsHealth.CountsFor(FtpsCanonicalKey, Name, Ip, LiveIp, SerialKey).Failures <= ftpsFailuresBefore)
+                FtpsHealth.NoteFailure(FtpsCanonicalKey);
+        }
         // WEDGE (2026.1207.0137-ftps-upload-nonblocking): the whole upload — all
         // hosts, both rungs — is bounded (10 min). Each
         // host's ladder is already bounded (curl 240 s +
@@ -2725,7 +2736,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 {
                     FtpsHealth.NoteStall(attempt.Host);
                     Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host} stalled ({CurlFtps.OneLine(implicitResult.Reason)}); draining {FtpsPool.CongestionDrain.TotalMinutes:F0} min and retrying built-in once (single probe).");
-                    FtpsPool.MarkCongested(attempt.Host, implicitResult.Reason); ftpsHealthCounted = true;
+                    FtpsPool.MarkCongested(attempt.Host, implicitResult.Reason);
                     var stallDrain = FtpsPool.CongestionDrain;
                     if (stallDrain > Remaining()) stallDrain = Remaining();
                     if (stallDrain > TimeSpan.Zero) await Task.Delay(stallDrain, ct);
@@ -2775,8 +2786,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
             // FTPS-blocked threshold and both Bambus looped
             // job_sent -> upload_failed -> job_sent. Count every
             // failed dispatch once (congestion rungs already did).
-            if (!ftpsHealthCounted && !FtpsPool.IsCongestion(firstReason))
-                FtpsHealth.NoteFailure(FtpsCanonicalKey);
+            CountFtpsFailureOnce();
             return (false, $"FTPS upload to printer '{Name}' failed: {firstReason ?? "no address answered"}");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -2785,6 +2795,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         }
         catch (Exception ex)
         {
+            CountFtpsFailureOnce(); // suppressed/exception exits count too (0220)
             return (false, $"FTPS upload to printer '{Name}' failed: {ex.Message}");
         }
     }
@@ -5815,8 +5826,26 @@ internal static class FtpsPool
         } catch { }
     }
     static FtpsPool() { LoadCurlBroken(); LoadSilence(); }
-    public static DateTime? SilenceUntilUtc(string host) =>
-        SilenceUntil.TryGetValue(CanonicalKey(host), out var u) && u > DateTime.UtcNow ? u : null;
+    public static DateTime? SilenceUntilUtc(string host) => SilenceUntilFor(host);
+    // 2026.1213.0220: same key-aggregate read as FtpsHealth —
+    // silence noted under serial:/name: must be visible to a
+    // status push counting by IP (and vice versa).
+    public static DateTime? SilenceUntilFor(params string?[] identities)
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var id in identities)
+        {
+            var t = (id ?? "").Trim();
+            if (t.Length == 0) continue;
+            keys.Add(t); keys.Add("serial:" + t); keys.Add("name:" + t);
+            keys.Add(CanonicalKey(t)); keys.Add(CanonicalKey("serial:" + t)); keys.Add(CanonicalKey("name:" + t));
+        }
+        DateTime? best = null;
+        foreach (var kv in SilenceUntil)
+            if ((keys.Contains(kv.Key) || keys.Contains(CanonicalKey(kv.Key))) && kv.Value > DateTime.UtcNow)
+                if (best is null || kv.Value > best) best = kv.Value;
+        return best;
+    }
     public static TimeSpan MarkCongested(string host) => MarkCongested(host, null);
     public static TimeSpan MarkCongested(string host, string? reason)
     {

@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1213.0155-ftps-health-count-all-upload-failures";
+    public const string Version = "2026.1213.0220-ftps-health-key-aggregate";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

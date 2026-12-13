@@ -416,7 +416,7 @@ internal static class FtpsHealth
                 Stalls = Stalls.ToDictionary(kv => kv.Key, kv => kv.Value.ToList()),
                 Successes = Successes.ToDictionary(kv => kv.Key, kv => kv.Value),
             };
-            File.WriteAllText(HealthFile, System.Text.Json.JsonSerializer.Serialize(st));
+            C3DBridge.Printers.FtpsPool.AtomicWriteShared(HealthFile, System.Text.Json.JsonSerializer.Serialize(st));
         }
         catch { }
     }
@@ -444,6 +444,60 @@ internal static class FtpsHealth
     private static readonly object Gate = new();
 
     private static string Key(string host) => C3DBridge.Printers.FtpsPool.CanonicalKey(host);
+    // 2026.1213.0220-ftps-health-key-aggregate: health read
+    // 0 while 3 upload failures looped — failures were noted
+    // under serial:/name: canonical keys (0155) while the
+    // status push counted by p.Ip only, and any IP spelling
+    // not bound as an alias resolved to itself. A read now
+    // aggregates EVERY stored key that resolves to the same
+    // canonical printer, plus the identity forms themselves
+    // (bare serial/name/IP, serial:/name: prefixed), so no
+    // key spelling can hide a failure from the dashboard.
+    private static HashSet<string> IdentityKeys(params string?[] identities)
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var canons = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var id in identities)
+        {
+            var t = (id ?? "").Trim();
+            if (t.Length == 0) continue;
+            keys.Add(t); keys.Add("serial:" + t); keys.Add("name:" + t);
+            canons.Add(Key(t)); canons.Add(Key("serial:" + t)); canons.Add(Key("name:" + t));
+        }
+        foreach (var c in canons) keys.Add(c);
+        return keys;
+    }
+    private static bool KeyMatches(string stored, HashSet<string> keys, HashSet<string> canons) =>
+        keys.Contains(stored) || canons.Contains(Key(stored));
+    internal static (int Failures, int Stalls) CountsFor(params string?[] identities)
+    {
+        lock (Gate)
+        {
+            var keys = IdentityKeys(identities);
+            var canons = new HashSet<string>(keys.Select(Key), StringComparer.OrdinalIgnoreCase);
+            int Count(ConcurrentDictionary<string, List<DateTime>> map)
+            {
+                var total = 0;
+                foreach (var kv in map)
+                    if (KeyMatches(kv.Key, keys, canons)) { Prune(kv.Value); total += kv.Value.Count; }
+                return total;
+            }
+            return (Count(Failures), Count(Stalls));
+        }
+    }
+    internal static DateTime? LastFailureFor(params string?[] identities)
+    {
+        lock (Gate)
+        {
+            var keys = IdentityKeys(identities);
+            var canons = new HashSet<string>(keys.Select(Key), StringComparer.OrdinalIgnoreCase);
+            DateTime? best = null;
+            foreach (var kv in Failures)
+                if (KeyMatches(kv.Key, keys, canons) && kv.Value.Count > 0)
+                { var m = kv.Value.Max(); if (best is null || m > best) best = m; }
+            return best;
+        }
+    }
     private static void Add(ConcurrentDictionary<string, List<DateTime>> map, string host)
     {
         lock (Gate)
@@ -472,14 +526,5 @@ internal static class FtpsHealth
     }
     internal static void NoteStall(string host) => Add(Stalls, host);
 
-    internal static (int Failures, int Stalls) Counts(string host)
-    {
-        lock (Gate)
-        {
-            var f = Failures.TryGetValue(Key(host), out var fl) ? fl : new List<DateTime>();
-            var s = Stalls.TryGetValue(Key(host), out var sl) ? sl : new List<DateTime>();
-            Prune(f); Prune(s);
-            return (f.Count, s.Count);
-        }
-    }
+    internal static (int Failures, int Stalls) Counts(string host) => CountsFor(host);
 }
