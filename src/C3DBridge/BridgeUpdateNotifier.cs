@@ -547,9 +547,14 @@ public static class BridgeUpdateNotifier
         // install root), it owns installs via the read-only
         // manifest. The legacy in-process installer must
         // never race it.
-        if (File.Exists(Path.Combine(
-                Directory.GetParent(Config.AppDir)?.FullName ?? Config.AppDir,
-                UpdateSupervisor.StateFileName)))
+        // Supervisor owns installs only while actually running:
+        // state file stale >15m (task disabled/dead) must not
+        // block legacy install forever.
+        var statePath = Path.Combine(
+            Directory.GetParent(Config.AppDir)?.FullName ?? Config.AppDir,
+            UpdateSupervisor.StateFileName);
+        if (File.Exists(statePath)
+            && DateTime.UtcNow - File.GetLastWriteTimeUtc(statePath) < TimeSpan.FromMinutes(15))
             return false;
         if (Worker.UpdateInstallBlocked(out var blockReason))
         {

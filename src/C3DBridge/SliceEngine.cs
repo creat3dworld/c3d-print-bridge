@@ -174,6 +174,12 @@ public static class SliceEngine
         public List<string> XDropped { get; set; } = new();
     }
 
+    /// <summary>True only while slicer process actually alive.
+    /// Exited/disposed process = not slicing, whatever stale
+    /// job record says (idle-process stale gate).</summary>
+    public static bool IsAlive(RunningSlice run)
+    { try { return !run.Process.HasExited; } catch { return false; } }
+
     // ---- Shared rules (moved from SlicePoller, verbatim) ----
 
     /// <summary>LIVE-COLOR RESLICE (2026.1126.1771): the tool

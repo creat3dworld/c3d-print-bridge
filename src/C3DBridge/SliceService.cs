@@ -93,7 +93,9 @@ public sealed class SliceService
         get
         {
             lock (_jobsLock)
-                return _jobs.Values.Any(j => j.Status == "slicing");
+                // Stale record (process idle/gone, gate free) must not block updates.
+                return SliceEngine.Gate.CurrentCount < 2
+                    && _jobs.Values.Any(j => j.Status == "slicing");
         }
     }
     public int Port { get; private set; } = DefaultPort;

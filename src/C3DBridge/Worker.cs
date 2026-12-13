@@ -128,6 +128,7 @@ public sealed class Worker
     private static DateTime _sendActiveSinceUtc = DateTime.MinValue;
     private static string? _sendDetail;
     private static bool _slicingSnapshot;
+    internal static Func<bool>? SliceAliveProbe;
     private static DateTime _slicingSinceUtc = DateTime.MinValue;
     private static DateTime? _staleTransferWarnedForSince;
     private static string? _drainExpiredWarnedFor;
@@ -181,6 +182,17 @@ public sealed class Worker
     public static bool UpdateInstallBlocked(out string? reason)
     {
         reason = null;
+        // Live re-probe: tick snapshot can go stale if tick wedged/abandoned.
+        if (SliceAliveProbe is not null)
+        {
+            bool alive; try { alive = SliceAliveProbe(); } catch { alive = _slicingSnapshot; }
+            if (alive != _slicingSnapshot)
+            {
+                _slicingSnapshot = alive;
+                _slicingSinceUtc = alive ? DateTime.UtcNow : DateTime.MinValue;
+                RefreshTransferState();
+            }
+        }
         if (!AnyTransferring) return false;
         if (UpdatePreempting && DrainExpired(BridgeUpdateNotifier.InstallWantedSinceUtc, DateTime.UtcNow))
         {
@@ -519,6 +531,7 @@ public sealed class Worker
         // scripts version this bridge has applied.
         dashboard.ScriptsVersionProvider = () => _bridgeScriptsSync.LastAppliedScriptsVersion;
         _slicePoller = new SlicePoller(dashboard, cfg, _errorReporter, _bridgeScriptsSync);
+        SliceAliveProbe = () => _slicePoller.IsSlicing || (_sliceService?.IsSlicing == true);
         // BRIDGE V2a (2026.1207): the offline-first queue
         // (also the dashboard client's outbox), the spool
         // tracker, the print-hours store, the batch plan

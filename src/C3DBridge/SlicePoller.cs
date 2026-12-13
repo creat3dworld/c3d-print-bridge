@@ -344,7 +344,7 @@ public sealed class SlicePoller
     /// the slice_machine block's slice_status ("busy" /
     /// "idle"), so the dashboard knows this machine is free
     /// to take the next slice job.</summary>
-    public bool IsSlicing => _running.Count > 0;
+    public bool IsSlicing => _running.Any(a => SliceEngine.IsAlive(a.Run));
 
     /// <summary>BRIDGE V2a (§F.35): the slice job ids
     /// currently slicing, so the disk watch never
