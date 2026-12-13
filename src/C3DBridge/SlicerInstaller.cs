@@ -133,7 +133,7 @@ public static class SlicerInstaller
         if (string.IsNullOrWhiteSpace(exePath)) return null;
         try
         {
-            var raw = FileVersionInfo.GetVersionInfo(exePath.Trim()).FileVersion;
+            var raw = SlicerVersion.Detect(exePath);
             if (string.IsNullOrWhiteSpace(raw)) return null;
             return Version.TryParse(raw.Trim(), out var v) ? v : null;
         }

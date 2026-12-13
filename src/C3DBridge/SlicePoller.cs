@@ -1480,6 +1480,21 @@ public sealed class SlicePoller
         }
         if (innerGcode is not null && File.Exists(innerGcode))
             (thumbnailBase64, gramPlan, _, decl) = await BuildSliceImageAsync(job, innerGcode, workDir, injectThumbnail: false, ct);
+        // Use slicer's own plate screenshot/thumbnail with the plate;
+        // texture-stripped G-code render is fallback only.
+        try
+        {
+            using var pzip = ZipFile.OpenRead(exportPath);
+            var pentry = pzip.GetEntry($"Metadata/plate_{plate}.png") ?? pzip.GetEntry("Metadata/plate_1.png")
+                ?? pzip.Entries.FirstOrDefault(e => e.FullName.StartsWith("Metadata/plate_", StringComparison.OrdinalIgnoreCase) && e.FullName.EndsWith(".png", StringComparison.OrdinalIgnoreCase));
+            if (pentry is not null && pentry.Length > 0 && pentry.Length <= 1024 * 1024)
+            {
+                using var ms = new MemoryStream();
+                await pentry.Open().CopyToAsync(ms, ct);
+                thumbnailBase64 = Convert.ToBase64String(ms.ToArray());
+            }
+        }
+        catch { /* keep rendered fallback */ }
         // PLATE CACHE (V2a, §F.32): keep this fresh plate
         // for the next identical slice job — the totals
         // come from the plate itself, so the ship-by

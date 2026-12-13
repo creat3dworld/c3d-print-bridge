@@ -382,13 +382,10 @@ public static class MachineInfo
         foreach (var slicer in KnownSlicers)
         {
             var path = (ConfiguredPathFor(cfg, slicer) ?? "").Trim();
+            var resolved = SlicerResolver.ResolvePath(slicer, cfg);
+            if (!SlicerExists(path) && resolved is not null) path = resolved;
             var exists = path.Length > 0 && SlicerExists(path);
-            var version = "";
-            if (exists)
-            {
-                try { version = System.Diagnostics.FileVersionInfo.GetVersionInfo(path).FileVersion ?? ""; }
-                catch { version = ""; }
-            }
+            var version = exists ? SlicerVersion.Detect(path) : "";
             var status = path.Length == 0 ? "not_configured" : exists ? "ok" : "missing";
             entries.Add(new
             {

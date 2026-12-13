@@ -408,8 +408,20 @@ public static class Inspect3mf
         var isBareModel = plates.Count == 0;
         var plateCount = isBareModel ? 1 : plates.Count;
         var selected = plate <= 0 ? 1 : plate;
-        if (selected > plateCount)
-            return (false, null, $"3MF has {plateCount} plate(s); plate {selected} does not exist.");
+        // Plate-index fix: requested/default plate empty or out of range
+        // but another plate has objects -> select first non-empty plate
+        // instead of empty-plate / -100 failure.
+        if (!isBareModel && (selected > plateCount || plates[selected - 1].Count == 0))
+        {
+            var firstNonEmpty = plates.FindIndex(p => p.Count > 0);
+            if (firstNonEmpty >= 0)
+            {
+                note = AppendNote(note, $"plate {selected} empty/missing; selected plate {firstNonEmpty + 1} (first plate with objects).");
+                selected = firstNonEmpty + 1;
+            }
+            else if (selected > plateCount)
+                return (false, null, $"3MF has {plateCount} plate(s); plate {selected} does not exist and no plate carries objects.");
+        }
 
         List<(string Id, string Name, int Extruder)> onPlate;
         if (isBareModel)

@@ -346,7 +346,7 @@ public sealed class SelfTestRunner
         // the detail says the version is unknown. A missing
         // exe, or one that cannot be started, still fails.
         string version;
-        try { version = System.Diagnostics.FileVersionInfo.GetVersionInfo(path).FileVersion ?? ""; }
+        try { version = SlicerVersion.Detect(path); }
         catch (Exception ex) { Program.Log($"[self-test] Slicer '{slicer}': file version unreadable ({ex.Message}) — continuing to the runnable check."); version = ""; }
         var versionDisplay = string.IsNullOrWhiteSpace(version) ? "unknown (file version unreadable)" : version;
         // Runnable: start it hidden and watch briefly. GUI
