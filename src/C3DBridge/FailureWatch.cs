@@ -69,6 +69,7 @@ public sealed class FailureWatch
     private readonly Func<string, string, CancellationToken, Task<bool>>? _reportPaused;
     private readonly Func<byte[], CancellationToken, Task<(string? Type, int Confidence)>>? _qwenFallback;
     private readonly Dictionary<string,string> _pendingQwen = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string,string> _lastFrameHash = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly Dictionary<string, IFailureDetector> _detectors = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _lastReported = new(StringComparer.OrdinalIgnoreCase);
@@ -129,6 +130,11 @@ public sealed class FailureWatch
             return null;
         }
 
+        // Stale camera: identical bytes are not a second frame.
+        var frameHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(jpeg));
+        if (_lastFrameHash.TryGetValue(job.JobId, out var prevHash) && prevHash == frameHash)
+            return null;
+        _lastFrameHash[job.JobId] = frameHash;
         var frame = _decode(jpeg);
         if (frame is null)
             return null;
@@ -144,8 +150,8 @@ public sealed class FailureWatch
         // no extrusion structure exists to judge. Live Dec 13:
         // P2S paused at 0% during auto bed leveling (stamp grid)
         // and X2D collar paused at 3% layer 2. Never detect here.
-        if (progressPercent <= 2)
-            return null;
+        if (progressPercent < 5)
+            return null; // 2026.1213.1410: 3% collar/U1 blob false pauses
         var detection = detector.AnalyzeFrame(frame, progressPercent);
         var localDetection = detection is not null;
         if (detection is null && _qwenFallback is not null)
@@ -266,7 +272,7 @@ public sealed class FailureWatch
 
     private void Drop(string jobId)
     {
-        _detectors.Remove(jobId); _pendingQwen.Remove(jobId);
+        _detectors.Remove(jobId); _pendingQwen.Remove(jobId); _lastFrameHash.Remove(jobId);
         foreach (var key in _lastReported.Keys.Where(k => k.StartsWith(jobId + ":", StringComparison.OrdinalIgnoreCase)).ToList())
             _lastReported.Remove(key);
         foreach (var key in _paused.Where(k => k.StartsWith(jobId + ":", StringComparison.OrdinalIgnoreCase)).ToList())

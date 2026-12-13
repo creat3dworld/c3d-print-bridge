@@ -352,6 +352,22 @@ public static class SliceEngine
             Program.Log($"[slice] Job {jobLabel} slicer: {line}");
     }
 
+    // 2026.1213.1410-slice-crash-idle-paused-fix: isolate
+    // APPDATA/LOCALAPPDATA per job. HOME/TMP were isolated
+    // but Windows slicers keep profile/lock state under
+    // APPDATA — two concurrent Bambu Studio slices shared
+    // one profile and both crashed 0xC0000005 same minute.
+    internal static void ApplySliceEnvironment(ProcessStartInfo start, string workDir)
+    {
+        try { Directory.CreateDirectory(Path.Combine(workDir, "appdata")); Directory.CreateDirectory(Path.Combine(workDir, "localappdata")); } catch { }
+        start.Environment["HOME"] = workDir;
+        start.Environment["TMPDIR"] = workDir;
+        start.Environment["TEMP"] = workDir;
+        start.Environment["TMP"] = workDir;
+        start.Environment["APPDATA"] = Path.Combine(workDir, "appdata");
+        start.Environment["LOCALAPPDATA"] = Path.Combine(workDir, "localappdata");
+    }
+
     // ---- Argument building ----
 
     /// <summary>Build the slicer command line for a request,
@@ -667,10 +683,7 @@ public static class SliceEngine
         // lands inside the job folder, which the caller
         // cleans up. The reads start immediately so a chatty
         // slicer can never block on a full pipe.
-        start.Environment["HOME"] = req.WorkDir;
-        start.Environment["TMPDIR"] = req.WorkDir;
-        start.Environment["TEMP"] = req.WorkDir;
-        start.Environment["TMP"] = req.WorkDir;
+        ApplySliceEnvironment(start, req.WorkDir);
         Process proc;
         try
         {
@@ -800,19 +813,25 @@ public static class SliceEngine
     /// crash on the same fingerprint in one bridge run is
     /// quarantined — no third attempt.</summary>
     public static string SliceFingerprint(SliceRequest req)
-        => $"{req.Slicer}|{req.InputPath}|{req.ProcessPresetPath}";
+        => $"{req.Slicer}|{req.InputPath}|{req.PrinterPresetPath}|{req.ProcessPresetPath}|{string.Join(",", req.FilamentPresetPaths)}|plate{req.Plate}|qty{req.Quantity}|tool{req.TargetTool}";
 
-    private static readonly HashSet<string> QuarantinedFingerprints = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, DateTime> QuarantinedFingerprints = new(StringComparer.OrdinalIgnoreCase);
+    public static readonly TimeSpan QuarantineTtl = TimeSpan.FromMinutes(30);
     private static readonly object QuarantineLock = new();
 
     public static bool IsQuarantined(string fingerprint)
     {
-        lock (QuarantineLock) return QuarantinedFingerprints.Contains(fingerprint);
+        lock (QuarantineLock)
+        {
+            if (!QuarantinedFingerprints.TryGetValue(fingerprint, out var until)) return false;
+            if (DateTime.UtcNow >= until) { QuarantinedFingerprints.Remove(fingerprint); return false; }
+            return true;
+        }
     }
 
     public static void Quarantine(string fingerprint)
     {
-        lock (QuarantineLock) QuarantinedFingerprints.Add(fingerprint);
+        lock (QuarantineLock) QuarantinedFingerprints[fingerprint] = DateTime.UtcNow + QuarantineTtl;
     }
 
     public static void ClearQuarantineForTests()
@@ -1099,7 +1118,7 @@ public static class SliceEngine
                 var fp = SliceFingerprint(req);
                 Quarantine(fp);
                 quarantined = true;
-                reason2 += $" The slicer crashed on the retry too (same or alternate slicer) on this file and preset — quarantined for this bridge run (no further attempt on this file+preset).{diag}";
+                reason2 += $" The slicer crashed on the retry too (same or alternate slicer) on this file and preset — quarantined for 30 minutes on this exact file+preset+plate (other printers/plates still slice; auto-retries after).{diag}";
             }
             else if (resultCode == CodeModelFailed)
             {
@@ -1174,10 +1193,7 @@ public static class SliceEngine
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        start.Environment["HOME"] = workDir;
-        start.Environment["TMPDIR"] = workDir;
-        start.Environment["TEMP"] = workDir;
-        start.Environment["TMP"] = workDir;
+        ApplySliceEnvironment(start, workDir);
         try
         {
             var proc = Process.Start(start)!;
