@@ -490,6 +490,25 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// UpdateAccessCode, this does NOT clear the denial —
     /// a code the printer refused before the rebuild is
     /// still a refused code after it.</summary>
+    /// <summary>2026.1213.1540-shipping-api-menu-ftps-live-ip:
+    /// carry the live-verified + dashboard-recorded address
+    /// across a PrinterRegistry.Reload rebuild, like the
+    /// adopted access code. Reload dropped both, so a rebuilt
+    /// P2S adapter lost LiveIp 10.0.0.127 (the last-known seed
+    /// needs a config serial, and RecordedIp only refreshes on
+    /// snapshot attempts) and FTPS fell back to the stale
+    /// configured 10.0.0.125. Only fills blanks / replaces a
+    /// stale seed: a live address this adapter already proved
+    /// itself is never overwritten by the carried one.</summary>
+    public void RestoreLiveAddress(string? liveIp, string? recordedIp)
+    {
+        if (string.IsNullOrWhiteSpace(_lastReportAddress) && !string.IsNullOrWhiteSpace(liveIp))
+            _lastReportAddress = PrinterAddressFallback.HostPart(liveIp) + ":" + _mqttPort;
+        if (string.IsNullOrWhiteSpace(_recordedIp) && !string.IsNullOrWhiteSpace(recordedIp))
+            _recordedIp = recordedIp;
+        BindFtpsPool();
+    }
+
     public void RestoreAdoptedCode(string code, bool authDenied)
     {
         var clean = string.Concat((code ?? "").Where(c => !char.IsWhiteSpace(c)));
@@ -2679,6 +2698,10 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         try
         {
             var targets = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp);
+            // 2026.1213.1540: name the ladder tried, so a
+            // stale-first upload is diagnosable from the log
+            // alone (live first, recorded, configured, second).
+            Program.Log($"[Bambu] FTPS upload to '{Name}': trying {string.Join(" -> ", targets.Select(t => t.Host))} (live {LiveIp ?? "none"}, recorded {RecordedIp ?? "none"}, configured {_cfg.Ip})");
             for (var i = 0; i < targets.Count; i++)
             {
                 ct.ThrowIfCancellationRequested(); // (C) no next-address upload on cancel

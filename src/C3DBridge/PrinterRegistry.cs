@@ -121,18 +121,23 @@ public sealed class PrinterRegistry
 
     public void Reload(IEnumerable<PrinterConfig> printers)
     {
-        Dictionary<string, (string ConfigCode, string RuntimeCode, bool AuthDenied)> saved;
+        Dictionary<string, (string ConfigCode, string RuntimeCode, bool AuthDenied, string? LiveIp, string? RecordedIp)> saved;
         lock (_gate)
         {
             saved = _byName.Values.OfType<BambuAdapter>().ToDictionary(
                 a => a.Name,
-                a => (a.ConfigAccessCode, a.CurrentAccessCode, a.LastAuthDenied),
+                a => (a.ConfigAccessCode, a.CurrentAccessCode, a.LastAuthDenied, a.LiveIp, a.RecordedIp),
                 StringComparer.OrdinalIgnoreCase);
         }
         var rebuilt = Build(printers);
         foreach (var adapter in rebuilt.Values.OfType<BambuAdapter>())
         {
             if (!saved.TryGetValue(adapter.Name, out var prior)) continue;
+            // 2026.1213.1540: live/recorded address survives
+            // the rebuild too (see RestoreLiveAddress) — a
+            // rebuilt adapter must not revert FTPS to a stale
+            // configured IP.
+            adapter.RestoreLiveAddress(prior.LiveIp, prior.RecordedIp);
             if (string.IsNullOrEmpty(prior.RuntimeCode)) continue;
             var diskCode = adapter.CurrentAccessCode;
             if (string.IsNullOrEmpty(diskCode) || string.Equals(diskCode, prior.ConfigCode, StringComparison.Ordinal))

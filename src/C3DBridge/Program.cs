@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1213.1527-merged-admin-hidden-licenses";
+    public const string Version = "2026.1213.1540-shipping-api-menu-ftps-live-ip";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
