@@ -70,6 +70,7 @@ public sealed class FailureWatch
     private readonly Func<byte[], CancellationToken, Task<(string? Type, int Confidence)>>? _qwenFallback;
     private readonly Dictionary<string,string> _pendingQwen = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string,string> _lastFrameHash = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string,int> _pauseConfirmations = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly Dictionary<string, IFailureDetector> _detectors = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _lastReported = new(StringComparer.OrdinalIgnoreCase);
@@ -165,56 +166,61 @@ public sealed class FailureWatch
             else { if (qType is null) _pendingQwen.Remove(job.JobId); else _pendingQwen[job.JobId] = qType; return null; }
         }
         if (detection is null)
-            return null;
+        { _pauseConfirmations.Remove(job.JobId); return null; }
 
-        // Rule 4: one report per failure type per job per
-        // 10 minutes.
+        // Rule 4/5 (2026.1213.1456-no-early-autopause-p2s-idle):
+        // Live Dec 13: collar paused at 7% (few layers) and
+        // U1 Towel Holder at 3.16% on a Qwen-only nozzle_blob
+        // verdict — the Qwen-fallback path skipped arbitration
+        // entirely (localDetection=false), and local+Qwen
+        // agreeing on the SAME frame could pause. Now:
+        //  - progress <10%: alert only, never pause;
+        //  - Qwen-only verdict: alert only, never pause;
+        //  - pause only when local detector AND Qwen agree on
+        //    the same type on TWO separate confirmed
+        //    detections (distinct frames; each local detection
+        //    already needed two agreeing frames), both
+        //    confidences >=80. First agreement alerts only.
+        // No auto-resume: a landed pause stays Marlena's call.
         var key = job.JobId + ":" + detection.FailureType;
-        if (_lastReported.TryGetValue(key, out var last) && now - last < ReportDedupeWindow)
-            return null;
-
-        // Rule 5: pause ONLY when the job payload says so,
-        // and only once per job + failure type. Every other
-        // path reports auto_paused=false.
         var autoPaused = false;
-        // QWEN ARBITRATION BEFORE PAUSE: a local-detector verdict
-        // alone never pauses. Legit high-edge parts (collar walls,
-        // stamp grids) read as spaghetti to the edge heuristic.
-        // Qwen must independently name the same failure; uncertain/
-        // unavailable/different = alert only, print keeps running.
-        var pauseAllowed = job.FailureDetectionAutoPause;
-        if (pauseAllowed && localDetection)
+        var pauseAllowed = job.FailureDetectionAutoPause && localDetection && progressPercent >= 10 && detection.Confidence >= 80;
+        var qwenConfidence = 0;
+        if (pauseAllowed)
         {
             if (_qwenFallback is null) pauseAllowed = false;
             else
             {
                 try {
-                    var (qType, _) = await _qwenFallback(jpeg, ct);
-                    if (!string.Equals(qType, detection.FailureType, StringComparison.OrdinalIgnoreCase))
-                    { pauseAllowed = false; Program.Log($"[failure-detection] Local {detection.FailureType} for job {job.JobId} not confirmed by Qwen ({qType ?? "none"}) — alert only, no pause."); }
-                } catch { pauseAllowed = false; }
+                    var (qType, qConf) = await _qwenFallback(jpeg, ct);
+                    qwenConfidence = qConf;
+                    if (!string.Equals(qType, detection.FailureType, StringComparison.OrdinalIgnoreCase) || qConf < 80)
+                    { pauseAllowed = false; _pauseConfirmations.Remove(job.JobId); Program.Log($"[failure-detection] Local {detection.FailureType} ({detection.Confidence}%) for job {job.JobId} at {progressPercent}% not confirmed by Qwen ({qType ?? "none"} {qConf}%) frame {frameHash[..8]} — alert only, no pause."); }
+                } catch { pauseAllowed = false; _pauseConfirmations.Remove(job.JobId); }
             }
         }
+        if (pauseAllowed)
+        {
+            var confirms = _pauseConfirmations.TryGetValue(job.JobId, out var n) ? n + 1 : 1;
+            _pauseConfirmations[job.JobId] = confirms;
+            Program.Log($"[failure-detection] Pause confirmation {confirms}/2 for job {job.JobId}: local {detection.FailureType} {detection.Confidence}% + Qwen {qwenConfidence}% at {progressPercent}% frame {frameHash[..8]}.");
+            if (confirms < 2) pauseAllowed = false;
+        }
+        else if (!localDetection || progressPercent < 10)
+        {
+            Program.Log($"[failure-detection] Alert only for job {job.JobId}: {detection.FailureType} {detection.Confidence}% at {progressPercent}% local={localDetection} frame {frameHash[..8]} — no auto-pause (early/Qwen-only gate).");
+        }
+        // Dedupe reports, but never let an early alert-only
+        // report suppress a later pause-eligible detection.
+        if (!pauseAllowed && _lastReported.TryGetValue(key, out var last) && now - last < ReportDedupeWindow)
+            return null;
         if (pauseAllowed && !_paused.Contains(key))
         {
             (bool ok, string reason) pauseResult;
-            try
-            {
-                pauseResult = await _pause(adapter, ct);
-            }
-            catch (Exception ex)
-            {
-                pauseResult = (false, ex.Message);
-            }
-            if (pauseResult.ok)
-            {
-                autoPaused = true;
-                _paused.Add(key);
-            }
-            else
-            {
-                Program.Log($"[failure-detection] Auto-pause for job {job.JobId} ({detection.FailureType}) failed: {pauseResult.reason} — reporting the alert anyway, auto_paused=false.");
-            }
+            try { pauseResult = await _pause(adapter, ct); }
+            catch (Exception ex) { pauseResult = (false, ex.Message); }
+            if (pauseResult.ok) { autoPaused = true; _paused.Add(key); _pauseConfirmations.Remove(job.JobId); }
+            else Program.Log($"[failure-detection] Auto-pause for job {job.JobId} ({detection.FailureType}) failed: {pauseResult.reason} — reporting the alert anyway, auto_paused=false.");
         }
 
         // PAUSE SOURCE (2026.1212.1639-pause-source): a
@@ -272,7 +278,7 @@ public sealed class FailureWatch
 
     private void Drop(string jobId)
     {
-        _detectors.Remove(jobId); _pendingQwen.Remove(jobId); _lastFrameHash.Remove(jobId);
+        _detectors.Remove(jobId); _pendingQwen.Remove(jobId); _lastFrameHash.Remove(jobId); _pauseConfirmations.Remove(jobId);
         foreach (var key in _lastReported.Keys.Where(k => k.StartsWith(jobId + ":", StringComparison.OrdinalIgnoreCase)).ToList())
             _lastReported.Remove(key);
         foreach (var key in _paused.Where(k => k.StartsWith(jobId + ":", StringComparison.OrdinalIgnoreCase)).ToList())
