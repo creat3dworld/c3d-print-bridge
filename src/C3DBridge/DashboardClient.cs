@@ -395,6 +395,7 @@ public sealed class DashboardClient : IDisposable
         catch { return; }
     }
 
+    private string? _lastFarmPayloadSig;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -2352,17 +2353,57 @@ public sealed class DashboardClient : IDisposable
         {
             using var doc = JsonDocument.Parse(body);
             var jobs = new List<FarmJob>();
+            // 2026.1213.0344-dispatch-payload-evidence: ONE
+            // malformed job must never kill the whole poll.
+            // Previously any field type mismatch (e.g. a
+            // string order_id/qty/plate) threw out of the
+            // loop, PollFarmJobs returned null, and NO job
+            // was acked while heartbeat stayed fresh. Parse
+            // per job, log the raw dispatch evidence for a
+            // skipped job, and keep the rest.
+            var mapDispatch = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            if (doc.RootElement.TryGetProperty("dispatch", out var dmap) && dmap.ValueKind == JsonValueKind.Object)
+                foreach (var prop in dmap.EnumerateObject())
+                {
+                    string cmd = "";
+                    if (prop.Value.ValueKind == JsonValueKind.Object && prop.Value.TryGetProperty("command", out var c) && c.ValueKind == JsonValueKind.String) cmd = c.GetString() ?? "";
+                    else if (prop.Value.ValueKind == JsonValueKind.String) cmd = prop.Value.GetString() ?? "";
+                    if (!string.IsNullOrWhiteSpace(cmd)) mapDispatch[prop.Name] = cmd.Trim();
+                }
+            int skipped = 0;
             if (doc.RootElement.TryGetProperty("jobs", out var arr) && arr.ValueKind == JsonValueKind.Array)
             {
                 foreach (var el in arr.EnumerateArray())
                 {
-                    var job = JsonSerializer.Deserialize<FarmJob>(el.GetRawText(), JsonOptions);
-                    if (job is not null) jobs.Add(job);
+                    try
+                    {
+                        var job = JsonSerializer.Deserialize<FarmJob>(el.GetRawText(), JsonOptions);
+                        if (job is null) continue;
+                        // Dispatch map is authoritative fallback:
+                        // if per-job dispatch is blank but the
+                        // map carries a command, use the map.
+                        if (string.IsNullOrWhiteSpace(job.Dispatch) && mapDispatch.TryGetValue(job.JobId, out var mc))
+                            job = job with { Dispatch = mc };
+                        jobs.Add(job);
+                    }
+                    catch (Exception ex)
+                    {
+                        skipped++;
+                        string Raw(string k) => el.ValueKind==JsonValueKind.Object && el.TryGetProperty(k,out var v) ? v.GetRawText() : "<absent>";
+                        Program.Log($"[farm-payload] SKIPPED unparseable job job_id={Raw("job_id")} title={Raw("title")} status={Raw("status")} dispatch={Raw("dispatch")} printer={Raw("printer")} order_id={Raw("order_id")} qty={Raw("qty")} plate={Raw("plate")} ams_slot={Raw("ams_slot")}: {ex.Message}");
+                    }
                 }
             }
-            // The dashboard also returns a dispatch map; the
-            // per-job dispatch field above already carries it,
-            // so no second parse is needed here.
+            // Evidence: what dispatch payload the bridge
+            // actually sees, logged when the signature
+            // changes (never every poll).
+            var sig = string.Join(";", jobs.Where(j=>!string.IsNullOrWhiteSpace(j.Dispatch)||j.Status.Contains("pending",StringComparison.OrdinalIgnoreCase))
+                .Select(j=>$"{j.JobId}|{j.Status}|{j.Dispatch}|{j.Printer}")) + $"#n={jobs.Count}#skip={skipped}#map={mapDispatch.Count}";
+            if (!string.Equals(sig, _lastFarmPayloadSig, StringComparison.Ordinal))
+            {
+                _lastFarmPayloadSig = sig;
+                Program.Log($"[farm-payload] jobs={jobs.Count} skipped={skipped} dispatch_map={mapDispatch.Count} pending_or_dispatched=[{sig}]");
+            }
             return (jobs, null);
         }
         catch (Exception ex)
