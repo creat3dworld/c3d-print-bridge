@@ -749,7 +749,16 @@ public sealed class FarmPoller
         // printer is now idle, gets its finish re-sent (the
         // completion a restart lost). Runs every poll; the
         // store is the source of truth, _activeFarm the live one.
-        await ReconcileResumedFinishedAsync(jobs, statuses, ct);
+        // Bounded (2026.1213.0325): a slow site must not let
+        // finish-reports eat the dispatch section token
+        // before HandleJobsAsync acks start dispatches.
+        using (var reconcileCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            reconcileCts.CancelAfter(TimeSpan.FromSeconds(20));
+            try { await ReconcileResumedFinishedAsync(jobs, statuses, reconcileCts.Token); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            { Program.Log("[farm] Resumed-finish reconcile timed out after 20s (own token); dispatch continues this tick."); }
+        }
         PersistActiveFarm();
         // OFFLINE-FIRST QUEUE (V2a): the poll succeeded —
         // persist the fresh jobs (verbatim, re-serialized
@@ -833,18 +842,23 @@ public sealed class FarmPoller
         // live idle gate is the primary guard; this is the race
         // guard.
         _lastFarmJobs = jobs;
-        // AMS SAFETY REPORT (2026.1109): before any dispatch
-        // handling, report a proven AMS verdict for every
-        // queued job on a printer this bridge serves, so the
-        // dashboard's ams_confirmed flag can clear with no
-        // manual AMS confirmation. A report only fires when
-        // the live verdict differs from the dashboard flag,
-        // so a confirmed job is never re-reported and a
-        // failed report retries on the next poll.
-        foreach (var job in jobs)
-        {
-            await ReportAmsSafetyAsync(job, statuses, ct);
-        }
+        // 2026.1213.0325-dispatch-first-ack-retry: DISPATCH
+        // FIRST. The AMS safety loop used to run before
+        // dispatch handling, sequentially awaiting one HTTP
+        // report per queued/pending job (30s client timeout
+        // each). On a sick site (504/connection-closed) a
+        // handful of differing verdicts ate the whole 120s
+        // dispatch section token, cancellation unwound the
+        // tick before the dispatch loop, and start dispatches
+        // were never picked up — no send-ack, no prep, jobs
+        // sat pending_bridge_confirmation (Ryobi x2, Dec 13
+        // 03:10-03:22 EST, heartbeat fresh throughout). Ack +
+        // background prep launch now run first; the safety
+        // reports follow on a bounded budget below. The start
+        // gate reads the poll snapshot's ams_confirmed either
+        // way (the report never mutated the local job), so a
+        // verdict proven this tick clears the flag for the
+        // NEXT tick exactly as before.
         foreach (var job in jobs)
         {
             var dispatch = (job.Dispatch ?? "").Trim().ToLowerInvariant();
@@ -856,9 +870,20 @@ public sealed class FarmPoller
                 // and printers prep in parallel.
                 if (!_sendAckAt.TryGetValue(job.JobId, out var ackAt) || DateTime.UtcNow - ackAt > TimeSpan.FromSeconds(60))
                 {
-                    _sendAckAt[job.JobId] = DateTime.UtcNow;
-                    try { await _dashboard.ReportFarmJobAsync(job.JobId, "held",
-                        $"send-ack: bridge picked up start dispatch for '{job.Printer}'; prep/send running in background, outcome will be reported.", null, ct); } catch { }
+                    // Own 10s token (never the section token),
+                    // stamp ONLY on delivery: a failed ack
+                    // retries next poll instead of throttling
+                    // itself silent for 60s, and the failure is
+                    // logged — never catch{}.
+                    try
+                    {
+                        using var ackCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                        var ackOk = await _dashboard.ReportFarmJobAsync(job.JobId, "held",
+                            $"send-ack: bridge picked up start dispatch for '{job.Printer}'; prep/send running in background, outcome will be reported.", null, ackCts.Token);
+                        if (ackOk) _sendAckAt[job.JobId] = DateTime.UtcNow;
+                        else Program.Log($"[farm] Job {job.JobId}: send-ack report not delivered; retrying next poll (prep still launches).");
+                    }
+                    catch (Exception ex) { Program.Log($"[farm] Job {job.JobId}: send-ack report failed ({ex.Message}); retrying next poll (prep still launches)."); }
                 }
                 if (_preppingFarm.TryAdd(job.JobId, DateTime.UtcNow))
                 {
@@ -902,6 +927,27 @@ public sealed class FarmPoller
                 // per job+dispatch, never every poll.
                 if (_loggedDispatch.Add(job.JobId + ":" + dispatch))
                     Program.Log($"[farm] Dispatch '{dispatch}' for job {job.JobId} ('{job.Title}') is not executed by this stage; job left untouched.");
+            }
+        }
+        // AMS SAFETY REPORT (2026.1109), after dispatch (see
+        // 2026.1213.0325 note above): report a proven AMS
+        // verdict for every queued job on a printer this
+        // bridge serves, so the dashboard's ams_confirmed
+        // flag can clear with no manual AMS confirmation. A
+        // report only fires when the live verdict differs
+        // from the dashboard flag, so a confirmed job is
+        // never re-reported and a failed report retries on
+        // the next poll. Bounded: 20s total budget per tick,
+        // remaining jobs defer to the next poll — this loop
+        // must never starve dispatch/monitor again.
+        using (var safetyCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            safetyCts.CancelAfter(TimeSpan.FromSeconds(20));
+            foreach (var job in jobs)
+            {
+                if (safetyCts.IsCancellationRequested) break;
+                try { await ReportAmsSafetyAsync(job, statuses, safetyCts.Token); }
+                catch (OperationCanceledException) { break; }
             }
         }
         await ReconcileUnstartedAsync(jobs, statuses, ct);
