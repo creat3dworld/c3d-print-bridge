@@ -2609,7 +2609,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     public async Task<(bool Ok, string Reason)> UploadFileAsync(string localPath, string fileName, CancellationToken ct)
     {
         var (ok, reason) = CheckIdentity();
-        // 2026.1213.0244-health-job-failure-connect: an identity
+        // 2026.1213.0312-send-ack-background-prep: an identity
         // refusal is a failed dispatch too — it returned before
         // the failure snapshot, so the job looped while printer
         // health failures read 0.

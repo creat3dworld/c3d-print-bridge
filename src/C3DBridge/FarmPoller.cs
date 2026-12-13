@@ -251,6 +251,11 @@ public sealed class FarmPoller
     // 15-minute send token is stale and expires in
     // TryStartFarmJobAsync instead of blocking forever.
     private readonly ConcurrentDictionary<string, DateTime> _sendingFarm = new(StringComparer.OrdinalIgnoreCase);
+    // SEND-ACK BACKGROUND PREP: TryStart prep (download/remap/
+    // verify) ran sequentially on 120s dispatch token; two jobs
+    // / slow site cancelled prep before launch, no report, loop.
+    private readonly ConcurrentDictionary<string, DateTime> _preppingFarm = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTime> _sendAckAt = new(StringComparer.OrdinalIgnoreCase);
     // 2026.1211.2044-failure-recovery-cycle (Marlena Dec 11):
     // a failed send (FTPS upload / start command / background
     // send) NEVER gives up and never reports the job failed.
@@ -280,7 +285,7 @@ public sealed class FarmPoller
             && retryAt > nextUtc)
         { nextUtc = retryAt; wait = (int)Math.Ceiling((nextUtc - DateTime.UtcNow).TotalSeconds); }
         _sendRetry[job.JobId] = (attempt, nextUtc);
-        // 2026.1213.0244-health-job-failure-connect: job failure
+        // 2026.1213.0312-send-ack-background-prep: job failure
         // count vs printer health disconnect — FTPS upload
         // failures count inside UploadFileAsync, but start-
         // command / background-send failures only incremented
@@ -297,7 +302,10 @@ public sealed class FarmPoller
             $"auto-fix checklist, clear latched error/IP rediscover, visual bed recheck, then dispatch. " +
             $"Next automatic retry in {wait}s; job stays queued, never failed, never manual.";
         Program.Log($"[farm] Job {job.JobId} {msg}");
-        try { await _dashboard.ReportFarmJobAsync(job.JobId, "held", msg, null, ct); } catch { /* next poll re-reports via dispatch */ }
+        try {
+            if (ct.IsCancellationRequested) { using var r = new CancellationTokenSource(TimeSpan.FromSeconds(30)); await _dashboard.ReportFarmJobAsync(job.JobId, "held", msg, null, r.Token); }
+            else await _dashboard.ReportFarmJobAsync(job.JobId, "held", msg, null, ct);
+        } catch { /* outbox/next poll */ }
     }
     private readonly ConcurrentDictionary<string, string> _lightStates = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>BRIDGE-READS BUILD: last streaming G-code parse
@@ -842,7 +850,39 @@ public sealed class FarmPoller
             var dispatch = (job.Dispatch ?? "").Trim().ToLowerInvariant();
             if (dispatch == "start")
             {
-                await TryStartFarmJobAsync(job, statuses, ct);
+                // Ack pickup immediately (throttled 60s/job), then
+                // prep in background on own 15m token per job so
+                // 120s dispatch section cannot kill prep silently
+                // and printers prep in parallel.
+                if (!_sendAckAt.TryGetValue(job.JobId, out var ackAt) || DateTime.UtcNow - ackAt > TimeSpan.FromSeconds(60))
+                {
+                    _sendAckAt[job.JobId] = DateTime.UtcNow;
+                    try { await _dashboard.ReportFarmJobAsync(job.JobId, "held",
+                        $"send-ack: bridge picked up start dispatch for '{job.Printer}'; prep/send running in background, outcome will be reported.", null, ct); } catch { }
+                }
+                if (_preppingFarm.TryAdd(job.JobId, DateTime.UtcNow))
+                {
+                    var j = job; var st = statuses;
+                    _ = Task.Run(async () =>
+                    {
+                        using var prepCts = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+                        try { await TryStartFarmJobAsync(j, st, prepCts.Token); }
+                        catch (OperationCanceledException)
+                        {
+                            try { using var r = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                                await _dashboard.ReportFarmJobAsync(j.JobId, "held",
+                                "send-retry: prep timed out after 15m before launch; recovery cycle retries automatically.", null, r.Token); } catch { }
+                        }
+                        catch (Exception ex)
+                        {
+                            Program.Log($"[farm] Job {j.JobId} prep failed: {ex.Message}");
+                            try { using var r = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                                await _dashboard.ReportFarmJobAsync(j.JobId, "held",
+                                $"send-retry: prep failed before launch: {ex.Message}; recovery cycle retries automatically.", null, r.Token); } catch { }
+                        }
+                        finally { _preppingFarm.TryRemove(j.JobId, out _); }
+                    });
+                }
             }
             else if (dispatch == "pause")
             {
@@ -4034,6 +4074,7 @@ public sealed class FarmPoller
             {
                 cleanupStartFiles();
                 Program.Log($"[farm] Job {job.JobId} start aborted after upload: the dashboard no longer shows it queued with dispatch=start (paused, cancelled or moved on). Upload already on the printer; job left queued.");
+                await ScheduleSendRetryAsync(job, adapter, "revalidate after upload", "dashboard dispatch changed/cleared during upload; upload on printer, start not sent", ct);
                 return;
             }
             var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx, trayMap);
