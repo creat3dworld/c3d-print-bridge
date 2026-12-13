@@ -67,6 +67,8 @@ public sealed class FailureWatch
     // paused or why. Null = no paused report (harness
     // fakes that do not care).
     private readonly Func<string, string, CancellationToken, Task<bool>>? _reportPaused;
+    private readonly Func<byte[], CancellationToken, Task<(string? Type, int Confidence)>>? _qwenFallback;
+    private readonly Dictionary<string,string> _pendingQwen = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly Dictionary<string, IFailureDetector> _detectors = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _lastReported = new(StringComparer.OrdinalIgnoreCase);
@@ -76,12 +78,14 @@ public sealed class FailureWatch
         Func<byte[], LuminanceFrame?> decode,
         Func<FailureDetectionEvent, CancellationToken, Task<(bool Ok, HttpStatusCode Status)>> report,
         Func<IPrinterAdapter, CancellationToken, Task<(bool Ok, string Reason)>> pause,
-        Func<string, string, CancellationToken, Task<bool>>? reportPaused = null)
+        Func<string, string, CancellationToken, Task<bool>>? reportPaused = null,
+        Func<byte[], CancellationToken, Task<(string? Type, int Confidence)>>? qwenFallback = null)
     {
         _decode = decode;
         _report = report;
         _pause = pause;
         _reportPaused = reportPaused;
+        _qwenFallback = qwenFallback;
     }
 
     /// <summary>Pause one printer through its adapter's
@@ -131,11 +135,21 @@ public sealed class FailureWatch
 
         if (!_detectors.TryGetValue(job.JobId, out var detector))
         {
-            detector = new FailureDetector();
+            detector = new PerFrameFailureDetector(); // 2026.1212.2237: per-frame, no baseline comparison
             _detectors[job.JobId] = detector;
         }
 
         var detection = detector.AnalyzeFrame(frame, progressPercent);
+        if (detection is null && _qwenFallback is not null)
+        {
+            // Qwen vision fallback for failure kinds the local
+            // detector cannot see alone (detached/blob/shift).
+            // Two consecutive agreeing Qwen frames confirm.
+            var (qType, qConf) = await _qwenFallback(jpeg, ct);
+            if (qType is not null && _pendingQwen.TryGetValue(job.JobId, out var pend) && pend == qType)
+            { _pendingQwen.Remove(job.JobId); detection = new FailureDetection(qType, qConf, progressPercent); }
+            else { if (qType is null) _pendingQwen.Remove(job.JobId); else _pendingQwen[job.JobId] = qType; return null; }
+        }
         if (detection is null)
             return null;
 
@@ -226,7 +240,7 @@ public sealed class FailureWatch
 
     private void Drop(string jobId)
     {
-        _detectors.Remove(jobId);
+        _detectors.Remove(jobId); _pendingQwen.Remove(jobId);
         foreach (var key in _lastReported.Keys.Where(k => k.StartsWith(jobId + ":", StringComparison.OrdinalIgnoreCase)).ToList())
             _lastReported.Remove(key);
         foreach (var key in _paused.Where(k => k.StartsWith(jobId + ":", StringComparison.OrdinalIgnoreCase)).ToList())

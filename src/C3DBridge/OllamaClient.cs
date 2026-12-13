@@ -243,6 +243,36 @@ public static class OllamaClient
     /// photo to the local vision model. Auto-pulls the default
     /// vision model once in background when none installed;
     /// verdict uncertain until it lands — never clear.</summary>
+    public const string FailurePrompt =
+        "You are checking a 3D printer camera photo DURING a print. Reply ONLY JSON: {\"failure\":\"none|spaghetti|detached|nozzle_blob|layer_shift|air_printing\",\"confidence\":0-100,\"reason\":\"short\"}. " +
+        "spaghetti=loose tangled filament strands; detached=part off the bed/tipped; nozzle_blob=filament blob on nozzle; layer_shift=part layers offset sideways; air_printing=no part growing on bed. When in doubt choose none.";
+    public static async Task<(string? Type, int Confidence)> VisionFailureAsync(byte[] jpeg, CancellationToken ct)
+    {
+        try {
+            var (online, models) = await GetPresenceAsync(false, null, ct);
+            if (!online) return (null, 0);
+            var model = BedVisualCheck.PickVisionModel(models);
+            if (model is null) return (null, 0);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(45));
+            using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            var body = new Dictionary<string, object?> { ["model"]=model,
+                ["messages"]=new List<Dictionary<string,object?>>{ new(){["role"]="user",["content"]=FailurePrompt,["images"]=new List<string>{Convert.ToBase64String(jpeg)}} },
+                ["stream"]=false,["think"]=false,["format"]="json",
+                ["options"]=new Dictionary<string,object?>{["temperature"]=0,["num_predict"]=200},["keep_alive"]="10m" };
+            using var content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+            using var res = await http.PostAsync(DefaultBaseUrl + "/api/chat", content, timeoutCts.Token);
+            if (!res.IsSuccessStatusCode) return (null, 0);
+            var text = await res.Content.ReadAsStringAsync(timeoutCts.Token);
+            if (!TryParseChatReply(text, out var reply)) return (null, 0);
+            var a = reply.IndexOf('{'); var b = reply.LastIndexOf('}');
+            if (a < 0 || b <= a) return (null, 0);
+            using var doc = JsonDocument.Parse(reply[a..(b+1)]);
+            var t = doc.RootElement.TryGetProperty("failure", out var fv) ? (fv.GetString() ?? "") : "";
+            var c = doc.RootElement.TryGetProperty("confidence", out var cv) && cv.ValueKind == JsonValueKind.Number ? (int)Math.Round(cv.GetDouble()) : 0;
+            return t is "spaghetti" or "detached" or "nozzle_blob" or "layer_shift" or "air_printing" && c >= 70 ? (t, Math.Clamp(c,0,100)) : (null, c);
+        } catch { return (null, 0); }
+    }
     public static async Task<BedVisualVerdict> VisionBedAsync(byte[] jpeg, CancellationToken ct)
     {
         try

@@ -623,7 +623,8 @@ public sealed class Worker
             // paused, once per episode, with the live
             // HMS / print_error attached by the poller.
             async (jobId, reason, ct2) => await _farmPoller.ReportPausedOnceAsync(
-                jobId, PauseSource.FailureDetection, reason, null, ct2));
+                jobId, PauseSource.FailureDetection, reason, null, ct2),
+            async (jpeg, ct2) => await OllamaClient.VisionFailureAsync(jpeg, ct2));
         _machineConfigSync = new MachineConfigSync(dashboard);
         _deviceConfigSync = new DeviceConfigSync(dashboard, printers);
         _selfTest = new SelfTestRunner(dashboard, _errorReporter);

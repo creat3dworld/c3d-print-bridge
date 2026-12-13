@@ -882,7 +882,7 @@ public sealed class FarmPoller
         // is pending. Runs last so the monitor's
         // finish/start observations this tick are already
         // in. The U1 never enters it (Bambu only).
-        await RecheckBedsAsync(jobs, ct);
+        if (await RecheckBedsAsync(jobs, ct) > 0) await HandleJobsAsync(jobs, statuses, ct); // 2026.1212.2237: bed cleared -> shift/dispatch same tick
         // 2026.1207.1648 (§F.26): the bed-still-occupied
         // nudge runs last — a finished print that has sat
         // on the bed for 30 minutes gets one reminder
@@ -1606,14 +1606,26 @@ public sealed class FarmPoller
             else
             {
                 evidence = frame1;
-                var v1 = await OllamaClient.VisionBedAsync(frame1, ct);
+                // 2026.1212.2237: local detector first (CPU, ms);
+                // Qwen vision only when detector is uncertain.
+                async Task<BedVisualVerdict> JudgeAsync(byte[] frame)
+                {
+                    var grid = FailureFrame.FromJpeg(frame);
+                    if (grid is not null)
+                    {
+                        var local = LocalDetector.BedVerdict(grid);
+                        if (local.State != "uncertain") return local;
+                    }
+                    return await OllamaClient.VisionBedAsync(frame, ct);
+                }
+                var v1 = await JudgeAsync(frame1);
                 if (v1.IsObject) verdict = v1;
                 else
                 {
                     await Task.Delay(TimeSpan.FromSeconds(3), ct);
                     var frame2 = await adapter.TryGetSnapshotAsync(ct);
                     if (frame2 is null || frame2.Length == 0) verdict = BedVisualCheck.Uncertain("second camera frame unavailable");
-                    else { evidence = frame2; verdict = BedVisualCheck.Combine(v1, await OllamaClient.VisionBedAsync(frame2, ct)); }
+                    else { evidence = frame2; verdict = BedVisualCheck.Combine(v1, await JudgeAsync(frame2)); }
                 }
             }
         }
@@ -1635,15 +1647,16 @@ public sealed class FarmPoller
         return verdict;
     }
 
-    private async Task RecheckBedsAsync(List<FarmJob> jobs, CancellationToken ct)
+    private async Task<int> RecheckBedsAsync(List<FarmJob> jobs, CancellationToken ct)
     {
+        int cleared = 0;
         // 2026.1211.1715: visual check first, ALL camera printers (P2S/X2D/U1) awaiting bed clear.
         foreach (var adapter in _printers.All)
         {
             if (adapter is IBedCleanState vb && string.Equals(vb.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase))
             {
                 var verdict = await VisualBedCheckAsync(adapter, ct);
-                if (verdict.IsClear) foreach (var job in jobs.Where(j => string.Equals((j.Printer ?? "").Trim(), adapter.Name, StringComparison.OrdinalIgnoreCase) || string.Equals((j.PrinterIp ?? "").Trim(), adapter.Ip, StringComparison.OrdinalIgnoreCase))) ClearHold(job.JobId, "bed-clean");
+                if (verdict.IsClear) { cleared++; foreach (var job in jobs.Where(j => string.Equals((j.Printer ?? "").Trim(), adapter.Name, StringComparison.OrdinalIgnoreCase) || string.Equals((j.PrinterIp ?? "").Trim(), adapter.Ip, StringComparison.OrdinalIgnoreCase))) ClearHold(job.JobId, "bed-clean"); }
             }
         }
         var settings = jobs.Count > 0 ? jobs[0].BedClearRecheckEffective : BedClearRecheckSettings.Defaults;
@@ -1696,6 +1709,7 @@ public sealed class FarmPoller
                     ClearHold(job.JobId, "bed-clean");
             }
         }
+        return cleared;
     }
 
     /// <summary>2026.1203.1787-bed-clear-recheck: a print
