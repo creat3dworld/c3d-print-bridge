@@ -74,6 +74,18 @@ public static class Config
             // blocklist is unprotected on load like any other code (see Save).
             if (cfg.RejectedDashboardCodes is not null && cfg.RejectedDashboardCodes.Count > 0)
                 cfg = cfg with { RejectedDashboardCodes = cfg.RejectedDashboardCodes.ToDictionary(kv => kv.Key, kv => SecureStore.Unprotect(kv.Value) ?? "", StringComparer.OrdinalIgnoreCase) };
+            // 2026.1213.1740-p2s-identity-serial-merge: merge identity by serial + rename
+            // IP-as-name (P2S '10.0.0.125') + purge the stale
+            // duplicate from disk, so it cannot re-seed the
+            // flip-flop on restart. Access codes preserved
+            // (Save re-protects; load already unprotected).
+            var canonical = PrinterRegistry.Canonicalize(cfg.Printers, out var identityChanged);
+            if (identityChanged)
+            {
+                cfg = cfg with { Printers = canonical };
+                try { Save(cfg); Program.Log("[identity] Canonical printer identity persisted to bridge-config.json."); }
+                catch (Exception ex) { Program.Log($"[identity] Could not persist canonical identity: {ex.Message}"); }
+            }
             if (string.IsNullOrWhiteSpace(cfg.DashboardBaseUrl)) return (null, "Config is missing dashboard_base_url.");
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var p in cfg.Printers)

@@ -23,10 +23,77 @@ public sealed class PrinterRegistry
         _bySerial = BuildSerialIndex(_byName.Values);
     }
 
+    /// <summary>2026.1213.1740-p2s-identity-serial-merge: identity merge by serial.
+    /// One physical printer had TWO config entries — real
+    /// name 'P2S' at live 10.0.0.127 and IP-as-name
+    /// '10.0.0.125' at the stale address — so two adapters
+    /// polled, status flip-flopped, and FTPS targeted the
+    /// stale-name adapter. Canonicalize: same real serial
+    /// = one entry (real name beats IP-as-name, then a
+    /// stored access code; blanks filled from the purged
+    /// twin, its IP kept as second address), and a lone
+    /// IP-named Bambu entry renames to its serial-proven
+    /// model name (22E… = P2S, 20P… = X2D — same verified
+    /// prefixes as BambuAdapter.ModelFromSerial) unless
+    /// that name is already taken by another serial.
+    /// Placeholder serials never merge. Returns the
+    /// canonical list; changed=true when anything merged
+    /// or renamed so Config.Load can persist the purge.</summary>
+    public static List<PrinterConfig> Canonicalize(IEnumerable<PrinterConfig> printers, out bool changed)
+    {
+        changed = false;
+        var list = printers.ToList();
+        static string SerialKey(PrinterConfig p)
+        {
+            var s = (p.Serial ?? "").Trim().ToLowerInvariant();
+            return s is "" or "not reported" or "unknown" or "none" or "your_printer_serial" ? "" : s;
+        }
+        static bool NameIsIp(string? n) => System.Net.IPAddress.TryParse((n ?? "").Trim(), out _);
+        static string ModelName(string serial) =>
+            serial.StartsWith("22e", StringComparison.Ordinal) ? "P2S" :
+            serial.StartsWith("20p", StringComparison.Ordinal) ? "X2D" : "";
+        static int Score(PrinterConfig p) =>
+            (!NameIsIp(p.Name) && !string.IsNullOrWhiteSpace(p.Name) ? 8 : 0)
+            + (!string.IsNullOrWhiteSpace(p.AccessCode) ? 2 : 0)
+            + (!string.IsNullOrWhiteSpace(p.SecondAddress) ? 1 : 0);
+        var outList = new List<PrinterConfig>();
+        foreach (var group in list.GroupBy(SerialKey))
+        {
+            if (group.Key.Length == 0) { outList.AddRange(group); continue; }
+            var entries = group.ToList();
+            var keep = entries.OrderByDescending(Score).First();
+            foreach (var twin in entries.Where(e => !ReferenceEquals(e, keep)))
+            {
+                changed = true;
+                Program.Log($"[identity] Purging stale duplicate printer '{twin.Name}' at {twin.Ip} — same serial as '{keep.Name}' at {keep.Ip}; identity merges by serial.");
+                keep = keep with
+                {
+                    AccessCode = string.IsNullOrWhiteSpace(keep.AccessCode) ? twin.AccessCode : keep.AccessCode,
+                    Mac = string.IsNullOrWhiteSpace(keep.Mac) ? twin.Mac : keep.Mac,
+                    SecondAddress = !string.IsNullOrWhiteSpace(keep.SecondAddress) ? keep.SecondAddress
+                        : (!string.Equals(twin.Ip.Trim(), keep.Ip.Trim(), StringComparison.OrdinalIgnoreCase) ? twin.Ip.Trim() : twin.SecondAddress),
+                };
+            }
+            if (NameIsIp(keep.Name))
+            {
+                var model = ModelName(group.Key);
+                if (model.Length > 0 && !list.Any(p => SerialKey(p) != group.Key
+                        && string.Equals(p.Name.Trim(), model, StringComparison.OrdinalIgnoreCase)))
+                {
+                    Program.Log($"[identity] Renaming IP-named printer '{keep.Name}' at {keep.Ip} to '{model}' (serial-proven model name).");
+                    keep = keep with { Name = model, SecondAddress = string.IsNullOrWhiteSpace(keep.SecondAddress) && !string.Equals(keep.Name.Trim(), keep.Ip.Trim(), StringComparison.OrdinalIgnoreCase) ? keep.Name.Trim() : keep.SecondAddress };
+                    changed = true;
+                }
+            }
+            outList.Add(keep);
+        }
+        return outList;
+    }
+
     private static Dictionary<string, IPrinterAdapter> Build(IEnumerable<PrinterConfig> printers)
     {
         var byName = new Dictionary<string, IPrinterAdapter>(StringComparer.OrdinalIgnoreCase);
-        foreach (var p in printers)
+        foreach (var p in Canonicalize(printers, out _))
         {
             IPrinterAdapter adapter = p.Type switch
             {
@@ -168,17 +235,26 @@ public sealed class PrinterRegistry
     public void Reload(IEnumerable<PrinterConfig> printers)
     {
         Dictionary<string, (string ConfigCode, string RuntimeCode, bool AuthDenied, string? LiveIp, string? RecordedIp)> saved;
+        Dictionary<string, (string ConfigCode, string RuntimeCode, bool AuthDenied, string? LiveIp, string? RecordedIp)> savedBySerial;
         lock (_gate)
         {
             saved = _byName.Values.OfType<BambuAdapter>().ToDictionary(
                 a => a.Name,
                 a => (a.ConfigAccessCode, a.CurrentAccessCode, a.LastAuthDenied, a.LiveIp, a.RecordedIp),
                 StringComparer.OrdinalIgnoreCase);
+            // 2026.1213.1740-p2s-identity-serial-merge: identity rename ('10.0.0.125' -> P2S)
+            // must not orphan runtime code/live address.
+            savedBySerial = _byName.Values.OfType<BambuAdapter>()
+                .Where(a => NormSerialKey(a.SerialKey).Length > 0)
+                .GroupBy(a => NormSerialKey(a.SerialKey))
+                .ToDictionary(g => g.Key, g => { var a = g.First(); return (a.ConfigAccessCode, a.CurrentAccessCode, a.LastAuthDenied, a.LiveIp, a.RecordedIp); },
+                    StringComparer.OrdinalIgnoreCase);
         }
         var rebuilt = Build(printers);
         foreach (var adapter in rebuilt.Values.OfType<BambuAdapter>())
         {
-            if (!saved.TryGetValue(adapter.Name, out var prior)) continue;
+            if (!saved.TryGetValue(adapter.Name, out var prior)
+                && !savedBySerial.TryGetValue(NormSerialKey(adapter.SerialKey), out prior)) continue;
             // 2026.1213.1540: live/recorded address survives
             // the rebuild too (see RestoreLiveAddress) — a
             // rebuilt adapter must not revert FTPS to a stale
