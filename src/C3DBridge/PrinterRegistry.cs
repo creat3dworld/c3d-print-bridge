@@ -56,6 +56,42 @@ public sealed class PrinterRegistry
             (!NameIsIp(p.Name) && !string.IsNullOrWhiteSpace(p.Name) ? 8 : 0)
             + (!string.IsNullOrWhiteSpace(p.AccessCode) ? 2 : 0)
             + (!string.IsNullOrWhiteSpace(p.SecondAddress) ? 1 : 0);
+        // 2026.1213.1850-identity-deterministic-raw-push: raw config capture (name@ip/second,
+        // serial presence only — never codes) + blank-serial
+        // IP-as-name twin merge. Serial grouping alone never
+        // saw a twin with no serial: it kept polling as the
+        // stale identity and its raw status row alternated
+        // with the real one in every push.
+        Program.Log("[identity] Raw config: " + string.Join(", ", list.Select(p =>
+            $"'{p.Name}'@{p.Ip} second={p.SecondAddress ?? "-"} serial={(SerialKey(p).Length > 0 ? "yes" : "no")}")));
+        var serialEntries = list.Where(p => SerialKey(p).Length > 0).ToList();
+        if (serialEntries.Count > 0)
+        {
+            var kept = new List<PrinterConfig>();
+            foreach (var e in list)
+            {
+                if (SerialKey(e).Length > 0 || !NameIsIp(e.Name)) { kept.Add(e); continue; }
+                var match = serialEntries.FirstOrDefault(k =>
+                    new[] { k.Ip, k.SecondAddress ?? "" }.Any(a =>
+                        string.Equals(a.Trim(), e.Name.Trim(), StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(a.Trim(), e.Ip.Trim(), StringComparison.OrdinalIgnoreCase)));
+                if (match is null) { kept.Add(e); continue; }
+                changed = true;
+                Program.Log($"[identity] Purging blank-serial IP-named duplicate '{e.Name}' at {e.Ip} — matches '{match.Name}' by old/second/live address.");
+                var idx = kept.IndexOf(match);
+                var merged = match with
+                {
+                    AccessCode = string.IsNullOrWhiteSpace(match.AccessCode) ? e.AccessCode : match.AccessCode,
+                    Mac = string.IsNullOrWhiteSpace(match.Mac) ? e.Mac : match.Mac,
+                    SecondAddress = !string.IsNullOrWhiteSpace(match.SecondAddress) ? match.SecondAddress
+                        : (!string.Equals(e.Name.Trim(), match.Ip.Trim(), StringComparison.OrdinalIgnoreCase) ? e.Name.Trim() : match.SecondAddress),
+                };
+                if (idx >= 0) kept[idx] = merged;
+                serialEntries[serialEntries.IndexOf(match)] = merged;
+                FtpsHealth.ClearForIdentityChange("serial:" + (match.Serial ?? "").Trim());
+            }
+            list = kept;
+        }
         var outList = new List<PrinterConfig>();
         foreach (var group in list.GroupBy(SerialKey))
         {

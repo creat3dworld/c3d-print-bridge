@@ -2602,7 +2602,7 @@ public sealed class Worker
                         (printing.ProgressPercent is double p ? $"{p:0}%" : "?");
                     if (_dashboard.HasKey)
                     {
-                        await Sec("status:push", token => _dashboard.PushStatusAsync(statuses.Values.ToList(), queueLength, token, SliceStatus(), disk: _lastDiskSnapshot), 15, 18, ct);
+                        await Sec("status:push", token => _dashboard.PushStatusAsync(statuses.Values.OrderBy(st => st.Name, StringComparer.OrdinalIgnoreCase).ToList(), queueLength, token, SliceStatus(), disk: _lastDiskSnapshot), 15, 18, ct);
                         // NETWORK DISCOVERY (2026.1207.1648,
                         // §F.19): report this tick's offline
                         // alerts; a successful delivery is
