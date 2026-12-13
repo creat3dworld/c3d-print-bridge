@@ -2610,9 +2610,16 @@ public sealed class FarmPoller
         if (usedPositions.Length == 1)
         {
             var p = usedPositions[0];
+            // JOB COLOUR IS AUTHORITATIVE (2026.1213.0925-colour-spaghetti-u1-dispatch):
+            // live Dec 13 collar job PETG Black, slice declared
+            // green, remap matched file green -> green tray ->
+            // printed green. For a single-filament job the job's
+            // material+colour IS the filament; file declaration
+            // is only the slice preset. Explicit per-position
+            // overrides below still win over this.
             if (p >= 0 && p < file.Count &&
-                (string.IsNullOrWhiteSpace(file[p].Material) || string.IsNullOrWhiteSpace(file[p].Color)) &&
-                !string.IsNullOrWhiteSpace(job.Material) && !string.IsNullOrWhiteSpace(job.Color))
+                !string.IsNullOrWhiteSpace(job.Material) && !string.IsNullOrWhiteSpace(job.Color) &&
+                !AutoRemap.IsAnyColour(job.Color))
                 file[p] = new AutoRemap.PlateFilament(job.Material, job.Color);
         }
         // FILAMENT OVERRIDE (2026.1206.1802-filament-override,
@@ -3656,6 +3663,7 @@ public sealed class FarmPoller
         string? packagedPath = null;
         string? plateRemappedPath = null;
         string? normalizedPath = null;
+        string? recoloredPath = null;
         void CleanupStartFiles()
         {
             Cleanup(tempPath);
@@ -3663,6 +3671,7 @@ public sealed class FarmPoller
             if (packagedPath is not null) Cleanup(packagedPath);
             if (plateRemappedPath is not null) Cleanup(plateRemappedPath);
             if (normalizedPath is not null) Cleanup(normalizedPath);
+            if (recoloredPath is not null) Cleanup(recoloredPath);
         }
         if (adapter is BambuAdapter bambuAdapter)
         {
@@ -3772,6 +3781,19 @@ public sealed class FarmPoller
             else if (remapPending)
             {
                 Program.Log($"[farm] Job {job.JobId} auto-remap verified the claimed trays against the plate + live AMS; no change.");
+            }
+        }
+        // PREVIEW RECOLOUR: job colour authoritative in preview too.
+        if (adapter is BambuAdapter && !string.IsNullOrWhiteSpace(job.Color) && !AutoRemap.IsAnyColour(job.Color)
+            && BambuPlatePackager.HexForColourName(job.Color) is { } jobHex)
+        {
+            var (_, usedPos) = BambuPlatePackager.ReadPlateFilaments(startPath);
+            if (usedPos.Length == 1)
+            {
+                var (rcOk, rcPath, rcDetail) = BambuPlatePackager.TryRecolorPlateColours(
+                    startPath, tempPath + ".recolor-plate", new Dictionary<int,string>{{usedPos[0], jobHex}});
+                if (rcOk && rcPath is not null) { recoloredPath = rcPath; startPath = rcPath; Program.Log($"[farm] Job {job.JobId} {rcDetail} ({job.Color})."); }
+                else if (!rcOk) Program.Log($"[farm] Job {job.JobId} preview recolour failed ({rcDetail}); continuing, tray mapping still job colour.");
             }
         }
         // BAMBU PLATE TOOL REMAP (2026.1129.1778-remap-before-

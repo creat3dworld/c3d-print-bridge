@@ -139,7 +139,15 @@ public sealed class FailureWatch
             _detectors[job.JobId] = detector;
         }
 
+        // EARLY-PRINT GATE (2026.1213.0925-colour-spaghetti-u1-dispatch):
+        // progress <=2% is bed leveling / purge / first lines —
+        // no extrusion structure exists to judge. Live Dec 13:
+        // P2S paused at 0% during auto bed leveling (stamp grid)
+        // and X2D collar paused at 3% layer 2. Never detect here.
+        if (progressPercent <= 2)
+            return null;
         var detection = detector.AnalyzeFrame(frame, progressPercent);
+        var localDetection = detection is not null;
         if (detection is null && _qwenFallback is not null)
         {
             // Qwen vision fallback for failure kinds the local
@@ -163,7 +171,25 @@ public sealed class FailureWatch
         // and only once per job + failure type. Every other
         // path reports auto_paused=false.
         var autoPaused = false;
-        if (job.FailureDetectionAutoPause && !_paused.Contains(key))
+        // QWEN ARBITRATION BEFORE PAUSE: a local-detector verdict
+        // alone never pauses. Legit high-edge parts (collar walls,
+        // stamp grids) read as spaghetti to the edge heuristic.
+        // Qwen must independently name the same failure; uncertain/
+        // unavailable/different = alert only, print keeps running.
+        var pauseAllowed = job.FailureDetectionAutoPause;
+        if (pauseAllowed && localDetection)
+        {
+            if (_qwenFallback is null) pauseAllowed = false;
+            else
+            {
+                try {
+                    var (qType, _) = await _qwenFallback(jpeg, ct);
+                    if (!string.Equals(qType, detection.FailureType, StringComparison.OrdinalIgnoreCase))
+                    { pauseAllowed = false; Program.Log($"[failure-detection] Local {detection.FailureType} for job {job.JobId} not confirmed by Qwen ({qType ?? "none"}) — alert only, no pause."); }
+                } catch { pauseAllowed = false; }
+            }
+        }
+        if (pauseAllowed && !_paused.Contains(key))
         {
             (bool ok, string reason) pauseResult;
             try

@@ -1346,6 +1346,71 @@ public static class BambuPlatePackager
         }
     }
 
+
+    /// <summary>PREVIEW RECOLOUR (2026.1213.0925-colour-spaghetti-u1-dispatch):
+    /// rewrite filament_colour in the embedded G-code header and
+    /// project_settings.config to the job's colour per position,
+    /// so the printer preview shows the colour actually printing
+    /// (live Dec 13: black collar previewed green). Temp plate
+    /// only; md5 refreshed; verified by re-read. Never throws.</summary>
+    internal static (bool Ok, string? Path, string Detail) TryRecolorPlateColours(
+        string platePath, string outputPath, IReadOnlyDictionary<int,string> hexByPosition)
+    {
+        try {
+            if (hexByPosition.Count==0) return (true,null,"no recolour needed");
+            using var source = ZipFile.OpenRead(platePath);
+            var gcodeEntry = source.GetEntry("Metadata/plate_1.gcode");
+            if (gcodeEntry is null) return (false,null,"no plate gcode");
+            string gcode;
+            using (var r=new StreamReader(gcodeEntry.Open())) gcode=r.ReadToEnd();
+            var changed=false;
+            gcode = Regex.Replace(gcode, @"(?m)^;\s*filament_colour\s*=.*$", m=>{
+                var vals=m.Value.Split('=',2)[1].Split(';').Select(v=>v.Trim()).ToList();
+                foreach(var kv in hexByPosition){ while(vals.Count<=kv.Key) vals.Add(kv.Value); if(vals[kv.Key]!=kv.Value){vals[kv.Key]=kv.Value; changed=true;} }
+                return "; filament_colour = "+string.Join(";",vals);
+            }, RegexOptions.None, TimeSpan.FromSeconds(5));
+            if (!changed) return (true,null,"preview colour already matches job");
+            var tmp=outputPath+".tmp";
+            using (var outStream=new FileStream(tmp,FileMode.Create,FileAccess.Write,FileShare.None))
+            using (var zip=new ZipArchive(outStream,ZipArchiveMode.Create))
+            {
+                foreach(var entry in source.Entries){
+                    var name=entry.FullName;
+                    if (name.Equals("Metadata/plate_1.gcode",StringComparison.OrdinalIgnoreCase))
+                        AddText(zip,name,gcode,CompressionLevel.Optimal);
+                    else if (name.Equals("Metadata/plate_1.gcode.md5",StringComparison.OrdinalIgnoreCase))
+                        AddText(zip,name,ComputeMd5HexOfText(gcode),CompressionLevel.NoCompression);
+                    else if (name.EndsWith("project_settings.config",StringComparison.OrdinalIgnoreCase)){
+                        string cfg; using(var r=new StreamReader(entry.Open())) cfg=r.ReadToEnd();
+                        try{ var node=JsonNode.Parse(cfg) as JsonObject;
+                            if(node?["filament_colour"] is JsonArray arr){ foreach(var kv in hexByPosition){ while(arr.Count<=kv.Key) arr.Add(kv.Value); arr[kv.Key]=kv.Value; } cfg=node.ToJsonString(); }
+                        }catch{}
+                        AddText(zip,name,cfg,CompressionLevel.NoCompression);
+                    } else {
+                        var copy=zip.CreateEntry(name,CompressionLevel.Optimal);
+                        using var dest=copy.Open(); using var src=entry.Open(); src.CopyTo(dest);
+                    }
+                }
+            }
+            File.Move(tmp,outputPath,overwrite:true);
+            var (fils,_)=ReadPlateFilaments(outputPath);
+            foreach(var kv in hexByPosition)
+                if(kv.Key>=fils.Count || !fils[kv.Key].Color.Equals(kv.Value,StringComparison.OrdinalIgnoreCase))
+                { try{File.Delete(outputPath);}catch{} return (false,null,"recolour verify failed"); }
+            return (true,outputPath,"preview recoloured to job colour");
+        } catch(Exception ex){ return (false,null,ex.Message); }
+    }
+    private static string ComputeMd5HexOfText(string text){
+        var bytes=Encoding.UTF8.GetBytes(text);
+        return Convert.ToHexString(MD5.HashData(bytes)).ToLowerInvariant();
+    }
+    internal static string? HexForColourName(string? name) => (name??"").Trim().ToLowerInvariant() switch {
+        "black"=>"#000000","white"=>"#FFFFFF","red"=>"#E72F1D","blue"=>"#1E88E5",
+        "green"=>"#00AE42","yellow"=>"#F4EE2A","orange"=>"#FF6A13","purple"=>"#5E43B7",
+        "pink"=>"#F55A74","grey"=>"#8E9089","gray"=>"#8E9089","brown"=>"#9D432C","gold"=>"#E4BD68",
+        _=> (name!=null && Regex.IsMatch(name.Trim(),"^#?[0-9A-Fa-f]{6}$")) ? "#"+name.Trim().TrimStart('#').ToUpperInvariant() : null
+    };
+
     private static GcodeHeader ParseGcodeHeader(Stream stream)
     {
         var h = new GcodeHeader();
