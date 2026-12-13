@@ -509,6 +509,25 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         BindFtpsPool();
     }
 
+    /// <summary>2026.1213.1620-wake-live-ip-latch-clear:
+    /// adopt a live-proved address from a fresh status
+    /// report before a wake/command. RestoreLiveAddress only
+    /// fills blanks, so a stale last-known seed (P2S
+    /// 10.0.0.125) survived while live reports came from
+    /// 10.0.0.127 and wake commands tried the stale host.
+    /// The status Ip is LiveIp ?? configured, so a differing
+    /// status Ip is live proof; adopt it and persist.</summary>
+    public void AdoptLiveAddress(string? ip)
+    {
+        var host = PrinterAddressFallback.HostPart(ip);
+        if (string.IsNullOrWhiteSpace(host)) return;
+        if (string.Equals(host, LiveIp, StringComparison.OrdinalIgnoreCase)) return;
+        _lastReportAddress = host + ":" + _mqttPort;
+        BindFtpsPool();
+        try { LastKnownStateStore.ForAppDir(Config.AppDir).RecordLiveIp(_cfg.Serial, host, DateTime.UtcNow); } catch { }
+        Program.Log($"[Bambu] Printer '{Name}': adopted live address {host} for wake/commands (configured {_cfg.Ip}).");
+    }
+
     public void RestoreAdoptedCode(string code, bool authDenied)
     {
         var clean = string.Concat((code ?? "").Where(c => !char.IsWhiteSpace(c)));
@@ -2456,6 +2475,8 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         // returned — it names the configured address, the
         // one the operator checks first.
         string? firstReason = null;
+        // 2026.1213.1620: name the ladder, like FTPS upload.
+        Program.Log($"[Bambu] Command to '{Name}': trying {string.Join(" -> ", PrinterAddressFallback.AttemptAddresses(_cfg.Ip, _mqttPort, _cfg.SecondAddress, LiveIp, RecordedIp).Select(a => a.Host))} (live {LiveIp ?? "none"}, recorded {RecordedIp ?? "none"}, configured {_cfg.Ip})");
         // IP AUTO-FIX (2026.1130.1780, §F.17): a command goes
         // to the live-verified host first, then the
         // dashboard-recorded address, then the primary,
@@ -5000,6 +5021,11 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     {
         print = new
         {
+            // 2026.1213.1620-wake-live-ip-latch-clear: every
+            // other print command carries sequence_id; this
+            // one did not, and the P2S latch (HMS
+            // 0C00-0100-0002-001B) never cleared.
+            sequence_id = "1",
             command = "clean_print_error",
         },
     };

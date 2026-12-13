@@ -153,15 +153,25 @@ public sealed class PrinterWake
             };
 
         var now = DateTime.UtcNow;
-        if (_lastAttemptUtc.TryGetValue(name, out var last) && now - last < _throttleInterval)
+        // 2026.1213.1620-wake-live-ip-latch-clear: idle/error
+        // WITH a fault and no active job is latch-clear
+        // eligible; dashboard recovery cycles every ~120s,
+        // so the 10-minute wake throttle left the P2S HMS
+        // latch held through attempt 7. Latch-clear wakes
+        // throttle at 90s; all other wakes keep the interval.
+        var latchEligible = !hasActiveJob && HasFault(lastKnown)
+            && lastState is "idle" or "error";
+        var effectiveThrottle = latchEligible && _throttleInterval > TimeSpan.FromSeconds(90)
+            ? TimeSpan.FromSeconds(90) : _throttleInterval;
+        if (_lastAttemptUtc.TryGetValue(name, out var last) && now - last < effectiveThrottle)
         {
             var ago = Math.Max(0, (int)(now - last).TotalMinutes);
             return new WakeOutcome
             {
                 Attempted = false,
                 Throttled = true,
-                Reason = $"Wake for '{name}' throttled (last attempt {ago} min ago; one attempt per {_throttleInterval.TotalMinutes:0} min).",
-                HoldReason = $"[farm] Printer '{name}' is not live-reporting; a wake was already attempted {ago} min ago (one attempt per {_throttleInterval.TotalMinutes:0} min). Job left queued.",
+                Reason = $"Wake for '{name}' throttled (last attempt {ago} min ago; one attempt per {effectiveThrottle.TotalMinutes:0.#} min).",
+                HoldReason = $"[farm] Printer '{name}' is not live-reporting; a wake was already attempted {ago} min ago (one attempt per {effectiveThrottle.TotalMinutes:0.#} min). Job left queued.",
             };
         }
         _lastAttemptUtc[name] = now;
@@ -249,9 +259,20 @@ public sealed class PrinterWake
             if (!clearOk)
                 return Hold(true, fresh.State, $"[farm] Wake to '{name}' (light) got a fresh report: the printer reports the same error ({beforeFault}), but the latch clear failed ({clearReason}). Job left queued.");
             var freshClear = await adapter.GetStatusAsync(ct);
+            // 2026.1213.1620: the first read after clear can
+            // be the broker retained pre-clear report. Re-read
+            // (and re-clear once) before declaring REAL fault.
+            for (var reread = 0; reread < 2 && !IsIdleClear(freshClear)
+                 && SameFaultSignature(freshClear, beforeFault); reread++)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3), ct);
+                if (reread == 0) await adapter.ClearLatchedErrorAsync(ct);
+                freshClear = await adapter.GetStatusAsync(ct);
+            }
             if (IsIdleClear(freshClear))
                 return Ok(freshClear, true, $"[wake] '{name}' answered the latch clear with a fresh idle report — the stale error latch is cleared, dispatch may proceed.");
-            if (string.Equals(freshClear.State, "error", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(freshClear.State, "error", StringComparison.OrdinalIgnoreCase)
+                || (string.Equals(freshClear.State, "idle", StringComparison.OrdinalIgnoreCase) && HasFault(freshClear)))
                 return Hold(true, freshClear.State, $"[farm] Wake to '{name}' (light + latch clear): the error came back after the clear ({FaultSignature(freshClear)}) — a REAL fault. Job left queued.");
             return Hold(IsLive(freshClear), freshClear.State, $"[farm] Wake to '{name}' (light + latch clear) drew no fresh idle report (state {freshClear.State}). Job left queued.");
         }

@@ -2988,6 +2988,14 @@ public sealed class FarmPoller
                 // 2026.1204-light-wake): it is provably alive and
                 // busy, and the light wake would turn its chamber
                 // light off mid-print.
+                // 2026.1213.1620-wake-live-ip-latch-clear:
+                // adopt the fresh status address before waking
+                // so latch-clear goes to live 10.0.0.127, never
+                // stale configured/job 10.0.0.125.
+                if (adapter is BambuAdapter bambuWake && live is not null
+                    && !string.IsNullOrWhiteSpace(live.Ip)
+                    && !string.Equals(live.Ip, adapter.Ip, StringComparison.OrdinalIgnoreCase))
+                    bambuWake.AdoptLiveAddress(live.Ip);
                 var wake = await _wake.TryWakeForDispatchAsync(adapter, live, _activeFarm.ContainsKey(adapter.Name), ct);
                 if (!wake.Dispatchable)
                 {
