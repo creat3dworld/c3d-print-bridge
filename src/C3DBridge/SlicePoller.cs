@@ -1485,7 +1485,7 @@ public sealed class SlicePoller
         try
         {
             using var pzip = ZipFile.OpenRead(exportPath);
-            var pentry = pzip.GetEntry($"Metadata/plate_{plate}.png") ?? pzip.GetEntry("Metadata/plate_1.png")
+            var pentry = pzip.GetEntry($"Metadata/plate_{plate}.png") ?? pzip.GetEntry($"Metadata/top_{plate}.png") ?? pzip.GetEntry("Metadata/plate_1.png")
                 ?? pzip.Entries.FirstOrDefault(e => e.FullName.StartsWith("Metadata/plate_", StringComparison.OrdinalIgnoreCase) && e.FullName.EndsWith(".png", StringComparison.OrdinalIgnoreCase));
             if (pentry is not null && pentry.Length > 0 && pentry.Length <= 1024 * 1024)
             {

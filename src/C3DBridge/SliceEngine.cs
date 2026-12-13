@@ -711,7 +711,7 @@ public static class SliceEngine
         {
             using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
             var root = doc.RootElement;
-            string? msg = root.TryGetProperty("message", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.String ? m.GetString() : null;
+            string? msg = root.TryGetProperty("error_string", out var es) && es.ValueKind == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(es.GetString()) ? es.GetString() : (root.TryGetProperty("message", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.String ? m.GetString() : null);
             int? plate = root.TryGetProperty("plate_index", out var pi) && pi.ValueKind == System.Text.Json.JsonValueKind.Number ? pi.GetInt32() : null;
             double? lh = root.TryGetProperty("layer_height", out var l) && l.ValueKind == System.Text.Json.JsonValueKind.Number ? l.GetDouble() : null;
             int? wl = root.TryGetProperty("wall_loops", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.Number ? w.GetInt32() : null;
@@ -727,7 +727,7 @@ public static class SliceEngine
     {
         if (string.IsNullOrWhiteSpace(message)) return false;
         var lower = message!.ToLowerInvariant();
-        return lower.Contains("empty") || lower.Contains("no object fully inside");
+        return lower.Contains("plate is empty") || lower.Contains("empty plate") || lower.Contains("no object fully inside");
     }
 
     /// <summary>Classify a result.json message into its named

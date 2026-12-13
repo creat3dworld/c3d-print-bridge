@@ -22,6 +22,12 @@ public static class SlicerVersion
         try
         {
             var dir = Path.GetDirectoryName(path) ?? "";
+            foreach (var dll in new[] { "OrcaSlicer.dll", "BambuStudio.dll" })
+            {
+                var dp = Path.Combine(dir, dll);
+                if (!File.Exists(dp)) continue;
+                try { var di = FileVersionInfo.GetVersionInfo(dp); foreach (var raw in new[]{di.FileVersion, di.ProductVersion}) { var v=Normalize(raw); if (v.Length>0 && v!="1.0.0" && v!="1.0.0.0") return v; } } catch {}
+            }
             foreach (var candidate in new[] { Path.Combine(dir, "resources", "version.txt"), Path.Combine(dir, "version.txt") })
                 if (File.Exists(candidate))
                 {
