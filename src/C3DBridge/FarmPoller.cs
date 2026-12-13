@@ -1738,16 +1738,26 @@ public sealed class FarmPoller
         // Qwen vision independently confirms object on the
         // evidence frame. Qwen clear/uncertain/unavailable
         // leaves the confirmed clear standing.
-        if (verdict.IsObject && verdict.Model == LocalDetector.ModelName
-            && string.Equals(bed.BedCleanState, "confirmed", StringComparison.OrdinalIgnoreCase)
-            && evidence is not null)
+        // 2026.1213.0408: Qwen arbitration for EVERY local
+        // object verdict, not only confirmed beds — live
+        // state was awaiting_confirm (cards: "Bed: awaiting
+        // confirmation") while the dashboard job already
+        // read BED CLEAR: CONFIRMED, so the 0358 confirmed-
+        // only guard never fired and Qwen never judged.
+        // Local object + Qwen clear = clear; Qwen uncertain/
+        // unavailable = uncertain hold (re-checks); Qwen
+        // object = object. Occupancy in the hold reason is
+        // the local detector's signature, not Qwen's.
+        if (verdict.IsObject && verdict.Model == LocalDetector.ModelName && evidence is not null)
         {
             var qwen = await OllamaClient.VisionBedAsync(evidence, ct);
-            if (!qwen.IsObject)
+            if (qwen.IsObject) verdict = qwen;
+            else if (qwen.IsClear)
                 verdict = new BedVisualVerdict("clear", Math.Max(85, qwen.Confidence),
-                    $"confirmed-clear stands: local detector object ({verdict.Reason}) not confirmed by vision ({qwen.State}: {qwen.Reason})",
-                    qwen.Model);
-            else verdict = qwen;
+                    $"local detector object ({verdict.Reason}) overruled by vision clear ({qwen.Reason})", qwen.Model);
+            else
+                verdict = BedVisualCheck.Uncertain(
+                    $"local detector object ({verdict.Reason}) unconfirmed by vision ({qwen.State}: {qwen.Reason})", qwen.Model);
         }
         bed.MarkBedVisual(verdict.State, verdict.Confidence, verdict.Reason, verdict.Model);
         if (evidence is not null)
@@ -1773,6 +1783,22 @@ public sealed class FarmPoller
         {
             if (adapter is IBedCleanState vb && string.Equals(vb.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase))
             {
+                // 2026.1213.0408: dashboard already confirmed
+                // this bed for a waiting job (bed_confirmed,
+                // printer-matched on the wire) — reconcile the
+                // bridge state instead of re-litigating it with
+                // the camera detector every recheck.
+                var dashConfirmed = jobs.Any(j => j.BedConfirmed
+                    && (string.Equals((j.Printer ?? "").Trim(), adapter.Name, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals((j.PrinterIp ?? "").Trim(), adapter.Ip, StringComparison.OrdinalIgnoreCase)));
+                if (dashConfirmed)
+                {
+                    vb.MarkBedCleanConfirmed("bed_clean_control");
+                    cleared++;
+                    foreach (var job in jobs.Where(j => string.Equals((j.Printer ?? "").Trim(), adapter.Name, StringComparison.OrdinalIgnoreCase) || string.Equals((j.PrinterIp ?? "").Trim(), adapter.Ip, StringComparison.OrdinalIgnoreCase))) ClearHold(job.JobId, "bed-clean");
+                    Program.Log($"[bed-visual] '{adapter.Name}': dashboard bed_confirmed reconciled — bridge bed state confirmed, camera recheck skipped.");
+                    continue;
+                }
                 var verdict = await VisualBedCheckAsync(adapter, ct);
                 if (verdict.IsClear) { cleared++; foreach (var job in jobs.Where(j => string.Equals((j.Printer ?? "").Trim(), adapter.Name, StringComparison.OrdinalIgnoreCase) || string.Equals((j.PrinterIp ?? "").Trim(), adapter.Ip, StringComparison.OrdinalIgnoreCase))) ClearHold(job.JobId, "bed-clean"); }
             }
@@ -3003,7 +3029,14 @@ public sealed class FarmPoller
         // Never asks the user, no time auto-release.
         if (adapter is IBedCleanState bedHold)
         {
-            var recentClear = string.Equals(bedHold.BedCleanState, "confirmed", StringComparison.OrdinalIgnoreCase)
+            // 2026.1213.0408: dashboard-confirmed bed for THIS
+            // job/printer skips the camera gate and reconciles
+            // bridge state (was: bridge awaiting_confirm held
+            // a BED CLEAR: CONFIRMED job on detector object).
+            if (job.BedConfirmed && !string.Equals(bedHold.BedCleanState, "confirmed", StringComparison.OrdinalIgnoreCase))
+                bedHold.MarkBedCleanConfirmed("bed_clean_control");
+            var recentClear = job.BedConfirmed
+                || string.Equals(bedHold.BedCleanState, "confirmed", StringComparison.OrdinalIgnoreCase)
                 || bedHold.BedVisualState == "clear" && bedHold.BedVisualUnix is long vu
                 && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - vu < 600
                 && !string.Equals(bedHold.BedCleanState, "awaiting_confirm", StringComparison.OrdinalIgnoreCase);

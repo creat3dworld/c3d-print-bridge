@@ -36,29 +36,16 @@ public static class LocalDetector
             if (gx > 40 || gy > 40) { edges++; if (isFg) thin++; }
         }
         double occ = (double)fg / total, edge = (double)edges / total;
-        // 2026.1213.0358-bed-object-reconcile: uniform
-        // foreground across the whole region is the plate/
-        // background itself (lighting/texture vs border
-        // median), not a localized object — live false
-        // positive occupancy 52.3% object 96% on a confirmed
-        // clear bed. Grid-check: fg spread over >=75% of
-        // cells at high occupancy with low edge structure
-        // is uncertain -> Qwen vision decides, never object.
-        if (occ > 0.35 && edge < 0.16)
-        {
-            int cols = 6, rows = 4, hot = 0, cells = 0;
-            for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++)
-            {
-                int cx0 = x0 + (x1 - x0) * c / cols, cx1 = x0 + (x1 - x0) * (c + 1) / cols;
-                int cy0 = y0 + (y1 - y0) * r / rows, cy1 = y0 + (y1 - y0) * (r + 1) / rows;
-                int ct = 0, cf = 0;
-                for (int y = cy0; y < cy1; y++) for (int x = cx0; x < cx1; x++)
-                { ct++; if (Math.Abs(f.Luminance[y * w + x] - bg) > 30) cf++; }
-                if (ct > 0) { cells++; if ((double)cf / ct > 0.35) hot++; }
-            }
-            if (cells > 0 && (double)hot / cells >= 0.75)
-                return new("uncertain", 40, occ, edge);
-        }
+        // 2026.1213.0408-bed-confirmed-reconcile: occupancy
+        // above 35% of the bed region is never a local object
+        // verdict. Live 04:05 EST: object 96% occupancy 50.7%
+        // on a dashboard-confirmed clear bed, after 0358 —
+        // its uniform-grid guard (edge<0.16 AND >=75% hot
+        // cells) did not fire. Plate/background/lighting vs
+        // the border median reads as half the region
+        // foreground; a real leftover that large is exactly
+        // what Qwen vision must judge. Uncertain -> Qwen.
+        if (occ > 0.35) return new("uncertain", 40, occ, edge);
         // Spaghetti: lots of thin high-edge structure, moderate occupancy.
         if (edge > 0.16 && occ > 0.05 && occ < 0.55)
             return new("spaghetti", Math.Clamp((int)(60 + edge * 160), 60, 95), occ, edge);
