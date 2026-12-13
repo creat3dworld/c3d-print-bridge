@@ -104,7 +104,16 @@ public static class SliceEngine
         IReadOnlyDictionary<string, string>? ExpertSettings,
         string JobLabel,
         int ArrangeCopies = 0,
-        double? ArrangeMinXMm = null);
+        double? ArrangeMinXMm = null,
+        // 2026.1212.2136: printer model for the fallback
+        // printable area when the preset has none; alternate
+        // slicer for the one crash retry (different slicer if
+        // available); ForceAssembleArrange = the empty-plate
+        // retry's assemble-list need_arrange for a single STL.
+        string? TargetModel = null,
+        string? AlternateSlicer = null,
+        string? AlternateExePath = null,
+        bool ForceAssembleArrange = false);
 
     /// <summary>The assemble-list copy count for a request:
     /// ArrangeCopies when set (clamped to 1..Quantity),
@@ -148,7 +157,7 @@ public static class SliceEngine
     /// bumps Attempt.</summary>
     public sealed class RunningSlice
     {
-        public required SliceRequest Request { get; init; }
+        public required SliceRequest Request { get; set; }
         public required Process Process { get; set; }
         public required string WorkDir { get; init; }
         public required string OutDir { get; init; }
@@ -156,7 +165,7 @@ public static class SliceEngine
         public required Task<string> StdOutTask { get; set; }
         public required Task<string> StdErrTask { get; set; }
         public required string ProcessPresetCopyPath { get; init; }
-        public string? AssembleListPath { get; init; }
+        public string? AssembleListPath { get; set; }
         public string? LogPath { get; init; }
         public int Attempt { get; set; } = 1;
         /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
@@ -165,6 +174,11 @@ public static class SliceEngine
         /// on this slice — it is available once per slice
         /// regardless of a prior clamp retry, and never twice.</summary>
         public bool FreshRetryUsed { get; set; }
+        /// <summary>2026.1212.2136: the one empty-plate retry
+        /// (forced arrange/centre + assemble-list need_arrange
+        /// for STL) has been used — a second empty plate fails
+        /// terminally with exact bounds, never loops.</summary>
+        public bool EmptyPlateRetryUsed { get; set; }
         /// <summary>Whether the U1 zero-temperature fill ran
         /// on the process-preset copy, and its note.</summary>
         public bool PlateTempFilled { get; set; }
@@ -356,7 +370,7 @@ public static class SliceEngine
     {
         var (filamentArg, filamentIdsArg) = BuildToolFilamentArgs(req.FilamentPresetPaths, req.TargetTool, req.FilamentIds);
         var arrange = ArrangeCopiesFor(req);
-        var args = arrange > 1
+        var args = (arrange > 1 || req.ForceAssembleArrange) && assembleListPath is not null
             ? $"--load-assemble-list \"{assembleListPath}\" --load-settings \"{req.PrinterPresetPath};{processPresetCopyPath}\" " +
               $"{filamentArg} --slice {req.Plate} " +
               $"--outputdir \"{req.OutDir}\""
@@ -520,12 +534,20 @@ public static class SliceEngine
         // arranger already places their copies.
         if (arrange <= 1)
         {
-            var (arrangedPath, arrangeNote) = AutoArrange.TryArrange(
-                req.InputPath, req.WorkDir, req.Plate, req.PrinterPresetPath, req.ArrangeMinXMm);
-            if (arrangeNote is not null)
-                Program.Log($"[slice] Job {req.JobLabel}: {arrangeNote}.");
-            if (!string.Equals(arrangedPath, req.InputPath, StringComparison.Ordinal))
-                effectiveReq = effectiveReq with { InputPath = arrangedPath };
+            // Detailed form: a missing preset falls back to a
+            // model/default printable area with the reason
+            // logged (never a silent skip), and an arrange that
+            // still verifies off-plate fails HERE with exact
+            // bounds instead of slicing into an empty plate.
+            var arranged = AutoArrange.TryArrangeDetailed(
+                req.InputPath, req.WorkDir, req.Plate, req.PrinterPresetPath, req.ArrangeMinXMm,
+                printerModel: req.TargetModel, isU1: req.IsU1Target);
+            if (arranged.Note is not null)
+                Program.Log($"[slice] Job {req.JobLabel}: {arranged.Note}.");
+            if (arranged.FatalReason is not null)
+                return (null, arranged.FatalReason);
+            if (!string.Equals(arranged.Path, req.InputPath, StringComparison.Ordinal))
+                effectiveReq = effectiveReq with { InputPath = arranged.Path };
         }
         var arrangeMinX = AuxReach.EffectiveArrangeMinX(req.ArrangeMinXMm);
         if (arrangeMinX.HasValue)
@@ -731,7 +753,54 @@ public static class SliceEngine
     /// never retries again. Internal static so the harness
     /// pins the decision without a slicer.</summary>
     internal static bool ShouldRetryAccessViolation(RunningSlice run, int exitCode) =>
-        !run.FreshRetryUsed && !IsQuarantined(SliceFingerprint(run.Request)) && exitCode == AccessViolationExitCode;
+        !run.FreshRetryUsed && !IsQuarantined(SliceFingerprint(run.Request)) && IsSlicerCrashExit(exitCode);
+
+    /// <summary>Slicer crash exit codes (2026.1212.2136):
+    /// access violation 0xC0000005, stack-buffer overrun
+    /// 0xC0000409, stack overflow 0xC00000FD — as signed
+    /// Windows exit codes. Pure, harness-pinned.</summary>
+    public static bool IsSlicerCrashExit(int exitCode) =>
+        exitCode == AccessViolationExitCode || exitCode == -1073740791 || exitCode == -1073741571;
+
+    /// <summary>The alternate slicer word for a crash retry:
+    /// bambu-studio &lt;-&gt; orcaslicer, snapmaker-orca -&gt;
+    /// orcaslicer. Null for an unknown slicer, and null for a
+    /// U1 target on a non-Snapmaker slicer (a Bambu plate is
+    /// not a U1 slice). Pure, harness-pinned.</summary>
+    public static string? AlternateSlicerFor(string? slicer, bool isU1Target) =>
+        (slicer ?? "").Trim().ToLowerInvariant() switch
+        {
+            "bambu-studio" => isU1Target ? null : "orcaslicer",
+            "orcaslicer" => isU1Target ? null : "bambu-studio",
+            "snapmaker-orca" => "orcaslicer",
+            _ => null,
+        };
+
+    /// <summary>Whether the crash retry may switch to the
+    /// request's alternate slicer, and why not when it may
+    /// not. Switching changes the output form (Bambu plate
+    /// vs plain G-code), so it is only safe for a single-
+    /// filament, tool-0 slice: a multi-filament plate's
+    /// filament map / a U1 target tool cannot be reproduced
+    /// by the other slicer from these presets. The caller
+    /// logs the reason and retries fresh on the same slicer
+    /// instead — the one crash retry is never lost, it just
+    /// may not switch. Pure, harness-pinned.</summary>
+    public static (bool Ok, string Reason) AlternateCrashRetry(SliceRequest req)
+    {
+        var alt = (req.AlternateSlicer ?? "").Trim().ToLowerInvariant();
+        if (alt.Length == 0)
+            return (false, "no alternate slicer was supplied for this job");
+        if (string.Equals(alt, (req.Slicer ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
+            return (false, $"alternate slicer '{alt}' is the slicer that just crashed");
+        if (string.IsNullOrWhiteSpace(req.AlternateExePath) || !File.Exists(req.AlternateExePath))
+            return (false, $"alternate slicer '{alt}' is not installed/configured on this bridge");
+        if (req.FilamentPresetPaths.Count > 1)
+            return (false, $"multi-filament slice ({req.FilamentPresetPaths.Count} filament presets) — the alternate slicer cannot reproduce the filament map from these presets");
+        if (req.TargetTool != 0)
+            return (false, $"target tool T{req.TargetTool} — only snapmaker-orca honours it");
+        return (true, $"switching to alternate slicer '{alt}'");
+    }
 
     /// <summary>Non-blocking per-tick check. Returns (Done,
     /// Outcome): (false, null) while the slicer is still
@@ -776,15 +845,49 @@ public static class SliceEngine
                 "snapmaker-orca" => "snapmaker-orca",
                 var other => other,
             };
-            // Empty plate is deterministic — never retried.
+            // EMPTY-PLATE RETRY (2026.1212.2136): an empty plate
+            // is no longer terminal on first sight — it is the
+            // signature of a model the translation-only centre
+            // shift never arranged (missing preset, plate-frame
+            // offset, multi-object layout). Retry ONCE with a
+            // forced arrange/centre, plus an assemble-list
+            // need_arrange for STL inputs (the slicer's own
+            // arranger, not just a translation). A second empty
+            // plate — or a model that cannot be arranged —
+            // fails terminally with the EXACT bounds vs the
+            // printable area, never another empty_plate loop.
             if (IsEmptyPlateMessage(resultMsg) || IsEmptyPlateMessage(stdout) || IsEmptyPlateMessage(stderr))
             {
+                if (!run.EmptyPlateRetryUsed)
+                {
+                    var (retryRun, retryReq, retryAssemble, terminal) = StartEmptyPlateRetry(run);
+                    if (retryRun is not null && retryReq is not null)
+                    {
+                        run.Request = retryReq;
+                        run.AssembleListPath = retryAssemble;
+                        run.Process = retryRun.Process;
+                        run.StdOutTask = retryRun.StdOutTask;
+                        run.StdErrTask = retryRun.StdErrTask;
+                        run.StartedAt = retryRun.StartedAt;
+                        run.Attempt = retryRun.Attempt;
+                        run.EmptyPlateRetryUsed = true;
+                        return (false, null);
+                    }
+                    if (terminal is not null)
+                    {
+                        run.EmptyPlateRetryUsed = true;
+                        return (true, new SliceOutcome(false, terminal + diag, "fit", exitCode, null, null,
+                            stdout, stderr, run.PlateTempFilled, run.PlateTempNote, run.LogPath,
+                            CodePlateTooBig, SlicerName(), resultMsg));
+                    }
+                }
                 var zeroed = result is not null && result.LayerHeight is 0 && result.WallLoops is 0;
                 var plateNo = result?.PlateIndex ?? req.Plate;
                 var reason = string.IsNullOrWhiteSpace(resultMsg)
                     ? "The slicer reports the plate is empty (no object fully inside the printable area)."
                     : resultMsg!.Trim();
-                reason += $" (plate {plateNo})" + (zeroed ? " — layer_height 0.0 / wall_loops 0 confirms nothing sliced." : "") + diag;
+                reason += $" (plate {plateNo})" + (zeroed ? " — layer_height 0.0 / wall_loops 0 confirms nothing sliced." : "");
+                reason += " " + EmptyPlateBoundsNote(run) + diag;
                 return (true, new SliceOutcome(false, reason, "bed", exitCode, null, null,
                     stdout, stderr, run.PlateTempFilled, run.PlateTempNote, run.LogPath,
                     CodeEmptyPlate, SlicerName(), resultMsg));
@@ -846,10 +949,27 @@ public static class SliceEngine
             // quarantines the file+preset fingerprint.
             if (ShouldRetryAccessViolation(run, exitCode))
             {
-                Program.Log($"[slice] Job {req.JobLabel}: slicer crashed with an access violation (exit {exitCode} / 0xC0000005); retrying once in a fresh work dir.");
-                var (avRetryRun, avRetryError) = StartFreshAttempt(run, run.Attempt + 1);
+                // CRASH RETRY (2026.1212.2136): the one fresh
+                // retry switches to a DIFFERENT slicer when one
+                // is available and safe for this job (same
+                // presets — both families load them); otherwise
+                // it retries fresh on the same slicer and logs
+                // why no switch happened.
+                var (altOk, altReason) = AlternateCrashRetry(req);
+                var crashReq = altOk
+                    ? req with
+                    {
+                        Slicer = req.AlternateSlicer!.Trim().ToLowerInvariant(),
+                        ExePath = req.AlternateExePath!,
+                        AlternateSlicer = req.Slicer,
+                        AlternateExePath = req.ExePath,
+                    }
+                    : req;
+                Program.Log($"[slice] Job {req.JobLabel}: slicer '{req.Slicer}' crashed (exit {exitCode}); retrying once in a fresh work dir — {altReason}.");
+                var (avRetryRun, avRetryError) = StartFreshAttempt(run, run.Attempt + 1, crashReq);
                 if (avRetryRun is not null)
                 {
+                    run.Request = crashReq;
                     run.Process = avRetryRun.Process;
                     run.StdOutTask = avRetryRun.StdOutTask;
                     run.StdErrTask = avRetryRun.StdErrTask;
@@ -858,7 +978,7 @@ public static class SliceEngine
                     run.FreshRetryUsed = true;
                     return (false, null);
                 }
-                Program.Log($"[slice] Job {req.JobLabel}: access-violation retry could not start ({avRetryError}); the original error stands.");
+                Program.Log($"[slice] Job {req.JobLabel}: crash retry could not start ({avRetryError}); the original error stands.");
             }
             // No result.json and no output at all: the slicer
             // faulted without saying anything — one fresh-dir
@@ -886,13 +1006,13 @@ public static class SliceEngine
                 arrangeMinX: AuxReach.EffectiveArrangeMinX(req.ArrangeMinXMm));
             string? code = null;
             var quarantined = false;
-            if (exitCode == AccessViolationExitCode)
+            if (IsSlicerCrashExit(exitCode))
             {
                 code = CodeSlicerCrash;
                 var fp = SliceFingerprint(req);
                 Quarantine(fp);
                 quarantined = true;
-                reason2 += $" The slicer crashed twice on this file and preset — quarantined for this bridge run (no further attempt on this file+preset).{diag}";
+                reason2 += $" The slicer crashed on the retry too (same or alternate slicer) on this file and preset — quarantined for this bridge run (no further attempt on this file+preset).{diag}";
             }
             else if (resultCode == CodeModelFailed)
             {
@@ -943,9 +1063,10 @@ public static class SliceEngine
     }
 
     private static (RunningSlice? Run, string? Error) StartAttempt(RunningSlice run, int attempt = 2,
-        string? freshWorkDir = null, string? freshPresetCopyPath = null, string? freshAssembleListPath = null)
+        string? freshWorkDir = null, string? freshPresetCopyPath = null, string? freshAssembleListPath = null,
+        SliceRequest? overrideReq = null)
     {
-        var req = run.Request;
+        var req = overrideReq ?? run.Request;
         var presetCopyPath = freshPresetCopyPath ?? run.ProcessPresetCopyPath;
         var assembleListPath = freshAssembleListPath ?? run.AssembleListPath;
         var workDir = freshWorkDir ?? run.WorkDir;
@@ -960,10 +1081,10 @@ public static class SliceEngine
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        start.Environment["HOME"] = req.WorkDir;
-        start.Environment["TMPDIR"] = req.WorkDir;
-        start.Environment["TEMP"] = req.WorkDir;
-        start.Environment["TMP"] = req.WorkDir;
+        start.Environment["HOME"] = workDir;
+        start.Environment["TMPDIR"] = workDir;
+        start.Environment["TEMP"] = workDir;
+        start.Environment["TMP"] = workDir;
         try
         {
             var proc = Process.Start(start)!;
@@ -998,9 +1119,10 @@ public static class SliceEngine
     /// dir or corrupted preset copy fails identically twice).
     /// Returns (Run, Error); the run's FreshRetryUsed is set so
     /// the retry is available once per slice, never twice.</summary>
-    private static (RunningSlice? Run, string? Error) StartFreshAttempt(RunningSlice run, int attempt)
+    private static (RunningSlice? Run, string? Error) StartFreshAttempt(RunningSlice run, int attempt,
+        SliceRequest? overrideReq = null)
     {
-        var req = run.Request;
+        var req = overrideReq ?? run.Request;
         var parent = Path.GetDirectoryName(run.WorkDir) ?? Path.GetTempPath();
         var freshWorkDir = Path.Combine(parent, Path.GetFileName(run.WorkDir) + "-fresh-" + Guid.NewGuid().ToString("N")[..8]);
         var freshReq = req with { WorkDir = freshWorkDir };
@@ -1022,7 +1144,8 @@ public static class SliceEngine
             }
         }
         Program.Log($"[slice] Job {req.JobLabel}: retry uses a fresh work dir ({freshWorkDir}) and a freshly copied process preset.");
-        var (retryRun, retryError) = StartAttempt(run, attempt, freshWorkDir, copyPath, assembleListPath);
+        ClearStaleOutputs(run.OutDir);
+        var (retryRun, retryError) = StartAttempt(run, attempt, freshWorkDir, copyPath, assembleListPath, req);
         if (retryRun is not null)
         {
             retryRun.FreshRetryUsed = true;
@@ -1031,6 +1154,128 @@ public static class SliceEngine
             retryRun.XDropped = dropped;
         }
         return (retryRun, retryError);
+    }
+
+    /// <summary>Delete a previous attempt's outputs before a
+    /// retry, so a stale result.json / plate from the failed
+    /// attempt can never be read as the retry's verdict.</summary>
+    private static void ClearStaleOutputs(string outDir)
+    {
+        try
+        {
+            if (!Directory.Exists(outDir)) return;
+            foreach (var pattern in new[] { "result.json", "plate*.gcode", "plate*.gcode.3mf", "plate*.statistics.json" })
+                foreach (var f in Directory.GetFiles(outDir, pattern))
+                    try { File.Delete(f); } catch { /* best effort */ }
+        }
+        catch { /* best effort */ }
+    }
+
+    /// <summary>Exact-bounds note for a terminal empty plate:
+    /// the input's placed bounds vs the printable area (with
+    /// its source), and whether the forced-arrange retry ran.
+    /// Never throws.</summary>
+    internal static string EmptyPlateBoundsNote(RunningSlice run)
+    {
+        var req = run.Request;
+        try
+        {
+            string? presetJson = null;
+            try { if (File.Exists(req.PrinterPresetPath)) presetJson = File.ReadAllText(req.PrinterPresetPath); }
+            catch { /* fallback area below names the source */ }
+            var (area, source, _) = AutoArrange.ResolvePrintableArea(
+                presetJson, req.TargetModel, req.PrinterPresetPath, req.IsU1Target);
+            var gate = AuxReach.EffectiveArrangeMinX(req.ArrangeMinXMm);
+            if (gate.HasValue && gate.Value > area.MinX)
+                area = (gate.Value, area.MaxX, area.MinY, area.MaxY);
+            var bounds = AutoArrange.TryGetBounds(req.InputPath, req.Plate);
+            var retryNote = run.EmptyPlateRetryUsed
+                ? "This is after the one forced arrange/centre retry"
+                : "No forced-arrange retry was possible";
+            return bounds is null
+                ? $"{retryNote}; placed bounds could not be read from the input, printable area {AutoArrange.FormatBounds(area)} ({source})."
+                : $"{retryNote}; placed bounds {AutoArrange.FormatBounds(bounds.Value)} " +
+                  $"({AuxReach.FormatCoord(bounds.Value.MaxX - bounds.Value.MinX)}x{AuxReach.FormatCoord(bounds.Value.MaxY - bounds.Value.MinY)} mm) " +
+                  $"vs printable area {AutoArrange.FormatBounds(area)} ({source}) — " +
+                  (AutoArrange.IsInside(bounds.Value, area)
+                      ? "the model verifies inside the area, so the slicer itself is refusing the plate (wrong plate index or a plate the CLI cannot see)."
+                      : "the model is still off-plate and cannot be placed by translation alone.");
+        }
+        catch (Exception ex)
+        {
+            return $"Placed bounds could not be verified ({ex.Message}).";
+        }
+    }
+
+    /// <summary>Start the one empty-plate retry (2026.1212.2136):
+    /// forced arrange/centre of the current input, plus an
+    /// assemble-list need_arrange when the input is STL (the
+    /// slicer's own arranger places it; a 3MF cannot go through
+    /// --load-assemble-list, so it gets the forced-centre copy).
+    /// Returns (Run, Request, AssembleListPath, TerminalReason):
+    /// TerminalReason is set when no retry can change anything
+    /// (oversize / already centred inside / arrange verify
+    /// failed) — the caller fails with those exact bounds
+    /// instead of looping. All-null = retry could not start;
+    /// the original empty-plate error stands.</summary>
+    private static (RunningSlice? Run, SliceRequest? Req, string? AssembleListPath, string? TerminalReason)
+        StartEmptyPlateRetry(RunningSlice run)
+    {
+        var req = run.Request;
+        try
+        {
+            var retryDir = Path.Combine(run.WorkDir, "empty-plate-retry");
+            var arranged = AutoArrange.TryArrangeDetailed(
+                req.InputPath, retryDir, req.Plate, req.PrinterPresetPath, req.ArrangeMinXMm,
+                printerModel: req.TargetModel, isU1: req.IsU1Target, forceCentre: true);
+            if (arranged.Note is not null)
+                Program.Log($"[slice] Job {req.JobLabel}: empty-plate retry: {arranged.Note}.");
+            if (arranged.FatalReason is not null)
+                return (null, null, null,
+                    $"The slicer reported an empty plate and the forced arrange/centre retry cannot place the model: {arranged.FatalReason}");
+            var isStl = string.Equals(Path.GetExtension(arranged.Path), ".stl", StringComparison.OrdinalIgnoreCase);
+            string? assembleListPath = run.AssembleListPath;
+            var retryReq = req with { InputPath = arranged.Path };
+            if (isStl)
+            {
+                // Assemble-list need_arrange: the slicer's own
+                // arranger, count = the copies this job arranges
+                // (1 for a single-copy job — need_arrange still
+                // places that one copy on the plate).
+                Directory.CreateDirectory(retryDir);
+                assembleListPath = Path.Combine(retryDir, "assemble.json");
+                File.WriteAllText(assembleListPath,
+                    SliceQuantity.BuildAssembleList(arranged.Path, ArrangeCopiesFor(req), req.Plate, req.TargetTool + 1));
+                retryReq = retryReq with { ForceAssembleArrange = true };
+            }
+            else if (!arranged.Arranged)
+            {
+                // 3MF already centred inside the area and the
+                // slicer still says empty: re-running the same
+                // file would loop. Fail with exact bounds.
+                return (null, null, null,
+                    $"The slicer reported an empty plate, but the model already verifies centred inside the printable area " +
+                    $"(placed bounds {(arranged.Bounds is null ? "unreadable" : AutoArrange.FormatBounds(arranged.Bounds.Value))} vs printable area {AutoArrange.FormatBounds(arranged.Area)}, {arranged.AreaSource}); " +
+                    "a forced arrange/centre cannot change it — check the plate index and that the selected plate carries the objects.");
+            }
+            Program.Log($"[slice] Job {req.JobLabel}: slicer reported an empty plate; retrying once with forced arrange/centre" +
+                (isStl ? " + assemble-list need_arrange" : "") + ".");
+            ClearStaleOutputs(run.OutDir);
+            var (retryRun, retryError) = StartAttempt(run, run.Attempt + 1,
+                freshAssembleListPath: assembleListPath, overrideReq: retryReq);
+            if (retryRun is null)
+            {
+                Program.Log($"[slice] Job {req.JobLabel}: empty-plate retry could not start ({retryError}); the original error stands.");
+                return (null, null, null, null);
+            }
+            retryRun.EmptyPlateRetryUsed = true;
+            return (retryRun, retryReq, assembleListPath, null);
+        }
+        catch (Exception ex)
+        {
+            Program.Log($"[slice] Job {req.JobLabel}: empty-plate retry could not be prepared ({ex.Message}); the original error stands.");
+            return (null, null, null, null);
+        }
     }
 
     /// <summary>The slicer's --logfile text (slice.log, Orca
@@ -1161,8 +1406,8 @@ public static class SliceEngine
         // retry ran (a crash on the retry, or a retry that
         // could not start), so the reason says the retry did
         // not recover it.
-        if (exitCode == AccessViolationExitCode)
-            return ("error", "Slicer crashed with an access violation (exit -1073741819 / 0xC0000005) and the one retry did not produce a slice — the slicer itself faulted, not the model or the presets.");
+        if (IsSlicerCrashExit(exitCode))
+            return ("error", $"Slicer crashed (exit {exitCode}) and the one retry — on a different slicer when one was available — did not produce a slice; the slicer itself faulted, not the model or the presets.");
         return ("error", string.IsNullOrWhiteSpace(tail)
             ? $"Slicer exited with code {exitCode}."
             : $"Slicer exited with code {exitCode}: {TrimReason(tail)}");

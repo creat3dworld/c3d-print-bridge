@@ -670,8 +670,15 @@ public static class Inspect3mf
         Inspection inspection, string? printerPresetJson, string fileName)
     {
         if (inspection.PlacedBounds is null) return (true, null, null);
-        var area = AuxReach.TryReadPrintableArea(printerPresetJson);
-        if (area is null) return (true, null, null);
+        // 2026.1212.2136: a missing preset / no printable_area
+        // no longer fails open — the fallback area (model /
+        // preset name / default 256x256, U1 270x270) is used
+        // and named in the reason. fileName carries the target
+        // model from the poller.
+        var (resolvedArea, areaSource, _) = AutoArrange.ResolvePrintableArea(
+            printerPresetJson, fileName, null,
+            isU1: (fileName ?? "").ToLowerInvariant().Contains("u1"));
+        var area = ((double MinX, double MaxX, double MinY, double MaxY)?)resolvedArea;
         var b = inspection.PlacedBounds.Value;
         var bedW = area.Value.MaxX - area.Value.MinX;
         var bedD = area.Value.MaxY - area.Value.MinY;
@@ -681,12 +688,12 @@ public static class Inspect3mf
         string F(double v) => AuxReach.FormatCoord(v);
         if (w > bedW + 0.5 || d > bedD + 0.5)
             return (false, SliceEngine.CodePlateTooBig,
-                $"Plate {plate} of {fileName} is {F(w)} x {F(d)} mm, larger than the {F(bedW)} x {F(bedD)} mm bed. Open it in Bambu Studio, shrink or split the model, and re-queue.");
+                $"Plate {plate} of {fileName} is {F(w)} x {F(d)} mm (placed bounds {F(b.MinX)}–{F(b.MaxX)} × {F(b.MinY)}–{F(b.MaxY)}), larger than the {F(bedW)} x {F(bedD)} mm bed ({areaSource}). Shrink or split the model and re-queue.");
         const double tol = 0.5;
         if (b.MinX < area.Value.MinX - tol || b.MaxX > area.Value.MaxX + tol
             || b.MinY < area.Value.MinY - tol || b.MaxY > area.Value.MaxY + tol)
             return (false, SliceEngine.CodeEmptyPlate,
-                $"Plate {plate} of {fileName} has no object fully inside the {F(bedW)}×{F(bedD)} mm bed (placed bounds {F(b.MinX)}–{F(b.MaxX)} × {F(b.MinY)}–{F(b.MaxY)}); the software auto-arranges it onto the plate before slicing.");
+                $"Plate {plate} of {fileName} has no object fully inside the {F(bedW)}×{F(bedD)} mm bed ({areaSource}; placed bounds {F(b.MinX)}–{F(b.MaxX)} × {F(b.MinY)}–{F(b.MaxY)}); the software auto-arranges it onto the plate before slicing.");
         return (true, null, null);
     }
 

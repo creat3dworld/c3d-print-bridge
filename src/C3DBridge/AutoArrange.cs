@@ -43,11 +43,24 @@
 //     only used when its bounds verify inside; otherwise
 //     the original input is used and the slicer remains
 //     the arbiter. Never throws.
+//
+// 2026.1212.2136-dispatch-stuck-parked-clear (audit fix):
+// the fail-open above was the bug — a missing/unreadable
+// printer preset (or one with no printable_area) silently
+// skipped arrange, so an off-plate model sliced into an
+// empty plate and looped. Now: a fallback printable area
+// is resolved from the printer model / preset name /
+// known bed (U1 270x270, Bambu 256x256, default 256x256),
+// every skip/fallback carries a logged reason, a forced-
+// centre mode exists for the empty-plate retry, and an
+// arranged copy that still verifies off-plate is a fatal
+// exact-bounds failure, never a silent original-file slice.
 
 using System.Globalization;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
 namespace C3DBridge;
@@ -81,56 +94,254 @@ public static class AutoArrange
         return (dx, dy);
     }
 
+    public sealed record ArrangeResult(
+        string Path, string? Note, bool Arranged, bool VerifiedInside,
+        (double MinX, double MaxX, double MinY, double MaxY)? Bounds,
+        (double MinX, double MaxX, double MinY, double MaxY) Area,
+        string AreaSource, string? FatalReason);
+
+    /// <summary>True when bounds sit inside area (0.5mm tol).</summary>
+    public static bool IsInside(
+        (double MinX, double MaxX, double MinY, double MaxY) b,
+        (double MinX, double MaxX, double MinY, double MaxY) area)
+        => b.MinX >= area.MinX - Tol && b.MaxX <= area.MaxX + Tol
+           && b.MinY >= area.MinY - Tol && b.MaxY <= area.MaxY + Tol;
+
+    public static bool FitsSize(
+        (double MinX, double MaxX, double MinY, double MaxY) b,
+        (double MinX, double MaxX, double MinY, double MaxY) area)
+        => b.MaxX - b.MinX <= area.MaxX - area.MinX + Tol
+           && b.MaxY - b.MinY <= area.MaxY - area.MinY + Tol
+           && b.MaxX > b.MinX && b.MaxY > b.MinY;
+
+    /// <summary>Forced-centre shift (empty-plate retry): like
+    /// CentreShift but shifts even when already inside, unless
+    /// already centred. Null when oversize or already centred.</summary>
+    public static (double Dx, double Dy)? ForceCentreShift(
+        (double MinX, double MaxX, double MinY, double MaxY) b,
+        (double MinX, double MaxX, double MinY, double MaxY) area)
+    {
+        if (!FitsSize(b, area)) return null;
+        var dx = Math.Clamp((area.MinX + area.MaxX) / 2 - (b.MinX + b.MaxX) / 2,
+            area.MinX - b.MinX, area.MaxX - b.MaxX);
+        var dy = Math.Clamp((area.MinY + area.MaxY) / 2 - (b.MinY + b.MaxY) / 2,
+            area.MinY - b.MinY, area.MaxY - b.MaxY);
+        if (Math.Abs(dx) < 0.01 && Math.Abs(dy) < 0.01) return null;
+        return (dx, dy);
+    }
+
+    private static readonly Regex ExplicitBed =
+        new(@"(\d{2,3}(?:\.\d+)?)\s*[x×]\s*(\d{2,3}(?:\.\d+)?)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>Resolve the printable area, NEVER null: the
+    /// preset's printable_area when readable, else a fallback
+    /// from an explicit WxD in the model/preset name, a known
+    /// model bed (Snapmaker U1 270x270; Bambu P1/X1/P2S/X2D/A1
+    /// 256x256; A1 mini 180x180; H2D 350x320; H2S 340x320),
+    /// the U1 flag, else the 256x256 default. Source names
+    /// where the area came from so the caller can log it.
+    /// Pure, harness-pinned.</summary>
+    public static ((double MinX, double MaxX, double MinY, double MaxY) Area, string Source, bool IsFallback)
+        ResolvePrintableArea(string? presetJson, string? printerModel, string? presetPathOrName, bool isU1 = false)
+    {
+        var fromPreset = AuxReach.TryReadPrintableArea(presetJson);
+        if (fromPreset is not null)
+            return (fromPreset.Value, "printer preset printable_area", false);
+        // Model hints: explicit argument, then preset JSON
+        // identity fields (a preset can name its printer even
+        // when printable_area is missing), then preset name.
+        var hints = new List<string>();
+        if (!string.IsNullOrWhiteSpace(printerModel)) hints.Add(printerModel!);
+        try
+        {
+            var root = JsonNode.Parse(presetJson ?? "")?.AsObject();
+            foreach (var key in new[] { "printer_model", "name", "inherits", "printer_variant" })
+                if (root?[key] is JsonValue v && v.TryGetValue<string>(out var text)
+                    && !string.IsNullOrWhiteSpace(text))
+                    hints.Add(text);
+        }
+        catch { /* identity hints are best-effort */ }
+        if (!string.IsNullOrWhiteSpace(presetPathOrName))
+            hints.Add(Path.GetFileName(presetPathOrName));
+        foreach (var hint in hints)
+        {
+            var m = ExplicitBed.Match(hint);
+            if (m.Success
+                && double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var w)
+                && double.TryParse(m.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
+                && w is >= 50 and <= 600 && d is >= 50 and <= 600)
+                return ((0, w, 0, d), $"explicit {Fmt(w)}x{Fmt(d)} mm bed in '{hint}'", true);
+        }
+        var joined = string.Join(" ", hints).ToLowerInvariant();
+        (double W, double D, string Label)? known =
+            joined.Contains("u1") || joined.Contains("snapmaker") ? (270, 270, "Snapmaker U1")
+            : joined.Contains("a1 mini") || joined.Contains("a1mini") ? (180, 180, "Bambu A1 mini")
+            : joined.Contains("h2d") ? (350, 320, "Bambu H2D")
+            : joined.Contains("h2s") ? (340, 320, "Bambu H2S")
+            : joined.Contains("x2d") || joined.Contains("p2s") || joined.Contains("x1")
+              || joined.Contains("p1") || joined.Contains("a1") || joined.Contains("bambu")
+                ? (256, 256, "Bambu")
+            : isU1 ? (270, 270, "Snapmaker U1 (U1 target)")
+            : null;
+        if (known is not null)
+            return ((0, known.Value.W, 0, known.Value.D),
+                $"known {known.Value.Label} bed {Fmt(known.Value.W)}x{Fmt(known.Value.D)} mm", true);
+        return ((0, 256, 0, 256), "default 256x256 mm bed", true);
+    }
+
+    /// <summary>Placed bounds of a slice input (3MF plate or
+    /// STL vertices), or null when unreadable. Never throws.</summary>
+    public static (double MinX, double MaxX, double MinY, double MaxY)? TryGetBounds(string inputPath, int plate)
+    {
+        try
+        {
+            var ext = Path.GetExtension(inputPath).ToLowerInvariant();
+            if (ext == ".3mf")
+            {
+                var (ok, insp, _) = Inspect3mf.Inspect(inputPath, plate <= 0 ? 1 : plate);
+                return ok ? insp?.PlacedBounds : null;
+            }
+            if (ext == ".stl") return StlBounds(inputPath)?.Bounds;
+            return null;
+        }
+        catch { return null; }
+    }
+
+    private static ((double MinX, double MaxX, double MinY, double MaxY) Bounds, double MinZ)?
+        StlBounds(string inputPath)
+    {
+        var info = new FileInfo(inputPath);
+        if (info.Length == 0 || info.Length > 200L * 1024 * 1024) return null;
+        var tris = ReadStlTriangles(File.ReadAllBytes(inputPath));
+        if (tris is null || tris.Count == 0) return null;
+        double minX = double.MaxValue, maxX = double.MinValue;
+        double minY = double.MaxValue, maxY = double.MinValue, minZ = double.MaxValue;
+        foreach (var t in tris)
+            for (var v = 0; v < 3; v++)
+            {
+                minX = Math.Min(minX, t[3 + v * 3]); maxX = Math.Max(maxX, t[3 + v * 3]);
+                minY = Math.Min(minY, t[4 + v * 3]); maxY = Math.Max(maxY, t[4 + v * 3]);
+                minZ = Math.Min(minZ, t[5 + v * 3]);
+            }
+        return ((minX, maxX, minY, maxY), minZ);
+    }
+
     /// <summary>Arrange one slice input onto the bed when it
-    /// sits off-plate. Returns (PathToSlice, Note): the
-    /// arranged job-local copy, or the original path with a
-    /// null note when no arrange was needed/possible.</summary>
+    /// sits off-plate. Returns (PathToSlice, Note). Never
+    /// silently skips: a missing preset falls back to a
+    /// model/default printable area and the note says so.</summary>
     public static (string Path, string? Note) TryArrange(
         string inputPath, string workDir, int plate,
         string? printerPresetPath, double? arrangeMinXMm)
     {
+        var r = TryArrangeDetailed(inputPath, workDir, plate, printerPresetPath, arrangeMinXMm);
+        return (r.Path, r.FatalReason ?? r.Note);
+    }
+
+    public static ArrangeResult TryArrangeDetailed(
+        string inputPath, string workDir, int plate,
+        string? printerPresetPath, double? arrangeMinXMm,
+        string? printerModel = null, bool isU1 = false, bool forceCentre = false)
+    {
+        var fallbackArea = ((0.0, 256.0, 0.0, 256.0));
         try
         {
             if (string.IsNullOrWhiteSpace(inputPath) || !File.Exists(inputPath))
-                return (inputPath, null);
+                return new(inputPath, $"auto-arrange skipped: input '{inputPath}' does not exist",
+                    false, false, null, fallbackArea, "default 256x256 mm bed", null);
             string? presetJson = null;
-            try
+            string presetProblem;
+            if (string.IsNullOrWhiteSpace(printerPresetPath))
+                presetProblem = "no printer preset path was supplied";
+            else if (!File.Exists(printerPresetPath))
+                presetProblem = $"printer preset '{Path.GetFileName(printerPresetPath)}' is missing";
+            else
             {
-                if (!string.IsNullOrWhiteSpace(printerPresetPath) && File.Exists(printerPresetPath))
+                try
+                {
                     presetJson = File.ReadAllText(printerPresetPath);
+                    presetProblem = "printer preset carries no readable printable_area";
+                }
+                catch (Exception ex) { presetProblem = $"printer preset could not be read ({ex.Message})"; }
             }
-            catch { /* fail-open below */ }
-            var area = AuxReach.TryReadPrintableArea(presetJson);
-            if (area is null) return (inputPath, null);
-            var a = area.Value;
-            // Aux-reach gate: arrange into the reachable area,
-            // not merely onto the bed.
+            var (area, source, isFallback) = ResolvePrintableArea(
+                presetJson, printerModel, printerPresetPath, isU1);
+            string? prefix = isFallback
+                ? $"auto-arrange: {presetProblem}; using fallback printable area " +
+                  $"{Fmt(area.MaxX - area.MinX)}x{Fmt(area.MaxY - area.MinY)} mm from {source}"
+                : null;
+            var a = area;
             var gate = AuxReach.EffectiveArrangeMinX(arrangeMinXMm);
             if (gate.HasValue && gate.Value > a.MinX)
                 a = (gate.Value, a.MaxX, a.MinY, a.MaxY);
-            if (a.MaxX <= a.MinX || a.MaxY <= a.MinY) return (inputPath, null);
-
+            if (a.MaxX <= a.MinX || a.MaxY <= a.MinY)
+            {
+                var bounds0 = TryGetBounds(inputPath, plate);
+                var fatal = $"auto-arrange cannot place the model: printable area {FormatBounds(a)} " +
+                    $"({source}) leaves no width after the arrange_min_x gate" +
+                    (bounds0 is null ? "" : $"; placed bounds {FormatBounds(bounds0.Value)}") + ".";
+                return new(inputPath, JoinNote(prefix, fatal), false, false, bounds0, a, source, fatal);
+            }
             var ext = Path.GetExtension(inputPath).ToLowerInvariant();
-            if (ext == ".3mf") return Arrange3mf(inputPath, workDir, plate <= 0 ? 1 : plate, a);
-            if (ext == ".stl") return ArrangeStl(inputPath, workDir, a);
-            return (inputPath, null);
+            ArrangeResult result;
+            if (ext == ".3mf")
+                result = Arrange3mf(inputPath, workDir, plate <= 0 ? 1 : plate, a, source, forceCentre);
+            else if (ext == ".stl")
+                result = ArrangeStl(inputPath, workDir, a, source, forceCentre);
+            else
+                return new(inputPath,
+                    JoinNote(prefix, $"auto-arrange skipped: '{ext}' input bounds cannot be verified; slicing the original file"),
+                    false, false, null, a, source, null);
+            return result with { Note = JoinNote(prefix, result.Note) };
         }
-        catch
+        catch (Exception ex)
         {
-            return (inputPath, null);
+            var bounds = TryGetBounds(inputPath, plate);
+            var offPlate = bounds is not null && !IsInside(bounds.Value, fallbackArea);
+            var fatal = offPlate
+                ? $"auto-arrange failed ({ex.GetType().Name}: {ex.Message}) and the model is off-plate " +
+                  $"(placed bounds {FormatBounds(bounds!.Value)} vs printable area {FormatBounds(fallbackArea)}); not slicing it into an empty plate."
+                : null;
+            return new(inputPath,
+                fatal ?? $"auto-arrange could not run ({ex.GetType().Name}: {ex.Message}); slicing the original file",
+                false, bounds is not null && IsInside(bounds.Value, fallbackArea),
+                bounds, fallbackArea, "default 256x256 mm bed", fatal);
         }
     }
 
-    private static (string, string?) Arrange3mf(
+    private static string? JoinNote(string? a, string? b)
+        => a is null ? b : b is null ? a : a + "; " + b;
+
+    private static ArrangeResult Arrange3mf(
         string inputPath, string workDir, int plate,
-        (double MinX, double MaxX, double MinY, double MaxY) area)
+        (double MinX, double MaxX, double MinY, double MaxY) area,
+        string areaSource, bool forceCentre)
     {
-        var (ok, inspection, _) = Inspect3mf.Inspect(inputPath, plate);
-        if (!ok || inspection?.PlacedBounds is null) return (inputPath, null);
+        var (ok, inspection, inspError) = Inspect3mf.Inspect(inputPath, plate);
+        if (!ok || inspection?.PlacedBounds is null)
+            return new(inputPath,
+                $"auto-arrange could not verify placed bounds on plate {plate} " +
+                $"({inspError ?? "no placed bounds read"}); slicing the original file — " +
+                "an empty-plate result will force-arrange and then fail with exact bounds",
+                false, false, null, area, areaSource, null);
         var b = inspection.PlacedBounds.Value;
-        var shift = CentreShift(b, area);
-        if (shift is null) return (inputPath, null);
+        if (!FitsSize(b, area))
+        {
+            var fatal = $"model cannot be auto-arranged onto the plate: placed bounds {FormatBounds(b)} " +
+                $"({Fmt(b.MaxX - b.MinX)}x{Fmt(b.MaxY - b.MinY)} mm) exceed the printable area {FormatBounds(area)} " +
+                $"({Fmt(area.MaxX - area.MinX)}x{Fmt(area.MaxY - area.MinY)} mm, {areaSource}).";
+            return new(inputPath, fatal, false, false, b, area, areaSource, fatal);
+        }
+        var shift = forceCentre ? ForceCentreShift(b, area) : CentreShift(b, area);
+        if (shift is null)
+            return new(inputPath,
+                forceCentre
+                    ? $"forced centre: placed bounds {FormatBounds(b)} are already centred inside printable area {FormatBounds(area)} ({areaSource}); no translation to apply"
+                    : null,
+                false, IsInside(b, area), b, area, areaSource, null);
         var (dx, dy) = shift.Value;
+        var shiftedItems = 0;
 
         Directory.CreateDirectory(workDir);
         var outPath = Path.Combine(workDir, "auto-arranged.3mf");
@@ -149,7 +360,6 @@ public static class AutoArrange
                     var doc = XDocument.Load(inStream);
                     XNamespace ns = doc.Root?.Name.Namespace ?? XNamespace.None;
                     var build = doc.Root?.Element(ns + "build");
-                    var shifted = 0;
                     if (build is not null)
                     {
                         foreach (var item in build.Elements(ns + "item"))
@@ -166,10 +376,9 @@ public static class AutoArrange
                             t[7] += dy;
                             item.SetAttributeValue("transform", string.Join(" ",
                                 t.Select(v => v.ToString("R", CultureInfo.InvariantCulture))));
-                            shifted++;
+                            shiftedItems++;
                         }
                     }
-                    if (shifted == 0) return (inputPath, null);
                     using var writer = new StreamWriter(outStream, new UTF8Encoding(false));
                     doc.Save(writer);
                 }
@@ -190,18 +399,26 @@ public static class AutoArrange
         }
 
         // Verify before trusting it: re-inspect the copy and
-        // require its placed bounds inside the area.
-        var (vOk, vInsp, _) = Inspect3mf.Inspect(outPath, plate);
-        if (!vOk || vInsp?.PlacedBounds is null
-            || CentreShift(vInsp.PlacedBounds.Value, area) is not null)
+        // require its placed bounds inside the area. Still
+        // off-plate is a FATAL exact-bounds failure — slicing
+        // the original would only loop on empty_plate.
+        var (vOk, vInsp, vError) = Inspect3mf.Inspect(outPath, plate);
+        var after = vOk ? vInsp?.PlacedBounds : null;
+        if (shiftedItems == 0 || after is null || !IsInside(after.Value, area))
         {
             try { File.Delete(outPath); } catch { /* best effort */ }
-            return (inputPath,
-                $"auto-arrange copy did not verify inside the bed (bounds {Fmt(b)}); slicing the original file");
+            var fatal = $"auto-arrange did not verify inside the printable area: placed bounds before {FormatBounds(b)}, " +
+                $"after {(after is null ? $"unreadable ({vError ?? "no placed bounds"})" : FormatBounds(after.Value))}, " +
+                $"printable area {FormatBounds(area)} ({areaSource}), shift {Fmt(dx)}, {Fmt(dy)} mm" +
+                (shiftedItems == 0 ? ", and no build item on the selected plate could be translated" : "") +
+                "; not slicing the original into an empty plate.";
+            return new(inputPath, fatal, false, false, b, area, areaSource, fatal);
         }
-        return (outPath,
-            $"auto-arranged onto plate {plate}: placed bounds {Fmt(b)} centred on the bed " +
-            $"(shift {Fmt(dx)}, {Fmt(dy)} mm) — the slicer CLI does not arrange a placed project itself");
+        return new(outPath,
+            $"auto-arranged onto plate {plate}: placed bounds {FormatBounds(b)} centred on the bed " +
+            $"(shift {Fmt(dx)}, {Fmt(dy)} mm; verified bounds {FormatBounds(after.Value)} inside printable area {FormatBounds(area)}, {areaSource}) — " +
+            "the slicer CLI does not arrange a placed project itself",
+            true, true, after, area, areaSource, null);
     }
 
     /// <summary>Object ids the project config assigns to the
@@ -265,30 +482,35 @@ public static class AutoArrange
         catch { return null; }
     }
 
-    private static (string, string?) ArrangeStl(
+    private static ArrangeResult ArrangeStl(
         string inputPath, string workDir,
-        (double MinX, double MaxX, double MinY, double MaxY) area)
+        (double MinX, double MaxX, double MinY, double MaxY) area,
+        string areaSource, bool forceCentre)
     {
-        var info = new FileInfo(inputPath);
-        if (info.Length == 0 || info.Length > 200L * 1024 * 1024) return (inputPath, null);
-        var bytes = File.ReadAllBytes(inputPath);
-        var tris = ReadStlTriangles(bytes);
-        if (tris is null || tris.Count == 0) return (inputPath, null);
-        double minX = double.MaxValue, maxX = double.MinValue;
-        double minY = double.MaxValue, maxY = double.MinValue;
-        double minZ = double.MaxValue;
-        foreach (var t in tris)
-            for (var v = 0; v < 3; v++)
-            {
-                minX = Math.Min(minX, t[3 + v * 3]); maxX = Math.Max(maxX, t[3 + v * 3]);
-                minY = Math.Min(minY, t[4 + v * 3]); maxY = Math.Max(maxY, t[4 + v * 3]);
-                minZ = Math.Min(minZ, t[5 + v * 3]);
-            }
-        var shift = CentreShift((minX, maxX, minY, maxY), area);
+        var measured = StlBounds(inputPath);
+        if (measured is null)
+            return new(inputPath,
+                "auto-arrange could not verify STL bounds (unreadable or over the size cap); " +
+                "slicing the original file — an empty-plate result will force-arrange and then fail with exact bounds",
+                false, false, null, area, areaSource, null);
+        var (b, minZ) = measured.Value;
+        if (!FitsSize(b, area))
+        {
+            var fatal = $"model cannot be auto-arranged onto the plate: STL bounds {FormatBounds(b)} " +
+                $"({Fmt(b.MaxX - b.MinX)}x{Fmt(b.MaxY - b.MinY)} mm) exceed the printable area {FormatBounds(area)} " +
+                $"({Fmt(area.MaxX - area.MinX)}x{Fmt(area.MaxY - area.MinY)} mm, {areaSource}).";
+            return new(inputPath, fatal, false, false, b, area, areaSource, fatal);
+        }
+        var shift = forceCentre ? ForceCentreShift(b, area) : CentreShift(b, area);
         var dz = minZ < -Tol ? -minZ : 0;
-        if (shift is null && dz == 0) return (inputPath, null);
+        if (shift is null && dz == 0)
+            return new(inputPath,
+                forceCentre
+                    ? $"forced centre: STL bounds {FormatBounds(b)} are already centred inside printable area {FormatBounds(area)} ({areaSource}); no translation to apply"
+                    : null,
+                false, IsInside(b, area), b, area, areaSource, null);
         var (dx, dy) = shift ?? (0, 0);
-
+        var tris = ReadStlTriangles(File.ReadAllBytes(inputPath))!;
         Directory.CreateDirectory(workDir);
         var outPath = Path.Combine(workDir, "auto-arranged.stl");
         using (var fs = File.Create(outPath))
@@ -302,17 +524,25 @@ public static class AutoArrange
                 {
                     var v = t[i];
                     if (i >= 3)
-                    {
                         v += (i - 3) % 3 == 0 ? dx : (i - 3) % 3 == 1 ? dy : dz;
-                    }
                     bw.Write((float)v);
                 }
                 bw.Write((ushort)0);
             }
         }
-        return (outPath,
-            $"auto-arranged onto the bed: STL bounds {Fmt(minX)}–{Fmt(maxX)} x {Fmt(minY)}–{Fmt(maxY)} " +
-            $"centred (shift {Fmt(dx)}, {Fmt(dy)}, {Fmt(dz)} mm)");
+        var after = StlBounds(outPath)?.Bounds;
+        if (after is null || !IsInside(after.Value, area))
+        {
+            try { File.Delete(outPath); } catch { /* best effort */ }
+            var fatal = $"auto-arrange did not verify inside the printable area: STL bounds before {FormatBounds(b)}, " +
+                $"after {(after is null ? "unreadable" : FormatBounds(after.Value))}, printable area {FormatBounds(area)} ({areaSource}), " +
+                $"shift {Fmt(dx)}, {Fmt(dy)}, {Fmt(dz)} mm; not slicing the original into an empty plate.";
+            return new(inputPath, fatal, false, false, b, area, areaSource, fatal);
+        }
+        return new(outPath,
+            $"auto-arranged onto the bed: STL bounds {FormatBounds(b)} centred (shift {Fmt(dx)}, {Fmt(dy)}, {Fmt(dz)} mm; " +
+            $"verified bounds {FormatBounds(after.Value)} inside printable area {FormatBounds(area)}, {areaSource})",
+            true, true, after, area, areaSource, null);
     }
 
     /// <summary>Triangles as 12 doubles (normal + 3 vertices),
@@ -381,6 +611,6 @@ public static class AutoArrange
     }
 
     private static string Fmt(double v) => AuxReach.FormatCoord(v);
-    private static string Fmt((double MinX, double MaxX, double MinY, double MaxY) b)
+    public static string FormatBounds((double MinX, double MaxX, double MinY, double MaxY) b)
         => $"{Fmt(b.MinX)}–{Fmt(b.MaxX)} x {Fmt(b.MinY)}–{Fmt(b.MaxY)}";
 }

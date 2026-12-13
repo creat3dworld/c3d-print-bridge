@@ -937,7 +937,12 @@ public sealed class SlicePoller
             ExpertSettings: null,
             JobLabel: job.SliceJobId,
             ArrangeCopies: arrangeCopies,
-            ArrangeMinXMm: job.ArrangeMinXMm);
+            ArrangeMinXMm: job.ArrangeMinXMm,
+            TargetModel: job.TargetModel,
+            AlternateSlicer: SliceEngine.AlternateSlicerFor(slicer, isSnapmakerOrca || IsU1Target(job.TargetModel)),
+            AlternateExePath: SliceEngine.AlternateSlicerFor(slicer, isSnapmakerOrca || IsU1Target(job.TargetModel)) is { } altSlicer
+                ? SlicerResolver.ResolvePath(altSlicer, _config)
+                : null);
         // PLATE CACHE (Bridge V2a, §F.32): the lookup runs
         // here — after the input was downloaded and the
         // presets resolved, so the fingerprint covers the

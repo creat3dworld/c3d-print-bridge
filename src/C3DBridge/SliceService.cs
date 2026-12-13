@@ -761,7 +761,12 @@ public sealed class SliceService
             ExpertSettings: job.ExpertSettings.Count > 0 ? job.ExpertSettings : null,
             JobLabel: job.Id,
             ArrangeCopies: SliceAsIs(job) ? 1 : SliceQuantity.NormalizeQuantity(job.Quantity),
-            ArrangeMinXMm: job.ArrangeMinXMm);
+            ArrangeMinXMm: job.ArrangeMinXMm,
+            TargetModel: job.TargetModel,
+            AlternateSlicer: SliceEngine.AlternateSlicerFor(job.Slicer, isU1),
+            AlternateExePath: SliceEngine.AlternateSlicerFor(job.Slicer, isU1) is { } altSlicer
+                ? SlicerExe(altSlicer)
+                : null);
     }
 
     /// <summary>Prepare the engine input: a 3MF becomes an

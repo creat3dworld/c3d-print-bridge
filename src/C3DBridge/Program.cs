@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1212.2058-dev-run-script-fix";
+    public const string Version = "2026.1212.2136-dispatch-stuck-parked-clear";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
