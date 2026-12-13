@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1213.0012-live-monitor-mac-dmg";
+    public const string Version = "2026.1213.0026-idle-dispatch-remap";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

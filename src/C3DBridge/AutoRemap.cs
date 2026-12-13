@@ -216,13 +216,13 @@ public static class AutoRemap
                 return "Black";
             if ((max + min) / 2.0 >= 225)
                 return "White";
-            return null;
+            return "Grey";
         }
         // Chromatic: a hue this pale or this dark is not a
         // color the table would name — pink at the top,
         // near-black at the bottom.
         var lightness = (max + min) / 2.0;
-        if (lightness < 15 || lightness > 200)
+        if (lightness < 15 || lightness > 240)
             return null;
         double hue;
         if (max == r)
@@ -253,8 +253,13 @@ public static class AutoRemap
         // Yellow (35-70), orange (15-35), purple (260-345)
         // stay unmapped, exactly as before — no other sector
         // is added without a live case for it.
+        if (hue > 15 && hue <= 45) return "Orange";
+        if (hue > 45 && hue < 70) return "Yellow";
         if (hue >= 70 && hue <= 170)
             return "Green";
+        if (hue > 170 && hue < 200) return "Teal";
+        if (hue > 260 && hue <= 320) return "Purple";
+        if (hue > 320 && hue < 345) return "Pink";
         return null;
     }
 
@@ -336,10 +341,18 @@ public static class AutoRemap
             return false;
         var wHex = TryHex(w);
         var aHex = TryHex(a);
-        var wName = wHex is not null ? ColorNameForHex(wHex) : w;
-        var aName = aHex is not null ? ColorNameForHex(aHex) : a;
+        var wName = wHex is not null ? ColorNameForHex(wHex) : StripShade(w);
+        var aName = aHex is not null ? ColorNameForHex(aHex) : StripShade(a);
         return wName is not null && aName is not null &&
             string.Equals(wName, aName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string StripShade(string name)
+    {
+        var n = name.Trim();
+        foreach (var q in new[] { "Light ", "Dark ", "Bright ", "Deep ", "Pale " })
+            if (n.StartsWith(q, StringComparison.OrdinalIgnoreCase)) return n[q.Length..].Trim();
+        return n.Equals("Gray", StringComparison.OrdinalIgnoreCase) ? "Grey" : n;
     }
 
     /// <summary>True when a plate filament position is an
