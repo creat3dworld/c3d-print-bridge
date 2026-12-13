@@ -458,13 +458,14 @@ public static class SliceEngine
     /// Returns (CopyPath, Error); Error is set when the
     /// preset cannot be read, shifted, or written — then
     /// the slice must not start unshifted.</summary>
-    private static (string? CopyPath, string? Error) ShiftPrinterPreset(SliceRequest req, double minXmm)
+    private static (string? CopyPath, string? Error) ShiftPrinterPreset(SliceRequest req, double minXmm,
+        string? presetPathOverride = null)
     {
         var copyPath = Path.Combine(req.WorkDir, "printer.json");
         try
         {
             Directory.CreateDirectory(req.WorkDir);
-            var presetJson = File.ReadAllText(req.PrinterPresetPath);
+            var presetJson = File.ReadAllText(presetPathOverride ?? req.PrinterPresetPath);
             var (shifted, shiftError) = AuxReach.ShiftPrintableArea(presetJson, minXmm);
             if (shiftError is not null || shifted is null)
                 return (null, $"Could not shift the printer preset into the aux-reachable area: {shiftError}");
@@ -545,16 +546,82 @@ public static class SliceEngine
             if (arranged.Note is not null)
                 Program.Log($"[slice] Job {req.JobLabel}: {arranged.Note}.");
             if (arranged.FatalReason is not null)
-                return (null, arranged.FatalReason);
+                return (null, arranged.FatalCode is not null
+                    ? $"{arranged.FatalCode}: {arranged.FatalReason}"
+                    : arranged.FatalReason);
             if (!string.Equals(arranged.Path, req.InputPath, StringComparison.Ordinal))
                 effectiveReq = effectiveReq with { InputPath = arranged.Path };
+        }
+        else if (string.Equals(Path.GetExtension(req.InputPath), ".stl", StringComparison.OrdinalIgnoreCase))
+        {
+            // Multi-copy: the assemble-list arranger places the
+            // copies, but a single copy larger than the target
+            // bed can never arrange — refuse here with the
+            // exact scale/shift detail instead of the slicer's
+            // bare "arrange failed". Rotation is the
+            // arranger's to try, so either orientation fitting
+            // proceeds.
+            string? presetText = null;
+            try { if (File.Exists(req.PrinterPresetPath)) presetText = File.ReadAllText(req.PrinterPresetPath); }
+            catch { /* fallback area below */ }
+            var (area, areaSource, _) = AutoArrange.ResolvePrintableArea(
+                presetText, req.TargetModel, req.PrinterPresetPath, req.IsU1Target);
+            var gate = AuxReach.EffectiveArrangeMinX(req.ArrangeMinXMm);
+            if (gate.HasValue && gate.Value > area.MinX)
+                area = (gate.Value, area.MaxX, area.MinY, area.MaxY);
+            var bounds = AutoArrange.TryGetBounds(req.InputPath, req.Plate);
+            if (bounds is not null)
+            {
+                var w = bounds.Value.MaxX - bounds.Value.MinX;
+                var d = bounds.Value.MaxY - bounds.Value.MinY;
+                var bedW = area.MaxX - area.MinX;
+                var bedD = area.MaxY - area.MinY;
+                var fits = (w <= bedW + 0.5 && d <= bedD + 0.5)
+                           || (d <= bedW + 0.5 && w <= bedD + 0.5);
+                if (!fits)
+                    return (null, $"{CodePlateTooBig}: one copy cannot be arranged onto the target bed: " +
+                        AutoArrange.TooBigDetail(w, d, area, areaSource));
+            }
+        }
+        // PLATE RESIZED TO TARGET MODEL (Marlena, Dec 12
+        // 22:40): a printer preset whose printable_area
+        // mismatches the target model bed (P2S/X2D 256x256,
+        // U1 270x270) is copied job-locally with the area
+        // resized to that bed, so the slicer slices on the
+        // printer's own model — not the source plate's size,
+        // and not a smaller preset's. Other preset keys are
+        // untouched; the presets folder file is never edited.
+        {
+            string? presetText = null;
+            try { if (File.Exists(req.PrinterPresetPath)) presetText = File.ReadAllText(req.PrinterPresetPath); }
+            catch { /* unreadable preset: slicer remains arbiter */ }
+            var resize = AutoArrange.PresetResizeNeeded(presetText, req.TargetModel, req.IsU1Target);
+            if (resize is not null && presetText is not null)
+            {
+                var resizedJson = AutoArrange.ResizePrintableArea(presetText, resize.Value.W, resize.Value.D);
+                if (resizedJson is not null)
+                {
+                    try
+                    {
+                        Directory.CreateDirectory(req.WorkDir);
+                        var resizedPath = Path.Combine(req.WorkDir, "printer-target.json");
+                        File.WriteAllText(resizedPath, resizedJson);
+                        effectiveReq = effectiveReq with { PrinterPresetPath = resizedPath };
+                        Program.Log($"[slice] Job {req.JobLabel}: {resize.Value.Note}.");
+                    }
+                    catch (Exception ex)
+                    {
+                        return (null, $"Could not write the target-model printer preset copy: {ex.Message}");
+                    }
+                }
+            }
         }
         var arrangeMinX = AuxReach.EffectiveArrangeMinX(req.ArrangeMinXMm);
         if (arrangeMinX.HasValue)
         {
             if (req.ArrangeMinXMm.HasValue && req.ArrangeMinXMm.Value < arrangeMinX.Value)
                 Program.Log($"[slice] Job {req.JobLabel}: arrange_min_x_mm {req.ArrangeMinXMm.Value} mm is below the aux-reach gate — clamped up to {arrangeMinX.Value} mm.");
-            var (shiftedPath, shiftError) = ShiftPrinterPreset(req, arrangeMinX.Value);
+            var (shiftedPath, shiftError) = ShiftPrinterPreset(req, arrangeMinX.Value, effectiveReq.PrinterPresetPath);
             if (shiftError is not null || shiftedPath is null)
                 return (null, shiftError ?? "Could not shift the printer preset into the aux-reachable area.");
             effectiveReq = effectiveReq with { PrinterPresetPath = shiftedPath };
@@ -1045,8 +1112,14 @@ public static class SliceEngine
     {
         var (run, startError) = Start(req);
         if (run is null)
-            return (null, new SliceOutcome(false, startError ?? "Slicer could not start.", "error",
-                -1, null, null, "", "", false, "", null));
+        {
+            var tooBig = startError is not null
+                && startError.StartsWith(CodePlateTooBig + ":", StringComparison.Ordinal);
+            return (null, new SliceOutcome(false, startError ?? "Slicer could not start.",
+                tooBig ? "fit" : "error",
+                -1, null, null, "", "", false, "", null,
+                ErrorCode: tooBig ? CodePlateTooBig : null));
+        }
         while (true)
         {
             ct.ThrowIfCancellationRequested();
@@ -1664,6 +1737,28 @@ public static class SliceEngine
     /// or [x, y] arrays — via AuxReach.TryReadPrintableArea).
     /// Null when the preset cannot be read — fail-open; the
     /// slicer remains the arbiter of fit. Never throws.</summary>
+    /// <summary>Target-model bed for the converter guard:
+    /// the area validated/resized to the target model
+    /// (P2S/X2D 256x256, U1 270x270), so a mismatched preset
+    /// never refuses a plate the target printer can take —
+    /// or waves through one it cannot.</summary>
+    internal static string? TryBedMm(string? printerPresetPath, string? targetModel, bool isU1)
+    {
+        try
+        {
+            string? presetJson = null;
+            if (!string.IsNullOrWhiteSpace(printerPresetPath) && File.Exists(printerPresetPath!))
+                presetJson = File.ReadAllText(printerPresetPath!);
+            var (area, _, _) = AutoArrange.ResolvePrintableArea(
+                presetJson, targetModel, printerPresetPath, isU1);
+            var w = area.MaxX - area.MinX;
+            var d = area.MaxY - area.MinY;
+            if (w <= 0 || d <= 0) return null;
+            return $"{AuxReach.FormatCoord(w)}x{AuxReach.FormatCoord(d)}";
+        }
+        catch { return null; }
+    }
+
     internal static string? TryBedMm(string? printerPresetPath)
     {
         try

@@ -530,16 +530,232 @@ public static class Inspect3mf
         return (true, record, null);
     }
 
+    /// <summary>One selected-plate build item with its placed
+    /// (world-frame) bounds: build index, object id, the raw
+    /// 12-float transform, bounds, and the model_settings
+    /// identify/instance ids when the config names them.</summary>
+    public sealed record BuildItemBounds(
+        int Index, string ObjectId, double[] Transform,
+        (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ) Bounds,
+        string? IdentifyId, int? InstanceId);
+
+    /// <summary>Per-build-item placed bounds for the selected
+    /// plate, resolving component objects in external
+    /// 3D/Objects/*.model files (p:path) as well as the root
+    /// model — a real Bambu project keeps its meshes there, so
+    /// a root-only read sees no geometry at all. Plate
+    /// membership comes from model_settings model_instance
+    /// (object_id + instance_id = the instance_id-th build
+    /// item of that object); a bare model / single plate with
+    /// no instances selects every build item. A multi-plate
+    /// project whose selected plate names no instances is an
+    /// Error, never a guess (repacking another plate's objects
+    /// onto this one would be a wrong print). Never throws.</summary>
+    public static (List<BuildItemBounds>? Items, string? Error) ReadBuildItemBounds(string path, int plate)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                return (null, "3MF file does not exist.");
+            using var zip = ZipFile.OpenRead(path);
+            return ReadBuildItemBounds(zip, plate <= 0 ? 1 : plate);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"build-item bounds could not be read ({ex.Message}).");
+        }
+    }
+
+    internal static (List<BuildItemBounds>? Items, string? Error) ReadBuildItemBounds(ZipArchive zip, int plate)
+    {
+        try
+        {
+            var rootEntry = FindEntry(zip, "3D/3dmodel.model");
+            if (rootEntry is null) return (null, "3MF carries no 3D/3dmodel.model.");
+            // Parse every .model entry once: objects keyed by
+            // (entry, id), each with vertex bounds + components.
+            var modelEntries = zip.Entries
+                .Where(e => e.FullName.EndsWith(".model", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            long totalBytes = 0;
+            var objects = new Dictionary<(string File, string Id),
+                ((double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ)? Verts,
+                 List<(string File, string Id, double[] T)> Comps)>();
+            XDocument? rootDoc = null;
+            foreach (var entry in modelEntries)
+            {
+                totalBytes += entry.Length;
+                if (entry.Length > 128L * 1024 * 1024 || totalBytes > 256L * 1024 * 1024)
+                    return (null, $"model XML in the 3MF is over the bounds-read cap ({entry.FullName} {entry.Length} bytes).");
+                XDocument doc;
+                using (var stream = entry.Open()) doc = XDocument.Load(stream);
+                if (string.Equals(entry.FullName, rootEntry.FullName, StringComparison.OrdinalIgnoreCase))
+                    rootDoc = doc;
+                XNamespace ns = doc.Root?.Name.Namespace ?? XNamespace.None;
+                foreach (var obj in doc.Descendants(ns + "object"))
+                {
+                    var id = obj.Attribute("id")?.Value ?? "";
+                    if (id.Length == 0) continue;
+                    double minX = double.MaxValue, maxX = double.MinValue;
+                    double minY = double.MaxValue, maxY = double.MinValue;
+                    double minZ = double.MaxValue, maxZ = double.MinValue;
+                    var hasVerts = false;
+                    // Direct mesh only: Descendants would also
+                    // count a nested object's vertices twice.
+                    var mesh = obj.Element(ns + "mesh");
+                    if (mesh is not null)
+                        foreach (var v in mesh.Descendants(ns + "vertex"))
+                        {
+                            if (!TryCoord(v.Attribute("x")?.Value, out var x)
+                                || !TryCoord(v.Attribute("y")?.Value, out var y)
+                                || !TryCoord(v.Attribute("z")?.Value, out var z)) continue;
+                            hasVerts = true;
+                            minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
+                            minY = Math.Min(minY, y); maxY = Math.Max(maxY, y);
+                            minZ = Math.Min(minZ, z); maxZ = Math.Max(maxZ, z);
+                        }
+                    var comps = new List<(string, string, double[])>();
+                    var components = obj.Element(ns + "components");
+                    if (components is not null)
+                        foreach (var comp in components.Elements(ns + "component"))
+                        {
+                            var cid = comp.Attribute("objectid")?.Value ?? "";
+                            if (cid.Length == 0) continue;
+                            var pathAttr = comp.Attributes()
+                                .FirstOrDefault(a => a.Name.LocalName == "path")?.Value;
+                            var file = entry.FullName;
+                            if (!string.IsNullOrWhiteSpace(pathAttr))
+                            {
+                                var wanted = pathAttr.Trim().TrimStart('/').Replace('\\', '/');
+                                var match = modelEntries.FirstOrDefault(e =>
+                                    string.Equals(e.FullName, wanted, StringComparison.OrdinalIgnoreCase))
+                                    ?? modelEntries.FirstOrDefault(e =>
+                                        e.FullName.EndsWith("/" + wanted, StringComparison.OrdinalIgnoreCase));
+                                if (match is null)
+                                    return (null, $"component object {cid} points at '{pathAttr}', which is not in the 3MF.");
+                                file = match.FullName;
+                            }
+                            var t = ParseTransform(comp.Attribute("transform")?.Value)
+                                ?? new[] { 1.0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+                            comps.Add((file, cid, t));
+                        }
+                    if (hasVerts || comps.Count > 0)
+                        objects[(entry.FullName, id)] = (
+                            hasVerts ? (minX, maxX, minY, maxY, minZ, maxZ) : null, comps);
+                }
+            }
+            if (rootDoc?.Root is null) return (null, "3D/3dmodel.model did not parse.");
+            XNamespace rns = rootDoc.Root.Name.Namespace;
+            var build = rootDoc.Root.Element(rns + "build");
+            if (build is null) return (null, "3D/3dmodel.model carries no <build> items.");
+            var buildItems = new List<(string ObjectId, double[] Transform)>();
+            foreach (var item in build.Elements(rns + "item"))
+            {
+                var oid = item.Attribute("objectid")?.Value ?? "";
+                if (oid.Length == 0) continue;
+                var t = ParseTransform(item.Attribute("transform")?.Value)
+                    ?? new[] { 1.0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+                buildItems.Add((oid, t));
+            }
+            if (buildItems.Count == 0) return (null, "3D/3dmodel.model carries no <build> items.");
+
+            (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ)?
+                ObjectBounds(string file, string id, HashSet<(string, string)> seen, int depth)
+            {
+                if (depth > 8 || !seen.Add((file, id))
+                    || !objects.TryGetValue((file, id), out var o)) return null;
+                var acc = o.Verts;
+                foreach (var (cFile, cId, t) in o.Comps)
+                {
+                    var child = ObjectBounds(cFile, cId, seen, depth + 1);
+                    if (child is null) continue;
+                    var tb = TransformBounds(child.Value, t);
+                    acc = acc is null ? tb : (
+                        Math.Min(acc.Value.MinX, tb.MinX), Math.Max(acc.Value.MaxX, tb.MaxX),
+                        Math.Min(acc.Value.MinY, tb.MinY), Math.Max(acc.Value.MaxY, tb.MaxY),
+                        Math.Min(acc.Value.MinZ, tb.MinZ), Math.Max(acc.Value.MaxZ, tb.MaxZ));
+                }
+                seen.Remove((file, id));
+                return acc;
+            }
+
+            // Plate membership from model_settings.config.
+            var selected = new List<(int Index, string? IdentifyId, int? InstanceId)>();
+            var configEntry = FindEntry(zip, "Metadata/model_settings.config");
+            var plateCount = 0;
+            if (configEntry is not null && configEntry.Length <= MaxConfigBytes)
+            {
+                try
+                {
+                    XDocument config;
+                    using (var stream = configEntry.Open()) config = XDocument.Load(stream);
+                    var plates = config.Descendants("plate").ToList();
+                    plateCount = plates.Count;
+                    if (plate >= 1 && plate <= plates.Count)
+                    {
+                        foreach (var inst in plates[plate - 1].Descendants("model_instance"))
+                        {
+                            var objectId = MetadataValue(inst, "object_id")
+                                ?? inst.Attribute("object_id")?.Value ?? "";
+                            if (objectId.Length == 0) continue;
+                            var instanceText = MetadataValue(inst, "instance_id")
+                                ?? inst.Attribute("instance_id")?.Value;
+                            var instanceId = int.TryParse(instanceText, out var iv) ? iv : (int?)null;
+                            var identifyId = MetadataValue(inst, "identify_id")
+                                ?? inst.Attribute("identify_id")?.Value;
+                            // instance_id-th build item of this
+                            // object (build order = instance order).
+                            var occurrence = instanceId ?? 0;
+                            var seenCount = -1;
+                            var found = -1;
+                            for (var i = 0; i < buildItems.Count; i++)
+                            {
+                                if (buildItems[i].ObjectId != objectId) continue;
+                                seenCount++;
+                                if (seenCount == occurrence) { found = i; break; }
+                            }
+                            if (found < 0)
+                                return (null, $"plate {plate} instance {objectId}/{occurrence} has no matching build item.");
+                            selected.Add((found, identifyId, instanceId));
+                        }
+                    }
+                }
+                catch { selected.Clear(); plateCount = 0; }
+            }
+            if (selected.Count == 0)
+            {
+                if (plateCount > 1)
+                    return (null, $"plate {plate} of {plateCount} names no model instances in model_settings.config, so its objects cannot be identified for repacking.");
+                selected = buildItems.Select((_, i) => (i, (string?)null, (int?)null)).ToList();
+            }
+            var items = new List<BuildItemBounds>();
+            foreach (var (index, identifyId, instanceId) in selected)
+            {
+                var (oid, transform) = buildItems[index];
+                var ob = ObjectBounds(rootEntry.FullName, oid,
+                    new HashSet<(string, string)>(), 0);
+                if (ob is null)
+                    return (null, $"object {oid} on plate {plate} has no readable geometry bounds (mesh/components not found).");
+                items.Add(new BuildItemBounds(index, oid, transform,
+                    TransformBounds(ob.Value, transform), identifyId, instanceId));
+            }
+            return (items, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"build-item bounds could not be read ({ex.Message}).");
+        }
+    }
+
     /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
     /// B3): the selected plate's placed bounds in the plate's
     /// own frame. First source: Metadata/plate_N.json (its
     /// bbox_objects are already plate-frame — AuxReach.
-    /// ReadPlateBounds). Second: 3dmodel.model vertices +
-    /// build-item transforms, with the plate-grid offset
-    /// (307.2 mm pitch, plate 1 at the origin) subtracted for
-    /// plates past 1 — the same rule as tools/3mf-to-stl.py.
-    /// Null when neither source yields bounds (fail-open).
-    /// Never throws.</summary>
+    /// ReadPlateBounds). Second: per-build-item bounds
+    /// (ReadBuildItemBounds, external component files included)
+    /// with the plate-grid offset (307.2 mm pitch, plate 1 at
+    /// the origin) subtracted for plates past 1. Null when
+    /// neither source yields bounds (fail-open). Never throws.</summary>
     public static (double MinX, double MaxX, double MinY, double MaxY)? ComputePlacedBounds(
         ZipArchive zip, int plate, List<string> onPlateIds, bool isBareModel)
     {
@@ -548,80 +764,20 @@ public static class Inspect3mf
             var jsonBounds = AuxReach.ReadPlateBounds(zip, plate);
             if (jsonBounds is not null)
                 return (jsonBounds.Value.MinX, jsonBounds.Value.MaxX, jsonBounds.Value.MinY, jsonBounds.Value.MaxY);
-            var modelEntry = FindEntry(zip, "3D/3dmodel.model");
-            if (modelEntry is null || modelEntry.Length > 64L * 1024 * 1024) return null;
-            using var stream = modelEntry.Open();
-            var doc = XDocument.Load(stream);
-            XNamespace ns = doc.Root?.Name.Namespace ?? XNamespace.None;
-            var objects = new Dictionary<string, (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ, List<(string ChildId, double[] T)>)>(StringComparer.Ordinal);
-            foreach (var obj in doc.Descendants(ns + "object"))
+            var (items, _) = ReadBuildItemBounds(zip, plate <= 0 ? 1 : plate);
+            if (items is null || items.Count == 0) return null;
+            double minX = double.MaxValue, maxX = double.MinValue;
+            double minY = double.MaxValue, maxY = double.MinValue;
+            foreach (var item in items)
             {
-                var id = obj.Attribute("id")?.Value ?? "";
-                if (id.Length == 0) continue;
-                double minX = double.MaxValue, maxX = double.MinValue, minY = double.MaxValue, maxY = double.MinValue, minZ = double.MaxValue, maxZ = double.MinValue;
-                var hasVerts = false;
-                foreach (var v in obj.Descendants(ns + "vertex"))
-                {
-                    if (!TryCoord(v.Attribute("x")?.Value, out var x) || !TryCoord(v.Attribute("y")?.Value, out var y) || !TryCoord(v.Attribute("z")?.Value, out var z)) continue;
-                    hasVerts = true;
-                    minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
-                    minY = Math.Min(minY, y); maxY = Math.Max(maxY, y);
-                    minZ = Math.Min(minZ, z); maxZ = Math.Max(maxZ, z);
-                }
-                var comps = new List<(string, double[])>();
-                foreach (var comp in obj.Descendants(ns + "component"))
-                {
-                    var cid = comp.Attribute("objectid")?.Value ?? "";
-                    var t = ParseTransform(comp.Attribute("transform")?.Value);
-                    if (cid.Length > 0 && t is not null) comps.Add((cid, t));
-                }
-                if (hasVerts || comps.Count > 0)
-                    objects[id] = (minX, maxX, minY, maxY, minZ, maxZ, comps);
+                minX = Math.Min(minX, item.Bounds.MinX); maxX = Math.Max(maxX, item.Bounds.MaxX);
+                minY = Math.Min(minY, item.Bounds.MinY); maxY = Math.Max(maxY, item.Bounds.MaxY);
             }
-            (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ)? ObjectBounds(string id, HashSet<string> seen, int depth)
-            {
-                if (depth > 5 || !seen.Add(id) || !objects.TryGetValue(id, out var o)) return null;
-                (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ)? acc = null;
-                if (o.MinX <= o.MaxX)
-                    acc = (o.MinX, o.MaxX, o.MinY, o.MaxY, o.MinZ, o.MaxZ);
-                foreach (var (childId, t) in o.Item7)
-                {
-                    var child = ObjectBounds(childId, seen, depth + 1);
-                    if (child is null) continue;
-                    var tb = TransformBounds(child.Value, t);
-                    acc = acc is null ? tb : (Math.Min(acc.Value.MinX, tb.MinX), Math.Max(acc.Value.MaxX, tb.MaxX),
-                        Math.Min(acc.Value.MinY, tb.MinY), Math.Max(acc.Value.MaxY, tb.MaxY),
-                        Math.Min(acc.Value.MinZ, tb.MinZ), Math.Max(acc.Value.MaxZ, tb.MaxZ));
-                }
-                seen.Remove(id);
-                return acc;
-            }
-            (double MinX, double MaxX, double MinY, double MaxY, double MinZ, double MaxZ)? union = null;
-            var build = doc.Root?.Element(ns + "build");
-            if (build is null) return null;
-            var wanted = new HashSet<string>(onPlateIds, StringComparer.Ordinal);
-            foreach (var item in build.Elements(ns + "item"))
-            {
-                var oid = item.Attribute("objectid")?.Value ?? "";
-                if (oid.Length == 0) continue;
-                if (!isBareModel && wanted.Count > 0 && !wanted.Contains(oid)) continue;
-                var ob = ObjectBounds(oid, new HashSet<string>(StringComparer.Ordinal), 0);
-                if (ob is null) continue;
-                var t = ParseTransform(item.Attribute("transform")?.Value);
-                var wb = t is null ? ob.Value : TransformBounds(ob.Value, t);
-                union = union is null ? wb : (Math.Min(union.Value.MinX, wb.MinX), Math.Max(union.Value.MaxX, wb.MaxX),
-                    Math.Min(union.Value.MinY, wb.MinY), Math.Max(union.Value.MaxY, wb.MaxY),
-                    Math.Min(union.Value.MinZ, wb.MinZ), Math.Max(union.Value.MaxZ, wb.MaxZ));
-            }
-            if (union is null) return null;
-            // Plate-grid offset (3mf-to-stl.py): plate 1 at the
-            // origin; later plates sit one 307.2 mm pitch right
-            // (2-col grid) / down per cell.
             var col = (plate - 1) % 2;
             var row = (plate - 1) / 2;
-            var offX = col * 307.2;
-            var offY = row * 307.2;
-            return (union.Value.MinX - offX, union.Value.MaxX - offX, union.Value.MinY - offY, union.Value.MaxY - offY);
+            var offX = plate <= 1 ? 0 : col * 307.2;
+            var offY = plate <= 1 ? 0 : row * 307.2;
+            return (minX - offX, maxX - offX, minY - offY, maxY - offY);
         }
         catch { return null; }
     }
@@ -648,9 +804,16 @@ public static class Inspect3mf
         foreach (var y in new[] { b.MinY, b.MaxY })
         foreach (var z in new[] { b.MinZ, b.MaxZ })
         {
-            var nx = t[0] * x + t[1] * y + t[2] * z + t[3];
-            var ny = t[4] * x + t[5] * y + t[6] * z + t[7];
-            var nz = t[8] * x + t[9] * y + t[10] * z + t[11];
+            // 3MF transform: 12 floats, row-major 3x3 linear
+            // part in t[0..8], translation in t[9..11] (the
+            // same reading as tools/3mf-to-stl.py parse_transform,
+            // proven on real Bambu files: identity + centre is
+            // "1 0 0 0 1 0 0 0 1 128 128 z"). The old t[3]/t[7]
+            // translation reading sheared every explicit-
+            // transform file instead of moving it.
+            var nx = t[0] * x + t[1] * y + t[2] * z + t[9];
+            var ny = t[3] * x + t[4] * y + t[5] * z + t[10];
+            var nz = t[6] * x + t[7] * y + t[8] * z + t[11];
             minX = Math.Min(minX, nx); maxX = Math.Max(maxX, nx);
             minY = Math.Min(minY, ny); maxY = Math.Max(maxY, ny);
             minZ = Math.Min(minZ, nz); maxZ = Math.Max(maxZ, nz);
@@ -661,23 +824,30 @@ public static class Inspect3mf
     /// <summary>BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240,
     /// B3): fail BEFORE the slicer when the selected plate's
     /// placed bounds are not fully inside the printer preset's
-    /// printable_area. A plate wider/deeper than the bed fails
-    /// as slice_plate_too_big; anything else not fully inside
-    /// fails as slice_empty_plate with the spec wording.
+    /// printable_area (validated/resized to the target model
+    /// bed). A plate wider/deeper than the bed reports
+    /// slice_plate_too_big — the caller no longer refuses on
+    /// it: SliceEngine repacks the plate's objects onto the
+    /// target bed first and that code is only terminal after
+    /// the repack fails. Anything else not fully inside
+    /// reports slice_empty_plate (auto-arrange translates it).
     /// (true, null, null) when the bounds are inside, unknown
     /// (fail-open), or the preset has no usable area.</summary>
     public static (bool Ok, string? ErrorCode, string? Reason) CheckPlacedBounds(
-        Inspection inspection, string? printerPresetJson, string fileName)
+        Inspection inspection, string? printerPresetJson, string fileName, bool isU1 = false)
     {
         if (inspection.PlacedBounds is null) return (true, null, null);
         // 2026.1212.2136: a missing preset / no printable_area
         // no longer fails open — the fallback area (model /
         // preset name / default 256x256, U1 270x270) is used
         // and named in the reason. fileName carries the target
-        // model from the poller.
+        // model from the poller. The area is validated against
+        // the TARGET model bed (P2S/X2D 256x256, U1 270x270):
+        // a preset printable_area that mismatches the target
+        // model is resized to that bed, never trusted blindly.
         var (resolvedArea, areaSource, _) = AutoArrange.ResolvePrintableArea(
             printerPresetJson, fileName, null,
-            isU1: (fileName ?? "").ToLowerInvariant().Contains("u1"));
+            isU1: isU1 || (fileName ?? "").ToLowerInvariant().Contains("u1"));
         var area = ((double MinX, double MaxX, double MinY, double MaxY)?)resolvedArea;
         var b = inspection.PlacedBounds.Value;
         var bedW = area.Value.MaxX - area.Value.MinX;
@@ -688,7 +858,7 @@ public static class Inspect3mf
         string F(double v) => AuxReach.FormatCoord(v);
         if (w > bedW + 0.5 || d > bedD + 0.5)
             return (false, SliceEngine.CodePlateTooBig,
-                $"Plate {plate} of {fileName} is {F(w)} x {F(d)} mm (placed bounds {F(b.MinX)}–{F(b.MaxX)} × {F(b.MinY)}–{F(b.MaxY)}), larger than the {F(bedW)} x {F(bedD)} mm bed ({areaSource}). Shrink or split the model and re-queue.");
+                $"Plate {plate} of {fileName} is {F(w)} x {F(d)} mm (placed bounds {F(b.MinX)}–{F(b.MaxX)} × {F(b.MinY)}–{F(b.MaxY)}), larger than the {F(bedW)} x {F(bedD)} mm target bed ({areaSource}); the software resizes the plate to the target model and repacks the individual objects onto it before slicing, and only refuses if that repack fails (a single object larger than the bed is never silently scaled).");
         const double tol = 0.5;
         if (b.MinX < area.Value.MinX - tol || b.MaxX > area.Value.MaxX + tol
             || b.MinY < area.Value.MinY - tol || b.MaxY > area.Value.MaxY + tol)

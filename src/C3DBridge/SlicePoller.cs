@@ -668,23 +668,23 @@ public sealed class SlicePoller
             {
                 string? presetJson = null;
                 try { presetJson = File.Exists(printerJson) ? File.ReadAllText(printerJson) : null; } catch { /* fail-open */ }
-                var (boundsOk, boundsCode, boundsReason) = Inspect3mf.CheckPlacedBounds(inspection, presetJson, job.TargetModel ?? Path.GetFileName(inputPath));
-                if (!boundsOk && boundsCode == SliceEngine.CodeEmptyPlate)
+                var (boundsOk, boundsCode, boundsReason) = Inspect3mf.CheckPlacedBounds(inspection, presetJson, job.TargetModel ?? Path.GetFileName(inputPath),
+                    isU1: isSnapmakerOrca || IsU1Target(job.TargetModel));
+                if (!boundsOk)
                 {
-                    // AUTO-ARRANGE (2026.1211.2016): off-plate
-                    // but bed-sized is no longer a refusal —
-                    // SliceEngine.Start translates the plate
-                    // onto the bed itself (centred-at-0,0
-                    // models included). Only a plate larger
-                    // than the bed still refuses here.
-                    Program.Log($"[slice] Job {job.SliceJobId}: plate sits off the bed ({boundsReason}) — software will auto-arrange it onto the plate.");
-                }
-                else if (!boundsOk)
-                {
-                    Program.Log($"[slice] Job {job.SliceJobId}: plate pre-check refused the slice ({boundsCode}): {boundsReason}");
-                    await ReportSliceFailedAsync(job, boundsReason!, ct, boundsCode);
-                    RetainFailedSliceDir(workDir, job.SliceJobId);
-                    return;
+                    // AUTO-ARRANGE + PLATE RESIZE (Marlena,
+                    // Dec 12 22:40): neither off-plate nor
+                    // plate-too-big refuses here any more.
+                    // SliceEngine.Start slices on the target
+                    // printer's model: the preset area is
+                    // resized to that bed, an off-plate plate
+                    // is translated on, and an oversize plate
+                    // union is repacked object-by-object onto
+                    // the target bed. slice_plate_too_big is
+                    // terminal only after that repack fails
+                    // (single object larger than the bed is
+                    // never silently scaled).
+                    Program.Log($"[slice] Job {job.SliceJobId}: plate pre-check ({boundsCode}): {boundsReason} Software will resize/repack it onto the target bed before slicing.");
                 }
             }
         }
@@ -772,8 +772,52 @@ public sealed class SlicePoller
             // quantity path (extractItemId set) keeps its
             // single-instance extraction untouched.
             var plateArg = isSnapmakerOrca && extractItemId is null ? (job.Plate <= 0 ? 1 : job.Plate) : 0;
-            var bedArg = plateArg > 0 ? SliceEngine.TryBedMm(printerJson) : null;
-            var (convOk, convReason) = await SliceEngine.Convert3mfToStlAsync(inputPath, stlPath, _config.LithophanePythonPath, _scripts, ct, extractItemId, plateArg, bedArg);
+            // Bed guard validated against the TARGET model
+            // (U1 270x270), not a mismatched preset's area.
+            var bedArg = plateArg > 0
+                ? SliceEngine.TryBedMm(printerJson, job.TargetModel, isSnapmakerOrca || IsU1Target(job.TargetModel))
+                : null;
+            var convertInputPath = inputPath;
+            if (isSnapmakerOrca && extractItemId is null && quantity == 1)
+            {
+                // PLATE RESIZE for the U1 path: Snapmaker Orca
+                // cannot take the 3MF, so an oversize plate
+                // union is repacked onto the U1 bed in the 3MF
+                // BEFORE the plate is converted to STL —
+                // converting first would merge the oversize
+                // layout into one mesh that can no longer be
+                // repacked. Best-effort inspection: an
+                // unreadable plate converts as before and the
+                // converter/slicer remain the arbiters.
+                var (u1InspOk, u1Insp, _) = Inspect3mf.Inspect(inputPath, job.Plate);
+                if (u1InspOk && u1Insp?.PlacedBounds is { } u1Bounds)
+                {
+                    string? u1PresetJson = null;
+                    try { u1PresetJson = File.Exists(printerJson) ? File.ReadAllText(printerJson) : null; } catch { /* fallback area */ }
+                    var (u1Area, _, _) = AutoArrange.ResolvePrintableArea(
+                        u1PresetJson, job.TargetModel, printerJson, isU1: true);
+                    if (!AutoArrange.FitsSize(u1Bounds, u1Area))
+                    {
+                        var repacked = AutoArrange.TryArrangeDetailed(
+                            inputPath, Path.Combine(workDir, "repack"), job.Plate, printerJson,
+                            job.ArrangeMinXMm, printerModel: job.TargetModel, isU1: true);
+                        if (repacked.Note is not null)
+                            Program.Log($"[slice] Job {job.SliceJobId}: {repacked.Note}.");
+                        if (repacked.FatalReason is not null)
+                        {
+                            await ReportSliceFailedAsync(job,
+                                repacked.FatalCode is not null
+                                    ? $"{repacked.FatalCode}: {repacked.FatalReason}"
+                                    : repacked.FatalReason,
+                                ct, repacked.FatalCode);
+                            RetainFailedSliceDir(workDir, job.SliceJobId);
+                            return;
+                        }
+                        convertInputPath = repacked.Path;
+                    }
+                }
+            }
+            var (convOk, convReason) = await SliceEngine.Convert3mfToStlAsync(convertInputPath, stlPath, _config.LithophanePythonPath, _scripts, ct, extractItemId, plateArg, bedArg);
             if (!convOk)
             {
                 Program.Log($"[slice] Job {job.SliceJobId}: 3MF-to-STL conversion failed ({convReason}).");
@@ -984,7 +1028,13 @@ public sealed class SlicePoller
         if (run is null)
         {
             Program.Log($"[slice] Job {job.SliceJobId}: could not start the slicer ({startError}).");
-            await ReportSliceFailedAsync(job, startError ?? "Could not start the slicer.", ct);
+            // A repack that could not fit the plate reports
+            // the named slice_plate_too_big code (only after
+            // the repack attempt, never as a pre-check).
+            var startCode = startError is not null
+                && startError.StartsWith(SliceEngine.CodePlateTooBig + ":", StringComparison.Ordinal)
+                ? SliceEngine.CodePlateTooBig : null;
+            await ReportSliceFailedAsync(job, startError ?? "Could not start the slicer.", ct, startCode);
             RetainFailedSliceDir(workDir, job.SliceJobId);
             return;
         }
