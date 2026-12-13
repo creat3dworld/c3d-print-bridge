@@ -437,6 +437,18 @@ internal static class FtpsHealth
             Persist();
         }
     }
+    /// <summary>2026.1213.1830-identity-sticky-live-ip: identity merge/promotion
+    /// proves prior FTPS failures were against stale identity/address — clear
+    /// them so live printer is not FTPS-blocked by its purged twin.</summary>
+    internal static void ClearForIdentityChange(string canon)
+    {
+        lock (Gate)
+        {
+            Failures.TryRemove(canon, out _); Stalls.TryRemove(canon, out _);
+            Persist();
+        }
+        Program.Log($"[identity] Cleared stale-identity FTPS failure history for {canon}.");
+    }
     private static readonly ConcurrentDictionary<string, List<DateTime>> Failures =
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, List<DateTime>> Stalls =

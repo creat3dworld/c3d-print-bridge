@@ -66,12 +66,30 @@ public sealed class PrinterRegistry
             {
                 changed = true;
                 Program.Log($"[identity] Purging stale duplicate printer '{twin.Name}' at {twin.Ip} — same serial as '{keep.Name}' at {keep.Ip}; identity merges by serial.");
+                // 2026.1213.1830-identity-sticky-live-ip: promote healed live IP.
+                // Keep-entry at stale address (its IP == purged
+                // twin's IP-as-name) must not stay primary with
+                // live address demoted to second — that flip
+                // retargeted FTPS/HMS each push. Twin's healed
+                // IP becomes primary, stale stays fallback, and
+                // stale-identity FTPS failures clear.
+                var promote = NameIsIp(twin.Name)
+                    && string.Equals(keep.Ip.Trim(), twin.Name.Trim(), StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(twin.Ip.Trim(), keep.Ip.Trim(), StringComparison.OrdinalIgnoreCase);
+                if (promote)
+                {
+                    Program.Log($"[identity] Promoting healed live address {twin.Ip.Trim()} to primary for '{keep.Name}' (stale {keep.Ip.Trim()} kept as fallback).");
+                    keep = keep with { Ip = twin.Ip.Trim(), SecondAddress = keep.Ip.Trim() };
+                    FtpsHealth.ClearForIdentityChange("serial:" + (keep.Serial ?? "").Trim());
+                }
                 keep = keep with
                 {
                     AccessCode = string.IsNullOrWhiteSpace(keep.AccessCode) ? twin.AccessCode : keep.AccessCode,
                     Mac = string.IsNullOrWhiteSpace(keep.Mac) ? twin.Mac : keep.Mac,
-                    SecondAddress = !string.IsNullOrWhiteSpace(keep.SecondAddress) ? keep.SecondAddress
-                        : (!string.Equals(twin.Ip.Trim(), keep.Ip.Trim(), StringComparison.OrdinalIgnoreCase) ? twin.Ip.Trim() : twin.SecondAddress),
+                    SecondAddress = !string.IsNullOrWhiteSpace(keep.SecondAddress)
+                        && !string.Equals(keep.SecondAddress.Trim(), keep.Ip.Trim(), StringComparison.OrdinalIgnoreCase) ? keep.SecondAddress
+                        : (!string.Equals(twin.Ip.Trim(), keep.Ip.Trim(), StringComparison.OrdinalIgnoreCase) ? twin.Ip.Trim()
+                            : (!string.Equals((twin.SecondAddress ?? "").Trim(), keep.Ip.Trim(), StringComparison.OrdinalIgnoreCase) ? twin.SecondAddress : null)),
                 };
             }
             if (NameIsIp(keep.Name))
