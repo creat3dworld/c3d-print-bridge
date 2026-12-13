@@ -1347,29 +1347,94 @@ public static class BambuPlatePackager
     }
 
 
-    /// <summary>PREVIEW RECOLOUR (2026.1213.0925-colour-spaghetti-u1-dispatch):
-    /// rewrite filament_colour in the embedded G-code header and
-    /// project_settings.config to the job's colour per position,
-    /// so the printer preview shows the colour actually printing
-    /// (live Dec 13: black collar previewed green). Temp plate
-    /// only; md5 refreshed; verified by re-read. Never throws.</summary>
+    /// <summary>PREVIEW RECOLOUR (2026.1213.0925-colour-
+    /// spaghetti-u1-dispatch, completed 2026.1213.1030-
+    /// preview-thumb-sku-lookup): make the printer preview
+    /// show the colour actually printing. Live Dec 13: a
+    /// PETG Black collar previewed green (#00AE42 declared)
+    /// because the first version rewrote ONLY
+    /// filament_colour (G-code header + project_settings.
+    /// config) and copied the rendered preview image
+    /// through untouched. Now every preview surface is
+    /// recoloured to the job colour per position:
+    /// filament_colour header, project_settings.config,
+    /// Metadata/plate_N.png / top_N.png (incl. _small;
+    /// pick_N.png is an object-id mask and is NEVER
+    /// recoloured), and embedded `; thumbnail begin` PNG
+    /// blocks in plate_1.gcode — exact pixels first, then
+    /// shade/dominant-hue fallback (ThumbnailRenderer.
+    /// TryRecolourPng). Temp plate only; md5 refreshed;
+    /// verified by re-read. Every skip (no PNG in plate,
+    /// no header line, config without filament_colour,
+    /// pixels matching nothing) is named in Detail — the
+    /// caller logs it; nothing is silent. Never throws.</summary>
     internal static (bool Ok, string? Path, string Detail) TryRecolorPlateColours(
         string platePath, string outputPath, IReadOnlyDictionary<int,string> hexByPosition)
     {
         try {
-            if (hexByPosition.Count==0) return (true,null,"no recolour needed");
+            if (hexByPosition.Count==0) return (true,null,"preview recolour skipped: no job colour position given");
             using var source = ZipFile.OpenRead(platePath);
             var gcodeEntry = source.GetEntry("Metadata/plate_1.gcode");
-            if (gcodeEntry is null) return (false,null,"no plate gcode");
+            if (gcodeEntry is null) return (false,null,"preview recolour failed: no Metadata/plate_1.gcode in plate");
             string gcode;
             using (var r=new StreamReader(gcodeEntry.Open())) gcode=r.ReadToEnd();
-            var changed=false;
+            var notes=new List<string>();
+            // Declared colours BEFORE the rewrite — the PNG
+            // shade match keys off these, so capture first.
+            var declared=new List<string>();
+            var headerSeen=false;
+            var headerChanged=false;
             gcode = Regex.Replace(gcode, @"(?m)^;\s*filament_colour\s*=.*$", m=>{
+                headerSeen=true;
                 var vals=m.Value.Split('=',2)[1].Split(';').Select(v=>v.Trim()).ToList();
-                foreach(var kv in hexByPosition){ while(vals.Count<=kv.Key) vals.Add(kv.Value); if(vals[kv.Key]!=kv.Value){vals[kv.Key]=kv.Value; changed=true;} }
+                if (declared.Count==0) declared.AddRange(vals);
+                foreach(var kv in hexByPosition){ while(vals.Count<=kv.Key) vals.Add(kv.Value); if(!vals[kv.Key].Equals(kv.Value,StringComparison.OrdinalIgnoreCase)){vals[kv.Key]=kv.Value; headerChanged=true;} }
                 return "; filament_colour = "+string.Join(";",vals);
             }, RegexOptions.None, TimeSpan.FromSeconds(5));
-            if (!changed) return (true,null,"preview colour already matches job");
+            if (!headerSeen)
+                notes.Add("filament_colour header line absent, header not recoloured");
+            else if (headerChanged)
+                notes.Add("filament_colour "+string.Join(", ",hexByPosition.Select(kv=>
+                    $"{(kv.Key<declared.Count?declared[kv.Key]:"(none)")}->{kv.Value}")));
+            else
+                notes.Add("filament_colour already matches job colour");
+            // Pixel map: declared -> job per position. When
+            // the header already matches (an earlier dispatch
+            // recoloured it but not the PNG), the declared
+            // colour is gone from the header — pass null so
+            // the dominant-hue shade fallback still fixes a
+            // stale green plate_1.png. Same when the header
+            // line is absent entirely.
+            var pixelMap=new List<(string?,string)>();
+            foreach(var kv in hexByPosition)
+            {
+                var from = kv.Key<declared.Count ? declared[kv.Key] : null;
+                pixelMap.Add((from is not null && !from.Equals(kv.Value,StringComparison.OrdinalIgnoreCase) ? from : null, kv.Value));
+            }
+            var (thumbText, thumbBlocks, _, thumbDetail) =
+                ThumbnailRenderer.RecolourEmbeddedThumbnails(gcode, pixelMap);
+            if (thumbBlocks>0) gcode=thumbText;
+            notes.Add(thumbDetail);
+            // Plate preview PNGs, recoloured in memory first
+            // so a no-change plate is never rewritten.
+            var pngBytes=new Dictionary<string,byte[]>(StringComparer.OrdinalIgnoreCase);
+            var pngSeen=false;
+            foreach(var entry in source.Entries)
+            {
+                if (!Regex.IsMatch(entry.FullName, @"^Metadata/(plate|top)_\d+(_small)?\.png$", RegexOptions.IgnoreCase))
+                    continue;
+                pngSeen=true;
+                byte[] original;
+                using (var ms=new MemoryStream()) { using var es=entry.Open(); es.CopyTo(ms); original=ms.ToArray(); }
+                var result=ThumbnailRenderer.TryRecolourPng(original, pixelMap);
+                if (result.Png is not null) pngBytes[entry.FullName]=result.Png;
+                notes.Add($"{entry.FullName} {result.Detail}");
+            }
+            if (!pngSeen)
+                notes.Add("plate PNG skipped: no Metadata/plate_1.png/top_1.png in plate (packaged plates carry none; preview comes from filament_colour)");
+            var changed=headerChanged || thumbBlocks>0 || pngBytes.Count>0;
+            if (!changed)
+                return (true,null,"preview recolour: nothing changed — "+string.Join("; ",notes));
             var tmp=outputPath+".tmp";
             using (var outStream=new FileStream(tmp,FileMode.Create,FileAccess.Write,FileShare.None))
             using (var zip=new ZipArchive(outStream,ZipArchiveMode.Create))
@@ -1380,11 +1445,14 @@ public static class BambuPlatePackager
                         AddText(zip,name,gcode,CompressionLevel.Optimal);
                     else if (name.Equals("Metadata/plate_1.gcode.md5",StringComparison.OrdinalIgnoreCase))
                         AddText(zip,name,ComputeMd5HexOfText(gcode),CompressionLevel.NoCompression);
+                    else if (pngBytes.TryGetValue(name,out var recolouredPng))
+                        AddBytes(zip,name,recolouredPng,CompressionLevel.Optimal);
                     else if (name.EndsWith("project_settings.config",StringComparison.OrdinalIgnoreCase)){
                         string cfg; using(var r=new StreamReader(entry.Open())) cfg=r.ReadToEnd();
                         try{ var node=JsonNode.Parse(cfg) as JsonObject;
-                            if(node?["filament_colour"] is JsonArray arr){ foreach(var kv in hexByPosition){ while(arr.Count<=kv.Key) arr.Add(kv.Value); arr[kv.Key]=kv.Value; } cfg=node.ToJsonString(); }
-                        }catch{}
+                            if(node?["filament_colour"] is JsonArray arr){ foreach(var kv in hexByPosition){ while(arr.Count<=kv.Key) arr.Add(kv.Value); arr[kv.Key]=kv.Value; } cfg=node.ToJsonString(); notes.Add("project_settings.config filament_colour updated"); }
+                            else notes.Add("project_settings.config skipped: no filament_colour array");
+                        }catch(Exception ex){ notes.Add($"project_settings.config skipped: {ex.Message}"); }
                         AddText(zip,name,cfg,CompressionLevel.NoCompression);
                     } else {
                         var copy=zip.CreateEntry(name,CompressionLevel.Optimal);
@@ -1393,22 +1461,74 @@ public static class BambuPlatePackager
                 }
             }
             File.Move(tmp,outputPath,overwrite:true);
-            var (fils,_)=ReadPlateFilaments(outputPath);
-            foreach(var kv in hexByPosition)
-                if(kv.Key>=fils.Count || !fils[kv.Key].Color.Equals(kv.Value,StringComparison.OrdinalIgnoreCase))
-                { try{File.Delete(outputPath);}catch{} return (false,null,"recolour verify failed"); }
-            return (true,outputPath,"preview recoloured to job colour");
-        } catch(Exception ex){ return (false,null,ex.Message); }
+            if (headerSeen)
+            {
+                var (fils,_)=ReadPlateFilaments(outputPath);
+                foreach(var kv in hexByPosition)
+                    if(kv.Key>=fils.Count || !fils[kv.Key].Color.Equals(kv.Value,StringComparison.OrdinalIgnoreCase))
+                    { try{File.Delete(outputPath);}catch{} return (false,null,"preview recolour verify failed: filament_colour did not re-read as the job colour"); }
+            }
+            foreach(var kv in pngBytes)
+                if (ThumbnailRenderer.PngSize(kv.Value) is null)
+                { try{File.Delete(outputPath);}catch{} return (false,null,$"preview recolour verify failed: recoloured {kv.Key} is not a readable PNG"); }
+            return (true,outputPath,"preview recoloured to job colour: "+string.Join("; ",notes));
+        } catch(Exception ex){ return (false,null,$"preview recolour failed: {ex.Message}"); }
     }
     private static string ComputeMd5HexOfText(string text){
         var bytes=Encoding.UTF8.GetBytes(text);
         return Convert.ToHexString(MD5.HashData(bytes)).ToLowerInvariant();
     }
-    internal static string? HexForColourName(string? name) => (name??"").Trim().ToLowerInvariant() switch {
+
+    /// <summary>Job colour name -> preview hex. Exact table
+    /// first, then the SHADE FALLBACK (2026.1213.1030-
+    /// preview-thumb-sku-lookup): shade-qualified names the
+    /// shop actually uses ("Dark Green", "Light Blue",
+    /// "Matte Black") used to resolve to null and the whole
+    /// preview recolour silently skipped. A shade prefix
+    /// darkens/lightens the base colour; a base colour word
+    /// anywhere in the name ("Sky Blue", "Translucent
+    /// Teal") resolves to that base. Preview approximation
+    /// only — tray matching keeps its own tables. Null when
+    /// nothing resolves; the caller logs that skip.</summary>
+    internal static string? HexForColourName(string? name)
+    {
+        var n=(name??"").Trim().ToLowerInvariant();
+        if (n.Length==0) return null;
+        if (Regex.IsMatch(n,"^#?[0-9a-f]{6}([0-9a-f]{2})?$"))
+            return "#"+n.TrimStart('#')[..6].ToUpperInvariant();
+        if (BaseHexForColourName(n) is { } exact) return exact;
+        foreach(var (prefix,scale,lighten) in new[]{("dark ",0.6,0.0),("deep ",0.7,0.0),("light ",1.0,0.45),("pale ",1.0,0.55),("bright ",1.15,0.1),("matte ",0.85,0.0),("glossy ",1.0,0.0),("silk ",1.0,0.1)})
+        {
+            if (!n.StartsWith(prefix,StringComparison.Ordinal)) continue;
+            var rest=n[prefix.Length..].Trim();
+            var baseHex=BaseHexForColourName(rest) ?? BaseWordHex(rest);
+            if (baseHex is not null) return ShadeHex(baseHex,scale,lighten);
+        }
+        return BaseWordHex(n);
+    }
+    private static string? BaseWordHex(string n)
+    {
+        foreach(var word in n.Split(new[]{' ','-','/'},StringSplitOptions.RemoveEmptyEntries))
+            if (BaseHexForColourName(word) is { } hex) return hex;
+        return null;
+    }
+    private static string ShadeHex(string hex,double scale,double lighten)
+    {
+        var r=Convert.ToInt32(hex.Substring(1,2),16);
+        var g=Convert.ToInt32(hex.Substring(3,2),16);
+        var b=Convert.ToInt32(hex.Substring(5,2),16);
+        int Ch(int v)=>Math.Clamp((int)Math.Round(v*scale+(255-v*scale)*lighten),0,255);
+        return $"#{Ch(r):X2}{Ch(g):X2}{Ch(b):X2}";
+    }
+    private static string? BaseHexForColourName(string n) => n switch {
         "black"=>"#000000","white"=>"#FFFFFF","red"=>"#E72F1D","blue"=>"#1E88E5",
         "green"=>"#00AE42","yellow"=>"#F4EE2A","orange"=>"#FF6A13","purple"=>"#5E43B7",
         "pink"=>"#F55A74","grey"=>"#8E9089","gray"=>"#8E9089","brown"=>"#9D432C","gold"=>"#E4BD68",
-        _=> (name!=null && Regex.IsMatch(name.Trim(),"^#?[0-9A-Fa-f]{6}$")) ? "#"+name.Trim().TrimStart('#').ToUpperInvariant() : null
+        "teal"=>"#008080","cyan"=>"#00B7EB","magenta"=>"#D6006D","silver"=>"#C0C0C0",
+        "beige"=>"#D9C7A7","cream"=>"#FFF3D6","navy"=>"#0A2989","maroon"=>"#7B1E26",
+        "olive"=>"#6B7F3E","lime"=>"#9ACD32","turquoise"=>"#40C4B8","violet"=>"#7A4FA3",
+        "indigo"=>"#3F51B5","clear"=>"#E8E8E8","natural"=>"#E8E0CC",
+        _=>null
     };
 
     private static GcodeHeader ParseGcodeHeader(Stream stream)
@@ -1609,6 +1729,13 @@ public static class BambuPlatePackager
         var entry = zip.CreateEntry(name, level);
         using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         writer.Write(text);
+    }
+
+    private static void AddBytes(ZipArchive zip, string name, byte[] bytes, CompressionLevel level)
+    {
+        var entry = zip.CreateEntry(name, level);
+        using var dest = entry.Open();
+        dest.Write(bytes, 0, bytes.Length);
     }
 
     private static void AddFile(ZipArchive zip, string name, string sourcePath, CompressionLevel level)

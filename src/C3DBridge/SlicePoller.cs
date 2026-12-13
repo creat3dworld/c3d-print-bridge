@@ -1287,7 +1287,7 @@ public sealed class SlicePoller
         {
             var (sliceToolDecl2, sliceMaterial2, sliceColor2) = SliceDeclarationForReport(decl, gramPlan);
             var (sentChunk, sendProblemChunk, isRefusal, is404) = await ReportChunkedAsync(job, pathToReport, skuFileName, plate,
-                SliceDoneReason(job, plate, qty, sliceTool) + OrcaCaveat(job) + (fromCache ? " (reused cached plate; no re-slice)" : ""),
+                SliceDoneReason(job, plate, qty, sliceTool) + OrcaCaveat(job) + (fromCache ? " (reused cached plate; no re-slice)" : "") + DashboardThumbnailNote(thumbnailBase64, sliceColor2),
                 thumbnailBase64, gramPlan, sliceToolDecl2, sliceMaterial2, sliceColor2, "gcode", isPlate: false, ct);
             if (sentChunk)
             {
@@ -1314,7 +1314,7 @@ public sealed class SlicePoller
         var fileName = skuFileName;
         var (sliceToolDecl, sliceMaterial, sliceColor) = SliceDeclarationForReport(decl, gramPlan);
         var (sent, sendProblem, sendStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",
-            SliceDoneReason(job, plate, qty, sliceTool) + OrcaCaveat(job) + (fromCache ? " (reused cached plate; no re-slice)" : ""), Convert.ToBase64String(bytes), fileName, job.TargetModel, ct,
+            SliceDoneReason(job, plate, qty, sliceTool) + OrcaCaveat(job) + (fromCache ? " (reused cached plate; no re-slice)" : "") + DashboardThumbnailNote(thumbnailBase64, sliceColor), Convert.ToBase64String(bytes), fileName, job.TargetModel, ct,
             thumbnailPngBase64: thumbnailBase64, gramPlan: gramPlan,
             declaredTool: sliceToolDecl, declaredFilamentMaterial: sliceMaterial,
             declaredFilamentColor: sliceColor, plateType: "gcode");
@@ -1581,7 +1581,7 @@ public sealed class SlicePoller
             var (sliceToolDeclP, sliceMaterialP, sliceColorP) = SliceDeclarationForReport(decl, gramPlan,
                 usedPositions.Length > 0 ? usedPositions[0] : null);
             var (sentP, sendProblemP, isRefusalP, is404P) = await ReportChunkedAsync(job, exportPath, skuPlateName, plate,
-                $"Sliced for {job.TargetModel}, plate {plate} (real .gcode.3mf plate{(qty > 1 ? $", {qty} copies" : "")})." + (fromCache ? " (reused cached plate; no re-slice)" : ""),
+                $"Sliced for {job.TargetModel}, plate {plate} (real .gcode.3mf plate{(qty > 1 ? $", {qty} copies" : "")})." + (fromCache ? " (reused cached plate; no re-slice)" : "") + DashboardThumbnailNote(thumbnailBase64, sliceColorP),
                 thumbnailBase64, gramPlan, sliceToolDeclP, sliceMaterialP, sliceColorP, "plate", isPlate: true, ct, slicedPlateType);
             if (sentP)
             {
@@ -1609,7 +1609,7 @@ public sealed class SlicePoller
         var (sliceToolDecl, sliceMaterial, sliceColor) = SliceDeclarationForReport(decl, gramPlan,
             usedPositions.Length > 0 ? usedPositions[0] : null);
         var (sent, sendProblem, sendStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",
-            $"Sliced for {job.TargetModel}, plate {plate} (real .gcode.3mf plate{(qty > 1 ? $", {qty} copies" : "")})." + (fromCache ? " (reused cached plate; no re-slice)" : ""), null, fileName, job.TargetModel, ct,
+            $"Sliced for {job.TargetModel}, plate {plate} (real .gcode.3mf plate{(qty > 1 ? $", {qty} copies" : "")})." + (fromCache ? " (reused cached plate; no re-slice)" : "") + DashboardThumbnailNote(thumbnailBase64, sliceColor), null, fileName, job.TargetModel, ct,
             plateBase64: Convert.ToBase64String(bytes), thumbnailPngBase64: thumbnailBase64, gramPlan: gramPlan,
             declaredTool: sliceToolDecl, declaredFilamentMaterial: sliceMaterial,
             declaredFilamentColor: sliceColor, plateType: "plate", slicedBuildPlateType: slicedPlateType);
@@ -1644,6 +1644,28 @@ public sealed class SlicePoller
         if (!IsX2DTarget(job.TargetModel))
             return "";
         return " Note: sliced with OrcaSlicer — upstream issue #13807 (10 °C temp drop after tower tool change on X2D) may apply; Bambu Studio is the recommended slicer for the X2D.";
+    }
+
+    /// <summary>DASHBOARD THUMBNAIL NOTE (2026.1213.1030-
+    /// preview-thumb-sku-lookup): the thumbnail reported
+    /// with a slice is rendered in the slice's DECLARED
+    /// filament colour (live Dec 13: green #00AE42) — a
+    /// slice carries no job colour, so it cannot be
+    /// recoloured here. At dispatch the bridge recolours
+    /// the PRINTER preview (plate_1.png / embedded
+    /// thumbnail + filament_colour) to the job colour;
+    /// the dashboard thumbnail stays declared-colour. Say
+    /// so on the slice report (existing free-text reason,
+    /// no new wire field) so a green dashboard thumbnail
+    /// on a black job reads as explained, not as a wrong
+    /// print. Empty when no thumbnail rides the report.</summary>
+    internal static string DashboardThumbnailNote(string? thumbnailBase64, string? declaredColor)
+    {
+        if (string.IsNullOrEmpty(thumbnailBase64))
+            return "";
+        var declared = string.IsNullOrWhiteSpace(declaredColor) ? "" : $" ({declaredColor.Trim()})";
+        return $" Dashboard thumbnail shows the slice's declared filament colour{declared}; " +
+            "at dispatch the printer preview (plate PNG/thumbnail + filament_colour) is recoloured to the job colour, the dashboard thumbnail is not.";
     }
 
     private static bool IsX2DTarget(string? targetModel)

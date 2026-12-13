@@ -1154,6 +1154,14 @@ public static class ThumbnailRenderer
         return 0xFF000000u | rgb;
     }
 
+    /// <summary>RRGGBBAA -> RRGGBB (alpha dropped); anything
+    /// else passes through for TryParseHex to judge.</summary>
+    private static string NormalizeHex6(string? hex)
+    {
+        var h = (hex ?? "").Trim().TrimStart('#');
+        return h.Length == 8 ? h[..6] : h;
+    }
+
     private static bool TryParseHex(string hex, out uint rgb)
     {
         rgb = 0;
@@ -1244,29 +1252,37 @@ public static class ThumbnailRenderer
 
     /// <summary>Encode a size×size ARGB buffer as PNG (8-bit
     /// RGBA, filter 0). Pure managed code; no System.Drawing.</summary>
-    public static byte[] EncodePng(int size, uint[] pixels)
+    public static byte[] EncodePng(int size, uint[] pixels) => EncodePngRect(size, size, pixels);
+
+    /// <summary>Encode a width×height ARGB buffer as PNG
+    /// (8-bit RGBA, filter 0) — plate previews are not
+    /// always square. Pure managed code.</summary>
+    public static byte[] EncodePngRect(int width, int height, uint[] pixels)
     {
-        if (pixels.Length != size * size)
+        if (width <= 0 || height <= 0 || pixels.Length != width * height)
             throw new ArgumentException("Pixel buffer does not match the size.", nameof(pixels));
         using var ms = new MemoryStream();
         ms.Write(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }, 0, 8);
         var ihdr = new byte[13];
-        ihdr[0] = (byte)((size >> 24) & 0xFF);
-        ihdr[1] = (byte)((size >> 16) & 0xFF);
-        ihdr[2] = (byte)((size >> 8) & 0xFF);
-        ihdr[3] = (byte)(size & 0xFF);
-        ihdr[4] = ihdr[0]; ihdr[5] = ihdr[1]; ihdr[6] = ihdr[2]; ihdr[7] = ihdr[3];
+        ihdr[0] = (byte)((width >> 24) & 0xFF);
+        ihdr[1] = (byte)((width >> 16) & 0xFF);
+        ihdr[2] = (byte)((width >> 8) & 0xFF);
+        ihdr[3] = (byte)(width & 0xFF);
+        ihdr[4] = (byte)((height >> 24) & 0xFF);
+        ihdr[5] = (byte)((height >> 16) & 0xFF);
+        ihdr[6] = (byte)((height >> 8) & 0xFF);
+        ihdr[7] = (byte)(height & 0xFF);
         ihdr[8] = 8; // bit depth
         ihdr[9] = 6; // color type RGBA
         ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
         WriteChunk(ms, "IHDR", ihdr);
         using var raw = new MemoryStream();
-        for (var row = 0; row < size; row++)
+        for (var row = 0; row < height; row++)
         {
             raw.WriteByte(0); // filter: none
-            for (var col = 0; col < size; col++)
+            for (var col = 0; col < width; col++)
             {
-                var p = pixels[row * size + col];
+                var p = pixels[row * width + col];
                 raw.WriteByte((byte)((p >> 16) & 0xFF)); // R
                 raw.WriteByte((byte)((p >> 8) & 0xFF));  // G
                 raw.WriteByte((byte)(p & 0xFF));         // B
@@ -1280,6 +1296,520 @@ public static class ThumbnailRenderer
         WriteChunk(ms, "IDAT", compressed.ToArray());
         WriteChunk(ms, "IEND", Array.Empty<byte>());
         return ms.ToArray();
+    }
+
+    // ---- Preview PNG recolour (2026.1213.1030-preview-thumb-sku-lookup) ----
+    //
+    // Live Dec 13: a PETG Black collar previewed GREEN on the
+    // printer. The 2026.1213.0925 recolour rewrote only the
+    // filament_colour header/config — the rendered preview
+    // image itself (Metadata/plate_1.png / top_1.png and any
+    // embedded `; thumbnail begin` block) was copied through
+    // untouched, so the picture stayed the declared colour
+    // (#00AE42 green) whatever the header said. This section
+    // recolours the PIXELS: exact declared-colour pixels
+    // first, then the SHADE FALLBACK — a slicer render shades
+    // the model, so almost no pixel is exactly #00AE42; pixels
+    // in the declared colour's hue family are remapped with
+    // their shading (luminance ratio) preserved. When the
+    // declared colour matches nothing at all (header already
+    // recoloured by an earlier dispatch, or a render tinted
+    // away from the declared hex), a single-mapping call
+    // falls back to the image's dominant saturated hue — on a
+    // single-filament plate that is the model — provided it
+    // is not already the target hue family. Every skip
+    // returns its reason in Detail; nothing here is silent
+    // and nothing throws.
+
+    /// <summary>One PNG recolour outcome: the new PNG bytes
+    /// (null when nothing was recoloured — caller keeps the
+    /// original), how many pixels changed, and a human
+    /// detail naming exact/shade/dominant counts or the
+    /// exact skip reason.</summary>
+    public sealed record PngRecolourResult(byte[]? Png, int PixelsRecoloured, string Detail);
+
+    /// <summary>Recolour a PNG from declared colour(s) to
+    /// target colour(s). A null FromHex means "declared
+    /// colour unknown" — dominant-hue fallback only. Never
+    /// throws.</summary>
+    public static PngRecolourResult TryRecolourPng(
+        byte[] png, IReadOnlyList<(string? FromHex, string ToHex)> map)
+    {
+        try
+        {
+            var pairs = new List<((int R, int G, int B)? From, (int R, int G, int B) To, string FromLabel, string ToLabel)>();
+            foreach (var (fromHex, toHex) in map)
+            {
+                if (!TryParseHex(NormalizeHex6(toHex), out var toRgb))
+                    return new PngRecolourResult(null, 0, $"recolour skipped: target colour '{toHex}' is not a hex colour");
+                (int, int, int)? from = null;
+                if (fromHex is not null)
+                {
+                    if (!TryParseHex(NormalizeHex6(fromHex), out var fromRgb))
+                        return new PngRecolourResult(null, 0, $"recolour skipped: declared colour '{fromHex}' is not a hex colour");
+                    from = ((int)((fromRgb >> 16) & 0xFF), (int)((fromRgb >> 8) & 0xFF), (int)(fromRgb & 0xFF));
+                    if (fromRgb == toRgb)
+                        continue; // already the target colour
+                }
+                pairs.Add((from,
+                    ((int)((toRgb >> 16) & 0xFF), (int)((toRgb >> 8) & 0xFF), (int)(toRgb & 0xFF)),
+                    fromHex ?? "(unknown)", toHex));
+            }
+            if (pairs.Count == 0)
+                return new PngRecolourResult(null, 0, "recolour skipped: declared colour already matches the job colour");
+
+            var decoded = TryDecodePng(png, out var decodeDetail);
+            if (decoded is null)
+                return new PngRecolourResult(null, 0, $"recolour skipped: {decodeDetail}");
+            var (width, height, pixels) = decoded.Value;
+
+            var opaque = 0;
+            var transparent = 0;
+            foreach (var p in pixels)
+                if (((p >> 24) & 0xFF) < 16) transparent++; else opaque++;
+            var hasTransparency = pixels.Length > 0 && transparent > pixels.Length / 20;
+
+            var exact = 0;
+            var shade = 0;
+            var notes = new List<string>();
+            foreach (var (from, to, fromLabel, toLabel) in pairs)
+            {
+                if (from is null)
+                {
+                    notes.Add($"{fromLabel}->{toLabel}: declared colour unknown, dominant-hue fallback only");
+                    continue;
+                }
+                var f = from.Value;
+                var (fHue, fSat, _) = Hsv(f.R, f.G, f.B);
+                var fLum = Luminance(f.R, f.G, f.B);
+                var matchedHere = 0;
+                for (var i = 0; i < pixels.Length; i++)
+                {
+                    var p = pixels[i];
+                    var a = (int)((p >> 24) & 0xFF);
+                    if (a < 16)
+                        continue;
+                    var r = (int)((p >> 16) & 0xFF);
+                    var g = (int)((p >> 8) & 0xFF);
+                    var b = (int)(p & 0xFF);
+                    var isExact = Math.Abs(r - f.R) <= 12 && Math.Abs(g - f.G) <= 12 && Math.Abs(b - f.B) <= 12;
+                    var isShade = false;
+                    if (!isExact)
+                    {
+                        var (hue, sat, val) = Hsv(r, g, b);
+                        if (fSat >= 0.25)
+                            // Chromatic declared colour: same hue
+                            // family, still visibly saturated.
+                            // Anti-aliased edge pixels blend
+                            // toward the background, hence the
+                            // low saturation floor.
+                            isShade = sat >= 0.15 && val >= 24 && HueDistance(hue, fHue) <= 40;
+                        else if (hasTransparency)
+                            // Achromatic declared colour (black /
+                            // white / grey model): only safe
+                            // when transparency separates the
+                            // model from the background — on a
+                            // fully opaque render the plate and
+                            // shadows are the same greys.
+                            isShade = sat < 0.12 && Luminance(r, g, b) is >= 16 and <= 240;
+                    }
+                    if (!isExact && !isShade)
+                        continue;
+                    pixels[i] = RecolouredPixel(a, r, g, b, fLum, to);
+                    matchedHere++;
+                    if (isExact) exact++; else shade++;
+                }
+                if (matchedHere == 0)
+                    notes.Add(fSat < 0.25 && !hasTransparency
+                        ? $"{fromLabel}->{toLabel}: no pixels recoloured (declared colour is achromatic and the PNG is opaque, so model greys cannot be told from plate/shadow greys)"
+                        : $"{fromLabel}->{toLabel}: no exact or shade pixels matched the declared colour");
+            }
+
+            var dominant = 0;
+            if (exact + shade == 0 && pairs.Count == 1)
+            {
+                // Shade fallback of last resort: the dominant
+                // saturated hue is the model on a
+                // single-filament plate. Only when it is a
+                // real presence (>=1% of opaque pixels, >=200
+                // px) and not already the target hue family
+                // (an achromatic target — black/white/grey —
+                // never matches a hue, so green->black lands
+                // here whenever the declared match missed).
+                var to = pairs[0].To;
+                var (toHue, toSat, _) = Hsv(to.R, to.G, to.B);
+                var buckets = new int[12];
+                foreach (var p in pixels)
+                {
+                    if (((p >> 24) & 0xFF) < 16)
+                        continue;
+                    var (hue, sat, val) = Hsv((int)((p >> 16) & 0xFF), (int)((p >> 8) & 0xFF), (int)(p & 0xFF));
+                    if (sat >= 0.3 && val >= 32)
+                        buckets[Math.Min(11, (int)(hue / 30))]++;
+                }
+                var best = 0;
+                for (var i = 1; i < buckets.Length; i++)
+                    if (buckets[i] > buckets[best]) best = i;
+                var bestHue = best * 30 + 15;
+                if (buckets[best] >= 200 && buckets[best] * 100 >= opaque &&
+                    (toSat < 0.25 || HueDistance(bestHue, toHue) > 40))
+                {
+                    // Reference luminance: the declared colour
+                    // when known, else a mid render luminance.
+                    var refLum = pairs[0].From is { } pf ? Luminance(pf.R, pf.G, pf.B) : 110.0;
+                    for (var i = 0; i < pixels.Length; i++)
+                    {
+                        var p = pixels[i];
+                        var a = (int)((p >> 24) & 0xFF);
+                        if (a < 16)
+                            continue;
+                        var r = (int)((p >> 16) & 0xFF);
+                        var g = (int)((p >> 8) & 0xFF);
+                        var b = (int)(p & 0xFF);
+                        var (hue, sat, val) = Hsv(r, g, b);
+                        if (sat < 0.15 || val < 24 || HueDistance(hue, bestHue) > 40)
+                            continue;
+                        pixels[i] = RecolouredPixel(a, r, g, b, refLum, to);
+                        dominant++;
+                    }
+                    if (dominant > 0)
+                        notes.Add($"dominant-hue shade fallback (hue ~{bestHue}°) recoloured {dominant}px to {pairs[0].ToLabel}");
+                }
+                else if (buckets[best] > 0)
+                    notes.Add($"dominant-hue fallback skipped: dominant hue ~{bestHue}° ({buckets[best]}px) is already the target colour family or too small to be the model");
+            }
+
+            var total = exact + shade + dominant;
+            if (total == 0)
+                return new PngRecolourResult(null, 0,
+                    "recolour skipped: " + (notes.Count > 0 ? string.Join("; ", notes) : "no pixels matched"));
+            var detail = $"{total}px recoloured ({exact} exact, {shade} shade" +
+                (dominant > 0 ? $", {dominant} dominant-hue" : "") + ")" +
+                (notes.Count > 0 ? "; " + string.Join("; ", notes) : "");
+            return new PngRecolourResult(EncodePngRect(width, height, pixels), total, detail);
+        }
+        catch (Exception ex)
+        {
+            return new PngRecolourResult(null, 0, $"recolour skipped: {ex.Message}");
+        }
+    }
+
+    /// <summary>One pixel remapped to the target colour with
+    /// its render shading preserved: chromatic targets scale
+    /// by the pixel's luminance ratio against the declared
+    /// colour; a black target becomes shaded dark grey (flat
+    /// #000000 would erase the model's shape) and a white
+    /// target shaded near-white, for the same reason.</summary>
+    private static uint RecolouredPixel(int a, int r, int g, int b, double fromLum, (int R, int G, int B) to)
+    {
+        var lum = Luminance(r, g, b);
+        int nr, ng, nb;
+        if (Math.Max(to.R, Math.Max(to.G, to.B)) <= 16)
+        {
+            var grey = Math.Clamp((int)Math.Round(lum * 0.62), 8, 150);
+            nr = ng = nb = grey;
+        }
+        else if (Math.Min(to.R, Math.Min(to.G, to.B)) >= 240)
+        {
+            var grey = Math.Clamp((int)Math.Round(255 - (255 - lum) * 0.45), 170, 255);
+            nr = ng = nb = grey;
+        }
+        else
+        {
+            var f = Math.Clamp(lum / Math.Max(24.0, fromLum), 0.12, 1.75);
+            nr = Math.Clamp((int)Math.Round(to.R * f), 0, 255);
+            ng = Math.Clamp((int)Math.Round(to.G * f), 0, 255);
+            nb = Math.Clamp((int)Math.Round(to.B * f), 0, 255);
+        }
+        return ((uint)a << 24) | ((uint)nr << 16) | ((uint)ng << 8) | (uint)nb;
+    }
+
+    private static double Luminance(int r, int g, int b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+    private static (double Hue, double Sat, int Val) Hsv(int r, int g, int b)
+    {
+        var max = Math.Max(r, Math.Max(g, b));
+        var min = Math.Min(r, Math.Min(g, b));
+        var delta = max - min;
+        var sat = max == 0 ? 0 : delta / (double)max;
+        double hue = 0;
+        if (delta > 0)
+        {
+            if (max == r) hue = 60 * (((g - b) / (double)delta) % 6);
+            else if (max == g) hue = 60 * ((b - r) / (double)delta + 2);
+            else hue = 60 * ((r - g) / (double)delta + 4);
+            if (hue < 0) hue += 360;
+        }
+        return (hue, sat, max);
+    }
+
+    private static double HueDistance(double a, double b)
+    {
+        var d = Math.Abs(a - b) % 360;
+        return d > 180 ? 360 - d : d;
+    }
+
+    /// <summary>Decode a PNG to ARGB pixels, hand-rolled
+    /// (no System.Drawing on the Linux harness): colour
+    /// types 0/2/3/4/6 at bit depth 8 or 16 (palette 8),
+    /// non-interlaced, all five row filters. Anything else
+    /// returns null with the reason — the caller logs the
+    /// skip and keeps the original image.</summary>
+    public static (int Width, int Height, uint[] Pixels)? TryDecodePng(byte[] png, out string detail)
+    {
+        detail = "";
+        try
+        {
+            if (png.Length < 8 || png[0] != 0x89 || png[1] != (byte)'P' || png[2] != (byte)'N' || png[3] != (byte)'G')
+            {
+                detail = "not a PNG";
+                return null;
+            }
+            int width = 0, height = 0, bitDepth = 0, colorType = -1, interlace = 0;
+            byte[]? palette = null;
+            byte[]? trns = null;
+            using var idat = new MemoryStream();
+            var pos = 8;
+            while (pos + 12 <= png.Length)
+            {
+                var len = (png[pos] << 24) | (png[pos + 1] << 16) | (png[pos + 2] << 8) | png[pos + 3];
+                if (len < 0 || pos + 12 + len > png.Length)
+                {
+                    detail = "truncated PNG chunk";
+                    return null;
+                }
+                var type = Encoding.ASCII.GetString(png, pos + 4, 4);
+                var dataAt = pos + 8;
+                switch (type)
+                {
+                    case "IHDR":
+                        width = (png[dataAt] << 24) | (png[dataAt + 1] << 16) | (png[dataAt + 2] << 8) | png[dataAt + 3];
+                        height = (png[dataAt + 4] << 24) | (png[dataAt + 5] << 16) | (png[dataAt + 6] << 8) | png[dataAt + 7];
+                        bitDepth = png[dataAt + 8];
+                        colorType = png[dataAt + 9];
+                        interlace = png[dataAt + 12];
+                        break;
+                    case "PLTE":
+                        palette = png.AsSpan(dataAt, len).ToArray();
+                        break;
+                    case "tRNS":
+                        trns = png.AsSpan(dataAt, len).ToArray();
+                        break;
+                    case "IDAT":
+                        idat.Write(png, dataAt, len);
+                        break;
+                    case "IEND":
+                        pos = png.Length;
+                        break;
+                }
+                if (type == "IEND")
+                    break;
+                pos += 12 + len;
+            }
+            var channels = colorType switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => 0 };
+            if (width <= 0 || height <= 0 || width > 8192 || height > 8192 || channels == 0)
+            {
+                detail = $"unsupported PNG ({width}x{height}, colour type {colorType})";
+                return null;
+            }
+            if (interlace != 0)
+            {
+                detail = "interlaced PNG not supported";
+                return null;
+            }
+            if (bitDepth != 8 && bitDepth != 16 || (colorType == 3 && bitDepth != 8))
+            {
+                detail = $"unsupported PNG bit depth {bitDepth} for colour type {colorType}";
+                return null;
+            }
+            if (colorType == 3 && palette is null)
+            {
+                detail = "palette PNG without PLTE";
+                return null;
+            }
+            var bytesPerSample = bitDepth / 8;
+            var rowBytes = width * channels * bytesPerSample;
+            var expected = height * (1 + rowBytes);
+            idat.Position = 0;
+            using var rawMs = new MemoryStream();
+            using (var zs = new ZLibStream(idat, CompressionMode.Decompress, leaveOpen: true))
+                zs.CopyTo(rawMs);
+            var raw = rawMs.ToArray();
+            if (raw.Length < expected)
+            {
+                detail = $"PNG pixel data short ({raw.Length} of {expected} bytes)";
+                return null;
+            }
+            // Unfilter in place into rows, then expand to ARGB.
+            var bpp = Math.Max(1, channels * bytesPerSample);
+            var rows = new byte[height][];
+            for (var y = 0; y < height; y++)
+            {
+                var filter = raw[y * (1 + rowBytes)];
+                var row = new byte[rowBytes];
+                Array.Copy(raw, y * (1 + rowBytes) + 1, row, 0, rowBytes);
+                var prev = y > 0 ? rows[y - 1] : null;
+                for (var x = 0; x < rowBytes; x++)
+                {
+                    var left = x >= bpp ? row[x - bpp] : 0;
+                    var up = prev is not null ? prev[x] : 0;
+                    var upLeft = prev is not null && x >= bpp ? prev[x - bpp] : 0;
+                    var add = filter switch
+                    {
+                        0 => 0,
+                        1 => left,
+                        2 => up,
+                        3 => (left + up) / 2,
+                        4 => Paeth(left, up, upLeft),
+                        _ => -1,
+                    };
+                    if (add < 0)
+                    {
+                        detail = $"unsupported PNG row filter {filter}";
+                        return null;
+                    }
+                    row[x] = (byte)(row[x] + add);
+                }
+                rows[y] = row;
+            }
+            var pixels = new uint[width * height];
+            for (var y = 0; y < height; y++)
+            {
+                var row = rows[y];
+                for (var x = 0; x < width; x++)
+                {
+                    var at = x * channels * bytesPerSample;
+                    int Sample(int c) => row[at + c * bytesPerSample]; // high byte at 16-bit
+                    int r, g, b, a = 255;
+                    switch (colorType)
+                    {
+                        case 0:
+                            r = g = b = Sample(0);
+                            if (trns is { Length: >= 2 } && bitDepth == 8 && Sample(0) == trns[1])
+                                a = 0;
+                            break;
+                        case 2:
+                            r = Sample(0); g = Sample(1); b = Sample(2);
+                            break;
+                        case 3:
+                            var idx = Sample(0);
+                            if (palette is null || idx * 3 + 2 >= palette.Length)
+                            {
+                                detail = "palette index out of range";
+                                return null;
+                            }
+                            r = palette[idx * 3]; g = palette[idx * 3 + 1]; b = palette[idx * 3 + 2];
+                            if (trns is not null && idx < trns.Length)
+                                a = trns[idx];
+                            break;
+                        case 4:
+                            r = g = b = Sample(0);
+                            a = Sample(1);
+                            break;
+                        default: // 6 RGBA
+                            r = Sample(0); g = Sample(1); b = Sample(2); a = Sample(3);
+                            break;
+                    }
+                    pixels[y * width + x] = ((uint)a << 24) | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
+                }
+            }
+            return (width, height, pixels);
+        }
+        catch (Exception ex)
+        {
+            detail = $"PNG decode failed ({ex.Message})";
+            return null;
+        }
+    }
+
+    private static int Paeth(int left, int up, int upLeft)
+    {
+        var p = left + up - upLeft;
+        var pa = Math.Abs(p - left);
+        var pb = Math.Abs(p - up);
+        var pc = Math.Abs(p - upLeft);
+        return pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
+    }
+
+    /// <summary>Recolour every embedded `; thumbnail begin`
+    /// PNG block in G-code text (the printer/dashboard
+    /// preview inside a plate's plate_1.gcode). Blocks that
+    /// do not decode or match nothing are kept byte-for-byte
+    /// and named in Detail. Returns the (possibly unchanged)
+    /// text, blocks recoloured, total pixels, and detail.
+    /// Never throws.</summary>
+    public static (string Text, int Blocks, int Pixels, string Detail) RecolourEmbeddedThumbnails(
+        string gcode, IReadOnlyList<(string? FromHex, string ToHex)> map)
+    {
+        try
+        {
+            if (!gcode.Contains("thumbnail begin", StringComparison.OrdinalIgnoreCase))
+                return (gcode, 0, 0, "no embedded thumbnail block");
+            var lines = gcode.Split('\n');
+            var outLines = new List<string>(lines.Length);
+            var blocks = 0;
+            var pixelsTotal = 0;
+            var notes = new List<string>();
+            var i = 0;
+            while (i < lines.Length)
+            {
+                var m = ThumbnailBegin.Match(lines[i].Trim());
+                if (!m.Success)
+                {
+                    outLines.Add(lines[i]);
+                    i++;
+                    continue;
+                }
+                var w = m.Groups[1].Value;
+                var h = m.Groups[2].Value;
+                var sb = new StringBuilder();
+                var j = i + 1;
+                while (j < lines.Length && !ThumbnailEnd.IsMatch(lines[j].Trim()))
+                {
+                    var t = lines[j].Trim();
+                    if (t.StartsWith(";", StringComparison.Ordinal))
+                        sb.Append(t[1..].Trim());
+                    j++;
+                }
+                if (j >= lines.Length)
+                {
+                    // Unterminated block: keep the rest as-is.
+                    notes.Add($"embedded thumbnail {w}x{h} skipped: unterminated block");
+                    for (; i < lines.Length; i++)
+                        outLines.Add(lines[i]);
+                    break;
+                }
+                byte[]? png = null;
+                try { png = Convert.FromBase64String(sb.ToString()); } catch { /* noted below */ }
+                var result = png is null
+                    ? new PngRecolourResult(null, 0, "recolour skipped: thumbnail base64 does not decode")
+                    : TryRecolourPng(png, map);
+                if (result.Png is null)
+                {
+                    notes.Add($"embedded thumbnail {w}x{h} {result.Detail}");
+                    for (var k = i; k <= j; k++)
+                        outLines.Add(lines[k]);
+                }
+                else
+                {
+                    var b64 = Convert.ToBase64String(result.Png);
+                    outLines.Add($"; thumbnail begin {w}x{h} {result.Png.Length}");
+                    for (var k = 0; k < b64.Length; k += 76)
+                        outLines.Add("; " + b64.Substring(k, Math.Min(76, b64.Length - k)));
+                    outLines.Add("; thumbnail end");
+                    blocks++;
+                    pixelsTotal += result.PixelsRecoloured;
+                    notes.Add($"embedded thumbnail {w}x{h} {result.Detail}");
+                }
+                i = j + 1;
+            }
+            return (blocks > 0 ? string.Join('\n', outLines) : gcode, blocks, pixelsTotal,
+                notes.Count > 0 ? string.Join("; ", notes) : "no embedded thumbnail block");
+        }
+        catch (Exception ex)
+        {
+            return (gcode, 0, 0, $"embedded thumbnail recolour skipped: {ex.Message}");
+        }
     }
 
     // ---- QOI (hand-rolled: the format is designed to be tiny) ----

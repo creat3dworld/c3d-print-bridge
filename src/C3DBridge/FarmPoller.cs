@@ -3786,17 +3786,67 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {job.JobId} auto-remap verified the claimed trays against the plate + live AMS; no change.");
             }
         }
-        // PREVIEW RECOLOUR: job colour authoritative in preview too.
-        if (adapter is BambuAdapter && !string.IsNullOrWhiteSpace(job.Color) && !AutoRemap.IsAnyColour(job.Color)
-            && BambuPlatePackager.HexForColourName(job.Color) is { } jobHex)
+        // PREVIEW RECOLOUR (2026.1213.0925, completed
+        // 2026.1213.1030-preview-thumb-sku-lookup): job
+        // colour authoritative in the printer preview too —
+        // filament_colour AND the rendered plate_1.png /
+        // embedded thumbnail pixels (a black collar
+        // previewed green when only the header was
+        // rewritten). Every outcome is logged, including
+        // every skip — the old condition chain skipped
+        // silently on a blank/Any/unmapped colour or a
+        // multi-position plate, so a green preview had no
+        // log line explaining itself. previewNote rides the
+        // started reason to the dashboard (free-text field,
+        // no new wire field) with the dashboard-thumbnail
+        // note: that image is the slice-time thumbnail in
+        // the declared colour and does not change at
+        // dispatch; only the printer preview is recoloured.
+        string previewNote = "";
+        if (adapter is BambuAdapter)
         {
-            var (_, usedPos) = BambuPlatePackager.ReadPlateFilaments(startPath);
-            if (usedPos.Length == 1)
+            string? skip = null;
+            if (string.IsNullOrWhiteSpace(job.Color))
+                skip = "job carries no colour";
+            else if (AutoRemap.IsAnyColour(job.Color))
+                skip = "job colour is Any (the tray decides; preview stays the declared colour)";
+            else if (BambuPlatePackager.HexForColourName(job.Color) is not { } jobHex)
+                skip = $"job colour '{job.Color}' has no preview hex (exact + shade fallback both missed)";
+            else
             {
-                var (rcOk, rcPath, rcDetail) = BambuPlatePackager.TryRecolorPlateColours(
-                    startPath, tempPath + ".recolor-plate", new Dictionary<int,string>{{usedPos[0], jobHex}});
-                if (rcOk && rcPath is not null) { recoloredPath = rcPath; startPath = rcPath; Program.Log($"[farm] Job {job.JobId} {rcDetail} ({job.Color})."); }
-                else if (!rcOk) Program.Log($"[farm] Job {job.JobId} preview recolour failed ({rcDetail}); continuing, tray mapping still job colour.");
+                var (_, usedPos) = BambuPlatePackager.ReadPlateFilaments(startPath);
+                if (usedPos.Length != 1)
+                    skip = $"plate uses {usedPos.Length} filament positions [{string.Join(",", usedPos)}], single-colour job recolour needs exactly 1";
+                else
+                {
+                    var (rcOk, rcPath, rcDetail) = BambuPlatePackager.TryRecolorPlateColours(
+                        startPath, tempPath + ".recolor-plate", new Dictionary<int,string>{{usedPos[0], jobHex}});
+                    if (rcOk && rcPath is not null)
+                    {
+                        recoloredPath = rcPath;
+                        startPath = rcPath;
+                        Program.Log($"[farm] Job {job.JobId} {rcDetail} ({job.Color}).");
+                        previewNote = $"Printer preview recoloured to job colour {job.Color}: {rcDetail}. " +
+                            "Dashboard thumbnail is the slice-time image in the slice's declared colour and does not change at dispatch.";
+                    }
+                    else if (rcOk)
+                    {
+                        Program.Log($"[farm] Job {job.JobId} preview recolour no change ({job.Color}): {rcDetail}.");
+                        previewNote = $"Printer preview recolour made no change for job colour {job.Color}: {rcDetail}. " +
+                            "Dashboard thumbnail is the slice-time image in the slice's declared colour.";
+                    }
+                    else
+                    {
+                        Program.Log($"[farm] Job {job.JobId} {rcDetail}; continuing, tray mapping still job colour ({job.Color}).");
+                        previewNote = $"{rcDetail}; tray mapping still job colour {job.Color}. " +
+                            "Dashboard thumbnail is the slice-time image in the slice's declared colour.";
+                    }
+                }
+            }
+            if (skip is not null)
+            {
+                Program.Log($"[farm] Job {job.JobId} preview recolour skipped: {skip}; printer preview and dashboard thumbnail stay the slice's declared colour, tray mapping still job colour.");
+                previewNote = $"Printer preview recolour skipped: {skip}; preview and dashboard thumbnail stay the slice's declared colour, tray mapping still job colour.";
             }
         }
         // BAMBU PLATE TOOL REMAP (2026.1129.1778-remap-before-
@@ -4127,7 +4177,7 @@ public sealed class FarmPoller
             {
                 await SendFarmJobInBackgroundAsync(job, adapter, startPath, fileName,
                     trayIdx, trayMap, bedDelegated, remapSatisfiedGate, remapNote,
-                    autoRemapNote, CleanupStartFiles, sendCts.Token, fileTotalGrams: needGrams, feedingSlots: feedingSlots, buildPlateType: buildPlateType);
+                    autoRemapNote, previewNote, CleanupStartFiles, sendCts.Token, fileTotalGrams: needGrams, feedingSlots: feedingSlots, buildPlateType: buildPlateType);
             }
             finally { SendRegistry.Unregister(job.JobId); sendCts.Dispose(); }
         });
@@ -4159,7 +4209,7 @@ public sealed class FarmPoller
     private async Task SendFarmJobInBackgroundAsync(
         FarmJob job, IPrinterAdapter adapter, string startPath, string fileName,
         int? trayIdx, int?[]? trayMap, bool bedDelegated,
-        bool remapSatisfiedGate, string remapNote, string autoRemapNote,
+        bool remapSatisfiedGate, string remapNote, string autoRemapNote, string previewNote,
         Action cleanupStartFiles, CancellationToken ct,
         double? fileTotalGrams = null, IReadOnlyList<string>? feedingSlots = null, string? buildPlateType = null)
     {
@@ -4298,7 +4348,8 @@ public sealed class FarmPoller
         // never reached the dashboard before — the monitor's
         // report used a fixed reason with no remap note).
         var startedNote = (remapSatisfiedGate ? remapNote + " " : "")
-            + (autoRemapNote.Length > 0 ? autoRemapNote : "");
+            + (autoRemapNote.Length > 0 ? autoRemapNote + " " : "")
+            + previewNote;
         // BRIDGE V2b (§F.37/§F.45): record the flags the send
         // used (timelapse on, first-layer inspection on) and
         // the filename as sent, so the terminal reports say
@@ -4355,6 +4406,7 @@ public sealed class FarmPoller
             // monitor, so it carries no remap note here either.
             var startedReason = (remapSatisfiedGate ? remapNote + " " : "")
                 + (autoRemapNote.Length > 0 ? autoRemapNote + " " : "")
+                + (previewNote.Length > 0 ? previewNote + " " : "")
                 + $"Start command forwarded to '{adapter.Name}'. Printing is confirmed by later status polls.";
             // 2026.1202.1785-fleet-hub-parity (G1): say when
             // the start skipped the upload (printed_from_cache).
