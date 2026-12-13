@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1213.0122-x2d-self-shift-hard-guard";
+    public const string Version = "2026.1213.0138-identity-mismatch-guard";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
