@@ -3361,7 +3361,8 @@ public sealed class Worker
             // never starts a farm job; the refusal is the safe
             // behaviour if a ready non-farm job ever arrives
             // here without a slot.
-            var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobKey, sendCt, tempPath, trayIndex: null);
+            var plateTok = BuildPlate.ReadFromPlate(tempPath);
+            var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobKey, sendCt, tempPath, trayIndex: null, buildPlateType: plateTok.Length > 0 ? plateTok : BuildPlate.DefaultBambu);
             if (startOk) readySendSucceeded = true;
             if (!startOk)
             {

@@ -3355,6 +3355,9 @@ public sealed class FarmPoller
         // passes this gate for Bambu adapters only.
         // Moonraker print/start cannot print a 3MF, so the
         // refusal below stands for every other adapter.
+        // SKU sliced filename sent to printer; no SKU ->
+        // source filename; underscores -> hyphens.
+        fileName = FileNames.SkuFileName(job.Sku, job.SourceFileName, fileName);
         var isBambuPlate = adapter is BambuAdapter &&
             (fileName.EndsWith(".gcode.3mf", StringComparison.OrdinalIgnoreCase) || fileName.EndsWith(".gcode_.3mf", StringComparison.OrdinalIgnoreCase));
         // GATE TOGGLE (2026.1126.1770-gate-toggles): with the
@@ -3965,6 +3968,44 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {job.JobId} pre-send verification passed ({verdict.Detail}).");
             }
         }
+        // BUILD-PLATE GATE: sliced plate must match
+        // detected (live MQTT, if reported) else configured
+        // else safe default. Mismatch/unreadable holds for
+        // re-slice; warning never ignored, metadata alone
+        // never rewritten to bypass a wrong-plate slice.
+        var buildPlateType = "";
+        if (adapter is BambuAdapter)
+        {
+            var configuredPlate = BuildPlate.Normalize(job.ConfiguredBuildPlateType);
+            if (configuredPlate.Length == 0) configuredPlate = BuildPlate.DefaultBambu;
+            var detectedPlate = BuildPlate.Normalize(live.DetectedBuildPlateType);
+            if (detectedPlate.Length == 0) detectedPlate = BuildPlate.Normalize(job.DetectedBuildPlateType);
+            if (detectedPlate.Length > 0 && detectedPlate != configuredPlate)
+            {
+                CleanupStartFiles();
+                var reason = $"build-plate mismatch: printer detected {BuildPlate.Label(detectedPlate)} ({detectedPlate}) but dashboard configured {BuildPlate.Label(configuredPlate)} ({configuredPlate}); job held, nothing uploaded. Update the printer build-plate setting or swap the plate; software will re-slice for the actual plate.";
+                Program.Log($"[farm] Job {job.JobId} {reason}");
+                await ReportHoldAsync(job.JobId, "build-plate-mismatch", $"[farm] Job {job.JobId} ('{job.Title}') {reason}", ct);
+                await _errors.ReportAsync("build_plate_mismatch", "error", "farm", $"Build-plate mismatch on farm job {job.JobId}.", reason, job.JobId, "", ct);
+                return;
+            }
+            buildPlateType = detectedPlate.Length > 0 ? detectedPlate : configuredPlate;
+            if (isBambuPlate)
+            {
+                var slicedPlate = BuildPlate.ReadFromPlate(startPath);
+                if (slicedPlate != buildPlateType)
+                {
+                    CleanupStartFiles();
+                    var reason = $"build-plate mismatch: sliced for {(slicedPlate.Length>0?BuildPlate.Label(slicedPlate)+" ("+slicedPlate+")":"unknown curr_bed_type")}, printer configured/detected {BuildPlate.Label(buildPlateType)} ({buildPlateType}); re-slice required, job held, nothing uploaded, warning not ignored.";
+                    Program.Log($"[farm] Job {job.JobId} {reason}");
+                    await ReportHoldAsync(job.JobId, "build-plate-mismatch", $"[farm] Job {job.JobId} ('{job.Title}') {reason}", ct);
+                    await _errors.ReportAsync("build_plate_mismatch", "error", "farm", $"Build-plate mismatch on farm job {job.JobId}.", reason, job.JobId, "", ct);
+                    return;
+                }
+                ClearHold(job.JobId, "build-plate-mismatch");
+                Program.Log($"[farm] Job {job.JobId} build-plate verified {buildPlateType}; start bed_type={buildPlateType} (never auto).");
+            }
+        }
         // WEDGE (2026.1207.0137-ftps-upload-nonblocking):
         // the cache-check -> upload -> start region runs on
         // a BACKGROUND task, not the poll loop. A wedged
@@ -4086,7 +4127,7 @@ public sealed class FarmPoller
             {
                 await SendFarmJobInBackgroundAsync(job, adapter, startPath, fileName,
                     trayIdx, trayMap, bedDelegated, remapSatisfiedGate, remapNote,
-                    autoRemapNote, CleanupStartFiles, sendCts.Token, fileTotalGrams: needGrams, feedingSlots: feedingSlots);
+                    autoRemapNote, CleanupStartFiles, sendCts.Token, fileTotalGrams: needGrams, feedingSlots: feedingSlots, buildPlateType: buildPlateType);
             }
             finally { SendRegistry.Unregister(job.JobId); sendCts.Dispose(); }
         });
@@ -4120,7 +4161,7 @@ public sealed class FarmPoller
         int? trayIdx, int?[]? trayMap, bool bedDelegated,
         bool remapSatisfiedGate, string remapNote, string autoRemapNote,
         Action cleanupStartFiles, CancellationToken ct,
-        double? fileTotalGrams = null, IReadOnlyList<string>? feedingSlots = null)
+        double? fileTotalGrams = null, IReadOnlyList<string>? feedingSlots = null, string? buildPlateType = null)
     {
         // UPDATE-WHILE-PRINTING (2026.1206.1806): this
         // cache-check -> upload -> start region IS the send
@@ -4199,7 +4240,7 @@ public sealed class FarmPoller
                 await ScheduleSendRetryAsync(job, adapter, "revalidate after upload", "dashboard dispatch changed/cleared during upload; upload on printer, start not sent", ct);
                 return;
             }
-            var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx, trayMap);
+            var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx, trayMap, buildPlateType);
             if (startOk) { _sendRetry.TryRemove(job.JobId, out _); sendSucceeded = true; }
             if (!startOk)
             {

@@ -43,4 +43,44 @@ public static class FileNames
     /// filename the bridge produces, so the rule covers it.</summary>
     public static string WorkDirName(string prefix, string jobId)
         => prefix + "-" + Hyphenate(jobId);
+
+    /// <summary>SKU sliced filename (2026.1213.0948): base is
+    /// SKU, else source filename, else original base. Safe
+    /// chars only [A-Za-z0-9.-], underscores and every other
+    /// unsafe char become hyphens (consistent), runs collapse,
+    /// extension preserved incl .gcode.3mf.</summary>
+    public static string SkuFileName(string? sku, string? fallbackName, string originalName)
+    {
+        var ext = "";
+        var lower = (originalName ?? "").ToLowerInvariant();
+        if (lower.EndsWith(".gcode.3mf")) ext = ".gcode.3mf";
+        else if (lower.EndsWith(".gcode")) ext = ".gcode";
+        else if (lower.EndsWith(".3mf")) ext = ".3mf";
+        else {
+            var dot = (originalName ?? "").LastIndexOf('.');
+            if (dot > 0) ext = originalName![dot..].ToLowerInvariant();
+        }
+        string Clean(string? s) {
+            var chars = (s ?? "").Trim().Select(c =>
+                (c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='.' ? c : '-').ToArray();
+            var v = new string(chars);
+            while (v.Contains("--")) v = v.Replace("--","-");
+            return v.Trim('-','.',' ');
+        }
+        var baseName = Clean(sku);
+        if (baseName.Length == 0) {
+            var fb = (fallbackName ?? "").Trim();
+            foreach (var srcExt in new[] { ".gcode.3mf", ".3mf", ".stl", ".gcode", ".obj", ".step", ".stp" })
+                if (fb.EndsWith(srcExt, StringComparison.OrdinalIgnoreCase)) { fb = fb[..^srcExt.Length]; break; }
+            baseName = Clean(fb);
+        }
+        if (baseName.Length == 0) {
+            var orig = originalName ?? "";
+            if (ext.Length>0 && orig.Length>ext.Length) orig = orig[..^ext.Length];
+            baseName = Clean(orig);
+        }
+        if (baseName.Length == 0) baseName = "sliced-file";
+        if (baseName.Length > 120) baseName = baseName[..120].Trim('-','.');
+        return baseName + ext;
+    }
 }

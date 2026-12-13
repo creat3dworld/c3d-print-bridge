@@ -3197,6 +3197,11 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
         var (uploadPath, thumbInjected) = await ThumbnailRenderer.EnsureThumbnailsInGcodeAsync(localPath, ct);
         if (thumbInjected)
             Program.Log($"[Snapmaker] Injected missing U1 thumbnails (32/48/300) into '{uploadFileName}' before upload.");
+        var missingUploadThumbs = ThumbnailRenderer.VerifyRequiredThumbnailsInFile(uploadPath);
+        if (missingUploadThumbs.Count > 0)
+            Program.Log($"[Snapmaker] U1 thumbnail verify missing {string.Join(",", missingUploadThumbs)} in '{uploadFileName}' after injection; uploading anyway, slice path must embed them.");
+        else
+            Program.Log($"[Snapmaker] U1 thumbnail verify passed (32/48/300) for '{uploadFileName}'.");
         try
         {
             var bytes = await File.ReadAllBytesAsync(uploadPath, ct);
@@ -3252,7 +3257,7 @@ public sealed class SnapmakerAdapter : IPrinterAdapter, IBedCleanState
         }
     }
 
-    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null, int?[]? trayMap = null)
+    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null, int?[]? trayMap = null, string? buildPlateType = null)
     {
         // No-underscore rule (Nov 7, 2026): same sanitization as
         // the upload, so the start command names exactly the file

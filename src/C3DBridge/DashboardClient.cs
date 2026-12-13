@@ -2751,7 +2751,7 @@ public sealed class DashboardClient : IDisposable
         // BRIDGE-ERRORS PERMANENT FIXES (2026.1210.2240, B1):
         // named failure fields (contract §E.2) — sent only
         // when set, so started/done reports are unchanged.
-        string? errorCode = null, int? exitCode = null, string? slicer = null, string? resultMessage = null)
+        string? errorCode = null, int? exitCode = null, string? slicer = null, string? resultMessage = null, string? slicedBuildPlateType = null)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -2814,6 +2814,7 @@ public sealed class DashboardClient : IDisposable
             ["exit_code"] = exitCode,
             ["slicer"] = slicer,
             ["result_message"] = resultMessage,
+            ["sliced_build_plate_type"] = slicedBuildPlateType,
         };
         if (_machineId is not null) payload["machine_id"] = _machineId;
         var (ok, code, body) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/slice-report", payload, ct, longTimeout: true);

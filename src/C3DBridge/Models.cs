@@ -703,6 +703,10 @@ public sealed record FarmJob
         }
     }
     [JsonPropertyName("library_file_id")] public string LibraryFileId { get; init; } = "";
+    [JsonPropertyName("sku")] public string Sku { get; init; } = "";
+    [JsonPropertyName("configured_build_plate_type")] public string ConfiguredBuildPlateType { get; init; } = "";
+    [JsonPropertyName("detected_build_plate_type")] public string DetectedBuildPlateType { get; init; } = "";
+    [JsonPropertyName("source_file_name")] public string SourceFileName { get; init; } = "";
     /// <summary>Printer model the sliced file was recorded
     /// for ("" = not recorded, never guessed). A known
     /// mismatch against the target printer holds the job.</summary>
@@ -929,6 +933,9 @@ public sealed record SliceJob
     /// "drop-upload", or "" on a legacy record. Claim tier
     /// only — never a gate.</summary>
     [JsonPropertyName("origin")] public string Origin { get; init; } = "";
+    [JsonPropertyName("configured_build_plate_type")] public string ConfiguredBuildPlateType { get; init; } = "";
+    [JsonPropertyName("sku")] public string Sku { get; init; } = "";
+    [JsonPropertyName("source_file_name")] public string SourceFileName { get; init; } = "";
 }
 
 /// <summary>One thermal print job from GET farm/print-jobs
@@ -1538,6 +1545,7 @@ public sealed record PrinterStatus
     /// record on the printer card; an older dashboard
     /// ignores the unknown field.</summary>
     [JsonPropertyName("model")] public string Model { get; init; } = "";
+    [JsonPropertyName("detected_build_plate_type")] public string DetectedBuildPlateType { get; init; } = "";
     /// <summary>2026.1202.0319-watchtower-phase2 (gap #10):
     /// extruded filament in mm for the current print, as
     /// the printer itself reports it — Moonraker

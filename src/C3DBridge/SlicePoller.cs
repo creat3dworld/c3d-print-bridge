@@ -436,6 +436,11 @@ public sealed class SlicePoller
     /// ("plate" when the U1 path converted one plate only,
     /// "" otherwise) — a cached plate from the old merged
     /// conversion must never serve a plate-selected slice.</summary>
+    private static string ConfiguredPlate(SliceJob job)
+    {
+        var t = BuildPlate.Normalize(job.ConfiguredBuildPlateType);
+        return t.Length > 0 ? t : BuildPlate.DefaultFor(job.TargetModel);
+    }
     private static string SliceCacheKey(SliceJob job, int quantity, int effectiveTargetTool,
         string printerPresetPath, string processPresetPath, IReadOnlyList<string> filamentPresetPaths,
         string conversion)
@@ -444,7 +449,7 @@ public sealed class SlicePoller
         return PlateCache.Fingerprint(job.InputSha256 ?? "", job.TargetModel ?? "", job.Plate,
             PresetFileKey(printerPresetPath), PresetFileKey(processPresetPath), filamentKey,
             quantity, effectiveTargetTool, job.ArrangeMinXMm,
-            job.SupportMaterial ?? "", job.SupportColor ?? "", job.SupportExplicit, conversion);
+            job.SupportMaterial ?? "", job.SupportColor ?? "", job.SupportExplicit, conversion + "|plate:" + ConfiguredPlate(job) + "|thumb-v2");
     }
 
     /// <summary>One preset file's key: its bare name plus
@@ -986,7 +991,8 @@ public sealed class SlicePoller
             AlternateSlicer: SliceEngine.AlternateSlicerFor(slicer, isSnapmakerOrca || IsU1Target(job.TargetModel)),
             AlternateExePath: SliceEngine.AlternateSlicerFor(slicer, isSnapmakerOrca || IsU1Target(job.TargetModel)) is { } altSlicer
                 ? SlicerResolver.ResolvePath(altSlicer, _config)
-                : null);
+                : null,
+            BuildPlateType: ConfiguredPlate(job));
         // PLATE CACHE (Bridge V2a, §F.32): the lookup runs
         // here — after the input was downloaded and the
         // presets resolved, so the fingerprint covers the
@@ -1122,7 +1128,7 @@ public sealed class SlicePoller
         SliceJob job, string pathToReport, string fileName, int plate, string reason,
         string? thumbnailBase64, List<Dictionary<string, object?>>? gramPlan,
         string? declaredTool, string? declaredMaterial, string? declaredColor, string plateType,
-        bool isPlate, CancellationToken ct)
+        bool isPlate, CancellationToken ct, string? slicedBuildPlateType = null)
     {
         var totalBytes = new FileInfo(pathToReport).Length;
         var chunkTotal = ChunkTotalFor(totalBytes);
@@ -1195,6 +1201,7 @@ public sealed class SlicePoller
                     payload["declared_filament_material"] = declaredMaterial;
                     payload["declared_filament_color"] = declaredColor;
                     payload["plate_type"] = plateType;
+                    payload["sliced_build_plate_type"] = slicedBuildPlateType;
                     payload["expected_filaments"] = ExpectedFilaments(gramPlan);
                 }
                 var (ok, problem, status, received, missing) = await _dashboard.ReportSliceChunkAsync(payload, ct);
@@ -1263,9 +1270,15 @@ public sealed class SlicePoller
         // cache hit never re-stores (the lookup already
         // touched its last-used time).
         if (PlateCache is not null && cacheKey is not null && !fromCache)
-            PlateCache.Store(cacheKey, job.SliceJobId, job.LibraryFileId ?? "", gcodePath, DateTime.UtcNow,
+            PlateCache.Store(cacheKey, job.SliceJobId, job.LibraryFileId ?? "", reportPath ?? gcodePath, DateTime.UtcNow,
                 job.TargetModel ?? "", plate, "gcode", decl?.TotalMinutes, decl?.TotalGrams);
         var pathToReport = reportPath ?? gcodePath;
+        var missingThumbs = ThumbnailRenderer.VerifyRequiredThumbnailsInFile(pathToReport);
+        if (missingThumbs.Count > 0)
+            Program.Log($"[slice] Job {job.SliceJobId}: U1 thumbnail verify missing {string.Join(",", missingThumbs)} after injection/fallback.");
+        else
+            Program.Log($"[slice] Job {job.SliceJobId}: thumbnail verify passed (32/48/300 embedded).");
+        var skuFileName = FileNames.SkuFileName(job.Sku, job.SourceFileName, $"plate{plate}.gcode");
         var fileLength = new FileInfo(pathToReport).Length;
         // B5: over the cap the slice is reported in 8 MiB
         // chunks (§E.2a) instead of failing a slice that
@@ -1273,7 +1286,7 @@ public sealed class SlicePoller
         if (fileLength > MaxReportBytes)
         {
             var (sliceToolDecl2, sliceMaterial2, sliceColor2) = SliceDeclarationForReport(decl, gramPlan);
-            var (sentChunk, sendProblemChunk, isRefusal, is404) = await ReportChunkedAsync(job, pathToReport, $"plate{plate}.gcode", plate,
+            var (sentChunk, sendProblemChunk, isRefusal, is404) = await ReportChunkedAsync(job, pathToReport, skuFileName, plate,
                 SliceDoneReason(job, plate, qty, sliceTool) + OrcaCaveat(job) + (fromCache ? " (reused cached plate; no re-slice)" : ""),
                 thumbnailBase64, gramPlan, sliceToolDecl2, sliceMaterial2, sliceColor2, "gcode", isPlate: false, ct);
             if (sentChunk)
@@ -1298,7 +1311,7 @@ public sealed class SlicePoller
             return;
         }
         var bytes = await File.ReadAllBytesAsync(pathToReport, ct);
-        var fileName = $"plate{plate}.gcode";
+        var fileName = skuFileName;
         var (sliceToolDecl, sliceMaterial, sliceColor) = SliceDeclarationForReport(decl, gramPlan);
         var (sent, sendProblem, sendStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",
             SliceDoneReason(job, plate, qty, sliceTool) + OrcaCaveat(job) + (fromCache ? " (reused cached plate; no re-slice)" : ""), Convert.ToBase64String(bytes), fileName, job.TargetModel, ct,
@@ -1380,7 +1393,22 @@ public sealed class SlicePoller
             var pngs = rendered.Where(r => r.Format == "png").OrderByDescending(r => r.Size).ToList();
             var png = pngs.FirstOrDefault();
             if (png is null)
-                return (null, gramPlan, null, decl);
+            {
+                // Source plate PNG fallback (slicer plate png
+                // from the source 3MF) at truthful dimensions.
+                var srcPng = ThumbnailRenderer.ExtractPlatePngFrom3mf(Path.Combine(workDir, "input.3mf"), job.Plate);
+                if (srcPng is null || !injectThumbnail)
+                    return (srcPng is not null && srcPng.Length <= 1024*1024 ? Convert.ToBase64String(srcPng) : null, gramPlan, null, decl);
+                var srcText = await File.ReadAllTextAsync(gcodePath, ct);
+                var srcInjected = ThumbnailRenderer.InjectSizedPng(srcText, srcPng);
+                if (srcInjected == srcText)
+                    return (Convert.ToBase64String(srcPng), gramPlan, null, decl);
+                var srcTmp = Path.Combine(workDir, "gcode-with-thumb.gcode.tmp");
+                var srcPath = Path.Combine(workDir, "gcode-with-thumb.gcode");
+                await File.WriteAllTextAsync(srcTmp, srcInjected, ct);
+                File.Move(srcTmp, srcPath, overwrite: true);
+                return (srcPng.Length <= 1024*1024 ? Convert.ToBase64String(srcPng) : null, gramPlan, srcPath, decl);
+            }
             string? injectedPath = null;
             if (injectThumbnail)
             {
@@ -1409,6 +1437,27 @@ public sealed class SlicePoller
                 {
                     Program.Log($"[slice] Job {job.SliceJobId}: thumbnail injection failed ({ex.Message}); reporting the original G-code.");
                     injectedPath = null;
+                }
+            }
+            if (injectThumbnail)
+            {
+                var checkPath = injectedPath ?? gcodePath;
+                if (ThumbnailRenderer.VerifyRequiredThumbnailsInFile(checkPath).Count > 0)
+                {
+                    var srcPng2 = ThumbnailRenderer.ExtractPlatePngFrom3mf(Path.Combine(workDir, "input.3mf"), job.Plate);
+                    if (srcPng2 is not null)
+                    {
+                        var curText = await File.ReadAllTextAsync(checkPath, ct);
+                        var withSrc = ThumbnailRenderer.InjectSizedPng(curText, srcPng2);
+                        if (withSrc != curText)
+                        {
+                            var tmp2 = Path.Combine(workDir, "gcode-with-thumb2.gcode.tmp");
+                            var path2 = Path.Combine(workDir, "gcode-with-thumb.gcode");
+                            await File.WriteAllTextAsync(tmp2, withSrc, ct);
+                            File.Move(tmp2, path2, overwrite: true);
+                            injectedPath = path2;
+                        }
+                    }
                 }
             }
             return (Convert.ToBase64String(png.Bytes), gramPlan, injectedPath, decl);
@@ -1459,6 +1508,22 @@ public sealed class SlicePoller
         // dashboard leaves the job pending for retry, like
         // the G-code path.
         var qty = SliceQuantity.NormalizeQuantity(job.Quantity);
+        var configuredPlate = ConfiguredPlate(job);
+        if (configuredPlate.Length > 0 && BuildPlate.ReadFromPlate(exportPath) != configuredPlate)
+        {
+            var rwPath = Path.Combine(workDir, "plate-buildplate.gcode.3mf");
+            var (rwOk, rwDetail) = BuildPlate.RewritePlate(exportPath, rwPath, configuredPlate);
+            if (!rwOk)
+            {
+                await ReportSliceFailedAsync(job, $"Sliced plate build-plate mismatch: sliced for '{BuildPlate.ReadFromPlate(exportPath)}', configured '{configuredPlate}'; curr_bed_type rewrite/verify failed ({rwDetail}). Re-slice required; not reported done.", ct);
+                RetainFailedSliceDir(workDir, job.SliceJobId);
+                return;
+            }
+            Program.Log($"[slice] Job {job.SliceJobId}: {rwDetail}.");
+            exportPath = rwPath;
+        }
+        var slicedPlateType = BuildPlate.ReadFromPlate(exportPath);
+        var skuPlateName = FileNames.SkuFileName(job.Sku, job.SourceFileName, $"plate{plate}.gcode.3mf");
         string? thumbnailBase64 = null;
         List<Dictionary<string, object?>>? gramPlan = null;
         GcodeDeclaration? decl = null;
@@ -1515,9 +1580,9 @@ public sealed class SlicePoller
         {
             var (sliceToolDeclP, sliceMaterialP, sliceColorP) = SliceDeclarationForReport(decl, gramPlan,
                 usedPositions.Length > 0 ? usedPositions[0] : null);
-            var (sentP, sendProblemP, isRefusalP, is404P) = await ReportChunkedAsync(job, exportPath, $"plate{plate}.gcode.3mf", plate,
+            var (sentP, sendProblemP, isRefusalP, is404P) = await ReportChunkedAsync(job, exportPath, skuPlateName, plate,
                 $"Sliced for {job.TargetModel}, plate {plate} (real .gcode.3mf plate{(qty > 1 ? $", {qty} copies" : "")})." + (fromCache ? " (reused cached plate; no re-slice)" : ""),
-                thumbnailBase64, gramPlan, sliceToolDeclP, sliceMaterialP, sliceColorP, "plate", isPlate: true, ct);
+                thumbnailBase64, gramPlan, sliceToolDeclP, sliceMaterialP, sliceColorP, "plate", isPlate: true, ct, slicedPlateType);
             if (sentP)
             {
                 Program.Log($"[slice] Job {job.SliceJobId}: plate reported in chunks ({plateLength} bytes, plate{plate}.gcode.3mf).");
@@ -1540,14 +1605,14 @@ public sealed class SlicePoller
             return;
         }
         var bytes = await File.ReadAllBytesAsync(exportPath, ct);
-        var fileName = $"plate{plate}.gcode.3mf";
+        var fileName = skuPlateName;
         var (sliceToolDecl, sliceMaterial, sliceColor) = SliceDeclarationForReport(decl, gramPlan,
             usedPositions.Length > 0 ? usedPositions[0] : null);
         var (sent, sendProblem, sendStatus) = await _dashboard.ReportSliceAsync(job.SliceJobId, "done",
             $"Sliced for {job.TargetModel}, plate {plate} (real .gcode.3mf plate{(qty > 1 ? $", {qty} copies" : "")})." + (fromCache ? " (reused cached plate; no re-slice)" : ""), null, fileName, job.TargetModel, ct,
             plateBase64: Convert.ToBase64String(bytes), thumbnailPngBase64: thumbnailBase64, gramPlan: gramPlan,
             declaredTool: sliceToolDecl, declaredFilamentMaterial: sliceMaterial,
-            declaredFilamentColor: sliceColor, plateType: "plate");
+            declaredFilamentColor: sliceColor, plateType: "plate", slicedBuildPlateType: slicedPlateType);
         // MULTI-COPY SLICE (2026.1204.1796): a dashboard
         // refusal fails the job honestly instead of leaving
         // it pending for a retry that can never succeed —

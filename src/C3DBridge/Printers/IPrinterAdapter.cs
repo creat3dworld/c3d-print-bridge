@@ -71,7 +71,7 @@ public interface IPrinterAdapter
     /// a used position with no tray refuses. Null means the job
     /// is single-tray (trayIndex applies to every used position).
     /// Non-Bambu adapters ignore it too.</summary>
-    Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null, int?[]? trayMap = null);
+    Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null, int?[]? trayMap = null, string? buildPlateType = null);
 
     /// <summary>WAKE / AUTO-RECOVERY (2026.1126.1768-wake-
     /// stale-recovery): UTC time of the last LIVE status report

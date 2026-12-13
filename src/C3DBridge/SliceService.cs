@@ -766,7 +766,8 @@ public sealed class SliceService
             AlternateSlicer: SliceEngine.AlternateSlicerFor(job.Slicer, isU1),
             AlternateExePath: SliceEngine.AlternateSlicerFor(job.Slicer, isU1) is { } altSlicer
                 ? SlicerExe(altSlicer)
-                : null);
+                : null,
+            BuildPlateType: BuildPlate.DefaultFor(job.TargetModel));
     }
 
     /// <summary>Prepare the engine input: a 3MF becomes an

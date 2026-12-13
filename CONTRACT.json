@@ -26,10 +26,10 @@
    "fallback"
   ]
  },
- "bridge_version_audited": "2026.1206.1810-firmware-compat-gate",
+ "bridge_version_audited": "2026.1213.0948-plate-type-p2s-idle-u1-thumb",
  "canonical": "build/CONTRACT.md (dashboard copy rules; bridge copy must match exactly)",
  "contract_version": "1",
- "dashboard_version_audited": "2026.1207.2341-calibration-controls",
+ "dashboard_version_audited": "2026.1213.0948-plate-type-p2s-idle-u1-thumb",
  "date": "2026-12-07",
  "endpoints": {
   "GET /wp-json/c3d-lithophane/v1/generation-jobs": {
@@ -91,6 +91,30 @@
     "machine_id"
    ]
   },
+  "GET /wp-json/c3d-shipping/v1/bridge/agent-commands": {
+   "bridge_reads": [
+    "commands",
+    "tools_enabled",
+    "suggest_only",
+    "developer_mode",
+    "hardware_capable"
+   ],
+   "dashboard_serves": [
+    "commands"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "GET /wp-json/c3d-shipping/v1/bridge/agent-log": {
+   "bridge_reads": [
+    "entries",
+    "marker_qwen"
+   ],
+   "dashboard_serves": [
+    "entries",
+    "marker_qwen"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
   "GET /wp-json/c3d-shipping/v1/bridge/ai-chat-requests": {
    "bridge_reads": [
     "request_id",
@@ -125,6 +149,61 @@
      "assistant"
     ]
    }
+  },
+  "GET /wp-json/c3d-shipping/v1/bridge/ai-tool-approval": {
+   "bridge_reads": [
+    "approval_id",
+    "status"
+   ],
+   "dashboard_serves": [
+    "approval_id",
+    "status"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "GET /wp-json/c3d-shipping/v1/bridge/dev-run-script/poll": {
+   "bridge_reads": [
+    "developer_mode",
+    "runs",
+    "run_id",
+    "target_machine_id",
+    "script_language",
+    "script_sha256",
+    "timeout_seconds",
+    "destructive",
+    "destructive_reasons",
+    "approved",
+    "status",
+    "created_at",
+    "expires_at"
+   ],
+   "dashboard_serves": [
+    "developer_mode",
+    "authorization_status",
+    "machine_id",
+    "runs",
+    "run_id",
+    "target_machine_id",
+    "script_language",
+    "script_sha256",
+    "timeout_seconds",
+    "destructive",
+    "destructive_reasons",
+    "approved",
+    "status",
+    "created_at",
+    "expires_at"
+   ],
+   "envelope_serves": [
+    "developer_mode",
+    "authorization_status",
+    "machine_id",
+    "runs"
+   ],
+   "notes": "Dev Run Script (2026.1212.2045-dev-run-script, contract Z.6). Developer-mode only: refuses 403 c3d_dev_run_script_disabled unless c3d_qwen_developer_mode is ON. The bridge polls ONLY after the dashboard reported developer_mode=true on a recent heartbeat/status response or the agent-commands envelope (absent/false/stale = no poll at all), and re-checks developer_mode in this envelope before claiming. Existing bridge auth (Bearer key + authorized-bridge gate); per-bridge-key callers are bound to their registered machine_id, shared-key callers must name a known approved bridge; a run is served only to its target_machine_id. Metadata peek, oldest first, never script_text; status served is queued; approved=true only for an owner-approved destructive run; created_at/expires_at are Unix seconds.",
+   "query": [
+    "machine_id"
+   ]
   },
   "GET /wp-json/c3d-shipping/v1/bridge/device-config": {
    "bridge_reads": [
@@ -645,7 +724,11 @@
     "ams_nozzle_map",
     "filament_override",
     "failure_ignored",
-    "failure_detection_auto_pause"
+    "failure_detection_auto_pause",
+    "configured_build_plate_type",
+    "detected_build_plate_type",
+    "sku",
+    "source_file_name"
    ],
    "dashboard_serves": [
     "job_id",
@@ -827,7 +910,10 @@
     "support_explicit",
     "order_priority",
     "replenishment_priority",
-    "origin"
+    "origin",
+    "configured_build_plate_type",
+    "sku",
+    "source_file_name"
    ],
    "dashboard_serves": [
     "slice_job_id",
@@ -942,6 +1028,53 @@
     ]
    }
   },
+  "POST /wp-json/c3d-shipping/v1/bridge/agent-command-report": {
+   "bridge_reads": [
+    "ok"
+   ],
+   "dashboard_serves": [
+    "command_id",
+    "status",
+    "result"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/agent-fix-vote": {
+   "bridge_reads": [
+    "ok",
+    "status"
+   ],
+   "dashboard_serves": [
+    "entry_id",
+    "agent",
+    "vote",
+    "reason"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/agent-log": {
+   "bridge_reads": [
+    "entry"
+   ],
+   "dashboard_serves": [
+    "author",
+    "kind",
+    "text",
+    "status",
+    "refs"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/agent-log-marker": {
+   "bridge_reads": [
+    "ok"
+   ],
+   "dashboard_serves": [
+    "agent",
+    "entry_id"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
   "POST /wp-json/c3d-shipping/v1/bridge/ai-chat-report": {
    "bridge_sends": [
     "request_id",
@@ -970,6 +1103,128 @@
     "status": [
      "done",
      "error"
+    ]
+   }
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/ai-tool-approval": {
+   "bridge_reads": [
+    "approval_id",
+    "status"
+   ],
+   "dashboard_serves": [
+    "request_id",
+    "tool",
+    "summary",
+    "args_json"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/ai-tool-audit": {
+   "bridge_reads": [
+    "ok"
+   ],
+   "dashboard_serves": [
+    "request_id",
+    "entries"
+   ],
+   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/dev-run-script/claim": {
+   "bridge_reads": [
+    "run",
+    "run_id",
+    "target_machine_id",
+    "script_language",
+    "script_text",
+    "script_sha256",
+    "timeout_seconds",
+    "destructive",
+    "destructive_reasons",
+    "approved",
+    "status",
+    "created_at",
+    "expires_at",
+    "claim_token"
+   ],
+   "bridge_sends": [
+    "machine_id",
+    "run_id"
+   ],
+   "dashboard_reads": [
+    "machine_id",
+    "run_id"
+   ],
+   "dashboard_serves": [
+    "developer_mode",
+    "authorization_status",
+    "machine_id",
+    "run",
+    "run_id",
+    "target_machine_id",
+    "script_language",
+    "script_text",
+    "script_sha256",
+    "timeout_seconds",
+    "destructive",
+    "destructive_reasons",
+    "approved",
+    "status",
+    "created_at",
+    "expires_at",
+    "claimed_at",
+    "claim_token"
+   ],
+   "envelope_serves": [
+    "developer_mode",
+    "authorization_status",
+    "machine_id",
+    "run"
+   ],
+   "notes": "Dev Run Script (2026.1212.2045-dev-run-script, contract Z.6). Atomic queued->claimed for the named run_id (or oldest queued for this bridge); the only response carrying script_text, nested under run, with claim_token the result must present. Bridge verifies sha256(script_text)==script_sha256 and refuses on mismatch; a failed claim (404 c3d_dev_run_script_nothing_to_claim / already claimed / expired) means nothing runs. approved=true only for an owner-approved destructive run."
+  },
+  "POST /wp-json/c3d-shipping/v1/bridge/dev-run-script/result": {
+   "bridge_reads": [],
+   "bridge_sends": [
+    "machine_id",
+    "run_id",
+    "claim_token",
+    "status",
+    "exit_code",
+    "stdout",
+    "stderr",
+    "started_at",
+    "finished_at",
+    "duration_ms",
+    "error_message"
+   ],
+   "dashboard_reads": [
+    "machine_id",
+    "run_id",
+    "claim_token",
+    "status",
+    "exit_code",
+    "stdout",
+    "stderr",
+    "started_at",
+    "finished_at",
+    "duration_ms",
+    "error_message"
+   ],
+   "dashboard_serves": [
+    "developer_mode",
+    "authorization_status",
+    "machine_id",
+    "run_id",
+    "status",
+    "recorded"
+   ],
+   "notes": "Dev Run Script (2026.1212.2045-dev-run-script, contract Z.6). Terminal result, exactly the bridge_sends keys. Wire status: completed (exit 0) / failed (nonzero, not_administrator, bridge_error; error_message names it) / timed_out (bridge timeout kill) / refused (destructive without approved=true, sha mismatch, empty/oversize, unsupported script_language; nothing ran). Internal bridge done maps to completed and is never sent. started_at/finished_at are ISO-8601 UTC strings, stored dashboard-side as Unix timestamps. stdout/stderr bridge-capped 32768 chars each, secret-redacted; dashboard stores at most 64000. Duplicate terminal result with the same claim_token is idempotent (stored status returned, output never overwritten, script never re-run); a late result after the dashboard sweep timed the run out still overwrites the sweep.",
+   "values": {
+    "status": [
+     "completed",
+     "failed",
+     "timed_out",
+     "refused"
     ]
    }
   },
@@ -2296,6 +2551,14 @@
      "e_sum",
      ""
     ],
+    "pause_source": [
+     "dashboard_control",
+     "failure_detection",
+     "printer_initiated",
+     "runout",
+     "temperature_watch",
+     "tray"
+    ],
     "slicer": [
      "orcaslicer",
      "snapmaker-orca",
@@ -2312,14 +2575,6 @@
      "paused",
      "started",
      "stuck"
-    ],
-    "pause_source": [
-     "dashboard_control",
-     "failure_detection",
-     "printer_initiated",
-     "runout",
-     "temperature_watch",
-     "tray"
     ]
    }
   },
@@ -2563,7 +2818,8 @@
     "declared_filament_material",
     "declared_tool",
     "plate_type",
-    "expected_filaments"
+    "expected_filaments",
+    "sliced_build_plate_type"
    ],
    "dashboard_reads": [
     "slice_job_id",
@@ -2608,7 +2864,8 @@
     "error_code",
     "exit_code",
     "slicer",
-    "result_message"
+    "result_message",
+    "sliced_build_plate_type"
    ],
    "dashboard_reads": [
     "slice_job_id",
@@ -2791,254 +3048,6 @@
     "slicer_default_locations"
    ],
    "notes": "Written by the dashboard installer into the install zip; read once by the bridge on first start, then deleted. All optional except bridge_key. slicer_default_locations (0164, optional) is the dashboard's slicer default install locations setting, so the installer puts the slicers where the dashboard says; absent means the C:\\Program Files fallback. It also carries a 'fallback' key (0173) with the fallback install directory. dashboard_url is REQUIRED since bridge 2026.1207.1648-farm-discovery-offline: the bridge refuses to provision a package without a usable dashboard_url (and stores no key either) \u2014 there is no hardcoded fallback anywhere."
-  },
-  "POST /wp-json/c3d-shipping/v1/bridge/ai-tool-approval": {
-   "bridge_reads": [
-    "approval_id",
-    "status"
-   ],
-   "dashboard_serves": [
-    "request_id",
-    "tool",
-    "summary",
-    "args_json"
-   ],
-   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
-  },
-  "GET /wp-json/c3d-shipping/v1/bridge/ai-tool-approval": {
-   "bridge_reads": [
-    "approval_id",
-    "status"
-   ],
-   "dashboard_serves": [
-    "approval_id",
-    "status"
-   ],
-   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
-  },
-  "POST /wp-json/c3d-shipping/v1/bridge/ai-tool-audit": {
-   "bridge_reads": [
-    "ok"
-   ],
-   "dashboard_serves": [
-    "request_id",
-    "entries"
-   ],
-   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
-  },
-  "GET /wp-json/c3d-shipping/v1/bridge/agent-log": {
-   "bridge_reads": [
-    "entries",
-    "marker_qwen"
-   ],
-   "dashboard_serves": [
-    "entries",
-    "marker_qwen"
-   ],
-   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
-  },
-  "POST /wp-json/c3d-shipping/v1/bridge/agent-log": {
-   "bridge_reads": [
-    "entry"
-   ],
-   "dashboard_serves": [
-    "author",
-    "kind",
-    "text",
-    "status",
-    "refs"
-   ],
-   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
-  },
-  "POST /wp-json/c3d-shipping/v1/bridge/agent-log-marker": {
-   "bridge_reads": [
-    "ok"
-   ],
-   "dashboard_serves": [
-    "agent",
-    "entry_id"
-   ],
-   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
-  },
-  "GET /wp-json/c3d-shipping/v1/bridge/agent-commands": {
-   "bridge_reads": [
-    "commands",
-    "tools_enabled",
-    "suggest_only",
-    "developer_mode",
-    "hardware_capable"
-   ],
-   "dashboard_serves": [
-    "commands"
-   ],
-   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
-  },
-  "POST /wp-json/c3d-shipping/v1/bridge/agent-command-report": {
-   "bridge_reads": [
-    "ok"
-   ],
-   "dashboard_serves": [
-    "command_id",
-    "status",
-    "result"
-   ],
-   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
-  },
-  "POST /wp-json/c3d-shipping/v1/bridge/agent-fix-vote": {
-   "bridge_reads": [
-    "ok",
-    "status"
-   ],
-   "dashboard_serves": [
-    "entry_id",
-    "agent",
-    "vote",
-    "reason"
-   ],
-   "notes": "2026.1212.1803-shared-log-handoff-gate local agent tools/shared log/gate"
-  },
-  "GET /wp-json/c3d-shipping/v1/bridge/dev-run-script/poll": {
-   "bridge_reads": [
-    "developer_mode",
-    "runs",
-    "run_id",
-    "target_machine_id",
-    "script_language",
-    "script_sha256",
-    "timeout_seconds",
-    "destructive",
-    "destructive_reasons",
-    "approved",
-    "status",
-    "created_at",
-    "expires_at"
-   ],
-   "dashboard_serves": [
-    "developer_mode",
-    "authorization_status",
-    "machine_id",
-    "runs",
-    "run_id",
-    "target_machine_id",
-    "script_language",
-    "script_sha256",
-    "timeout_seconds",
-    "destructive",
-    "destructive_reasons",
-    "approved",
-    "status",
-    "created_at",
-    "expires_at"
-   ],
-   "envelope_serves": [
-    "developer_mode",
-    "authorization_status",
-    "machine_id",
-    "runs"
-   ],
-   "query": [
-    "machine_id"
-   ],
-   "notes": "Dev Run Script (2026.1212.2045-dev-run-script, contract Z.6). Developer-mode only: refuses 403 c3d_dev_run_script_disabled unless c3d_qwen_developer_mode is ON. The bridge polls ONLY after the dashboard reported developer_mode=true on a recent heartbeat/status response or the agent-commands envelope (absent/false/stale = no poll at all), and re-checks developer_mode in this envelope before claiming. Existing bridge auth (Bearer key + authorized-bridge gate); per-bridge-key callers are bound to their registered machine_id, shared-key callers must name a known approved bridge; a run is served only to its target_machine_id. Metadata peek, oldest first, never script_text; status served is queued; approved=true only for an owner-approved destructive run; created_at/expires_at are Unix seconds."
-  },
-  "POST /wp-json/c3d-shipping/v1/bridge/dev-run-script/claim": {
-   "bridge_sends": [
-    "machine_id",
-    "run_id"
-   ],
-   "dashboard_reads": [
-    "machine_id",
-    "run_id"
-   ],
-   "bridge_reads": [
-    "run",
-    "run_id",
-    "target_machine_id",
-    "script_language",
-    "script_text",
-    "script_sha256",
-    "timeout_seconds",
-    "destructive",
-    "destructive_reasons",
-    "approved",
-    "status",
-    "created_at",
-    "expires_at",
-    "claim_token"
-   ],
-   "dashboard_serves": [
-    "developer_mode",
-    "authorization_status",
-    "machine_id",
-    "run",
-    "run_id",
-    "target_machine_id",
-    "script_language",
-    "script_text",
-    "script_sha256",
-    "timeout_seconds",
-    "destructive",
-    "destructive_reasons",
-    "approved",
-    "status",
-    "created_at",
-    "expires_at",
-    "claimed_at",
-    "claim_token"
-   ],
-   "envelope_serves": [
-    "developer_mode",
-    "authorization_status",
-    "machine_id",
-    "run"
-   ],
-   "notes": "Dev Run Script (2026.1212.2045-dev-run-script, contract Z.6). Atomic queued->claimed for the named run_id (or oldest queued for this bridge); the only response carrying script_text, nested under run, with claim_token the result must present. Bridge verifies sha256(script_text)==script_sha256 and refuses on mismatch; a failed claim (404 c3d_dev_run_script_nothing_to_claim / already claimed / expired) means nothing runs. approved=true only for an owner-approved destructive run."
-  },
-  "POST /wp-json/c3d-shipping/v1/bridge/dev-run-script/result": {
-   "bridge_sends": [
-    "machine_id",
-    "run_id",
-    "claim_token",
-    "status",
-    "exit_code",
-    "stdout",
-    "stderr",
-    "started_at",
-    "finished_at",
-    "duration_ms",
-    "error_message"
-   ],
-   "dashboard_reads": [
-    "machine_id",
-    "run_id",
-    "claim_token",
-    "status",
-    "exit_code",
-    "stdout",
-    "stderr",
-    "started_at",
-    "finished_at",
-    "duration_ms",
-    "error_message"
-   ],
-   "bridge_reads": [],
-   "dashboard_serves": [
-    "developer_mode",
-    "authorization_status",
-    "machine_id",
-    "run_id",
-    "status",
-    "recorded"
-   ],
-   "values": {
-    "status": [
-     "completed",
-     "failed",
-     "timed_out",
-     "refused"
-    ]
-   },
-   "notes": "Dev Run Script (2026.1212.2045-dev-run-script, contract Z.6). Terminal result, exactly the bridge_sends keys. Wire status: completed (exit 0) / failed (nonzero, not_administrator, bridge_error; error_message names it) / timed_out (bridge timeout kill) / refused (destructive without approved=true, sha mismatch, empty/oversize, unsupported script_language; nothing ran). Internal bridge done maps to completed and is never sent. started_at/finished_at are ISO-8601 UTC strings, stored dashboard-side as Unix timestamps. stdout/stderr bridge-capped 32768 chars each, secret-redacted; dashboard stores at most 64000. Duplicate terminal result with the same claim_token is idempotent (stored status returned, output never overwritten, script never re-run); a late result after the dashboard sweep timed the run out still overwrites the sweep."
   }
  },
  "etsy_sync_off": {

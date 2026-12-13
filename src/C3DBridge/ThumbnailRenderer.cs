@@ -1419,10 +1419,10 @@ public static class ThumbnailRenderer
                 {
                     var m = ThumbnailBegin.Match(line.Trim());
                     if (m.Success && int.TryParse(m.Groups[1].Value, out var w)) present.Add(w);
-                    if (present.Contains(48) && present.Contains(300)) break;
+                    if (present.Contains(32) && present.Contains(48) && present.Contains(300)) break;
                 }
             }
-            if (present.Contains(48) && present.Contains(300))
+            if (present.Contains(32) && present.Contains(48) && present.Contains(300))
                 return (gcodePath, false);
             var preview = await ParsePreviewAsync(gcodePath, ct);
             if (!preview.Layers.Any(l => l.Polylines.Count > 0))
@@ -1465,7 +1465,7 @@ public static class ThumbnailRenderer
     public static string InjectMissingThumbnails(string gcode, IReadOnlyList<RenderedThumbnail> rendered)
     {
         var missing = rendered
-            .Where(r => r.Format == "png" && r.Bytes.Length > 0)
+            .Where(r => string.Equals(r.Format, "png", StringComparison.OrdinalIgnoreCase) && r.Bytes.Length > 0)
             .GroupBy(r => r.Size)
             .Select(g => g.First())
             .OrderBy(r => r.Size)
@@ -1497,7 +1497,7 @@ public static class ThumbnailRenderer
                     pendingStart = i;
                 continue;
             }
-            if (t == "; THUMBNAIL_BLOCK_END" && pendingSize >= 0)
+            if ((t == "; THUMBNAIL_BLOCK_END" || ThumbnailEnd.IsMatch(t)) && pendingSize >= 0)
             {
                 spans.Add((pendingSize, pendingStart, i));
                 pendingStart = -1;
@@ -1573,6 +1573,68 @@ public static class ThumbnailRenderer
         if (png.Length == 0)
             return gcode;
         return InjectMissingThumbnails(gcode, new[] { new RenderedThumbnail(size, "png", png) });
+    }
+
+
+    public static (int W,int H)? PngSize(byte[] png)
+    {
+        if (png.Length < 24 || png[0]!=0x89 || png[1]!=(byte)'P' || png[2]!=(byte)'N' || png[3]!=(byte)'G') return null;
+        int w=(png[16]<<24)|(png[17]<<16)|(png[18]<<8)|png[19];
+        int h=(png[20]<<24)|(png[21]<<16)|(png[22]<<8)|png[23];
+        return w>0&&h>0?(w,h):null;
+    }
+    public static byte[]? ExtractPlatePngFrom3mf(string? path,int plate=1)
+    {
+        if(string.IsNullOrWhiteSpace(path)||!File.Exists(path))return null;
+        try{using var zip=ZipFile.OpenRead(path);
+          foreach(var n in new[]{$"Metadata/plate_{Math.Max(1,plate)}.png",$"Metadata/top_{Math.Max(1,plate)}.png","Metadata/plate_1.png","Metadata/top_1.png"}){
+            var e=zip.GetEntry(n); if(e is null)continue;
+            using var ms=new MemoryStream(); e.Open().CopyTo(ms); var b=ms.ToArray();
+            if(PngSize(b) is not null)return b;
+          }}catch{}
+        return null;
+    }
+    /// <summary>Inject a PNG at its truthful dimensions when
+    /// no block of that width exists (source plate fallback).</summary>
+    public static string InjectSizedPng(string gcode, byte[] png)
+    {
+        var size=PngSize(png); if(size is null)return gcode;
+        if(Regex.IsMatch(gcode,$@"thumbnail\s+begin\s+{size.Value.W}x{size.Value.H}\s"))return gcode;
+        var b64=Convert.ToBase64String(png); var sb=new StringBuilder();
+        sb.Append("; THUMBNAIL_BLOCK_START\n");
+        sb.Append($"; thumbnail begin {size.Value.W}x{size.Value.H} {png.Length}\n");
+        for(var i=0;i<b64.Length;i+=76)sb.Append("; ").Append(b64,i,Math.Min(76,b64.Length-i)).Append('\n');
+        sb.Append("; thumbnail end\n; THUMBNAIL_BLOCK_END\n");
+        var lines=gcode.Split('\n'); var anchor=0;
+        for(var i=0;i<lines.Length;i++){var tr=lines[i].Trim();
+          if(tr=="; HEADER_BLOCK_END"){anchor=i+1;break;}
+          if(tr.Length>0&&tr[0]!=';'){anchor=i;break;}}
+        var outLines=new List<string>(lines);
+        outLines.Insert(anchor,sb.ToString().TrimEnd('\n'));
+        return string.Join('\n',outLines);
+    }
+    /// <summary>Verify required Moonraker blocks decode as PNG
+    /// with matching IHDR dims + byte counts. Returns missing.</summary>
+    public static IReadOnlyList<int> VerifyRequiredThumbnails(string gcode)
+    {
+        var found=new HashSet<int>(); var lines=gcode.Split('\n');
+        for(var i=0;i<lines.Length;i++){
+          var m=ThumbnailBegin.Match(lines[i].Trim()); if(!m.Success)continue;
+          int w=int.Parse(m.Groups[1].Value),h=int.Parse(m.Groups[2].Value),bytes=int.Parse(m.Groups[3].Value);
+          var sb=new StringBuilder();
+          for(var j=i+1;j<lines.Length;j++){var tr=lines[j].Trim();
+            if(ThumbnailEnd.IsMatch(tr))break;
+            if(tr.StartsWith(";"))sb.Append(tr.TrimStart(';').Trim());}
+          try{var png=Convert.FromBase64String(sb.ToString());
+            if(png.Length==bytes&&PngSize(png) is { } s&&s.W==w&&s.H==h)found.Add(w);}catch{}
+        }
+        return RequiredSizes.Where(s=>!found.Contains(s)).ToList();
+    }
+    public static IReadOnlyList<int> VerifyRequiredThumbnailsInFile(string path)
+    {
+        try{using var fs=File.OpenRead(path);var buf=new byte[Math.Min(fs.Length,8*1024*1024)];
+          var n=fs.Read(buf,0,buf.Length);return VerifyRequiredThumbnails(Encoding.UTF8.GetString(buf,0,n));}
+        catch{return RequiredSizes.ToList();}
     }
 
     /// <summary>Read back a `; thumbnail begin` block: the

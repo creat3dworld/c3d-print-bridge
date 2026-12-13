@@ -113,7 +113,8 @@ public static class SliceEngine
         string? TargetModel = null,
         string? AlternateSlicer = null,
         string? AlternateExePath = null,
-        bool ForceAssembleArrange = false);
+        bool ForceAssembleArrange = false,
+        string? BuildPlateType = null);
 
     /// <summary>The assemble-list copy count for a request:
     /// ArrangeCopies when set (clamped to 1..Quantity),
@@ -447,6 +448,13 @@ public static class SliceEngine
                 dropped = req.ExpertSettings.Keys.ToList();
             }
         }
+        // Build plate + U1 thumbnails authoritative LAST:
+        // source curr_bed_type never wins over configured.
+        try {
+            var txt = File.ReadAllText(copyPath);
+            var rewritten = BuildPlate.ApplyToPresetJson(txt, req.BuildPlateType, req.IsU1Target);
+            if (rewritten != txt) File.WriteAllText(copyPath, rewritten);
+        } catch { /* slicer/output verify remains arbiter */ }
         return (copyPath, filled, note, dropped, null);
     }
 
@@ -626,6 +634,18 @@ public static class SliceEngine
                 return (null, shiftError ?? "Could not shift the printer preset into the aux-reachable area.");
             effectiveReq = effectiveReq with { PrinterPresetPath = shiftedPath };
             Program.Log($"[slice] Job {req.JobLabel}: aux-reach constraint — arrange min X {arrangeMinX.Value} mm (printer preset shifted to the aux-reachable area).");
+        }
+        if (BuildPlate.Normalize(req.BuildPlateType).Length > 0)
+        {
+            try {
+                var ptxt = File.ReadAllText(effectiveReq.PrinterPresetPath);
+                var prw = BuildPlate.ApplyToPresetJson(ptxt, req.BuildPlateType, false);
+                if (prw != ptxt) {
+                    var pp = Path.Combine(req.WorkDir, "printer-buildplate.json");
+                    File.WriteAllText(pp, prw);
+                    effectiveReq = effectiveReq with { PrinterPresetPath = pp };
+                }
+            } catch { /* process preset already carries it */ }
         }
         var args = BuildArguments(effectiveReq, copyPath, assembleListPath);
         var logPath = (req.Slicer ?? "").Trim().Equals("orcaslicer", StringComparison.OrdinalIgnoreCase)

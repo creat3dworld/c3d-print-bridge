@@ -697,6 +697,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 Ip = LiveIp ?? Ip,
                 Serial = SerialKey,
                 Model = ModelFromSerial(_cfg.Serial),
+                DetectedBuildPlateType = BuildPlate.ParseDetected(print),
                 State = state,
                 // AUTO-START BUILD: the raw gcode_state word
                 // survives beside the mapped state, so FINISH
@@ -3457,7 +3458,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
         return (true, mapping, mapping2, null);
     }
 
-    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null, int?[]? trayMap = null)
+    public async Task<(bool Ok, string Reason)> StartPrintAsync(string fileName, string jobKey, CancellationToken ct, string? localPath = null, int? trayIndex = null, int?[]? trayMap = null, string? buildPlateType = null)
     {
         // Repair dashboard-mangled plate filenames (see
         // RepairPlateFileName): the dashboard sanitizes ".gcode.3mf"
@@ -3483,7 +3484,11 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
             ["command"] = "project_file",
             ["param"] = startParam,
             ["file"] = startFileName,
-            ["bed_type"] = "auto",
+            // Never "auto": auto made the printer identify
+            // the plate and warn mismatch vs slicer settings.
+            // Configured/detected plate verified before send;
+            // safe default textured when caller gave none.
+            ["bed_type"] = BuildPlate.Normalize(buildPlateType) is { Length: > 0 } bp ? bp : BuildPlate.DefaultBambu,
             ["use_ams"] = true,
         };
         // Submission id: bambu-printer-mcp's exactly —
