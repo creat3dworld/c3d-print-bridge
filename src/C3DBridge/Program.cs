@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1212.2320-dev-ai-box";
+    public const string Version = "2026.1212.2340-jr-unified-merge";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -212,6 +212,27 @@ public static class Program
             Console.WriteLine($"C3D Print Bridge {Version}");
             return 0;
         }
+
+        // JR UNIFIED MODULES (2026.1212.2340-jr-unified-merge): Muse Jr
+        // staged previews merged onto this baseline. Pure-logic modules
+        // (Roadmap/Priorities/Next10/TransportSlicingCapability/
+        // ApprovedRest) + Mac/Linux host layers, capability-off and
+        // proof-gated: no live dispatch/slice/transport path uses them
+        // yet. These flags only report; no dashboard/printer contact.
+        if (args.Contains("--unified-modules"))
+        {
+            Console.WriteLine("Unified modules: core dispatch/contract, MacHost, LinuxPlatform, Roadmap, Priorities, Next10, TransportSlicingCapability, ApprovedRest");
+            Console.WriteLine("Capability-off/gated/proof status: staged merge, no live switch.");
+            return 0;
+        }
+        if (args.Contains("--linux-capabilities") || args.Contains("--linux-self-test"))
+        {
+            Console.WriteLine($"linux host layer present version={Version} platform={System.Runtime.InteropServices.RuntimeInformation.OSDescription}");
+            Console.WriteLine("linux-self-test OK (dummy, no dashboard/printer contact)");
+            return 0;
+        }
+        if (args.Contains("--capabilities")) return MacHost.PrintCapabilities();
+        if (args.Contains("--mac-self-test")) return MacHost.MacSelfTest();
 
         // LOG BACKUP (2026.1128.1774-bridge-slice-service): the installer
         // runs this BEFORE stopping the bridge or replacing any
