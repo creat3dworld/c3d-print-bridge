@@ -115,7 +115,8 @@ public sealed class Worker
     internal static readonly TimeSpan UpdateDrainBound = TimeSpan.FromMinutes(5);
 
     public static bool UpdatePreempting =>
-        BridgeUpdateNotifier.PendingVersion is not null && BridgeUpdateNotifier.InstallWanted;
+        BridgeUpdateNotifier.PendingVersion is not null && BridgeUpdateNotifier.InstallWanted
+        && !Updater.IsSameVersion(BridgeUpdateNotifier.PendingVersion, Program.Version);
 
     /// <summary>Pure drain verdict, harness-tested: install
     /// may proceed when nothing is in flight, or when the

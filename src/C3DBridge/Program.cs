@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1212.2246-plate-repack-remap-recheck";
+    public const string Version = "2026.1212.2258-stuck-finished-ready-dispatch";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
