@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1213.1507-parked-petg-p2s-dispatch";
+    public const string Version = "2026.1213.1524-licenses-ui-upgrade-downgrade";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
