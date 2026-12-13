@@ -341,6 +341,7 @@ public sealed class Worker
     private readonly LithophanePoller _lithophanePoller;
     private readonly OcrPoller _ocrPoller;
     private readonly AiChatPoller _aiChatPoller;
+    private readonly DevRunScriptPoller _devRunScriptPoller;
     // BRIDGE-CONFIG HEALTH (2026.1109.2139): error
     // reporting, machine-config sync, and self-test.
     private readonly ErrorReporter _errorReporter;
@@ -630,6 +631,7 @@ public sealed class Worker
         _lithophanePoller = new LithophanePoller(dashboard, cfg, _bridgeScriptsSync);
         _ocrPoller = new OcrPoller(dashboard);
         _aiChatPoller = new AiChatPoller(dashboard);
+        _devRunScriptPoller = new DevRunScriptPoller(dashboard);
         // 2026.1129.1777-access-code-persist — the rejected-dashboard-code
         // blocklist survives restarts in bridge-config.json; load it now
         // so the first startup fetch already refuses to re-adopt a code
@@ -3049,6 +3051,18 @@ public sealed class Worker
                 // mirror poll: a mirror failure no longer
                 // blocks a farm start, since farm/jobs has
                 // its own failure handling inside PollAsync.
+
+                // DEV RUN SCRIPT (2026.1212.2045-dev-run-script,
+                // contract §Z.6): developer-mode queued PowerShell
+                // runs. Deliberately OUTSIDE the job-poll block —
+                // a script queued to fix this PC must not wait on
+                // the farm jobs endpoint being healthy. The poller
+                // itself is the gate: it does not even poll unless
+                // the dashboard has reported developer_mode = true
+                // recently, throttles to 15 s, runs one script at
+                // a time in the background, and never blocks the
+                // tick (PollAsync only fetches + spawns).
+                await Sec("poll:dev-run-script", token => _devRunScriptPoller.PollAsync(token), 30, 35, ct);
 
                 // MQTT-PUSH WATCHDOG (2026.1109.2140): a
                 // Bambu printer whose push feed has gone

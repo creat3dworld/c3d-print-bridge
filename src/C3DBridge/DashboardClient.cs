@@ -216,6 +216,35 @@ public sealed class DashboardClient : IDisposable
     public string? BridgeUpdateCommandTargetVersion { get; private set; }
     public string? BridgeUpdateCommandChannel { get; private set; }
 
+    /// <summary>DEV RUN SCRIPT (2026.1212.2045-dev-run-script,
+    /// contract §Z.6): developer mode as the dashboard last
+    /// REPORTED it (developer_mode on a heartbeat/status
+    /// response, the agent-commands envelope, or the dev-scripts
+    /// envelope). Null = never reported — and null is NOT on:
+    /// DevRunScriptPoller does not even poll for queued scripts
+    /// until this is true and recent
+    /// (DevRunScript.DeveloperModeMaxAge). An explicit false
+    /// report turns polling off at once. A response that does
+    /// not carry the field changes nothing (an older dashboard
+    /// must not silently flip the gate either way).</summary>
+    public bool? DeveloperModeReported { get; private set; }
+    public DateTime DeveloperModeReportedUtc { get; private set; } = DateTime.MinValue;
+
+    /// <summary>Record a developer_mode report. Transitions are
+    /// logged once so the log shows exactly when queued-script
+    /// polling armed/disarmed; a repeated same-value report only
+    /// refreshes the timestamp.</summary>
+    public void NoteDeveloperMode(bool enabled, string source)
+    {
+        var changed = DeveloperModeReported != enabled;
+        DeveloperModeReported = enabled;
+        DeveloperModeReportedUtc = DateTime.UtcNow;
+        if (changed)
+            Program.Log(enabled
+                ? $"[dev-script] Developer mode reported ON by the dashboard ({source}); queued-script polling enabled."
+                : $"[dev-script] Developer mode reported OFF by the dashboard ({source}); queued-script polling disabled.");
+    }
+
     /// <summary>SCRIPT VERSIONS (2026.1116.0211, contract
     /// §T.3): the scripts version this bridge has
     /// applied, supplied by the Worker (it owns the
@@ -531,6 +560,15 @@ public sealed class DashboardClient : IDisposable
                 else if (cmdIdEl.ValueKind == JsonValueKind.Number)
                     BridgeUpdateCommandId = cmdIdEl.GetRawText();
             }
+            // DEV RUN SCRIPT (2026.1212.2045, §Z.6): developer_mode
+            // on the heartbeat/status response is the report that
+            // arms queued-script polling. Only an explicit bool
+            // counts; absent/wrong-typed leaves the last report
+            // (and its timestamp) alone, so the gate ages out
+            // instead of being silently refreshed.
+            if (doc.RootElement.TryGetProperty("developer_mode", out var devEl)
+                && (devEl.ValueKind == JsonValueKind.True || devEl.ValueKind == JsonValueKind.False))
+                NoteDeveloperMode(devEl.GetBoolean(), "heartbeat/status response");
         }
         catch { return; }
     }
@@ -1935,7 +1973,22 @@ public sealed class DashboardClient : IDisposable
         }
         try
         {
-            return (AgentSharedLogStore.ParseCommandsResponse(body), null);
+            var result = AgentSharedLogStore.ParseCommandsResponse(body);
+            // DEV RUN SCRIPT (§Z.6): an explicit developer_mode in
+            // this envelope is also a report that arms/disarms
+            // queued-script polling. Absent field = no report
+            // (ParseCommandsResponse defaults it false, which must
+            // not be mistaken for an explicit off).
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("developer_mode", out var devEl) &&
+                    devEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    NoteDeveloperMode(devEl.GetBoolean(), "agent-commands envelope");
+            }
+            catch { /* the commands parse already succeeded; the gate note is best-effort */ }
+            return (result, null);
         }
         catch (Exception ex)
         {
@@ -1960,6 +2013,107 @@ public sealed class DashboardClient : IDisposable
                 status,
                 result,
             }, ct);
+        return sent;
+    }
+
+    /// <summary>DEV RUN SCRIPT (2026.1212.2045-dev-run-script,
+    /// contract §Z.6): poll queued-run METADATA — GET
+    /// bridge/dev-run-script/poll?machine_id= -> {developer_mode,
+    /// authorization_status, machine_id, runs:[{run_id,
+    /// target_machine_id, script_language, script_sha256,
+    /// timeout_seconds, destructive, destructive_reasons,
+    /// approved, status, created_at, expires_at}]}. The
+    /// poller calls this ONLY after the dashboard has reported
+    /// developer_mode = true (heartbeat/status or agent-commands);
+    /// the envelope's own developer_mode is recorded here and
+    /// re-checked by the poller before any claim. Script text is
+    /// never in the poll answer — it arrives from the claim.
+    /// An authorization gate reads as no runs.</summary>
+    public async Task<(DevScriptsResult? Result, string? Problem)> PollDevRunScriptAsync(CancellationToken ct)
+    {
+        var path = "/wp-json/c3d-shipping/v1/bridge/dev-run-script/poll?machine_id=" +
+                   Uri.EscapeDataString(_machineId ?? "");
+        var (ok, status, body) = await SendAsync(HttpMethod.Get, path, null, ct);
+        if (!ok)
+        {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (new DevScriptsResult(), AuthorizationGateProblem(gate));
+            return (null, status == HttpStatusCode.NotFound
+                ? NotInstalledProblem(body, "dev-run-script")
+                : $"dev-run-script poll answered {(int)status}");
+        }
+        try
+        {
+            var result = DevRunScript.ParseEnvelope(body);
+            if (result.DeveloperMode is bool dev)
+                NoteDeveloperMode(dev, "dev-run-script poll");
+            return (result, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, "dev-run-script poll reply could not be read: " + ex.Message);
+        }
+    }
+
+    /// <summary>DEV RUN SCRIPT (§Z.6): claim one queued run —
+    /// POST bridge/dev-run-script/claim {machine_id, run_id} ->
+    /// {developer_mode, authorization_status, machine_id,
+    /// run:{run_id, target_machine_id, script_language,
+    /// script_text, script_sha256, timeout_seconds, destructive,
+    /// destructive_reasons, approved, status, created_at,
+    /// expires_at, claimed_at, claim_token}}.
+    /// The claimed job carries the script text + token; null with
+    /// a plain problem when the claim did not succeed (another
+    /// bridge owns it, it expired, or the answer carried no
+    /// script_text/claim_token) — the caller must not run
+    /// anything then. Never outboxed: a stale claim is worse
+    /// than a lost one.</summary>
+    public async Task<(DevScriptJob? Job, string? Problem)> ClaimDevRunScriptAsync(
+        DevScriptJob metadata, CancellationToken ct)
+    {
+        var (ok, status, body) = await SendAsync(HttpMethod.Post,
+            "/wp-json/c3d-shipping/v1/bridge/dev-run-script/claim",
+            new Dictionary<string, object?>
+            {
+                ["machine_id"] = _machineId ?? "",
+                ["run_id"] = metadata.IdRaw,
+            }, ct);
+        if (!ok)
+        {
+            if (ParseAuthorizationGate(status, body) is string gate)
+                return (null, AuthorizationGateProblem(gate));
+            return (null, status == HttpStatusCode.NotFound
+                ? NotInstalledProblem(body, "dev-run-script")
+                : $"dev-run-script claim answered {(int)status}");
+        }
+        try
+        {
+            var job = DevRunScript.ParseClaim(body, metadata);
+            return job is null
+                ? (null, "claim answer carried no script_text/claim_token")
+                : (job, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, "dev-run-script claim reply could not be read: " + ex.Message);
+        }
+    }
+
+    /// <summary>DEV RUN SCRIPT (§Z.6): terminal result — POST
+    /// bridge/dev-run-script/result {machine_id, run_id,
+    /// claim_token, status, exit_code, stdout, stderr,
+    /// started_at, finished_at, duration_ms, error_message}
+    /// exactly; wire status completed/failed/timed_out/refused. A transport/5xx failure enters the offline
+    /// outbox (the dashboard dedupes by run_id + claim_token);
+    /// the poller also caches it for re-send on re-serve, and
+    /// the script itself is never re-run either way.</summary>
+    public async Task<bool> ReportDevRunScriptResultAsync(DevScriptReport report, CancellationToken ct)
+    {
+        var payload = report.ToPayload();
+        var (sent, status, _) = await SendAsync(HttpMethod.Post,
+            "/wp-json/c3d-shipping/v1/bridge/dev-run-script/result", payload, ct);
+        if (!sent)
+            MaybeOutbox("/wp-json/c3d-shipping/v1/bridge/dev-run-script/result", payload, status);
         return sent;
     }
 
