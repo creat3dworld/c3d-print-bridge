@@ -2609,7 +2609,11 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     public async Task<(bool Ok, string Reason)> UploadFileAsync(string localPath, string fileName, CancellationToken ct)
     {
         var (ok, reason) = CheckIdentity();
-        if (!ok) return (false, reason);
+        // 2026.1213.0244-health-job-failure-connect: an identity
+        // refusal is a failed dispatch too — it returned before
+        // the failure snapshot, so the job looped while printer
+        // health failures read 0.
+        if (!ok) { FtpsHealth.NoteFailure(FtpsCanonicalKey); return (false, reason); }
         // Repair dashboard-mangled plate filenames (see
         // RepairPlateFileName): the dashboard sanitizes ".gcode.3mf"
         // to ".gcode_.3mf", and WordPress/Media dedup renames it to

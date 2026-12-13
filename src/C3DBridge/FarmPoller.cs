@@ -280,6 +280,18 @@ public sealed class FarmPoller
             && retryAt > nextUtc)
         { nextUtc = retryAt; wait = (int)Math.Ceiling((nextUtc - DateTime.UtcNow).TotalSeconds); }
         _sendRetry[job.JobId] = (attempt, nextUtc);
+        // 2026.1213.0244-health-job-failure-connect: job failure
+        // count vs printer health disconnect — FTPS upload
+        // failures count inside UploadFileAsync, but start-
+        // command / background-send failures only incremented
+        // the job attempt while printer health failures stayed
+        // 0, so the dashboard FTPS-blocked guard never fired
+        // and the job looped x3+. Note those here, keyed by
+        // serial/name so the status push aggregate reads them.
+        if (adapter is C3DBridge.Printers.BambuAdapter
+            && !string.Equals(stage, "FTPS upload", StringComparison.OrdinalIgnoreCase))
+            FtpsHealth.NoteFailure(string.IsNullOrWhiteSpace(adapter.SerialKey)
+                ? "name:" + adapter.Name : "serial:" + adapter.SerialKey.Trim());
         var msg = $"send-retry: {stage} to '{adapter.Name}' failed (attempt {attempt}): {reason} " +
             $"Recovery cycle: colour checklist (temp-shift to printer holding colour, reslice missing colour/type, remap tray), " +
             $"auto-fix checklist, clear latched error/IP rediscover, visual bed recheck, then dispatch. " +
