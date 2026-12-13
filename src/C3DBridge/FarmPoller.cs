@@ -864,6 +864,25 @@ public sealed class FarmPoller
             var dispatch = (job.Dispatch ?? "").Trim().ToLowerInvariant();
             if (dispatch == "start")
             {
+                // 2026.1213.1557-pending-hms-recovery-resend:
+                // prep claim EXPIRES. A prep wedged past its
+                // token (an await ignoring cancellation) kept
+                // _preppingFarm forever: every poll re-acked
+                // (extending dashboard pending) but TryAdd
+                // never launched a fresh prep — collar pending
+                // 23 min, printer idle. Stale prep (>5 min,
+                // prep is download/remap/verify only; the send
+                // has its own token/gate) is expired loudly and
+                // a fresh prep launches; PrinterSendGate +
+                // _sendingFarm still prevent a double send if
+                // the wedged prep ever wakes.
+                if (_preppingFarm.TryGetValue(job.JobId, out var prepSince)
+                    && DateTime.UtcNow - prepSince > TimeSpan.FromMinutes(5))
+                {
+                    _preppingFarm.TryRemove(new KeyValuePair<string, DateTime>(job.JobId, prepSince));
+                    Program.Log($"[farm] Job {job.JobId}: stale prep claim from {prepSince:HH:mm:ss} UTC expired — launching fresh prep (failed send re-sent by software).");
+                }
+                var prepRunning = _preppingFarm.ContainsKey(job.JobId);
                 // Ack pickup immediately (throttled 60s/job), then
                 // prep in background on own 15m token per job so
                 // 120s dispatch section cannot kill prep silently
@@ -885,9 +904,10 @@ public sealed class FarmPoller
                     }
                     catch (Exception ex) { Program.Log($"[farm] Job {job.JobId}: send-ack report failed ({ex.Message}); retrying next poll (prep still launches)."); }
                 }
-                if (_preppingFarm.TryAdd(job.JobId, DateTime.UtcNow))
+                var prepClaimAt = DateTime.UtcNow;
+                if (!prepRunning && _preppingFarm.TryAdd(job.JobId, prepClaimAt))
                 {
-                    var j = job; var st = statuses;
+                    var j = job; var st = statuses; var claimAt = prepClaimAt;
                     _ = Task.Run(async () =>
                     {
                         using var prepCts = new CancellationTokenSource(TimeSpan.FromMinutes(15));
@@ -905,7 +925,7 @@ public sealed class FarmPoller
                                 await _dashboard.ReportFarmJobAsync(j.JobId, "held",
                                 $"send-retry: prep failed before launch: {ex.Message}; recovery cycle retries automatically.", null, r.Token); } catch { }
                         }
-                        finally { _preppingFarm.TryRemove(j.JobId, out _); }
+                        finally { _preppingFarm.TryRemove(new KeyValuePair<string, DateTime>(j.JobId, claimAt)); }
                     });
                 }
             }
@@ -2902,8 +2922,22 @@ public sealed class FarmPoller
         // below. All true when the dashboard serves no
         // gate_toggles field (FarmJob.Gates coalesces null).
         var gates = job.Gates;
+        // 2026.1213.1557-pending-hms-recovery-resend: idle
+        // WITH an HMS/print_error fault is a latched error,
+        // not a clear printer (PrinterWake.IsIdleClear).
+        // This gate read State only, so an idle faulted P2S
+        // took the dispatch, never started, and the job sat
+        // pending. Route idle+fault through the wake path:
+        // latch-clear an unchanged fault, proceed only on a
+        // fresh idle-clear report, else hold naming the HMS
+        // (dashboard recovery then shifts/re-sends).
+        var idleWithFault = statuses.TryGetValue(adapter.Name, out var live0)
+            && string.Equals(live0.State, "idle", StringComparison.OrdinalIgnoreCase)
+            && PrinterWake.HasFault(live0)
+            && !(adapter is BambuAdapter && BambuAdapter.IsTerminalCancelled(live0));
         if (!statuses.TryGetValue(adapter.Name, out var live) ||
-            !string.Equals(live.State, "idle", StringComparison.OrdinalIgnoreCase))
+            !string.Equals(live.State, "idle", StringComparison.OrdinalIgnoreCase)
+            || idleWithFault)
         {
             // GATE TOGGLES (2026.1126.1770-gate-toggles,
             // Marlena Nov 26 2026): `printer_live` OFF skips
