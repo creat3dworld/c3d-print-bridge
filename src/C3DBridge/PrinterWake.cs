@@ -298,8 +298,20 @@ public sealed class PrinterWake
 
     /// <summary>Whether the status carries any fault: a
     /// nonzero print_error or any full HMS code.</summary>
+    // 2026.1213.1940-warning-hms-start-clear: HMS severity
+    // 0002/0003 is warning/notification (e.g. P2S
+    // 0C00-0100-0002-001B camera warning, print_error=0,
+    // idle). Treating it as latched fault held dispatch
+    // forever: clean_print_error does not remove a warning
+    // the printer keeps reporting, so wake never reached
+    // idle-clear. Only print_error or severity-0001 HMS
+    // blocks. Warning is dismissed pre-start in FarmPoller.
     internal static bool HasFault(PrinterStatus? s) =>
-        s is not null && (s.PrintError != 0 || (s.HmsFullCodes is { Count: > 0 }));
+        s is not null && (s.PrintError != 0 || (s.HmsFullCodes is { Count: > 0 }
+            && s.HmsFullCodes.Any(c => c.Split('-') is { Length: 4 } parts && parts[2] == "0001")));
+    internal static bool HasWarningHms(PrinterStatus? s) =>
+        s is not null && s.PrintError == 0 && s.HmsFullCodes is { Count: > 0 }
+        && s.HmsFullCodes.Any(c => c.Split('-') is { Length: 4 } parts && parts[2] != "0001");
 
     /// <summary>Canonical fault signature for the
     /// unchanged-fault check: print_error in hex + the full

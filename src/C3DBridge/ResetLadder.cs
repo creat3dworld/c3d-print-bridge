@@ -525,7 +525,7 @@ internal static class FtpsHealth
         list.RemoveAll(t => t < DateTime.UtcNow.AddHours(-1));
 
     private static readonly ConcurrentDictionary<string, DateTime> Successes = new(StringComparer.OrdinalIgnoreCase);
-    internal static void NoteSuccess(string host) { lock (Gate) { Successes[Key(host)] = DateTime.UtcNow; Persist(); } }
+    internal static void NoteSuccess(string host) { lock (Gate) { var k=Key(host); Successes[k]=DateTime.UtcNow; Failures.TryRemove(k,out _); Stalls.TryRemove(k,out _); Persist(); } } // 1940: success proves FTPS works; stale failures must not FTPS-block
     internal static DateTime? LastSuccessUtc(string host) =>
         Successes.TryGetValue(Key(host), out var s) ? s : null;
     internal static void NoteFailure(string host) => Add(Failures, host);

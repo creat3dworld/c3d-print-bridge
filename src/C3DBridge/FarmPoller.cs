@@ -3001,7 +3001,7 @@ public sealed class FarmPoller
                     && !string.IsNullOrWhiteSpace(live.Ip)
                     && !string.Equals(live.Ip, adapter.Ip, StringComparison.OrdinalIgnoreCase))
                     bambuWake.AdoptLiveAddress(live.Ip);
-                var wake = await _wake.TryWakeForDispatchAsync(adapter, live, _activeFarm.ContainsKey(adapter.Name), ct);
+                var wake = await _wake.TryWakeForDispatchAsync(adapter, live, _activeFarm.TryGetValue(adapter.Name, out var wakeActive) && wakeActive.PrintConfirmed, ct); // 1940: unconfirmed pending must not block latch-clear
                 if (!wake.Dispatchable)
                 {
                     await ReportHoldAsync(job.JobId, "wake", wake.HoldReason, ct);
@@ -4336,6 +4336,18 @@ public sealed class FarmPoller
                 Program.Log($"[farm] Job {job.JobId} start aborted after upload: the dashboard no longer shows it queued with dispatch=start (paused, cancelled or moved on). Upload already on the printer; job left queued.");
                 await ScheduleSendRetryAsync(job, adapter, "revalidate after upload", "dashboard dispatch changed/cleared during upload; upload on printer, start not sent", ct);
                 return;
+            }
+            // 1940: dismiss warning-HMS latch before project_file;
+            // printer silently ignores start while warning stands.
+            if (adapter is BambuAdapter bambuWarn)
+            {
+                var preStart = await bambuWarn.GetStatusAsync(ct);
+                if (PrinterWake.HasWarningHms(preStart) && string.Equals(preStart.State, "idle", StringComparison.OrdinalIgnoreCase))
+                {
+                    var (clrOk, clrReason) = await bambuWarn.ClearLatchedErrorAsync(ct);
+                    Program.Log($"[farm] Job {job.JobId}: pre-start warning-HMS clear on '{adapter.Name}' ok={clrOk} {clrReason}");
+                    await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                }
             }
             var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx, trayMap, buildPlateType);
             if (startOk) { _sendRetry.TryRemove(job.JobId, out _); sendSucceeded = true; }
