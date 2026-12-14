@@ -464,6 +464,14 @@ public static class SliceEngine
                 dropped = req.ExpertSettings.Keys.ToList();
             }
         }
+        // Scarf seam default (2026.1214.0427-scarf-seam-default):
+        // Contour and Hole, start 30%, steps 40, length 2mm on
+        // every slice; explicit expert seam keys win per key.
+        try {
+            var txt0 = File.ReadAllText(copyPath);
+            var scarfed = ScarfSeam.ApplyToPresetJson(txt0, req.ExpertSettings);
+            if (scarfed != txt0) File.WriteAllText(copyPath, scarfed);
+        } catch { /* slicer/output verify remains arbiter */ }
         // Build plate + U1 thumbnails authoritative LAST:
         // source curr_bed_type never wins over configured.
         try {
