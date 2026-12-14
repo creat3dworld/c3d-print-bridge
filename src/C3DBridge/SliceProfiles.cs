@@ -27,7 +27,12 @@
 // flexible/soluble), fuzzy skin optional (slice_profile=fuzzy),
 // tree(auto) support honouring file enforcer/blocker painting,
 // avoid crossing walls, flow/pressure-advance calibration values
-// preserved and sanity-clamped.
+// preserved and sanity-clamped. Second list: PA enable from
+// calibrated value, retraction, cooling fan per material, first
+// layer speed cap, shells (3 walls/5 top, functional 5/4),
+// infill-wall overlap, hole/XY compensation gap-fill only,
+// bridging speed/flow, overhang speeds, precise wall, tree(auto)
+// vs normal(auto) support (functional/explicit normal).
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -267,7 +272,60 @@ public static class SliceProfiles
                 extras["ironing_spacing"] = "0.15";
                 extras["ironing_speed"] = "30";
             }
+            // Second feature list (Marlena Dec 14): retraction,
+            // first layer, shells, overlap, bridging, overhang,
+            // precise wall, tree/normal auto support.
+            var rigid = mats.All(m => !m.Flexible && !m.Soluble);
+            var firstLayerCap = mats.Min(m => m.Name switch
+            {
+                "TPU" => 25.0, "PEEK" or "PEI" or "PPS" or "PVDF" => 30.0,
+                "PA" or "PC" or "PP" or "POM" => 35.0,
+                "PETG" or "PET" or "ABS" or "ASA" or "HIPS" => 40.0, _ => 50.0,
+            });
+            extras["initial_layer_speed"] = Fmt(firstLayerCap);
+            extras["retraction_length"] = Fmt(mats.Max(m => m.Name is "PETG" or "PET" or "PA" ? 1.0 : 0.8));
+            extras["retraction_speed"] = anyFlexOrSoluble ? "30" : "35";
+            extras["retraction_minimum_travel"] = "1.5";
+            extras["wall_loops"] = functional ? "5" : "3";
+            extras["top_shell_layers"] = "5";
+            extras["bottom_shell_layers"] = functional ? "4" : "3";
+            extras["infill_wall_overlap"] = mats.Any(m => m.Name.StartsWith("PET")) ? "20%" : "15%";
+            extras["bridge_speed"] = Fmt(mats.Min(m => m.Flexible ? 25.0 : m.Name.StartsWith("PET") ? 40.0 : 50.0));
+            extras["bridge_flow"] = mats.Any(m => m.Flexible || m.Name.StartsWith("PET")) ? "0.9" : "0.95";
+            extras["thick_bridges"] = "0";
+            extras["enable_overhang_speed"] = "1";
+            var oh = anyFlexOrSoluble ? 0.5 : 1.0;
+            extras["overhang_1_4_speed"] = Fmt(60 * oh);
+            extras["overhang_2_4_speed"] = Fmt(50 * oh);
+            extras["overhang_3_4_speed"] = Fmt(40 * oh);
+            extras["overhang_4_4_speed"] = Fmt(30 * oh);
+            extras["precise_wall_height"] = "1";
+            // Tree vs normal auto: normal for functional strength
+            // or explicit choice; tree(auto) otherwise.
+            if (profileText.Contains("support-normal", StringComparison.OrdinalIgnoreCase)
+                || (functional && !profileText.Contains("support-tree", StringComparison.OrdinalIgnoreCase)))
+            {
+                extras["support_type"] = "normal(auto)";
+                extras["support_style"] = "default";
+            }
+            else
+            {
+                extras["support_style"] = functional ? "tree_strong" : "tree_organic";
+            }
             Apply(node, extras, expertSettings, fileDesign);
+            // Hole/XY compensation: gap-fill only when the preset
+            // itself carries no compensation (never override a
+            // calibrated preset/file/expert value).
+            foreach (var (key, value) in new[]
+            {
+                ("xy_hole_compensation", rigid ? "0.05" : "0"),
+                ("xy_contour_compensation", "0"),
+            })
+            {
+                if (node.ContainsKey(key) || (expertSettings?.ContainsKey(key) ?? false)) continue;
+                node[key] = fileDesign is not null && fileDesign.TryGetValue(key, out var cv) && cv is not null
+                    ? cv.DeepClone() : JsonValue.Create(value);
+            }
             // Adaptive layer height: only where the preset itself
             // carries the key (slicer supports it); never invent.
             if (node.ContainsKey("adaptive_layer_height")
@@ -396,6 +454,29 @@ public static class SliceProfiles
                 && FirstNumber(node["pressure_advance"]) is { } pa && (pa < 0 || pa > 0.2))
                 node["pressure_advance"] = SetValue(node["pressure_advance"],
                     Math.Clamp(pa, 0, 0.2));
+            // PA/flow: a calibrated pressure-advance value turns
+            // PA on (preset calibration preserved, never invented).
+            if (!Blocked("enable_pressure_advance")
+                && FirstNumber(node["pressure_advance"]) is { } paOn && paOn > 0)
+                node["enable_pressure_advance"] = SetValue(node["enable_pressure_advance"], 1);
+            // Cooling per material (fan min/max + overhang fan);
+            // generic/unknown keeps its preset cooling untouched.
+            var cooling = material.Name switch
+            {
+                "PLA" or "TPU" => (100.0, 100.0, 100.0),
+                "PETG" or "PET" => (40.0, 80.0, 100.0),
+                "ABS" or "ASA" or "PC" => (0.0, 30.0, 50.0),
+                "PA" or "POM" or "HIPS" => (0.0, 50.0, 50.0),
+                "PEEK" or "PEI" or "PPS" or "PVDF" => (0.0, 20.0, 50.0),
+                "PP" or "PVA-soluble" => (50.0, 100.0, 100.0),
+                _ => (-1.0, -1.0, -1.0),
+            };
+            if (cooling.Item1 >= 0)
+            {
+                if (!Blocked("fan_min_speed")) node["fan_min_speed"] = SetValue(node["fan_min_speed"], cooling.Item1);
+                if (!Blocked("fan_max_speed")) node["fan_max_speed"] = SetValue(node["fan_max_speed"], cooling.Item2);
+                if (!Blocked("overhang_fan_speed")) node["overhang_fan_speed"] = SetValue(node["overhang_fan_speed"], cooling.Item3);
+            }
             if (material.Flexible)
             {
                 if (!Blocked("filament_retraction_length")
