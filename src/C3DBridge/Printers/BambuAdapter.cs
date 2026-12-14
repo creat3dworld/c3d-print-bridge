@@ -5972,8 +5972,24 @@ internal static class FtpsPool
         // Silence BEFORE held re-entrancy: nested ops during
         // silence must not connect (2026.1212.1243 audit).
         if (SilenceUntilUtc(host) is { } sil)
-            throw new FtpsSuppressedException(
-                $"FTPS {op} to {host} suppressed: 421 silence window, {(sil - DateTime.UtcNow).TotalSeconds:F0}s left — no FTPS connect at all so the printer can reap its single session; single probe after");
+        {
+            // 2026.1213.2004-send-probe-start-verify: silence suppressed
+            // the SEND upload itself for 10 min while dashboard shifted
+            // the job between silenced printers — neither ever probed,
+            // both idle. List/cache stay suppressed full window; a send
+            // upload probes once 120s of silence elapsed (slot reaped
+            // or not, the probe is the only way printing resumes; a
+            // fresh 421 re-arms silence, bridge backoff bounds probes).
+            var probeAt = sil - Silence421 + TimeSpan.FromSeconds(120);
+            if (IsSendOp(op) && DateTime.UtcNow >= probeAt)
+            {
+                SilenceUntil.TryRemove(host, out _); PersistSilence();
+                Program.Log($"[FtpsPool] {host}: send upload probing through 421 silence after 120s — printing must resume, list ops stay suppressed");
+            }
+            else
+                throw new FtpsSuppressedException(
+                    $"FTPS {op} to {host} suppressed: 421 silence window, {(sil - DateTime.UtcNow).TotalSeconds:F0}s left — no FTPS connect at all so the printer can reap its single session; single probe after retry_at_utc={probeAt:yyyy-MM-ddTHH:mm:ssZ}");
+        }
         if (Held.Value?.Contains(host) == true) return new Lease(null, host, false, Held.Value);
         SilenceUntil.TryRemove(host, out _); PersistSilence();
         if (!IsSendOp(op) && op.Contains("list", StringComparison.OrdinalIgnoreCase)

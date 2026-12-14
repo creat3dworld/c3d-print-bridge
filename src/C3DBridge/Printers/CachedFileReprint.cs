@@ -109,6 +109,29 @@ internal static class CachedFileReprint
         return null;
     }
 
+    /// 2026.1213.2004-send-probe-start-verify: journal-only exact
+    /// match for congestion-blocked upload. Listing is FTPS too, so
+    /// when upload fails 421/congestion the listing cannot confirm —
+    /// but this bridge already uploaded these exact bytes (MD5+size)
+    /// to this printer under this name. Starting it needs only MQTT.
+    /// If the file was deleted since, printer stays idle and the
+    /// start-verify/monitor recovery re-uploads — never a wrong file.
+    public static bool JournalExactMatch(IPrinterAdapter adapter, string localPath, string fileName)
+    {
+        try
+        {
+            if (adapter is not BambuAdapter) return false;
+            var repaired = BambuAdapter.RepairPlateFileName(fileName);
+            var entry = UploadCacheJournal.Find(adapter.SerialKey, repaired);
+            if (entry is null) return false;
+            long size = new FileInfo(localPath).Length;
+            var md5 = ComputeFileMd5(localPath);
+            return entry.Size == size && !string.IsNullOrEmpty(md5)
+                && string.Equals(entry.Md5, md5, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
     /// <summary>Map a Moonraker file list (U1) onto the shared
     /// inventory shape. Moonraker reports no hash, so Md5 stays
     /// null.</summary>

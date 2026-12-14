@@ -4309,6 +4309,14 @@ public sealed class FarmPoller
             {
                 (upOk, upReason) = await adapter.UploadFileAsync(startPath, fileName, ct);
             }
+            if (!upOk && C3DBridge.Printers.CachedFileReprint.JournalExactMatch(adapter, startPath, fileName))
+            {
+                // 2026.1213.2004: upload congestion-blocked but exact
+                // bytes already on this printer (journal MD5) — start
+                // via MQTT, FTPS slot irrelevant.
+                Program.Log($"[farm] Job {job.JobId}: FTPS upload blocked ({upReason}) but exact file already cached on '{adapter.Name}' — starting cached file via MQTT.");
+                printedFromCache = true; upOk = true;
+            }
             if (!upOk)
             {
                 cleanupStartFiles();
@@ -4350,6 +4358,27 @@ public sealed class FarmPoller
                 }
             }
             var (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx, trayMap, buildPlateType);
+            // 2026.1213.2004-send-probe-start-verify: MQTT publish ok
+            // != printer started (warning HMS silently ignores start).
+            // Verify within 25s; still idle = clear latch + republish
+            // once, instead of monitor failing it 2 min later into
+            // another shift/retry cycle.
+            if (startOk && adapter is BambuAdapter bambuVerify)
+            {
+                for (int i = 0; i < 5; i++)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                    var vs = await bambuVerify.GetStatusAsync(ct);
+                    if (!string.Equals(vs.State, "idle", StringComparison.OrdinalIgnoreCase)) break;
+                    if (i == 4)
+                    {
+                        Program.Log($"[farm] Job {job.JobId}: printer '{adapter.Name}' still idle 25s after start — clearing latch and re-sending start once.");
+                        await bambuVerify.ClearLatchedErrorAsync(ct);
+                        await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                        (startOk, startReason) = await adapter.StartPrintAsync(fileName, job.JobId, ct, startPath, trayIdx, trayMap, buildPlateType);
+                    }
+                }
+            }
             if (startOk) { _sendRetry.TryRemove(job.JobId, out _); sendSucceeded = true; }
             if (!startOk)
             {
@@ -4497,8 +4526,16 @@ public sealed class FarmPoller
                 if (!string.Equals(fresh.JobId, job.JobId, StringComparison.Ordinal)) continue;
                 var status = (fresh.Status ?? "").Trim().ToLowerInvariant();
                 if (status != "queued" && status != "pending_bridge_confirmation") return false;
+                // 2026.1213.2004: shifted to another printer = abort;
+                // same printer with dispatch cleared (dashboard pending
+                // timeout mid-upload) = start anyway, file is uploaded.
+                if (!string.IsNullOrWhiteSpace(fresh.Printer) && !string.IsNullOrWhiteSpace(job.Printer)
+                    && !string.Equals(fresh.Printer.Trim(), job.Printer.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return false;
                 var dispatch = (fresh.Dispatch ?? "").Trim().ToLowerInvariant();
-                return dispatch == "start";
+                if (dispatch == "start") return true;
+                Program.Log($"[farm] Job {job.JobId}: dispatch record cleared during upload but job still {status} on '{job.Printer}' — starting uploaded file (timeout artifact, not a cancel/shift).");
+                return true;
             }
             return false;
         }
