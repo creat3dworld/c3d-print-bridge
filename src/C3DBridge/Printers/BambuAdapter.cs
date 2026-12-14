@@ -5833,7 +5833,25 @@ internal static class FtpsPool
     public sealed class FtpsSuppressedException(string m):Exception(m){}
     public static bool IsSendOp(string op)=>op.Contains("upload",StringComparison.OrdinalIgnoreCase);
     public static bool CongestionActive(string host,out TimeSpan remaining){host=CanonicalKey(host);remaining=TimeSpan.Zero; if(CongestionLevel.TryGetValue(host,out var l)&&l>0&&DrainUntil.TryGetValue(host,out var u)&&u>DateTime.UtcNow){remaining=u-DateTime.UtcNow;return true;} return false;}
-    public static void MarkSuccess(string host){host=CanonicalKey(host);CongestionLevel.TryRemove(host,out _); FtpsHealth.NoteSuccess(host); SilenceUntil.TryRemove(host,out _); DrainUntil.TryRemove(host,out _); PersistSilence();}
+    // 2026.1213.2129-ftps-probe-dispatch: silence may sit
+    // under an alias key (persisted IP key loaded before
+    // BindPrinter, serial:/name: spellings) while
+    // SilenceUntilFor matches it by identity — removing
+    // only the canonical key left the alias entry alive,
+    // so status kept reporting silence (dashboard kept
+    // holding dispatch) and nested non-upload ops kept
+    // throwing suppressed after the probe cleared. Clear
+    // every key that canonicalizes to this host.
+    public static void ClearSilence(string host)
+    {
+        host = CanonicalKey(host);
+        foreach (var key in SilenceUntil.Keys)
+            if (string.Equals(CanonicalKey(key), host, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, host, StringComparison.OrdinalIgnoreCase))
+                SilenceUntil.TryRemove(key, out _);
+        PersistSilence();
+    }
+    public static void MarkSuccess(string host){host=CanonicalKey(host);CongestionLevel.TryRemove(host,out _); FtpsHealth.NoteSuccess(host); ClearSilence(host); DrainUntil.TryRemove(host,out _);}
 
     public static bool IsCongestion(string? reason, int exitCode = 0)
     {
@@ -5916,6 +5934,30 @@ internal static class FtpsPool
     }
     static FtpsPool() { LoadCurlBroken(); LoadSilence(); }
     public static DateTime? SilenceUntilUtc(string host) => SilenceUntilFor(host);
+    // 2026.1213.2129-ftps-probe-dispatch: status reporting
+    // keeps a just-expired silence visible for 1h. The
+    // dashboard derives probe-due from silence_until
+    // (arm+600s, probe at +120s); reporting 0 the moment
+    // silence expired erased that window while
+    // failures-hour still blocked dispatch — no probe
+    // could ever be dispatched. Active-silence callers
+    // keep using SilenceUntilFor/Utc (future only).
+    public static DateTime? SilenceUntilForReport(params string?[] identities)
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var id in identities)
+        {
+            var t = (id ?? "").Trim();
+            if (t.Length == 0) continue;
+            keys.Add(t); keys.Add("serial:" + t); keys.Add("name:" + t);
+            keys.Add(CanonicalKey(t)); keys.Add(CanonicalKey("serial:" + t)); keys.Add(CanonicalKey("name:" + t));
+        }
+        DateTime? best = null;
+        foreach (var kv in SilenceUntil)
+            if ((keys.Contains(kv.Key) || keys.Contains(CanonicalKey(kv.Key))) && kv.Value > DateTime.UtcNow.AddHours(-1))
+                if (best is null || kv.Value > best) best = kv.Value;
+        return best;
+    }
     // 2026.1213.0220: same key-aggregate read as FtpsHealth —
     // silence noted under serial:/name: must be visible to a
     // status push counting by IP (and vice versa).
@@ -5983,7 +6025,7 @@ internal static class FtpsPool
             var probeAt = sil - Silence421 + TimeSpan.FromSeconds(120);
             if (IsSendOp(op) && DateTime.UtcNow >= probeAt)
             {
-                SilenceUntil.TryRemove(host, out _); PersistSilence();
+                ClearSilence(host);
                 // 2026.1213.2018-reslice-shift-ftps-probe: MarkCongested
                 // armed DrainUntil for the same 10 min, so the probe
                 // cleared silence then immediately drained/fail-fasted
@@ -5996,7 +6038,7 @@ internal static class FtpsPool
                     $"FTPS {op} to {host} suppressed: 421 silence window, {(sil - DateTime.UtcNow).TotalSeconds:F0}s left — no FTPS connect at all so the printer can reap its single session; single probe after retry_at_utc={probeAt:yyyy-MM-ddTHH:mm:ssZ}");
         }
         if (Held.Value?.Contains(host) == true) return new Lease(null, host, false, Held.Value);
-        SilenceUntil.TryRemove(host, out _); PersistSilence();
+        ClearSilence(host);
         if (!IsSendOp(op) && op.Contains("list", StringComparison.OrdinalIgnoreCase)
             && CongestionActive(host, out var suppressFor))
             throw new FtpsSuppressedException($"FTPS {op} to {host} suppressed during congestion drain ({suppressFor.TotalSeconds:F0}s left); only the send probe runs after drain");
