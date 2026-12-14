@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1214.0512-negative-profit-publish-guard";
+    public const string Version = "2026.1214.0513-minis-catalog-promo";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
