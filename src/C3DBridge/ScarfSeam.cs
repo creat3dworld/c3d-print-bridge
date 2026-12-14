@@ -9,8 +9,9 @@
 // Bambu Studio keeps scarf in the filament profile unless
 // override_filament_scarf_seam_setting=1, so that is forced
 // too (unknown keys are ignored by Orca-family slicers).
-// An explicit expert setting for a seam key wins over the
-// default for that key (file/job intent beats the default).
+// Expert wins; model-file design (project_settings.config)
+// wins over the default — defaults fill gaps only
+// (Marlena Dec 14, 2026).
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -32,7 +33,8 @@ public static class ScarfSeam
     /// preset JSON copy. Keys present in expertSettings are
     /// left alone. Returns rewritten text, or original when
     /// unparseable (slice continues; never fail on this).</summary>
-    public static string ApplyToPresetJson(string json, IReadOnlyDictionary<string, string>? expertSettings = null)
+    public static string ApplyToPresetJson(string json, IReadOnlyDictionary<string, string>? expertSettings = null,
+        IReadOnlyDictionary<string, JsonNode?>? fileDesign = null)
     {
         try
         {
@@ -41,6 +43,13 @@ public static class ScarfSeam
             foreach (var (key, value) in Defaults)
             {
                 if (expertSettings is not null && expertSettings.ContainsKey(key)) continue;
+                // File design wins: copy file value, never override.
+                if (fileDesign is not null && fileDesign.TryGetValue(key, out var fileValue)
+                    && fileValue is not null)
+                {
+                    node[key] = fileValue.DeepClone();
+                    continue;
+                }
                 node[key] = value;
             }
             return node.ToJsonString(new JsonSerializerOptions { WriteIndented = true });

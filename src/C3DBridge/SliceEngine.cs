@@ -469,8 +469,23 @@ public static class SliceEngine
         // every slice; explicit expert seam keys win per key.
         try {
             var txt0 = File.ReadAllText(copyPath);
-            var scarfed = ScarfSeam.ApplyToPresetJson(txt0, req.ExpertSettings);
+            var fileDesign = SliceProfiles.FileDesignSettings(req.InputPath);
+            var scarfed = ScarfSeam.ApplyToPresetJson(txt0, req.ExpertSettings, fileDesign);
             if (scarfed != txt0) File.WriteAllText(copyPath, scarfed);
+        } catch { /* slicer/output verify remains arbiter */ }
+        // Slice profiles (2026.1214.0435-slice-profiles-silk-
+        // support-functional): support default every slice;
+        // functional 5 walls + gyroid when selected; silk
+        // outer wall 35 when a filament preset is silk (or
+        // expert slice_profile=silk). Expert key wins per key.
+        try {
+            var silk = SliceProfiles.WantsSilk(req.ExpertSettings)
+                || req.FilamentPresetPaths.Any(f => SliceProfiles.IsSilkFilament(f));
+            var functional = SliceProfiles.WantsFunctional(req.ProcessPresetPath, req.ExpertSettings);
+            var txt1 = File.ReadAllText(copyPath);
+            var profiled = SliceProfiles.ApplyToProcessPresetJson(txt1, functional, silk, req.ExpertSettings,
+                SliceProfiles.FileDesignSettings(req.InputPath));
+            if (profiled != txt1) File.WriteAllText(copyPath, profiled);
         } catch { /* slicer/output verify remains arbiter */ }
         // Build plate + U1 thumbnails authoritative LAST:
         // source curr_bed_type never wins over configured.
@@ -671,6 +686,12 @@ public static class SliceEngine
                 }
             } catch { /* process preset already carries it */ }
         }
+        // Silk glossy nozzle bump in job-local filament copies.
+        try {
+            var (filamentPaths, anySilk) = SliceProfiles.PrepareFilamentPresets(
+                effectiveReq.FilamentPresetPaths, req.WorkDir, req.ExpertSettings);
+            if (anySilk) effectiveReq = effectiveReq with { FilamentPresetPaths = filamentPaths };
+        } catch { /* original filament presets slice as-is */ }
         var args = BuildArguments(effectiveReq, copyPath, assembleListPath);
         var logPath = (req.Slicer ?? "").Trim().Equals("orcaslicer", StringComparison.OrdinalIgnoreCase)
             ? Path.Combine(req.WorkDir, "slice.log")
