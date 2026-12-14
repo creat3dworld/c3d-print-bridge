@@ -7997,6 +7997,15 @@ public sealed class FarmPoller
             {
             var adapter = _printers.All.FirstOrDefault(a =>
                 string.Equals(a.Name, printer, StringComparison.OrdinalIgnoreCase));
+            // 2026.1213.2200: a deferred (non-owner) printer is
+            // never reset/rebooted by this bridge — the owner
+            // bridge's ladder owns it; two ladders rebooting
+            // one printer is how sessions multiply.
+            if (adapter is BambuAdapter { Deferred: true })
+            {
+                Program.Log($"[reset] {printer}: ladder skipped — deferred to dashboard-assigned owner on this bridge.");
+                continue;
+            }
             if (adapter is null)
             {
                 // StartedUtc is preserved by the reschedule,

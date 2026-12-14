@@ -2201,6 +2201,11 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// (exists, detail).</summary>
     public async Task<(bool Exists, string Detail)> FtpCacheExistsAsync(CancellationToken ct)
     {
+        // 2026.1213.2200-ftps-one-session-cached-start: Deferred
+        // gated MQTT only — a non-owner bridge (stale Mac) still
+        // opened FTPS list/upload/delete to both Bambus, stealing
+        // the single FTPS slot the owner probes. FTPS defers too.
+        if (Deferred) return (false, DeferredDetail);
         if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
             return (false, $"Printer '{Name}': no LAN access code in config — FTP /cache cannot be checked.");
         // IP AUTO-FIX (2026.1130.1780, §F.17): list the FTP root
@@ -2256,6 +2261,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// unforced call keeps the last good list on failure.</summary>
     public async Task<List<CacheFile>?> ListCacheFilesAsync(CancellationToken ct, bool forceRefresh = false)
     {
+        if (Deferred) return forceRefresh ? null : _cacheFiles; // 2026.1213.2200: no FTPS when deferred
         if (!forceRefresh && _cacheFiles is not null
             && DateTime.UtcNow - _cacheFilesAt < CacheFilesTtl)
             return _cacheFiles;
@@ -2311,6 +2317,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// timelapse candidate); this method never deletes.</summary>
     public async Task<List<StorageFile>?> ListPrinterFilesAsync(string directory, CancellationToken ct)
     {
+        if (Deferred) return null; // 2026.1213.2200: no FTPS when deferred
         if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
         {
             Program.Log($"[Bambu] Printer '{Name}': no LAN access code in config — {directory} cannot be listed.");
@@ -2337,6 +2344,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// on failure for the caller to delete.</summary>
     public async Task<(bool Ok, string Reason)> DownloadPrinterFileAsync(string remotePath, string localPath, CancellationToken ct, long? expectedBytes = null)
     {
+        if (Deferred) return (false, DeferredDetail); // 2026.1213.2200
         if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
             return (false, $"Printer '{Name}': no LAN access code in config — FTPS download is not possible.");
         var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp)[0].Host;
@@ -2352,6 +2360,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// currently printing file); this method only deletes.</summary>
     public async Task<(bool Ok, string Reason)> DeletePrinterFileAsync(string remotePath, CancellationToken ct)
     {
+        if (Deferred) return (false, DeferredDetail); // 2026.1213.2200
         if (string.IsNullOrWhiteSpace(_cfg.AccessCode))
             return (false, $"Printer '{Name}': no LAN access code in config — FTPS delete is not possible.");
         var host = PrinterAddressFallback.UploadAddresses(_cfg.Ip, _cfg.SecondAddress, LiveIp, RecordedIp)[0].Host;
@@ -2680,6 +2689,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
     /// the harness proves both server shapes.</summary>
     public async Task<(bool Ok, string Reason)> UploadFileAsync(string localPath, string fileName, CancellationToken ct)
     {
+        if (Deferred) return (false, DeferredDetail); // 2026.1213.2200: non-owner never uploads
         var (ok, reason) = CheckIdentity();
         // 2026.1213.0312-send-ack-background-prep: an identity
         // refusal is a failed dispatch too — it returned before
@@ -2796,9 +2806,24 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 // Bambus), while the built-in uploader's Nov 3
                 // defects (no PBSZ/PROT, STOR-before-handshake,
                 // single giant write) are fixed in this build.
+                // 2026.1213.2200-ftps-one-session-cached-start:
+                // 421/congestion = the single slot is held. The
+                // old ladder drained 60s then opened built-in,
+                // stall-retried, then walked the next address —
+                // up to five fresh sessions per probe dispatch,
+                // each re-arming 421 on both Bambus (probe
+                // cycling). One session per probe: stop here.
+                // Silence is already armed by the curl wrapper;
+                // next probe is the dashboard probe-due dispatch.
+                if (FtpsPool.IsCongestion(curl.Reason))
+                {
+                    CountFtpsFailureOnce();
+                    Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host}: 421/congestion ({CurlFtps.OneLine(curl.Reason)}) — ladder stopped, ONE session this probe; no built-in/next-address session into the held slot.");
+                    return (false, $"FTPS upload to printer '{Name}' failed: {CurlFtps.OneLine(curl.Reason)}");
+                }
                 // Drain between rungs: curl session must clear
                 // printer's single slot before built-in connects.
-                var drainWait = FtpsPool.IsCongestion(curl.Reason) ? FtpsPool.CongestionDrain : FtpsPool.Drain;
+                var drainWait = FtpsPool.Drain;
                 if (drainWait > Remaining()) drainWait = Remaining() > TimeSpan.Zero ? Remaining() : TimeSpan.Zero;
                 if (drainWait > TimeSpan.Zero) await Task.Delay(drainWait, ct);
                 var builtInBudget = Remaining();
@@ -2812,6 +2837,7 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                 // CurlBroken branch): a stall abort freed the
                 // session; drain, then ONE built-in retry.
                 if (!implicitResult.Ok && implicitResult.Reason.Contains("stalled", StringComparison.OrdinalIgnoreCase)
+                    && !FtpsPool.Is421(implicitResult.Reason)
                     && DateTime.UtcNow - uploadStarted < overallBudget)
                 {
                     FtpsHealth.NoteStall(attempt.Host);
@@ -2830,6 +2856,15 @@ public sealed class BambuAdapter : IPrinterAdapter, IBedCleanState
                     Program.Log($"[Bambu] Uploaded '{uploadFileName}' to '/cache/{uploadFileName}' ({new System.IO.FileInfo(localPath).Length} bytes) via built-in uploader");
                     RecordCacheUpload(uploadFileName, localPath);
                     return implicitResult;
+                }
+                // 2026.1213.2200: built-in 421/congestion also
+                // ends the ladder — next address is the same
+                // printer/slot, another session only re-arms it.
+                if (FtpsPool.IsCongestion(implicitResult.Reason))
+                {
+                    CountFtpsFailureOnce();
+                    Program.Log($"[Bambu] FTPS upload to '{Name}' at {attempt.Host}: built-in 421/congestion ({CurlFtps.OneLine(implicitResult.Reason)}) — ladder stopped, no next-address session.");
+                    return (false, $"FTPS upload to printer '{Name}' failed: {CurlFtps.OneLine(curl.Reason + "; built-in uploader: " + implicitResult.Reason)}");
                 }
                 firstReason ??= curl.CurlMissing
                     ? CurlFtps.OneLine(implicitResult.Reason)
@@ -6039,8 +6074,11 @@ internal static class FtpsPool
         }
         if (Held.Value?.Contains(host) == true) return new Lease(null, host, false, Held.Value);
         ClearSilence(host);
-        if (!IsSendOp(op) && op.Contains("list", StringComparison.OrdinalIgnoreCase)
-            && CongestionActive(host, out var suppressFor))
+        // 2026.1213.2200: ALL non-upload FTPS suppressed in
+        // congestion drain — download/delete/timelapse/prune
+        // used to proceed (only "list" was gated), stealing
+        // the single slot ahead of the send probe.
+        if (!IsSendOp(op) && CongestionActive(host, out var suppressFor))
             throw new FtpsSuppressedException($"FTPS {op} to {host} suppressed during congestion drain ({suppressFor.TotalSeconds:F0}s left); only the send probe runs after drain");
         var gate = Gates.GetOrAdd(host, _ => new SemaphoreSlim(1, 1));
         var acquireStarted = DateTime.UtcNow;
@@ -6301,7 +6339,7 @@ internal static class ImplicitFtps
         var budget = totalBudgetOverride ?? UploadBudget.ForBytes(fileBytes);
         var first = await UploadAttemptAsync(host, port, user, password, localPath, remotePath, ct,
             plainData: false, CurlFtps.TransferRungTimeout(budget, fileBytes));
-        if (first.Ok || !IsDataTlsHandshakeFailure(first.Reason)) return first;
+        if (first.Ok || !IsDataTlsHandshakeFailure(first.Reason) || FtpsPool.Is421(first.Reason)) return first; // 2026.1213.2200: no second session into 421
         var remaining = budget - (DateTime.UtcNow - started);
         if (remaining <= TimeSpan.FromSeconds(5))
             return (false, first.Reason + "; PROT C plain-data fallback not tried: upload budget exhausted");
@@ -6514,7 +6552,7 @@ internal static class ImplicitFtps
         var budget = totalBudgetOverride ?? TimeSpan.FromSeconds(ListTotalBudgetSeconds);
         var first = await ListAttemptAsync(host, port, user, password, path, ct,
             plainData: false, totalBudgetOverride);
-        if (first.Ok || !IsDataTlsHandshakeFailure(first.Reason)) return first;
+        if (first.Ok || !IsDataTlsHandshakeFailure(first.Reason) || FtpsPool.Is421(first.Reason)) return first; // 2026.1213.2200: no second session into 421
         var remaining = budget - (DateTime.UtcNow - started);
         if (remaining <= TimeSpan.FromSeconds(5))
             return (false, first.Entries, first.Reason + "; PROT C plain-data fallback not tried: listing budget exhausted");

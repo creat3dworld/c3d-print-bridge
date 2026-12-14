@@ -3336,6 +3336,14 @@ public sealed class Worker
             {
                 Program.Log($"Job {job.JobKey} {cacheDetail}");
                 var (upOk, upReason) = await adapter.UploadFileAsync(tempPath, fileName, sendCt);
+                // 2026.1213.2200: journal-exact cached start parity
+                // with FarmPoller — FTPS 421 must not fail a job
+                // whose exact bytes are already on the printer.
+                if (!upOk && CachedFileReprint.JournalExactMatch(adapter, tempPath, fileName))
+                {
+                    Program.Log($"Job {job.JobKey}: FTPS upload blocked ({upReason}) but exact file cached on '{adapter.Name}' — starting cached file via MQTT.");
+                    upOk = true;
+                }
                 if (!upOk)
                 {
                     Cleanup(tempPath);

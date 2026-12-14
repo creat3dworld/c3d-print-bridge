@@ -218,6 +218,21 @@ internal static class CachedFileReprint
             var journalFirst = UploadCacheJournal.Find(serialKey, repairedName);
             if (journalFirst is null)
                 return (false, $"cache reprint: no upload-journal entry for '{repairedName}' on '{adapter.Name}' — no listing spent, uploading as today.");
+            // 2026.1213.2200-ftps-one-session-cached-start: journal-
+            // exact bytes + FTPS silenced/congested = start cached
+            // via MQTT with ZERO FTPS connects. Before, the listing
+            // (FTPS) failed 421, then the upload probe burned
+            // another session, and only then cached start ran —
+            // the probe cycle kept the slot refused. Exact MD5+
+            // size from this bridge's own upload journal; if the
+            // file is gone the printer stays idle and start-verify
+            // recovery re-uploads. Never a wrong file.
+            bool journalExact = journalFirst.Size == localSize
+                && string.Equals(journalFirst.Md5, localMd5, StringComparison.OrdinalIgnoreCase);
+            if (journalExact && adapter is BambuAdapter bb
+                && (FtpsPool.SilenceUntilFor(bb.SerialKey, bb.Name, bb.Ip, bb.LiveIp) is not null
+                    || FtpsPool.CongestionActive(bb.Ip, out _)))
+                return (true, $"cache reprint: '{repairedName}' exact journal match and FTPS 421-silenced/congested on '{adapter.Name}' — starting cached file via MQTT, no FTPS connect.");
             List<CacheFile> inventory;
             using var cacheCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cacheCts.CancelAfter(CacheCheckTimeout);
@@ -227,7 +242,14 @@ internal static class CachedFileReprint
             {
                 var files = await bambu.ListCacheFilesAsync(cacheCts.Token, forceRefresh: true);
                 if (files is null)
+                {
+                    // 2026.1213.2200: listing unavailable (421) but
+                    // journal-exact — cached MQTT start, no upload
+                    // session into the held slot.
+                    if (journalExact)
+                        return (true, $"cache reprint: '{repairedName}' exact journal match, /cache listing unavailable (FTPS refused) on '{adapter.Name}' — starting cached file via MQTT.");
                     return (false, "cache reprint: /cache listing unavailable — uploading as today.");
+                }
                 inventory = files;
             }
             else if (adapter is SnapmakerAdapter snap)
