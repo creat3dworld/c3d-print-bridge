@@ -62,6 +62,10 @@ public sealed class PrinterRegistry
         // saw a twin with no serial: it kept polling as the
         // stale identity and its raw status row alternated
         // with the real one in every push.
+        // 2026.1213.1903-owner-only-identity: name the pushing source
+        // (pid, exe dir, config path, user) beside raw config
+        // so a duplicate copy is identifiable from its log.
+        Program.Log($"[identity] Source pid={Environment.ProcessId} user={Environment.UserName} exe={AppContext.BaseDirectory} config={Config.ConfigPath}");
         Program.Log("[identity] Raw config: " + string.Join(", ", list.Select(p =>
             $"'{p.Name}'@{p.Ip} second={p.SecondAddress ?? "-"} serial={(SerialKey(p).Length > 0 ? "yes" : "no")}")));
         var serialEntries = list.Where(p => SerialKey(p).Length > 0).ToList();

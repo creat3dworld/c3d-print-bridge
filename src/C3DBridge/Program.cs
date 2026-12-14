@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1213.1850-identity-deterministic-raw-push";
+    public const string Version = "2026.1213.1903-owner-only-identity";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.
@@ -98,7 +98,14 @@ public static class Program
     {
         for (int attempt = 0; attempt < 3; attempt++)
         {
-            var mutex = new System.Threading.Mutex(true, "C3DPrintBridgeSingleInstance", out bool createdNew);
+            // 2026.1213.1903-owner-only-identity: Global\ mutex so a
+            // SYSTEM-session copy and an Admin-session copy on
+            // the same PC cannot both run and alternate stale /
+            // live status pushes under one machine_id. Fall
+            // back to the session-local name if Global is denied.
+            System.Threading.Mutex mutex; bool createdNew;
+            try { mutex = new System.Threading.Mutex(true, "Global\\C3DPrintBridgeSingleInstance", out createdNew); }
+            catch { mutex = new System.Threading.Mutex(true, "C3DPrintBridgeSingleInstance", out createdNew); }
             if (createdNew)
             {
                 _singleInstanceMutex = mutex;
