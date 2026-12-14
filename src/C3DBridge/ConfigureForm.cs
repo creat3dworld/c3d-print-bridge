@@ -725,7 +725,7 @@ public sealed class ConfigureForm : Form
                 var pass = pr.LoginPassword ?? pr.PaxxPassword ?? pr.AccessCode ?? "";
                 list.Add(new Dictionary<string, object?> { ["name"] = pr.Name ?? pr.Ip, ["type"] = pr.Type, ["ip"] = pr.Ip, ["deviceId"] = pr.Serial ?? "", ["username"] = user, ["password"] = pass, ["apiKey"] = pr.AccessCode ?? "", ["serial"] = pr.Serial ?? "", ["accessCode"] = pr.AccessCode ?? "", ["paxxUser"] = pr.PaxxUser ?? "", ["paxxPassword"] = pr.PaxxPassword ?? "", ["loginUser"] = user, ["loginPassword"] = pass, ["camera"] = pr.Camera, ["mac"] = pr.Mac ?? "" });
             }
-            var payload = JsonSerializer.Serialize(new { bridge = "shop-pc", printers = list });
+            var payload = JsonSerializer.Serialize(new { bridge = _initial.BridgeName, printers = list });
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", key);
             var res = http.PostAsync(host.TrimEnd('/') + "/wp-json/c3d-shipping/v1/bridge/device-config", new StringContent(payload, Encoding.UTF8, "application/json")).GetAwaiter().GetResult();

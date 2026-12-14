@@ -2338,7 +2338,7 @@ public sealed class DashboardClient : IDisposable
     /// dashboard dispatch map, flattened into each job.</summary>
     public async Task<(List<FarmJob>? Jobs, string? Problem)> PollFarmJobsAsync(CancellationToken ct)
     {
-        var (ok, status, body) = await SendAsync(HttpMethod.Get, "/wp-json/c3d-shipping/v1/farm/jobs", null, ct);
+        var (ok, status, body) = await SendAsync(HttpMethod.Get, "/wp-json/c3d-shipping/v1/farm/jobs?bridge=" + Uri.EscapeDataString(_bridgeName), null, ct); // 2026.1213.1922-nonowner-mac-job-filter owner identity
         if (!ok)
         {
             if (ParseAuthorizationGate(status, body) is string gate)
@@ -2495,11 +2495,11 @@ public sealed class DashboardClient : IDisposable
                 // with "paused" (null otherwise); an
                 // invalid value is never sent.
                 pause_source = status == "paused" && PauseSource.IsValid(pauseSource) ? pauseSource : null };
-        var (ok, sendStatus, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report", payload, ct);
+        var (ok, sendStatus, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report?bridge=" + Uri.EscapeDataString(_bridgeName), payload, ct);
         // OFFLINE-FIRST QUEUE (V2a, §F.27): a report the
         // dashboard never received is queued, not lost —
         // the outbox flushes it when the site returns.
-        var outboxed = !ok && MaybeOutbox("/wp-json/c3d-shipping/v1/farm/job-report", payload, sendStatus);
+        var outboxed = !ok && MaybeOutbox("/wp-json/c3d-shipping/v1/farm/job-report?bridge=" + Uri.EscapeDataString(_bridgeName), payload, sendStatus);
         return (ok, outboxed);
     }
 
@@ -2530,7 +2530,7 @@ public sealed class DashboardClient : IDisposable
     /// spamming it, exactly like the bed-snapshot rule.</summary>
     public async Task<(bool Ok, System.Net.HttpStatusCode Status)> ReportSafetyAsync(string jobId, bool amsMatch, CancellationToken ct)
     {
-        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/safety-report",
+        var (ok, status, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/safety-report?bridge=" + Uri.EscapeDataString(_bridgeName),
             new { job_id = jobId, ams_match = amsMatch }, ct);
         return (ok, status);
     }
@@ -2603,7 +2603,7 @@ public sealed class DashboardClient : IDisposable
         double? plateMinX = null, double? plateMaxX = null, double? plateMinY = null, double? plateMaxY = null, double? plateMaxZ = null,
         string? plateNozzleMap = null, string? plateUsedFilamentIds = null)
     {
-        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report",
+        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report?bridge=" + Uri.EscapeDataString(_bridgeName),
             new
             {
                 job_id = jobId,
@@ -2664,7 +2664,7 @@ public sealed class DashboardClient : IDisposable
     /// command is "pause", "stop", or "fail".</summary>
     public async Task<bool> ReportFarmControlAsync(string jobId, string status, string reason, string command, CancellationToken ct)
     {
-        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report",
+        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/farm/job-report?bridge=" + Uri.EscapeDataString(_bridgeName),
             new { job_id = jobId, status, reason, command }, ct);
         return ok;
     }
@@ -3739,7 +3739,7 @@ public sealed class DashboardClient : IDisposable
     public async Task<bool> ReportErrorAsync(string errorCode, string severity, string source,
         string message, string detail, string jobId, string sliceJobId, CancellationToken ct)
     {
-        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/bridge/error-report",
+        var (ok, _, _) = await SendAsync(HttpMethod.Post, "/wp-json/c3d-shipping/v1/bridge/error-report?bridge=" + Uri.EscapeDataString(_bridgeName),
             new
             {
                 machine_id = _machineId ?? "",
