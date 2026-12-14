@@ -711,6 +711,8 @@ public sealed record FarmJob
     /// for ("" = not recorded, never guessed). A known
     /// mismatch against the target printer holds the job.</summary>
     [JsonPropertyName("sliced_for")] public string SlicedFor { get; init; } = "";
+    [JsonPropertyName("sliced_for_target")] public string SlicedForTarget { get; init; } = "";
+    [JsonPropertyName("sliced_for_models")] public List<string> SlicedForModels { get; init; } = new();
     /// <summary>GATE TOGGLES (2026.1126.1770-gate-toggles,
     /// dashboard 0287): per-gate debug toggles served on
     /// farm/jobs. Null when the dashboard serves no

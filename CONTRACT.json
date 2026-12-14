@@ -717,6 +717,8 @@
     "ams_slots",
     "library_file_id",
     "sliced_for",
+    "sliced_for_models",
+    "sliced_for_target",
     "gate_toggles",
     "source_url",
     "source_sha256",

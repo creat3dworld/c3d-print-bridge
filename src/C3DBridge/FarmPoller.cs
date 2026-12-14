@@ -2371,12 +2371,21 @@ public sealed class FarmPoller
         if (!isBambuPlate && ext != ".gcode" && ext != ".gco")
             return ("not-gcode",
                 $"[farm] Job {job.JobId} ('{job.Title}') resolves to '{fileName}', not a G-code file. A 3MF is never uploaded as a print file; job left queued.");
-        var sfModel = NormPrinterModel(job.SlicedFor);
+        // 2026.1213.2018: per-printer slice map wins — legacy
+        // sliced_for alone missed map-only slices (sliced P2S,
+        // targeted X2D sailed through to pending HMS) and could
+        // false-hold when an X2D slice existed in the map.
+        var effectiveSlicedFor = !string.IsNullOrWhiteSpace(job.SlicedForTarget) ? job.SlicedForTarget : job.SlicedFor;
+        var sfModel = NormPrinterModel(effectiveSlicedFor);
         var printerNorm = NormPrinterModel(printerModel);
         if (sfModel != "" && printerNorm != "" &&
             !printerNorm.Contains(sfModel) && !sfModel.Contains(printerNorm))
             return ("sliced-for",
-                $"[farm] Job {job.JobId} ('{job.Title}') was sliced for '{job.SlicedFor}', but the target printer is '{printerModel}'. A sliced file is only sent to a matching printer; job left queued.");
+                $"[farm] Job {job.JobId} ('{job.Title}') was sliced for '{effectiveSlicedFor}', but the target printer is '{printerModel}'. A sliced file is only sent to a matching printer; reslice queued dashboard-side, job left queued.");
+        if (sfModel == "" && printerNorm != "" && job.SlicedForModels is { Count: > 0 } &&
+            !job.SlicedForModels.Any(m => { var mm = NormPrinterModel(m); return mm != "" && (printerNorm.Contains(mm) || mm.Contains(printerNorm)); }))
+            return ("sliced-for",
+                $"[farm] Job {job.JobId} ('{job.Title}') has slices only for '{string.Join(", ", job.SlicedForModels)}', but the target printer is '{printerModel}'. A sliced file is only sent to a matching printer; reslice queued dashboard-side, job left queued.");
         return null;
     }
 

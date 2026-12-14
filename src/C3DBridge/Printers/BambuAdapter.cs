@@ -5833,7 +5833,7 @@ internal static class FtpsPool
     public sealed class FtpsSuppressedException(string m):Exception(m){}
     public static bool IsSendOp(string op)=>op.Contains("upload",StringComparison.OrdinalIgnoreCase);
     public static bool CongestionActive(string host,out TimeSpan remaining){host=CanonicalKey(host);remaining=TimeSpan.Zero; if(CongestionLevel.TryGetValue(host,out var l)&&l>0&&DrainUntil.TryGetValue(host,out var u)&&u>DateTime.UtcNow){remaining=u-DateTime.UtcNow;return true;} return false;}
-    public static void MarkSuccess(string host){host=CanonicalKey(host);CongestionLevel.TryRemove(host,out _); FtpsHealth.NoteSuccess(host); SilenceUntil.TryRemove(host,out _); PersistSilence();}
+    public static void MarkSuccess(string host){host=CanonicalKey(host);CongestionLevel.TryRemove(host,out _); FtpsHealth.NoteSuccess(host); SilenceUntil.TryRemove(host,out _); DrainUntil.TryRemove(host,out _); PersistSilence();}
 
     public static bool IsCongestion(string? reason, int exitCode = 0)
     {
@@ -5984,7 +5984,12 @@ internal static class FtpsPool
             if (IsSendOp(op) && DateTime.UtcNow >= probeAt)
             {
                 SilenceUntil.TryRemove(host, out _); PersistSilence();
-                Program.Log($"[FtpsPool] {host}: send upload probing through 421 silence after 120s — printing must resume, list ops stay suppressed");
+                // 2026.1213.2018-reslice-shift-ftps-probe: MarkCongested
+                // armed DrainUntil for the same 10 min, so the probe
+                // cleared silence then immediately drained/fail-fasted
+                // to drain end — it never probed. Clear drain too.
+                DrainUntil.TryRemove(host, out _);
+                Program.Log($"[FtpsPool] {host}: send upload probing through 421 silence after 120s (drain cleared) — printing must resume, list ops stay suppressed");
             }
             else
                 throw new FtpsSuppressedException(
