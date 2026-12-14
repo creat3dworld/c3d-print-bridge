@@ -60,7 +60,7 @@ namespace C3DBridge;
 
 public static class Program
 {
-    public const string Version = "2026.1214.0435-slice-profiles-silk-support-functional";
+    public const string Version = "2026.1214.0441-all-filament-slice-profiles";
 
     // Single-instance, newest-wins: only one bridge runs at a time.
     // A running instance writes its version + pid to a temp file.

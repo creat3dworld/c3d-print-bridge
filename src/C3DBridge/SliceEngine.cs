@@ -473,17 +473,17 @@ public static class SliceEngine
             var scarfed = ScarfSeam.ApplyToPresetJson(txt0, req.ExpertSettings, fileDesign);
             if (scarfed != txt0) File.WriteAllText(copyPath, scarfed);
         } catch { /* slicer/output verify remains arbiter */ }
-        // Slice profiles (2026.1214.0435-slice-profiles-silk-
-        // support-functional): support default every slice;
-        // functional 5 walls + gyroid when selected; silk
-        // outer wall 35 when a filament preset is silk (or
-        // expert slice_profile=silk). Expert key wins per key.
+        // Slice profiles, all filament types
+        // (2026.1214.0441-all-filament-slice-profiles):
+        // material-aware support gap/interface + outer-wall cap
+        // from the job's filament presets; functional 5 walls +
+        // gyroid when selected. File design / expert win per key.
         try {
-            var silk = SliceProfiles.WantsSilk(req.ExpertSettings)
-                || req.FilamentPresetPaths.Any(f => SliceProfiles.IsSilkFilament(f));
+            var materials = req.FilamentPresetPaths
+                .Select(f => SliceProfiles.ClassifyFilament(f, null, req.ExpertSettings)).ToList();
             var functional = SliceProfiles.WantsFunctional(req.ProcessPresetPath, req.ExpertSettings);
             var txt1 = File.ReadAllText(copyPath);
-            var profiled = SliceProfiles.ApplyToProcessPresetJson(txt1, functional, silk, req.ExpertSettings,
+            var profiled = SliceProfiles.ApplyToProcessPresetJson(txt1, functional, materials, req.ExpertSettings,
                 SliceProfiles.FileDesignSettings(req.InputPath));
             if (profiled != txt1) File.WriteAllText(copyPath, profiled);
         } catch { /* slicer/output verify remains arbiter */ }
@@ -686,11 +686,13 @@ public static class SliceEngine
                 }
             } catch { /* process preset already carries it */ }
         }
-        // Silk glossy nozzle bump in job-local filament copies.
+        // Material-aware filament tuning in job-local copies
+        // (nozzle bump/clamp, volumetric cap, TPU retraction).
         try {
-            var (filamentPaths, anySilk) = SliceProfiles.PrepareFilamentPresets(
-                effectiveReq.FilamentPresetPaths, req.WorkDir, req.ExpertSettings);
-            if (anySilk) effectiveReq = effectiveReq with { FilamentPresetPaths = filamentPaths };
+            var (filamentPaths, anyTuned) = SliceProfiles.PrepareFilamentPresets(
+                effectiveReq.FilamentPresetPaths, req.WorkDir, req.ExpertSettings,
+                SliceProfiles.FileDesignSettings(req.InputPath));
+            if (anyTuned) effectiveReq = effectiveReq with { FilamentPresetPaths = filamentPaths };
         } catch { /* original filament presets slice as-is */ }
         var args = BuildArguments(effectiveReq, copyPath, assembleListPath);
         var logPath = (req.Slicer ?? "").Trim().Equals("orcaslicer", StringComparison.OrdinalIgnoreCase)
