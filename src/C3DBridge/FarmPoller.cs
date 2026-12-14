@@ -5891,6 +5891,22 @@ public sealed class FarmPoller
             var (adapter, byIdentity) = ResolveControlAdapter(_printers, control.PrinterName, control.PrinterIp, control.PrinterSerial);
             if (adapter is null)
             {
+                // 2026.1213.2044-debug-dedupe-slice-quarantine:
+                // machine-level controls name no printer by
+                // design — route them to their handlers, never
+                // fail them as 'no matching printer' with an
+                // empty printer name (restart_bridge () bug).
+                if (command is "restart_bridge" or "drop_all_reset" or "scan_now" or "install_slicers" or "cancel_reset_ladder")
+                {
+                    Program.Log($"[farm] Machine-level control '{control.Command}' reached adapter resolution; routing to its machine handler (no printer needed).");
+                    if (command == "restart_bridge") await HandleRestartBridgeControlAsync(control, ct);
+                    else if (command == "drop_all_reset") await HandleDropAllResetAsync(control, null, ct);
+                    else if (command == "scan_now") HandleScanNowControl(control);
+                    else if (command == "install_slicers") HandleInstallSlicersControl(control);
+                    else await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), control), control.Command, true,
+                        "Ignored: cancel_reset_ladder already applied.", ct, control.ControlId);
+                    continue;
+                }
                 Program.Log($"[farm] Control '{control.Command}' for '{control.PrinterName}' / {control.PrinterIp} has no matching printer on this bridge. No substitution; reported as failed.");
                 await _dashboard.ReportControlAsync(AckIp(adapter, control), control.Command, false, "No matching printer configured on this bridge.", ct, control.ControlId);
                 continue;
@@ -8163,6 +8179,18 @@ public sealed class FarmPoller
                 "Ignored: auto-reset OFF — automatic bridge restart is blocked.", ct, control.ControlId);
             return;
         }
+        // 2026.1213.2044: verify the restart scheduled task
+        // exists BEFORE acking success — a missing task used
+        // to ack ok, restart nothing, and surface later as
+        // an unexplained failed/empty restart_bridge.
+        var taskCheck = RestartTaskExists();
+        if (taskCheck is not null)
+        {
+            Program.Log($"[reset] restart_bridge FAILED: {taskCheck}");
+            await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), control), control.Command, false,
+                $"Restart bridge failed (bridge): {taskCheck} Bridge was not restarted.", ct, control.ControlId);
+            return;
+        }
         var reason = string.IsNullOrWhiteSpace(control.ResetReason)
             ? "dashboard restart bridge" : control.ResetReason.Trim();
         foreach (var adapter in _printers.All)
@@ -8171,6 +8199,27 @@ public sealed class FarmPoller
         await _dashboard.ReportControlAsync(AckIp(_printers.All.FirstOrDefault(), control), control.Command, true,
             $"Restart bridge ack {DateTime.UtcNow:HH:mm:ss} UTC: restarting bridge process via its scheduled task (Admin context). Queue preserved; software redispatches after restart.", ct, control.ControlId);
         RestartBridgeProcess();
+    }
+
+    /// <summary>Null when the 'C3D Print Bridge' scheduled
+    /// task exists; otherwise the plain failure reason.</summary>
+    private static string? RestartTaskExists()
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("schtasks.exe",
+                "/Query /TN \"C3D Print Bridge\"")
+            { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+            using var proc = System.Diagnostics.Process.Start(psi);
+            if (proc is null) return "could not run schtasks to verify the restart task.";
+            if (!proc.WaitForExit(5000)) { try { proc.Kill(); } catch { } return "schtasks query timed out verifying the restart task."; }
+            return proc.ExitCode == 0 ? null
+                : $"scheduled task 'C3D Print Bridge' not found (schtasks exit {proc.ExitCode}).";
+        }
+        catch (Exception ex)
+        {
+            return $"could not verify restart scheduled task: {ex.Message}";
+        }
     }
 
     /// <summary>Detached restart via the bridge's own scheduled
